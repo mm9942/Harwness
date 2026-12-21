@@ -225,6 +225,14 @@ impl RunnerContext {
             .embedded(self.agent.clone())
             .embedded_transport(self.configured_transport.map(sdk_transport_profile))
             .cwd(cwd);
+        // A single owner-mounted worker cannot delegate, initialize a job
+        // backend, or substitute an ambient offline echo provider.
+        if matches!(self.configured_transport, Some(
+            harw_runtime::deployment::TransportProfile::AgentOutbound
+            | harw_runtime::deployment::TransportProfile::AgentPeer
+        )) {
+            return Ok(builder);
+        }
         #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
         if matches!(
             &self.brokered_children,

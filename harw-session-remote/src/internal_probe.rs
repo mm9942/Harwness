@@ -1,4 +1,4 @@
-//! One-shot read-only probe over the independently authenticated Onion plane.
+//! Readiness and optional scoped operations over the authenticated Internal plane.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,6 +17,17 @@ use http::{Request, StatusCode};
 use http_body_util::{BodyExt as _, Limited};
 
 use crate::ConnectCancellation;
+
+mod memory;
+pub use memory::read_memory;
+mod peer_work;
+pub(crate) mod rollover;
+pub use rollover::{InternalRecipient, InternalRecipientStatus};
+pub use peer_work::deliver_peer_work;
+#[cfg(all(unix, feature = "endpoint-credentials"))]
+mod runtime;
+#[cfg(all(unix, feature = "endpoint-credentials"))]
+pub use runtime::AttemptChannel;
 
 #[cfg(all(unix, feature = "endpoint-credentials"))]
 mod child_info;
@@ -170,13 +181,33 @@ async fn probe_transport(
     transport: &mut NodeTransportClient,
     target: &InternalProbeTarget,
 ) -> Result<InternalProbeReply, InternalProbeError> {
-    let request = Request::get(INTERNAL_PROBE_PATH)
-        .header(http::header::HOST, "localhost")
+    negotiate_probe(transport, target, None).await
+}
+
+async fn negotiate_probe(
+    transport: &mut NodeTransportClient,
+    target: &InternalProbeTarget,
+    capability: Option<(&'static str, &'static str)>,
+) -> Result<InternalProbeReply, InternalProbeError> {
+    let mut request = Request::get(INTERNAL_PROBE_PATH)
+        .header(http::header::HOST, "localhost");
+    if let Some((name, value)) = capability {
+        request = request.header(name, value);
+    }
+    let request = request
         .body(empty_body())
         .map_err(|_| InternalProbeError::Response)?;
     let reply = transport.send_request(request).await.map_err(|_| InternalProbeError::Response)?;
     if reply.status() != StatusCode::OK {
         return Err(InternalProbeError::Response);
+    }
+    if let Some((name, value)) = capability {
+        let mut values = reply.headers().get_all(name).iter();
+        if values.next() != Some(&http::HeaderValue::from_static(value))
+            || values.next().is_some()
+        {
+            return Err(InternalProbeError::Response);
+        }
     }
     let bytes = Limited::new(reply.into_body(), MAX_INTERNAL_PROBE_RESPONSE)
         .collect()

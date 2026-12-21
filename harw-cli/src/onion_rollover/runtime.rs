@@ -58,6 +58,9 @@ struct Config {
     reconcile: bool,
     publications: Vec<PublicationStorage>,
     proposal: Option<Proposal>,
+    operator: Option<operator::Plan>,
+    #[serde(default)]
+    recipients: Vec<super::recipients::Participant>,
 }
 
 #[derive(Deserialize)]
@@ -84,6 +87,8 @@ pub(crate) struct ConfiguredRollover {
     journal: Journal,
     publications: Vec<PublicationStorage>,
     proposal: Option<Proposal>,
+    operator: Option<Arc<operator::Operator>>,
+    recipients: super::recipients::Group,
     client_limits: AcceptLimits,
     recovery_export: Option<RecoveryExport>,
     recovery_export_pending: bool,
@@ -116,12 +121,20 @@ impl ConfiguredRollover {
         }
         let config: Config =
             serde_json::from_slice(&bytes).map_err(|_| "rollover configuration is invalid")?;
+        if !config.recipients.is_empty() {
+            super::recipients::Controller::decode(&bytes)?;
+        }
+        if let Some(plan) = &config.operator {
+            plan.separate_from(config.publications.iter().flat_map(|p| [&p.state, &p.cache])
+                .chain(config.recovery_directory.iter()))?;
+        }
         if config.version != VERSION
             || config.scope.node != identity.node_id.as_str()
             || node_key_fingerprint(&identity.public_key)
                 != Some(config.scope.transport_fingerprint)
             || config.publications.is_empty()
             || config.publications.len() > 32
+            || (config.operator.is_some() && config.proposal.is_some())
         {
             return Err(
                 "rollover configuration differs from the exact local service and resources",
@@ -171,8 +184,15 @@ impl ConfiguredRollover {
             journal.reconcile()?;
         }
         journal.current()?;
+        let recipients = super::recipients::Group::open(config.recipients, &mut journal, verifier)?;
+        let operator = config.operator.map(|plan| operator::Operator::open(plan, &journal)).transpose()?;
+        if let Some(op) = &operator {
+            op.recipients(recipients.progress()?)?;
+        }
         Ok(Some(Self {
             journal,
+            operator,
+            recipients,
             publications: config.publications,
             proposal: config.proposal,
             recovery_export,
@@ -193,7 +213,8 @@ impl ConfiguredRollover {
     #[cfg(feature = "onion-internal-probe")]
     pub(crate) fn has_candidate_proposal(&self) -> Result<bool> {
         let active = self.journal.current()?.active;
-        Ok(self.proposal.as_ref().is_some_and(|proposal| proposal.locator != active.locator))
+        Ok(self.operator.as_ref().is_some_and(|op| op.has_candidate())
+            || self.proposal.as_ref().is_some_and(|proposal| proposal.locator != active.locator))
     }
 
     /// Fingerprint of the authority verified by the opened Client journal.
@@ -220,6 +241,7 @@ impl ConfiguredRollover {
             self.journal.anchor()?,
         )?);
         let view = self.journal.current()?;
+        self.recipients.require_remote(remote_dir)?;
         self.journal.retain_active_publication(&publication_fence, &view)?;
         // A durable decision can outlive a failed publisher startup. Recover
         // its signed export before waiting on Tor, once the local floor agrees.
@@ -230,6 +252,7 @@ impl ConfiguredRollover {
             routes(&view, false, false),
         )
         .map_err(|_| "rollover admission could not be established")?;
+        let gate = self.recipients.attach(gate)?;
         let recovered_probe = view
             .active_handover()
             .map(|state| self.probe(state.offer.clone()))
@@ -279,15 +302,18 @@ impl ConfiguredRollover {
             let ready = tokio::select! {
                 biased;
                 () = wait_for_shutdown(&mut stop) => false,
+                _ = operator::interrupted(self.operator.as_deref(), false) => false,
                 ready = startup.wait() => ready,
             };
             if !ready {
+                if let Some(op) = &self.operator { let _ = op.finish(&self.journal, true); }
                 primary.stop_and_join().await;
                 return;
             }
             let mut primary = Some(primary);
             let mut candidate = None;
             let mut probe_owner = None;
+            let operator = self.operator.clone();
             let rotate = self.rotate(
                 &manager,
                 &intake,
@@ -305,6 +331,7 @@ impl ConfiguredRollover {
             let result = tokio::select! {
                 biased;
                 () = wait_for_shutdown(&mut stop) => Ok(()),
+                _ = operator::interrupted(operator.as_deref(), true) => Err("local operator cancelled rollover"),
                 result = rotate => result,
             };
             if let Err(error) = result {
@@ -330,10 +357,16 @@ impl ConfiguredRollover {
                 RECOVERY_EXPORT_RETRY,
             );
             export_retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            while self.journal.current().is_ok() {
+            let withdrawal = operator::interrupted(operator.as_deref(), false);
+            tokio::pin!(withdrawal);
+            let usable = operator.as_ref().is_none_or(|op| {
+                op.finish(&self.journal, *stop.borrow()).is_ok() && op.emergency() == Ok(false)
+            });
+            while usable && self.journal.current().is_ok() {
                 tokio::select! {
                     biased;
                     () = wait_for_shutdown(&mut stop) => break,
+                    _ = &mut withdrawal => break,
                     _ = export_retry.tick(), if self.recovery_export_pending => {
                         if let Ok(view) = self.journal.current() {
                             self.publish_recovery(&view);
@@ -344,6 +377,9 @@ impl ConfiguredRollover {
                         self.receipt(request, &owner, false, false).await;
                     }
                 }
+            }
+            if let Some(op) = &operator && op.emergency() == Ok(true) {
+                let _ = op.finish(&self.journal, true);
             }
             drop(owner);
             drop(probe_owner);
@@ -381,35 +417,39 @@ impl ConfiguredRollover {
         #[cfg(feature = "onion-fleet")] fleet_status: ActivePublisher,
     ) -> Result<()> {
         let view = self.journal.current()?;
-        let Some(proposal) = self.proposal.clone() else {
+        let operator = self.operator.clone();
+        let fixed = self.proposal.clone();
+        if let Some(op) = &operator {
+            // Recover only the signed active identity. No stale authority or
+            // stage from a previous controller process can authorize a Commit.
             if view.pending.is_some() {
                 self.abort(owner)?;
+                return Ok(());
             }
-            return Ok(());
-        };
-        if proposal.offer_lifetime_ms == 0
-            || proposal.offer_lifetime_ms > MAX_OFFER_LIFETIME_MS
-            || proposal.drain_ms > MAX_OFFER_LIFETIME_MS
-        {
-            return Err("rollover proposal bounds are invalid");
-        }
-        if view.active.locator == proposal.locator && view.pending.is_none() {
-            return Ok(());
-        }
-        let target: OnionLocator = proposal
-            .locator
-            .parse()
-            .map_err(|_| "invalid rollover proposal locator")?;
-        if view.staged {
-            // The old publisher's exact process receipt cannot authorize a
-            // cutover after restart. Consume that reservation with an abort.
-            self.abort(owner)?;
+            if !op.has_candidate() { return Ok(()); }
+        } else if let Some(proposal) = &fixed {
+            if proposal.offer_lifetime_ms == 0
+                || proposal.offer_lifetime_ms > MAX_OFFER_LIFETIME_MS
+                || proposal.drain_ms > MAX_OFFER_LIFETIME_MS
+            {
+                return Err("rollover proposal bounds are invalid");
+            }
+            if view.active.locator == proposal.locator && view.pending.is_none() {
+                return Ok(());
+            }
+            if view.staged {
+                self.abort(owner)?;
+                return Ok(());
+            }
+        } else {
+            if view.pending.is_some() { self.abort(owner)?; }
             return Ok(());
         }
         let remaining =
             |until_ms: u64| now_ms().map(|now| Duration::from_millis(until_ms.saturating_sub(now)));
         let pending_remaining = if let Some(offer) = view.pending.as_ref() {
-            if offer.offer.candidate.locator != proposal.locator || !offer.offer.is_live(now_ms()?) {
+            if fixed.as_ref().is_none_or(|proposal| offer.offer.candidate.locator != proposal.locator)
+                || !offer.offer.is_live(now_ms()?) {
                 self.abort(owner)?;
                 return Ok(());
             }
@@ -417,6 +457,20 @@ impl ConfiguredRollover {
         } else {
             None
         };
+        let (predecessor, offer, reservation, turn, drain_ms, auto_commit) = loop {
+        if let Some(op) = &operator {
+            let wait = op.wait_until_ready();
+            tokio::pin!(wait);
+            loop {
+                tokio::select! {
+                    result = &mut wait => break result?,
+                    request = receipts.recv() => {
+                        let Some(request) = request else { return Ok(()); };
+                        self.receipt(request, owner, false, false).await;
+                    }
+                }
+            }
+        }
         let turn = {
             let queued = manager.wait_candidate_turn();
             let expires = async {
@@ -460,53 +514,59 @@ impl ConfiguredRollover {
         if !matches_publication(self.journal.scope(), &view.active, &predecessor) {
             return Err("rollover predecessor publication differs from the journal");
         }
-        let offer = match view.pending {
-            Some(offer) => {
-                if !offer.offer.is_live(now_ms()?) {
-                    self.abort(owner)?;
-                    return Ok(());
+        let view = self.journal.current()?;
+        if let Some(op) = &operator {
+            let Some(reservation) = op.provision(manager, turn, &predecessor, &view, self.client_limits)? else { continue; };
+            let target = reservation.spec().config.expected_locator.as_ref()
+                .ok_or("prepared publisher has no verified locator")?;
+            let offer = self.journal.reserve(view.revision, &predecessor, target, op.lifetime_ms())?;
+            op.record(operator::Phase::Publishing, &self.journal.current()?)?;
+            break (predecessor, offer, Some(reservation), None, op.drain_ms(), false);
+        } else {
+            let proposal = fixed.as_ref().ok_or("no candidate proposal")?;
+            let offer = match view.pending {
+                Some(offer) => {
+                    if !offer.offer.is_live(now_ms()?) {
+                        self.abort(owner)?;
+                        return Ok(());
+                    }
+                    offer
                 }
-                offer
-            }
-            None => {
-                let anticipated = RouteVersion {
-                    generation: view.next_generation()?,
-                    locator: proposal.locator.clone(),
-                };
-                self.spec(&anticipated)?;
-                self.journal.reserve(
-                    view.revision,
-                    &predecessor,
-                    &target,
-                    proposal.offer_lifetime_ms,
-                )?
-            }
+                None => {
+                    let anticipated = RouteVersion {
+                        generation: view.next_generation()?,
+                        locator: proposal.locator.clone(),
+                    };
+                    self.spec(&anticipated)?;
+                    self.journal.reserve(view.revision, &predecessor, &locator(&anticipated)?, proposal.offer_lifetime_ms)?
+                }
+            };
+            break (predecessor, offer, None, Some(turn), proposal.drain_ms, proposal.commit_on_staged);
+        }
         };
+        self.recipients.prepare(&offer, &predecessor)?;
         let high_water = LocatorGeneration::new(offer.offer.prior_high_water)
             .map_err(|_| "invalid rollover high-water counter")?;
-        let spec = self.spec(&offer.offer.candidate)?;
         let (probe, route) = self.probe(offer.clone())?;
         *probe_owner = Some(probe);
-        let publisher = match manager.start_candidate_with_turn(
-            turn,
-            &predecessor,
-            high_water,
-            spec,
-            |_| {},
-            listener(
-                intake,
-                gate,
-                Some(route),
-                publication_fence,
-                startup,
-            ),
-        ) {
-            Ok(publisher) => publisher,
-            Err(_) => {
-                self.abort(owner)?;
-                return Err("candidate publisher could not reserve its scope");
+        let reachability = reachability::Reachability::new()?;
+        let flight = reachability.clone();
+        let handler = listener(intake, gate, Some(route), publication_fence, startup);
+        let gated = move |stream| {
+            let (gate, handler) = (flight.clone(), handler.clone());
+            async move {
+                if let Some(application) = gate.admit(stream).await {
+                    handler(application).await;
+                }
             }
         };
+        let publisher = match reservation {
+            Some(prepared) => prepared.start(|_| {}, gated),
+            None => manager.start_candidate_with_turn(
+                turn.ok_or("candidate turn absent")?, &predecessor, high_water,
+                self.spec(&offer.offer.candidate)?, |_| {}, gated,
+            ),
+        }.map_err(|_| "candidate publisher could not reserve its scope")?;
         *candidate = Some(publisher);
         let publisher = candidate.as_ref().ok_or("candidate publisher is missing")?;
         let expires = offer.offer.expires_at_ms;
@@ -536,7 +596,53 @@ impl ConfiguredRollover {
             retire_candidate(candidate, probe_owner).await?;
             return Ok(());
         }
-        owner.replace_durable_routes(routes(&self.journal.current()?, true, false));
+        if let Some(op) = &operator {
+            op.record(operator::Phase::Proving, &self.journal.current()?)?;
+        }
+        {
+            let directory = self.journal.directory().duplicate()?;
+            let proof = reachability.verify(&directory, &publication, remaining(expires)?);
+            tokio::pin!(proof);
+            loop {
+                tokio::select! {
+                    biased;
+                    () = predecessor.retired() => return Err("predecessor retired during verification"),
+                    result = &mut proof => break result?,
+                    request = receipts.recv() => {
+                        let Some(request) = request else { return Err("controller receipts closed"); };
+                        self.receipt(request, owner, false, false).await;
+                    }
+                }
+            }
+        }
+        if !reachability.is_verified() || !offer.offer.is_live(now_ms()?) {
+            return Err("candidate proof is no longer live");
+        }
+        {
+            let _consent = if let Some(op) = &operator {
+                let review = op.offer(&offer);
+                tokio::pin!(review);
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = predecessor.retired() => return Err("predecessor retired before offer"),
+                        () = publication.retired() => return Err("candidate retired before offer"),
+                        result = &mut review => break Some(result?),
+                        request = receipts.recv() => {
+                            let Some(request) = request else { return Err("controller receipts closed"); };
+                            self.receipt(request, owner, false, false).await;
+                        }
+                    }
+                }
+            } else { None };
+            if !reachability.is_verified() || !offer.offer.is_live(now_ms()?)
+                || !publication.is_live() || !predecessor.is_live()
+            {
+                return Err("candidate proof is no longer live");
+            }
+            self.recipients.publish(true, false)?;
+            owner.replace_durable_routes(routes(&self.journal.current()?, true, false));
+        }
         let probe = probe_owner
             .as_ref()
             .ok_or("candidate probe owner is missing")?;
@@ -549,10 +655,16 @@ impl ConfiguredRollover {
                 () = predecessor.retired() => break None,
                 () = publication.retired() => break None,
                 () = &mut deadline => break None,
-                () = probe.wait_for_probe() => {
+                () = async {
+                    tokio::select! {
+                        () = probe.wait_for_probe() => {},
+                        () = tokio::time::sleep(operator::TICK), if (operator.is_some() || !self.recipients.is_empty()) && retained_stage.is_some() => {},
+                    }
+                } => {
                     let mut revision = self.journal.current()?.revision;
                     if retained_stage.is_none() {
                         let Some(staging) = probe.staged() else { continue; };
+                        let _group_guard = self.recipients.guard()?;
                         revision = match self.journal.record_staged(revision, &publication, &staging).await {
                             Ok(revision) => revision,
                             Err(_) => {
@@ -565,19 +677,48 @@ impl ConfiguredRollover {
                         retained_stage = Some(staging);
                         owner.replace_durable_routes(routes(&self.journal.current()?, true, false));
                     }
-                    if !proposal.commit_on_staged {
-                        continue;
+                    let ready = self.recipients.ready(&publication).await?;
+                    if let Some(op) = &operator {
+                        op.recipients(self.recipients.progress()?)?;
+                        op.record(operator::Phase::Staged, &self.journal.current()?)?;
                     }
+                    if !ready { continue; }
+                    // No mailbox lock is held across asynchronous stage
+                    // revalidation. Acquire it only at the durable CAS and
+                    // keep the exact consent stable through the decision.
+                    let review = if let Some(op) = &operator {
+                        let Some(seq) = op.commit_sequence()? else { continue; };
+                        Some((op, seq))
+                    } else if auto_commit {
+                        None
+                    } else {
+                        continue;
+                    };
+                    let mut approval = None;
                     let staging = retained_stage.as_ref().ok_or("durable candidate stage is missing")?;
-                    match self.journal.commit(
+                    match self.recipients.commit(
+                        &mut self.journal,
                         revision,
                         &predecessor,
                         &publication,
                         staging,
-                        proposal.drain_ms,
-                        || owner.hold_current_mutations(),
+                        drain_ms,
+                        || {
+                            if let Some((op, seq)) = review {
+                                approval = Some(op.commit_current(seq)?);
+                            }
+                            owner.hold_current_mutations();
+                            Ok(())
+                        },
                     ).await {
-                        Ok(decision) => break Some(decision),
+                        Ok(decision) => {
+                            reachability.committed(&publication)?;
+                            if let Some(approval) = approval {
+                                approval.committed(&self.journal.current()?)?;
+                            }
+                            break Some(decision)
+                        },
+                        Err(error) if !self.recipients.is_empty() => return Err(error),
                         Err(_) => {
                             self.journal.current()?;
                         }
@@ -597,6 +738,7 @@ impl ConfiguredRollover {
         };
         let committed = self.journal.current()?;
         self.journal.retain_active_publication(publication_fence, &committed)?;
+        self.recipients.publish(false, true)?;
         owner.replace_durable_routes(routes(&committed, false, true));
         #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
         {
@@ -631,12 +773,29 @@ impl ConfiguredRollover {
             .current()?
             .active_handover()
             .is_some_and(|state| state.progress.committed == state.progress.required);
+        let additional = self.recipients.progress()?;
         tracing::info!(
-            required = 1,
-            staged = 1,
-            committed = u8::from(confirmed),
+            required = 1 + additional.0,
+            staged = 1 + additional.1,
+            committed = u16::from(confirmed) + additional.2,
             "signed Onion drain deadline reached"
         );
+        self.recipients.publish(false, false)?;
+        if let Some(op) = &operator {
+            op.recipients(additional)?;
+            // Even while waiting for the required receipt or explicit
+            // retirement, old admission ends at the original signed deadline.
+            owner.replace_durable_routes(routes(&self.journal.current()?, false, false));
+            while !op.may_retire(&self.journal.current()?)? {
+                tokio::select! {
+                    () = tokio::time::sleep(operator::TICK) => {},
+                    request = receipts.recv() => {
+                        let Some(request) = request else { return Err("receipt channel closed"); };
+                        self.receipt(request, owner, false, false).await;
+                    }
+                }
+            }
+        }
         let publisher = candidate
             .as_ref()
             .ok_or("committed candidate publisher is missing")?;
@@ -672,6 +831,9 @@ impl ConfiguredRollover {
             }
         }
         owner.replace_durable_routes(routes(&self.journal.current()?, false, false));
+        if let Some(op) = operator {
+            op.record(operator::Phase::Retired, &self.journal.current()?)?;
+        }
         Ok(())
     }
 
@@ -682,6 +844,14 @@ impl ConfiguredRollover {
         expose_pending: bool,
         drain: bool,
     ) {
+        if request.scope() != self.journal.scope() {
+            self.recipients.receipt(request, expose_pending, drain).await;
+            if let Some(op) = &self.operator && let Ok(progress) = self.recipients.progress() {
+                let _ = op.recipients(progress);
+            }
+            return;
+        }
+        let Ok(_group_guard) = self.recipients.guard() else { return; };
         let (action, responder) = request.into_parts();
         let response = match action {
             CommitReceiptAction::Read(id) => self.journal.read_confirmation(id).map_err(|_| ()),
@@ -696,12 +866,16 @@ impl ConfiguredRollover {
             && let Ok(view) = self.journal.current()
         {
             owner.replace_durable_routes(routes(&view, expose_pending, drain));
+            if let Some(operator) = &self.operator {
+                let _ = operator.update(&view);
+            }
         }
         let _ = responder.send(response);
     }
 
     fn abort(&mut self, owner: &RolloverAdmissionOwner) -> Result<()> {
         self.journal.abort(self.journal.current()?.revision)?;
+        self.recipients.abort()?;
         let view = self.journal.current()?;
         owner.replace_durable_routes(routes(&view, false, false));
         self.publish_recovery(&view);
@@ -725,6 +899,21 @@ impl ConfiguredRollover {
     }
 
     fn spec(&self, version: &RouteVersion) -> Result<OnionServiceSpec> {
+        if let Some(operator) = &self.operator
+            && let Some(config) = operator.recovered(version, self.client_limits)?
+        {
+            if self.publications.iter().any(|entry| entry.locator == version.locator
+                && (entry.state != config.state_dir || entry.cache != config.cache_dir || entry.nickname != config.nickname))
+            {
+                return Err("supervised publisher conflicts with existing inventory");
+            }
+            return Ok(OnionServiceSpec {
+                id: OnionServiceId::new(CLIENT_ONION_SERVICE).map_err(|_| "invalid client service ID")?,
+                plane: OnionPlane::Client,
+                locator_generation: LocatorGeneration::new(version.generation).map_err(|_| "invalid publication generation")?,
+                config,
+            });
+        }
         let locator = locator(version)?;
         let mut matching = self
             .publications
@@ -851,7 +1040,7 @@ async fn retire_candidate(
     Ok(())
 }
 
-fn routes(view: &View, expose_pending: bool, drain: bool) -> CommittedRoutes {
+pub(super) fn routes(view: &View, expose_pending: bool, drain: bool) -> CommittedRoutes {
     let active = view.active.clone();
     let mut candidate = None;
     let mut draining = None;

@@ -3732,20 +3732,26 @@ fn attach_cgroup_proof(meta: &mut JobMeta, cgroup: Option<&harw_command::Attempt
     if let Some(identity) = meta.identity.as_mut() {
         identity.dedicated_cgroup = cgroup.map(|cgroup| DedicatedCgroupProof {
             job_id: Some(job_id),
+            observation: cgroup.observation,
             attempt_id: cgroup.attempt_id.clone(),
             delegated_root: cgroup.delegated_root.clone(),
         });
     }
 }
 
-/// A freshly observed identity keeps the dedicated-cgroup proof of the
-/// launch (`/proc` cannot reproduce it); a moved process no longer matches
-/// it and is then not attributed ([`crate::JobStatus::job_cgroup_path`]).
+/// Preserve launch evidence only while the same process stays in its
+/// dedicated cgroup. Returning after a move cannot restore its attestation.
 fn carry_cgroup_proof(
     previous: Option<&JobProcessIdentity>,
     mut fresh: JobProcessIdentity,
 ) -> JobProcessIdentity {
-    fresh.dedicated_cgroup = previous.and_then(|identity| identity.dedicated_cgroup.clone());
+    fresh.dedicated_cgroup = previous
+        .filter(|identity| {
+            identity.start_ticks == fresh.start_ticks
+                && identity.cgroup_path.is_some()
+                && identity.cgroup_path == fresh.cgroup_path
+        })
+        .and_then(|identity| identity.dedicated_cgroup.clone());
     fresh
 }
 

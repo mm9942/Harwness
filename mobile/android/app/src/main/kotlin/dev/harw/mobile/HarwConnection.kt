@@ -506,12 +506,44 @@ internal class HarwConnection(private val context: Context, private val localBac
     val state = mutableState.asStateFlow()
     private val mutablePersonalUiaSelections = MutableStateFlow(PersonalUiaSelections())
     val personalUiaSelections = mutablePersonalUiaSelections.asStateFlow()
+    val personalUiaAlerts = PersonalUiaAlertConsent()
+    private val personalUiaExpiry = mutableMapOf<Any, Job>()
     private val mutablePersonalUiaReceipts = MutableStateFlow<Map<Any, PersonalUiaReceiptEntry>>(emptyMap())
     val personalUiaReceipts = mutablePersonalUiaReceipts.asStateFlow()
 
     private val store by lazy { DeviceStore(context) }
     private val onionRollover by lazy { AndroidOnionRollover(context) }
     private val cloudFilePins by lazy { CloudFilePins(store) }
+
+    val endpointAccess = EndpointAccess(scope, state) { anchor ->
+        val native = core
+        if (native == null || localBackend || state.value.endpointAnchor() != anchor) null
+        else native.openEndpoint(anchor.profile)
+    }
+
+    suspend fun workspaceAgent(anchor: PinnedOnionAnchor): uniffi.harw_mobile_ffi.MobileWorkspaceAgent {
+        val native = checkNotNull(core)
+        fun current() = !localBackend && state.value.endpointAnchor() == anchor
+        check(current())
+        var candidate: uniffi.harw_mobile_ffi.MobileWorkspaceAgent? = null
+        try {
+            withContext(Dispatchers.IO) {
+                val seed = storageLock.withLock {
+                    check(current())
+                    store.workspaceAgentSeed()
+                }
+                try {
+                    candidate = native.workspaceAgent(anchor.profile, seed)
+                } finally {
+                    seed.fill(0)
+                }
+            }
+            check(current() && core === native)
+            return checkNotNull(candidate).also { candidate = null }
+        } finally {
+            candidate?.close()
+        }
+    }
 
     fun pinnedOnionAccess(): PinnedOnionAccess? {
         val anchor = PinnedOnionAnchor.of(state.value) ?: return null
@@ -1778,7 +1810,8 @@ internal class HarwConnection(private val context: Context, private val localBac
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
                 if (generation == gate.generation) {
-                    change { it.copy(listError = "Refresh sessions: ${error.displayMessage()}") }
+                    val notice = context.harwDisplayContext().getString(sessionQueryNotice(state.value.activeRoute, error))
+                    change { it.copy(listError = notice) }
                 }
             }
         }
@@ -1845,7 +1878,10 @@ internal class HarwConnection(private val context: Context, private val localBac
         val result = try {
             withContext(Dispatchers.IO) {
                 if (!current()) DodReadResult.Unavailable
-                else DodReadResult.Ready(native.dodSnapshot(expected.link, query), query.receiptRequestId)
+                else {
+                    val started = android.os.SystemClock.elapsedRealtime()
+                    DodReadResult.Ready(native.dodSnapshot(expected.link, query), started)
+                }
             }
         } catch (_: MobileException.Denied) {
             DodReadResult.Unsupported
@@ -1857,6 +1893,32 @@ internal class HarwConnection(private val context: Context, private val localBac
             else DodReadResult.Unavailable
         }
         return if (current()) result else DodReadResult.Unavailable
+    }
+
+    /** Receipt recovery has a separate authenticated action visit. A failure
+     * only leaves the saved answer unresolved, never disabling DoD reads. */
+    suspend fun readDodReceipt(
+        expected: DodAlertScope, actor: String, binding: Any,
+        request: uniffi.harw_mobile_ffi.MobileDodAnswerRequest,
+    ): DodAnswerResult {
+        val native = core ?: return DodAnswerResult.Unavailable
+        fun current() = core === native && dodAnswers.recipientCurrent(expected, actor, binding) &&
+            dodAnswers.state.value.receiptRequest(actor, request.requestId) == request
+        if (!current()) return DodAnswerResult.Unavailable
+        val receipt = try {
+            withContext(Dispatchers.IO) {
+                if (!current()) return@withContext null
+                native.dodAnswerReceipt(expected.link, actor, request)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return DodAnswerResult.Unavailable
+        }
+        if (!current()) return DodAnswerResult.Unavailable
+        if (receipt == null) return DodAnswerResult.Unknown
+        return if (receipt.request == request) DodAnswerResult.Accepted(receipt)
+            else DodAnswerResult.Unavailable
     }
 
     /** Scoped exactly to the current authenticated device and connection.
@@ -2455,9 +2517,11 @@ internal class HarwConnection(private val context: Context, private val localBac
             return false
         }
         if (previous != null && exact == null) {
+            personalUiaExpiry.remove(previous.slot)?.cancel()
             receipts[previous.slot]?.let { forgetPersonalUiaReceipt(it, persistSelection = false) }
             previous.completedReceipt?.handle?.purge()
         }
+        if (selections.selectedSlot !== entry.slot) personalUiaAlerts.stop()
         mutablePersonalUiaSelections.value = PersonalUiaSelections(entries, entry.slot)
         if (restored != null && existing == null) {
             val receipt = PersonalUiaReceiptEntry(scope, entry.slot, restored)
@@ -2559,8 +2623,10 @@ internal class HarwConnection(private val context: Context, private val localBac
         val selected = personalUiaSelections.value.selected ?: return false
         if (!personalUiaReceiptCurrent(expected, receipt)) return false
         val ticket = personalUiaRecovery.next()
-        val recorded = savePersonalUiaRecovery(expected, selected, receipt.handle, ticket, preserveOnFailure = false)
-        return recorded != PersonalUiaRecoveryWrite.Unchanged && ticket == personalUiaRecovery.current() &&
+        // An interrupted submit must be recoverable after process death. A volatile
+        // selection may be browsed, but cannot authorize a dispatch.
+        val recorded = savePersonalUiaRecovery(expected, selected, receipt.handle, ticket, preserveOnFailure = true)
+        return recorded == PersonalUiaRecoveryWrite.Recorded && ticket == personalUiaRecovery.current() &&
             personalUiaReceiptCurrent(expected, receipt)
     }
 
@@ -2592,6 +2658,8 @@ internal class HarwConnection(private val context: Context, private val localBac
         if (latest.entries.none { it.slot === entry.slot }) return false
         personalUiaReceipts.value[entry.slot]?.let { forgetPersonalUiaReceipt(it, persistSelection = false) }
         latest.entries.firstOrNull { it.slot === entry.slot }?.completedReceipt?.handle?.purge()
+        if (latest.selectedSlot === entry.slot) personalUiaAlerts.stop()
+        personalUiaExpiry.remove(entry.slot)?.cancel()
         mutablePersonalUiaSelections.value = PersonalUiaSelections(
             latest.entries.filterNot { it.slot === entry.slot }, latest.selectedSlot.takeUnless { it === entry.slot },
         )
@@ -2615,7 +2683,33 @@ internal class HarwConnection(private val context: Context, private val localBac
         return true
     }
 
+    /** The coordinator's check time bounds every foreground projection of
+     * this slot across windows. A timer can only retire content. */
+    fun observePersonalUiaGrant(slot: Any, started: Long, validFor: ULong) {
+        if (personalUiaSelections.value.selectedSlot !== slot) return
+        personalUiaExpiry.remove(slot)?.cancel()
+        val expiry = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            delay(remainingPersonalUiaGrant(started, validFor, SystemClock.elapsedRealtime()))
+            personalUiaExpiry.remove(slot)
+            retirePersonalUiaProjection(slot)
+        }
+        personalUiaExpiry[slot] = expiry
+        expiry.start()
+    }
+
+    fun retirePersonalUiaProjection(slot: Any) {
+        personalUiaExpiry.remove(slot)?.cancel()
+        personalUiaAlerts.enabled.value?.takeIf { it.slot === slot }?.let { personalUiaAlerts.stop(it) }
+        val current = personalUiaSelections.value
+        if (current.entries.none { it.slot === slot }) return
+        mutablePersonalUiaSelections.value = current.copy(entries = current.entries.map {
+            if (it.slot === slot) it.withoutPresentation() else it
+        })
+    }
+
     fun clearPersonalUiaNames() {
+        personalUiaExpiry.values.forEach { it.cancel() }
+        personalUiaExpiry.clear()
         val current = personalUiaSelections.value
         mutablePersonalUiaSelections.value = current.copy(entries = current.entries.map { it.withoutPresentation() })
     }
@@ -2691,6 +2785,24 @@ internal class HarwConnection(private val context: Context, private val localBac
         fun current() = personalUiaActivityReferenceCurrent(expected, entry)
         if (entry.activity == null) return null
         val event = observation.visible(current(), entry.activityAnchor(expected))?.completionNotice() ?: return null
+        return personalUiaEventSeen(expected, event, acknowledge, ::current)
+    }
+
+    suspend fun readPersonalUiaAlert(watch: PersonalUiaAlertWatch): uniffi.harw_mobile_ffi.MobilePersonalUiaAlert? {
+        val native = core ?: return null
+        val entry = personalUiaSelections.value.selected ?: return null
+        if (!watch.current(this) || !personalUiaActivityCurrent(watch.source, entry)) return null
+        return native.readPersonalUiaAlert(watch.source.profile, entry.reference).takeIf {
+            native === core && watch.current(this) && personalUiaActivityCurrent(watch.source, entry)
+        }
+    }
+
+    suspend fun personalUiaAlertSubmitted(visit: PersonalUiaAlertVisit, record: Boolean): Boolean? =
+        personalUiaEventSeen(visit.watch.source, visit.event, record) { visit.current(this) }
+
+    private suspend fun personalUiaEventSeen(
+        expected: PersonalUiaSource, event: String, acknowledge: Boolean, current: () -> Boolean,
+    ): Boolean? {
         val profile = state.value.profileCatalog.active?.takeIf { it.id == expected.profileVisit.id } ?: return null
         return try {
             withContext(Dispatchers.IO) {
@@ -3959,14 +4071,14 @@ internal class HarwConnection(private val context: Context, private val localBac
                 native.decide(sessionId, approvalId, decision)
             }
             if (receipt == null) {
-                approvalFailure(sessionId, generation, "This approval is no longer available.")
+                approvalFailure(sessionId, generation, context.harwDisplayContext().getString(R.string.review_gone))
                 return@runAction
             }
             if (gate.generation != generation || receipt.outcome == ApprovalOutcome.RESOLVED) return@runAction
             val detail = receipt.detail ?: when (receipt.outcome) {
-                ApprovalOutcome.ALREADY_RESOLVED -> "This approval was already decided."
-                ApprovalOutcome.EXPIRED -> "This approval expired."
-                ApprovalOutcome.DENIED -> "The server refused this decision."
+                ApprovalOutcome.ALREADY_RESOLVED -> context.harwDisplayContext().getString(R.string.review_done)
+                ApprovalOutcome.EXPIRED -> context.harwDisplayContext().getString(R.string.review_timeout)
+                ApprovalOutcome.DENIED -> context.harwDisplayContext().getString(R.string.review_refused)
                 ApprovalOutcome.RESOLVED -> error("Successful decisions are handled above")
             }
             windowError(sessionId, detail)
@@ -4016,10 +4128,10 @@ internal class HarwConnection(private val context: Context, private val localBac
             }
             if (gate.generation != generation || receipt?.outcome == ApprovalOutcome.RESOLVED) return@runAction
             val detail = receipt?.detail ?: when (receipt?.outcome) {
-                ApprovalOutcome.ALREADY_RESOLVED -> "This approval was already decided."
-                ApprovalOutcome.EXPIRED -> "This approval expired."
-                ApprovalOutcome.DENIED -> "The server refused this decision."
-                else -> "This approval is no longer available."
+                ApprovalOutcome.ALREADY_RESOLVED -> context.harwDisplayContext().getString(R.string.review_done)
+                ApprovalOutcome.EXPIRED -> context.harwDisplayContext().getString(R.string.review_timeout)
+                ApprovalOutcome.DENIED -> context.harwDisplayContext().getString(R.string.review_refused)
+                else -> context.harwDisplayContext().getString(R.string.review_gone)
             }
             windowError(sessionId, detail)
         }
@@ -4417,11 +4529,22 @@ internal class HarwConnection(private val context: Context, private val localBac
         val before = mutableState.value
         val next = transform(before)
         val selected = personalUiaSelections.value
+        if (!localBackend && before.endpointAnchor() != next.endpointAnchor()) {
+            endpointAccess.stopAll()
+            endpointAccess.captures.clear()
+        }
         if (!localBackend && before.invalidatesPersonalUiaRecovery(next)) clearPersonalUiaRecovery()
         val nextScope = next.personalUiaReceiptScope()
+        personalUiaAlerts.enabled.value?.let { watch ->
+            if (!watch.matches(personalUiaSource(next), selected.selectedSlot) ||
+                selected.selected?.scope != nextScope
+            ) personalUiaAlerts.stop(watch)
+        }
         if (selected.entries.any { it.scope != nextScope }) {
             personalUiaReceipts.value.values.forEach { forgetPersonalUiaReceipt(it, persistSelection = false) }
             selected.entries.forEach { it.completedReceipt?.handle?.purge() }
+            personalUiaExpiry.values.forEach { it.cancel() }
+            personalUiaExpiry.clear()
             mutablePersonalUiaSelections.value = PersonalUiaSelections()
         } else if (selected.entries.any { it.source != null && it.source != personalUiaSource(next) }) {
             clearPersonalUiaNames()
@@ -4443,9 +4566,9 @@ internal class HarwConnection(private val context: Context, private val localBac
     }
 }
 
-internal fun displayedForkFailure(error: Throwable): String = when (error) {
+internal fun displayedForkFailure(context: Context, error: Throwable): String = when (error) {
     is MobileException.Disconnected, is MobileException.Ambiguous, is MobileException.Transport ->
-        "Verbindung unterbrochen. Öffne nach dem Wiederverbinden denselben Fork, um das Ergebnis zu prüfen."
+        context.getString(R.string.chat_fork_disconnected)
     else -> error.displayMessage()
 }
 

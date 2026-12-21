@@ -102,7 +102,7 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
@@ -208,6 +208,13 @@ struct ExportLine<'a> {
     evidence_card: Option<&'a EvidenceCard>,
     #[serde(skip_serializing_if = "Option::is_none")]
     dispatch: Option<&'a DispatchOrigin>,
+    /// Only present for complete probe-attributed, resolved cgroup records.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope_boot: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_digest: Option<ContentDigest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    listener_history_digest: Option<ContentDigest>,
 }
 
 /// Alles, was eine Exportzeile über einen Befund trägt (Schema v3).
@@ -357,12 +364,15 @@ pub struct EvidenceCard {
 ///
 /// # Description
 /// Abgeleitet aus `harw_dod_signals::ProcessContext` (`Actor::process`):
-/// nur `pid` und `comm`; `ppid` und `euid` bleiben im Spool-Record und
+/// `pid`, `comm` und beobachtete Startzeit. `ppid` und `euid` bleiben im Spool-Record und
 /// erreichen die Exportzeile nicht.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct EvidenceProcess {
     /// Prozess-ID zum Beobachtungszeitpunkt.
     pub pid: u32,
+    /// Start des Threadgruppenleiters in Nanosekunden seit dem Boot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_boottime_ns: Option<u64>,
     /// Escapter Prozessname, höchstens [`MAX_EVIDENCE_COMM_CHARS`] Zeichen;
     /// leer, wenn die Quelle keinen kennt.
     pub comm: String,
@@ -425,10 +435,13 @@ impl EvidenceCard {
         .filter(|path| !path.is_empty());
         let process = agreed(events.iter().filter_map(|event| {
             let process = event.actor.as_ref()?.process.as_ref()?;
-            Some((process.pid, process.comm.as_deref()))
+            Some((process.pid, process.comm.as_deref(),process.start_boottime_ns))
         }))
-        .map(|(pid, comm)| EvidenceProcess {
+        .map(|(pid, comm, start)| EvidenceProcess {
             pid,
+            start_boottime_ns: start.filter(|value| *value != 0 && pid != 0 && uid.is_some()
+                && events.iter().all(|event| event.actor.as_ref().is_some_and(|actor|
+                    actor.process.is_some() && actor.cgroup.is_some()))),
             comm: escape_line(comm.unwrap_or_default(), MAX_EVIDENCE_COMM_CHARS),
         });
         let mut card = Self {
@@ -569,6 +582,17 @@ pub fn encode_line(
     instance: &str,
     seq: u64,
 ) -> Result<String, serde_json::Error> {
+    encode_attributed(fields, host, instance, seq, None, Revisions::default())
+}
+
+fn encode_attributed(
+    fields: &LineFields<'_>,
+    host: &HostId,
+    instance: &str,
+    seq: u64,
+    scope_boot: Option<&str>,
+    revisions: Revisions,
+) -> Result<String, serde_json::Error> {
     let scope = sanitize_scope(fields.scope);
     let scope_obfuscated = scope.is_none() && fields.scope.is_some_and(|raw| !raw.is_empty());
     let line = ExportLine {
@@ -592,6 +616,14 @@ pub fn encode_line(
         scope_obfuscated,
         evidence_card: fields.evidence_card,
         dispatch: fields.dispatch,
+        config_digest: revisions.config,
+        listener_history_digest: revisions.listener_history.filter(|_| fields.rule_id == "listener-new"),
+        scope_boot: scope_boot.filter(|_| {
+            fields.dispatch.is_some()
+                && scope.is_some()
+                && fields.cgroup_kid.is_some_and(|id| id != 0)
+                && fields.record_digest.is_some()
+        }),
     };
     let mut encoded = serde_json::to_string(&line)?;
     encoded.push('\n');
@@ -1085,6 +1117,7 @@ fn is_findings_file(findings_name: &OsStr, name: &OsStr) -> bool {
 /// Format, Rotation und Fehlerverhalten.
 #[derive(Debug)]
 pub struct FindingsExporter {
+    revisions: Revisions,
     path: PathBuf,
     rotated: PathBuf,
     /// Anzahl aufbewahrter rotierter Generationen (`<pfad>.1` … `<pfad>.N`).
@@ -1092,12 +1125,30 @@ pub struct FindingsExporter {
     host: HostId,
     /// UUIDv4 dieses Prozesses (`instance`, Export v3).
     instance: String,
+    boot: Option<String>,
     /// Folgenummer der nächsten Zeile (`seq`, ab 1).
     next_seq: u64,
     max_bytes: u64,
     file: Option<File>,
     written: u64,
     failures: u64,
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+struct Revisions {
+    config: Option<ContentDigest>,
+    listener_history: Option<ContentDigest>,
+}
+
+fn read_boot_id() -> Option<String> {
+    let mut text = String::new();
+    File::open("/proc/sys/kernel/random/boot_id")
+        .ok()?
+        .take(64)
+        .read_to_string(&mut text)
+        .ok()?;
+    let id = uuid::Uuid::parse_str(text.trim_end_matches('\n')).ok()?;
+    (id.get_version_num() == 4).then(|| id.to_string())
 }
 
 impl FindingsExporter {
@@ -1114,11 +1165,13 @@ impl FindingsExporter {
     pub fn with_max_bytes(path: PathBuf, host: HostId, max_bytes: u64) -> Self {
         let rotated = rotated_path(&path);
         Self {
+            revisions: Revisions::default(),
             path,
             rotated,
             keep: 1,
             host,
             instance: uuid::Uuid::new_v4().to_string(),
+            boot: None,
             next_seq: 1,
             max_bytes,
             file: None,
@@ -1135,6 +1188,21 @@ impl FindingsExporter {
     pub fn with_keep(mut self, keep: u32) -> Self {
         self.keep = keep.max(1);
         self
+    }
+
+    /// Bind the independently resolved observation profile to each exported
+    /// occurrence. Built-in defaults have no operator configuration digest.
+    pub fn bind_config(&mut self, digest: ContentDigest) {
+        self.revisions.config = Some(digest);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_boot(&mut self, boot: &str) {
+        self.boot = Some(boot.to_owned());
+    }
+
+    pub(crate) fn listener_history_revision(&mut self, digest: Option<ContentDigest>) {
+        self.revisions.listener_history = digest;
     }
 
     /// Zielpfad der Exportdatei.
@@ -1176,6 +1244,9 @@ impl FindingsExporter {
     ///
     /// Ein Fehlschlag wird gezählt und geloggt, nie zurückgegeben.
     pub fn prepare(&mut self, sink: &dyn TelemetrySink) {
+        // The fixed kernel path is available before Landlock. A hidden or
+        // malformed value leaves attribution unknown, including after a restart.
+        self.boot = read_boot_id();
         let opened = self.ensure_open().map(|_| ());
         if let Err(error) = opened {
             self.record_failure(sink, &error, "open");
@@ -1200,11 +1271,28 @@ impl FindingsExporter {
     /// `true`, wenn die Zeile geschrieben wurde; `false` nach einem
     /// gezählten und geloggten Fehler.
     pub fn export(&mut self, sink: &dyn TelemetrySink, fields: &LineFields<'_>) -> bool {
+        self.export_bound(sink, fields, false)
+    }
+
+    pub(crate) fn export_bound(
+        &mut self,
+        sink: &dyn TelemetrySink,
+        fields: &LineFields<'_>,
+        attested: bool,
+    ) -> bool {
         let seq = self.next_seq;
         // 2^64 Zeilen je Prozess sind unerreichbar; die Sättigung verhindert
         // nur einen Überlauf, keine realistische Wiederholung.
         self.next_seq = self.next_seq.saturating_add(1);
-        let line = match encode_line(fields, &self.host, &self.instance, seq) {
+        let encoded = encode_attributed(
+            fields,
+            &self.host,
+            &self.instance,
+            seq,
+            self.boot.as_deref().filter(|_| attested),
+            self.revisions,
+        );
+        let line = match encoded {
             Ok(line) => line,
             Err(error) => {
                 self.record_failure(sink, &error, "encode");
@@ -1591,6 +1679,7 @@ mod tests {
             path: Some("/usr/bin/curl".to_owned()),
             process: Some(EvidenceProcess {
                 pid: 4711,
+                start_boottime_ns: None,
                 comm: "curl".to_owned(),
             }),
         }
@@ -1997,6 +2086,7 @@ mod tests {
                     ppid: None,
                     comm: Some("curl\u{202E}".to_owned()),
                     euid: None,
+                    start_boottime_ns: None,
                 }),
             }),
             kind: EventKind::EgressFlow {
@@ -2061,6 +2151,7 @@ mod tests {
             ppid: Some(1),
             comm: comm.map(str::to_owned),
             euid: Some(0),
+            start_boottime_ns: None,
         }
     }
 
@@ -2077,6 +2168,7 @@ mod tests {
             card.process,
             Some(EvidenceProcess {
                 pid: 77,
+                start_boottime_ns: None,
                 comm: String::new(),
             }),
             "a missing comm is exported empty"
@@ -2090,6 +2182,7 @@ mod tests {
             card.process,
             Some(EvidenceProcess {
                 pid: 77,
+                start_boottime_ns: None,
                 comm: "sshd".to_owned(),
             }),
             "an event without process context does not veto"
@@ -2104,6 +2197,16 @@ mod tests {
         let card = EvidenceCard::from_events(&[&named, &other_pid])
             .ok_or(TestError::Missing("card of two pids"))?;
         assert_eq!(card.process, None, "disagreeing pids are not guessed");
+
+        let mut first = process_context(77,Some("sshd"));
+        first.start_boottime_ns = Some(199);
+        let mut second = first.clone();
+        second.start_boottime_ns = Some(200);
+        let first = egress_with_process(Some(first));
+        let second = egress_with_process(Some(second));
+        let mixed = EvidenceCard::from_events(&[&first,&second])
+            .ok_or(TestError::Missing("card for reused pid"))?;
+        assert!(mixed.process.is_none(),"same pid and name cannot merge two process lifetimes");
 
         let other_comm = egress_with_process(Some(process_context(77, Some("bash"))));
         let card = EvidenceCard::from_events(&[&named, &other_comm])

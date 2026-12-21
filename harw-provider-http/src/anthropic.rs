@@ -197,17 +197,27 @@ impl AnthropicMessagesProvider {
     /// [`DEFAULT_MAX_TOKENS`].
     ///
     /// # Errors
-    /// [`super::HttpProviderError::ClientBuild`] aus [`super::http_client`],
+    /// [`super::HttpProviderError::ClientBuild`] aus [`super::http_client_for_endpoint`],
     /// wenn der geteilte `reqwest::Client` nicht gebaut werden kann.
     pub fn new(
         messages_url: impl Into<String>,
         model: impl Into<String>,
         credential: AnthropicCredential,
     ) -> super::HttpProviderResult<Self> {
+        let messages_url = messages_url.into();
+        super::validate_endpoint(&messages_url)?;
+        Self::with_validated_endpoint(messages_url, model, credential)
+    }
+
+    pub(super) fn with_validated_endpoint(
+        messages_url: String,
+        model: impl Into<String>,
+        credential: AnthropicCredential,
+    ) -> super::HttpProviderResult<Self> {
         Ok(Self {
-            client: super::http_client()?,
+            client: super::http_client_for_endpoint(&messages_url)?,
             exact_admission: None,
-            messages_url: messages_url.into(),
+            messages_url,
             provider_id: "anthropic".to_owned(),
             model: model.into(),
             credential,
@@ -458,8 +468,12 @@ fn parse_anthropic_custom_headers(
         }
         let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
             .map_err(|_| ModelError::RequestFailed(INVALID_CUSTOM_HEADERS_ERROR.to_owned()))?;
-        let value = reqwest::header::HeaderValue::from_str(value)
+        if super::transport_header(&name) {
+            return Err(ModelError::RequestFailed(INVALID_CUSTOM_HEADERS_ERROR.to_owned()));
+        }
+        let mut value = reqwest::header::HeaderValue::from_str(value)
             .map_err(|_| ModelError::RequestFailed(INVALID_CUSTOM_HEADERS_ERROR.to_owned()))?;
+        value.set_sensitive(true);
         headers.push((name, value));
     }
     Ok(headers)
@@ -1192,8 +1206,10 @@ impl AnthropicMessagesProvider {
                     .map(|(name, value)| (name.clone(), value.clone()))
                     .collect::<Vec<_>>(),
             )
-        } else {
+        } else if super::endpoint_is_official_host(&messages_url, ANTHROPIC_API_HOST) {
             anthropic_custom_headers()?
+        } else {
+            None
         };
 
         builder = apply_anthropic_credential(builder, credential)?;
@@ -1477,15 +1493,15 @@ impl ModelProvider for AnthropicMessagesProvider {
                     pool.mark_cooldown(used_idx);
                     tracing::warn!(
                         provider = %self.provider_id,
-                        credential_label = %pool.entry(used_idx).label,
-                        error = %error,
+                        credential_index = used_idx,
+                        named_entry = !pool.entry(used_idx).label.is_empty(),
                         "credential_pool.entry_cooldown"
                     );
                     match pool.select(Some(used_idx)) {
                         Some(next_idx) => {
                             tracing::info!(
                                 provider = %self.provider_id,
-                                credential_label = %pool.entry(next_idx).label,
+                                credential_index = next_idx,
                                 "credential_pool.failover_retry"
                             );
                             self.respond_once(request, Some(next_idx)).await
@@ -1571,6 +1587,8 @@ mod tests {
         .map_err(ctx("valid gateway headers"))?;
 
         assert_eq!(headers.len(), 2);
+        assert!(headers.iter().all(|(_, value)| value.is_sensitive()));
+        assert!(parse_anthropic_custom_headers("Host: other.example").is_err());
         assert_eq!(headers[0].0.as_str(), "cf-aig-authorization");
         assert_eq!(
             headers[0].1.to_str().map_err(ctx("header value to_str"))?,
@@ -3017,7 +3035,7 @@ mod tests {
                 "authorization",
             ),
         ] {
-            let builder = super::super::http_client()
+            let builder = super::super::http_client_for_endpoint("https://api.anthropic.com/v1/messages")
                 .map_err(ctx("http_client"))?
                 .post("https://api.anthropic.com/v1/messages");
             let request = apply_anthropic_credential(builder, &credential)

@@ -1,5 +1,7 @@
 //! Hosted session composition of the ordinary ChatApp viewport and editor.
 
+mod question;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use harw_protocol::items::BackgroundResultItem;
@@ -230,6 +232,7 @@ struct View {
     usages: TranscriptUsage,
     approvals: VecDeque<ApprovalRequest>,
     approval_shown: Option<Instant>,
+    question: Option<question::Question>,
     deciding: Option<ApprovalId>,
 }
 
@@ -262,6 +265,7 @@ impl View {
             usages: TranscriptUsage::default(),
             approvals: VecDeque::new(),
             approval_shown: None,
+            question: None,
             deciding: None,
         }
     }
@@ -305,10 +309,7 @@ impl View {
                     self.clear_approvals(app);
                 }
             }
-            DriverEvent::Notice(text) => {
-                self.deciding = None;
-                Self::notice(app, &text);
-            }
+            DriverEvent::Notice(text) => Self::notice(app, &text),
             DriverEvent::Sources(sessions) if !self.switching => self.open_picker(app, sessions),
             DriverEvent::Workers(workers) if !self.switching && !auxiliary_pane_open(app) => {
                 self.open_workers(app, workers)
@@ -329,9 +330,15 @@ impl View {
                 Self::model(app, live)
             }
             DriverEvent::ApprovalDone(reference, id)
-                if self.selected.as_ref() == Some(&reference) =>
+                if self.target.as_ref().is_some_and(|target| target.same(&reference)) =>
             {
                 self.remove_approval(app, &id)
+            }
+            DriverEvent::ApprovalRefused(reference, id)
+                if self.target.as_ref().is_some_and(|target| target.same(&reference))
+                    && self.deciding.as_ref() == Some(&id) =>
+            {
+                self.show_approval(app);
             }
             _ => {}
         }
@@ -420,7 +427,7 @@ impl View {
     }
 
     fn open_workers(&mut self, app: &mut ChatApp, workers: Vec<Arc<dyn HostedConnector>>) {
-        if app.pending_approval_dialog.is_some() {
+        if app.pending_approval_dialog.is_some() || self.question.is_some() {
             Self::notice(
                 app,
                 "A session approval is pending. Open /workers after resolving it.",
@@ -554,7 +561,7 @@ impl View {
             );
             return;
         }
-        if app.pending_approval_dialog.is_some() {
+        if app.pending_approval_dialog.is_some() || self.question.is_some() {
             Self::notice(
                 app,
                 "A session approval is pending. Open /sessions after resolving it.",
@@ -798,6 +805,13 @@ impl View {
         if let Some(redraw) = scroll_routing::route_scroll_input(app, &event) {
             return redraw;
         }
+        if self.question.is_some()
+            && matches!(&event, TuiEvent::Key(_) | TuiEvent::Paste(_))
+            && !matches!(&event,TuiEvent::Key(key) if key.modifiers.contains(KeyModifiers::CONTROL)
+                && matches!(key.code,KeyCode::Char('d' | 'D')))
+        {
+            return self.question_event(app,event,input_time,driver);
+        }
         match event {
             TuiEvent::Key(key) => {
                 let ctrl_c = key.modifiers.contains(KeyModifiers::CONTROL)
@@ -932,6 +946,7 @@ impl View {
                 #[cfg(feature = "onion-dod")]
                 if arg.is_none()
                     && app.pending_approval_dialog.is_none()
+                    && self.question.is_none()
                     && let Some(source) = self.pinned_source.clone()
                 {
                     app.overlay = Some(Overlay::HostedDod(Box::new(
@@ -946,6 +961,7 @@ impl View {
                 #[cfg(feature = "onion-cloud-files")]
                 if arg.is_none()
                     && app.pending_approval_dialog.is_none()
+                    && self.question.is_none()
                     && let Some(source) = self.pinned_source.clone()
                 {
                     app.overlay = Some(Overlay::HostedFiles(Box::new(
@@ -963,6 +979,7 @@ impl View {
                 #[cfg(all(unix, feature = "onion-fleet"))]
                 if arg.is_none()
                     && app.pending_approval_dialog.is_none()
+                    && self.question.is_none()
                     && let Some(source) = self.pinned_source.clone()
                 {
                     app.overlay = Some(Overlay::HostedFleet(Box::new(
@@ -1119,6 +1136,7 @@ impl View {
     }
 
     fn clear_approvals(&mut self, app: &mut ChatApp) {
+        self.close_question(app);
         self.approvals.clear();
         self.approval_shown = None;
         self.deciding = None;
@@ -1139,7 +1157,7 @@ impl View {
             return;
         }
         self.approvals.push_back(request);
-        if app.pending_approval_dialog.is_none() {
+        if app.pending_approval_dialog.is_none() && self.question.is_none() {
             self.show_approval(app);
         }
     }
@@ -1156,8 +1174,19 @@ impl View {
     }
 
     fn show_approval(&mut self, app: &mut ChatApp) {
+        self.close_question(app);
         self.approval_shown = None;
         self.deciding = None;
+        if let Some(request)=self.approvals.front()
+            && !request.is_expired(jiff::Timestamp::now())
+            && let Some(question)=question::Question::open(app,request)
+        {
+            app.pending_approval_dialog = None;
+            self.question=Some(question);
+            app.overlay=None;
+            self.workers.clear();
+            return;
+        }
         app.pending_approval_dialog = self
             .approvals
             .front()
@@ -1191,7 +1220,7 @@ impl View {
                 })
                 .once_only()
             });
-        if app.pending_approval_dialog.is_some() {
+        if app.pending_approval_dialog.is_some() || self.question.is_some() {
             // The approval replaces the editor. It must not be hidden behind
             // an open session picker or an auxiliary workspace.
             app.overlay = None;
@@ -1215,12 +1244,16 @@ impl View {
         if !self.switching {
             self.input_after.get_or_insert_with(Instant::now);
         }
-        let visible = app.pending_approval_dialog.is_some()
-            && app
-                .last_regions
-                .get()
-                .dialog
-                .is_some_and(|area| area.width >= 12 && area.height >= 6);
+        let area = app.last_regions.get().dialog;
+        let visible = if let Some(question)=&self.question {
+            match question {
+                question::Question::Prompt(_) =>
+                    app.plan_ui.is_open() && area.is_some_and(|area| area.width >= 18 && area.height >= 7),
+                question::Question::Unavailable => !self.switching,
+            }
+        } else {
+            app.pending_approval_dialog.is_some() && area.is_some_and(|area| area.width >= 12 && area.height >= 6)
+        };
         if visible {
             self.approval_shown.get_or_insert_with(Instant::now);
         } else {
@@ -1270,18 +1303,14 @@ impl View {
             return;
         };
         let request_id = request.id.clone();
-        if self.send(
-            app,
-            driver,
-            Action::Approval(
-                reference,
-                ApprovalRespondParams {
-                    request_id: request_id.clone(),
-                    decision,
-                    reason,
-                },
-            ),
-        ) {
+        let params=ApprovalRespondParams {
+            request_id: request_id.clone(),
+            decision,
+            reason,
+        };
+        if let Some(action)=Action::reviewed_response(reference,request,params)
+            && self.send(app,driver,action)
+        {
             self.deciding = Some(request_id);
         }
     }
@@ -1316,7 +1345,7 @@ impl View {
             self.show_approval(app);
         }
         redraw |= before != self.approvals.len();
-        if self.active.is_some() || app.pending_approval_dialog.is_some() {
+        if self.active.is_some() || app.pending_approval_dialog.is_some() || self.question.is_some() {
             spinner.tick();
             redraw = true;
         }

@@ -10,6 +10,7 @@ rust-version.workspace = true
 
 [dependencies]
 harw-extension-api = { path = "../harw-extension-api" }
+harw-provider-http = { path = "../harw-provider-http" }
 harw-tools = { path = "../harw-tools" }
 tokio = { version = "1", features = ["process", "io-util", "sync", "time", "rt"] }
 tracing = "0.1"

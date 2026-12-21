@@ -477,6 +477,18 @@ pub fn run_requirements(
     let transport = agent.transport();
     if let Err(error) = harw_runtime::deployment::admit_deployed_local_transport(transport) {
         verdict.admitted = false;
+        let message = error.to_string();
+        #[cfg(all(target_os = "linux", any(feature = "eop-agent-outbound", feature = "eop-agent-peer", feature = "eop-dual-plane")))]
+        let message = match transport.map(|manifest| manifest.profile) {
+            Some(profile @ (harw_runtime::deployment::TransportProfile::AgentOutbound
+                | harw_runtime::deployment::TransportProfile::AgentPeer)) => {
+                match harw_runtime::deployment::network::Deployment::load(agent.digest(), agent.root_id(), profile) {
+                    Ok(_) => "publisher and deployment match, live owner mount required at startup".to_owned(),
+                    Err(error) => error.to_string(),
+                }
+            }
+            _ => message,
+        };
         verdict.missing.push(AdmissionFinding {
             item: "embedded_transport".to_owned(),
             required: transport.map_or_else(
@@ -485,7 +497,7 @@ pub fn run_requirements(
             ),
             available: "unavailable".to_owned(),
             overridable: false,
-            message: error.to_string(),
+            message,
         });
     }
     if let Err(error) = crate::context::configured_child_broker(&agent) {

@@ -1,5 +1,8 @@
 //! A read-only UIA history visit bound to the current SDK selection.
 
+mod visit;
+pub use visit::AssistantHistoryVisit;
+
 use std::num::NonZeroU16;
 
 use harw_session_remote::{AssistantHistoryConnection, ConnectCancellation};
@@ -8,7 +11,7 @@ use crate::{AssistantPresentationSnapshot, RemoteCallErrorKind, SdkError};
 
 pub use harw_protocol::uia::MAX_ASSISTANT_HISTORY_PAGE_MESSAGES;
 pub use harw_session_remote::{
-    AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryPageWithParts, AssistantHistoryPart,
+    AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryObservation, AssistantHistoryPage, AssistantHistoryPageWithParts, AssistantHistoryPart,
     AssistantHistoryPartCursor, AssistantHistoryRole,
 };
 
@@ -53,8 +56,21 @@ impl<'selection> AssistantHistoryReader<'selection> {
         before: Option<&AssistantHistoryCursor>,
         limit: NonZeroU16,
     ) -> crate::Result<AssistantHistoryPageWithParts> {
+        self.observed_page(before, limit).await.map(|row| row.page)
+    }
+
+    /// The same bounded read with exact stored record times when negotiated.
+    /// Keep a message's original record time when appending text fragments.
+    ///
+    /// # Errors
+    /// Rejects stale selections, foreign cursors and refused or revoked reads.
+    pub async fn observed_page(
+        &self,
+        before: Option<&AssistantHistoryCursor>,
+        limit: NonZeroU16,
+    ) -> crate::Result<AssistantHistoryObservation> {
         self.channel
-            .history_with_parts(
+            .history_with_observations(
                 &self.selection.instance,
                 self.selection.config_revision,
                 before,

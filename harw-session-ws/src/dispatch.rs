@@ -72,7 +72,7 @@ use harw_protocol::{
 };
 use harw_protocol::channel::{
     ASSISTANT_ACTIVITY_FEATURE, ASSISTANT_CYCLE_START_FEATURE, ASSISTANT_HISTORY_FEATURE,
-    ASSISTANT_HISTORY_PART_FEATURE, ASSISTANT_PERSONA_REVISION_FEATURE,
+    ASSISTANT_HISTORY_OBSERVATION_FEATURE, ASSISTANT_HISTORY_PART_FEATURE, ASSISTANT_PERSONA_REVISION_FEATURE, ASSISTANT_INBOX_FEATURE, ASSISTANT_PERMISSIONS_FEATURE, ASSISTANT_SETUP_FEATURE, ASSISTANT_WORKBENCH_FEATURE, MAX_ASSISTANT_WORKBENCH_MESSAGE_BYTES, ASSISTANT_SETTINGS_FEATURE, ASSISTANT_LIFECYCLE_FEATURE,
     ASSISTANT_PRESENTATION_FEATURE, ASSISTANT_SUBMIT_FEATURE,
     ASSISTANT_HISTORICAL_RECEIPT_FEATURE, ASSISTANT_SUBMIT_STATUS_FEATURE,
     ASSISTANT_WORK_DRIVER_ACTIVITY_FEATURE, ASSISTANT_DISCOVERY_FEATURE,
@@ -81,15 +81,20 @@ use harw_protocol::channel::{
 use harw_protocol::methods::{
     METHOD_ASSISTANT_CYCLE_PREVIEW, METHOD_ASSISTANT_CYCLE_START,
     METHOD_ASSISTANT_HISTORY, METHOD_ASSISTANT_HISTORY_PART, METHOD_ASSISTANT_JOB_STATUS,
-    METHOD_ASSISTANT_PERSONA_REVISION, METHOD_ASSISTANT_PRESENTATION, METHOD_ASSISTANT_SUBMIT,
+    METHOD_ASSISTANT_PERSONA_REVISION, METHOD_ASSISTANT_INBOX, METHOD_ASSISTANT_PERMISSIONS, METHOD_ASSISTANT_SETUP, METHOD_ASSISTANT_WORKBENCH, METHOD_ASSISTANT_SETTINGS, METHOD_ASSISTANT_LIFECYCLE, METHOD_ASSISTANT_PRESENTATION, METHOD_ASSISTANT_SUBMIT,
     METHOD_ASSISTANT_SUBMIT_STATUS, METHOD_ASSISTANT_WORK_DRIVER_STATUS, METHOD_ASSISTANT_DISCOVERY,
 };
 use harw_protocol::uia::{
     AssistantCapability, AssistantCyclePreview, AssistantCycleStartReply, AssistantOwnerWorkReference,
     AssistantHistoryPage, AssistantHistoryPart, AssistantHistoryPartRequest,
-    AssistantHistoryRequest, AssistantInstanceId,
+    AssistantHistoryRequest, AssistantInstanceId, AssistantObservedHistoryPage,
     AssistantJobStatusReply, AssistantJobStatusRequest,
     AssistantPersonaRevisionReply, AssistantPersonaRevisionRequest,
+    AssistantInboxReply, AssistantInboxRequest,
+    AssistantPermissionsReply, AssistantPermissionsRequest,
+    AssistantSetupReply, AssistantSetupRequest,
+    AssistantWorkbenchReply, AssistantWorkbenchRequest,
+    AssistantSettingsReply, AssistantSettingsRequest, AssistantLifecycleReply, AssistantLifecycleRequest,
     AssistantWorkDriverStatusReply, AssistantWorkDriverStatusRequest,
     AssistantPresentationSnapshot, AssistantSubmitOutcome, AssistantSubmitReply, AssistantSubmitRequest,
     AssistantSubmitStatusReply, AssistantSubmitStatusRequest, DiscoveryPage, DiscoveryRequest,
@@ -104,6 +109,12 @@ use crate::response_guard::{PrivateResponse, PrivateResponseGuard};
 
 mod cycle;
 mod persona_revision;
+mod inbox;
+mod permissions;
+mod setup;
+mod workbench;
+mod settings;
+mod endpoint;
 
 /// Outcome of one dispatched request.
 pub enum Dispatched {
@@ -151,6 +162,19 @@ pub struct Ports {
 
 /// Application operations on an authenticated dedicated Assistant carrier.
 pub trait AssistantPresentationPort: Send + Sync {
+    fn presentation_available(&self) -> bool { true }
+
+    /// The endpoint feature negotiates a mutually exclusive, observation-only
+    /// visit. No Assistant request or grant is available on that visit.
+    fn endpoint_available(&self) -> bool { false }
+
+    fn endpoint(
+        &self,
+        _request: harw_protocol::endpoint::EndpointRequest,
+    ) -> harw_protocol::PortFuture<'_, PrivateResponse<harw_protocol::endpoint::EndpointResponse>> {
+        Box::pin(async { Err(PortError::NotFound) })
+    }
+
     fn presentation(
         &self,
         instance: AssistantInstanceId,
@@ -173,6 +197,19 @@ pub trait AssistantPresentationPort: Send + Sync {
         _request: AssistantHistoryRequest,
         _include_submit_proof: bool,
     ) -> harw_protocol::PortFuture<'_, PrivateResponse<AssistantHistoryPage>> {
+        Box::pin(async { Err(PortError::NotFound) })
+    }
+
+    /// Same guarded read, with capture times from the visible transcript rows.
+    fn observed_history_available(&self) -> bool {
+        false
+    }
+
+    fn observed_history(
+        &self,
+        _request: AssistantHistoryRequest,
+        _include_submit_proof: bool,
+    ) -> harw_protocol::PortFuture<'_, PrivateResponse<AssistantObservedHistoryPage>> {
         Box::pin(async { Err(PortError::NotFound) })
     }
 
@@ -228,6 +265,54 @@ pub trait AssistantPresentationPort: Send + Sync {
         Box::pin(async { Err(PortError::NotFound) })
     }
 
+    /// One inbox query or explicit acknowledgement for a selected device.
+    fn inbox_available(&self) -> bool {
+        false
+    }
+
+    fn inbox(
+        &self,
+        _request: AssistantInboxRequest,
+    ) -> harw_protocol::PortFuture<'_, PrivateResponse<AssistantInboxReply>> {
+        Box::pin(async { Err(PortError::NotFound) })
+    }
+
+    /// One independent permission projection for a selected device.
+    fn permissions_available(&self) -> bool {
+        false
+    }
+
+    fn permissions(
+        &self,
+        _request: AssistantPermissionsRequest,
+    ) -> harw_protocol::PortFuture<'_, PrivateResponse<AssistantPermissionsReply>> {
+        Box::pin(async { Err(PortError::NotFound) })
+    }
+
+    /// One independent historical setup projection for a selected device.
+    fn setup_available(&self) -> bool {
+        false
+    }
+
+    fn setup(
+        &self,
+        _request: AssistantSetupRequest,
+    ) -> harw_protocol::PortFuture<'_, PrivateResponse<AssistantSetupReply>> {
+        Box::pin(async { Err(PortError::NotFound) })
+    }
+
+    /// One independent notebook query or edit for a selected device.
+    fn workbench_available(&self) -> bool {
+        false
+    }
+
+    fn workbench(
+        &self,
+        _request: AssistantWorkbenchRequest,
+    ) -> harw_protocol::PortFuture<'_, PrivateResponse<AssistantWorkbenchReply>> {
+        Box::pin(async { Err(PortError::NotFound) })
+    }
+
     /// One guarded read of an exact personal UIA on a dedicated carrier.
     fn persona_revision_available(&self) -> bool {
         false
@@ -237,6 +322,30 @@ pub trait AssistantPresentationPort: Send + Sync {
         &self,
         _request: AssistantPersonaRevisionRequest,
     ) -> harw_protocol::PortFuture<'_, PrivateResponse<AssistantPersonaRevisionReply>> {
+        Box::pin(async { Err(PortError::NotFound) })
+    }
+
+    /// One exact read or CAS on a separately negotiated configuration visit.
+    fn settings_available(&self) -> bool {
+        false
+    }
+
+    fn settings(
+        &self,
+        _request: AssistantSettingsRequest,
+    ) -> harw_protocol::PortFuture<'_, PrivateResponse<AssistantSettingsReply>> {
+        Box::pin(async { Err(PortError::NotFound) })
+    }
+
+    /// Optional Owner-only lifecycle carrier. Settings support is independent.
+    fn lifecycle_available(&self) -> bool {
+        false
+    }
+
+    fn lifecycle(
+        &self,
+        _request: AssistantLifecycleRequest,
+    ) -> harw_protocol::PortFuture<'_, PrivateResponse<AssistantLifecycleReply>> {
         Box::pin(async { Err(PortError::NotFound) })
     }
 
@@ -286,20 +395,33 @@ pub struct AssistantCarrier {
     features: std::sync::OnceLock<AssistantFeatures>,
     cycle: cycle::Visit,
     persona_read: std::sync::OnceLock<()>,
+    inbox_read: std::sync::OnceLock<()>,
+    permissions_read: std::sync::OnceLock<()>,
+    setup_read: std::sync::OnceLock<()>,
+    workbench_read: std::sync::OnceLock<()>,
+    settings_used: std::sync::OnceLock<()>,
     bind_gate: Option<Arc<CarrierBinder>>,
 }
 
 #[derive(Clone, Copy, Default)]
 struct AssistantFeatures {
+    endpoint: bool,
     presentation: bool,
     discovery: bool,
     history: bool,
     history_part: bool,
+    history_observation: bool,
     submit_status: bool,
     historical_receipt: bool,
     job_status: bool,
     work_driver_status: bool,
     persona_revision: bool,
+    inbox: bool,
+    permissions: bool,
+    setup: bool,
+    workbench: bool,
+    settings: bool,
+    lifecycle: bool,
     cycle_start: bool,
     submit: bool,
 }
@@ -402,6 +524,11 @@ impl Ports {
                 features: std::sync::OnceLock::new(),
                 cycle: cycle::Visit::default(),
                 persona_read: std::sync::OnceLock::new(),
+                inbox_read: std::sync::OnceLock::new(),
+                permissions_read: std::sync::OnceLock::new(),
+                setup_read: std::sync::OnceLock::new(),
+                workbench_read: std::sync::OnceLock::new(),
+                settings_used: std::sync::OnceLock::new(),
                 bind_gate,
             })),
             ..Self::session_only(session)
@@ -420,6 +547,13 @@ impl Ports {
     pub fn with_dod_carrier(mut self, bind: impl Fn(CarrierDecisionGate) + Send + Sync + 'static) -> Self {
         self.dod_carrier = Some(Arc::new(bind));
         self
+    }
+
+    /// Share the ordered socket lifetime gate with another dedicated client
+    /// domain. Each visit can own only one application policy.
+    #[must_use]
+    pub fn with_client_carrier(self, bind: impl Fn(CarrierDecisionGate) + Send + Sync + 'static) -> Self {
+        self.with_dod_carrier(bind)
     }
 }
 
@@ -545,6 +679,27 @@ async fn dispatch_assistant(
         METHOD_SESSION_HELLO => {
             Dispatched::Response(decoded_call(id, params, |mut params: HelloParams| async move {
                 let requested = |feature| params.features.iter().any(|offered| offered == feature);
+                if requested(harw_protocol::endpoint::FEATURE) {
+                    return endpoint::hello(session, carrier, params).await;
+                }
+                if !carrier.reader.presentation_available() {
+                    return Err(PortError::NotFound);
+                }
+                if settings::offered(&params) {
+                    return settings::hello(session, carrier, params).await;
+                }
+                if requested(ASSISTANT_INBOX_FEATURE) {
+                    return inbox::hello(session, carrier, params).await;
+                }
+                if requested(ASSISTANT_PERMISSIONS_FEATURE) {
+                    return permissions::hello(session, carrier, params).await;
+                }
+                if requested(ASSISTANT_SETUP_FEATURE) {
+                    return setup::hello(session, carrier, params).await;
+                }
+                if requested(ASSISTANT_WORKBENCH_FEATURE) {
+                    return workbench::hello(session, carrier, params).await;
+                }
                 if requested(ASSISTANT_PERSONA_REVISION_FEATURE) {
                     return persona_revision::hello(session, carrier, params).await;
                 }
@@ -574,13 +729,18 @@ async fn dispatch_assistant(
                 }
                 let history =
                     requested(ASSISTANT_HISTORY_FEATURE) && carrier.reader.history_available();
+                let history_part = history
+                    && requested(ASSISTANT_HISTORY_PART_FEATURE)
+                    && carrier.reader.history_part_available();
                 let mut features = AssistantFeatures {
+                    endpoint: false,
                     presentation: requested(ASSISTANT_PRESENTATION_FEATURE),
                     discovery: discovery && carrier.reader.discovery_available(),
                     history,
-                    history_part: history
-                        && requested(ASSISTANT_HISTORY_PART_FEATURE)
-                        && carrier.reader.history_part_available(),
+                    history_part,
+                    history_observation: history_part
+                        && requested(ASSISTANT_HISTORY_OBSERVATION_FEATURE)
+                        && carrier.reader.observed_history_available(),
                     submit_status: requested(ASSISTANT_SUBMIT_STATUS_FEATURE)
                         && carrier.bind_gate.is_some() && carrier.reader.submit_status_available(),
                     job_status: requested(ASSISTANT_ACTIVITY_FEATURE)
@@ -589,6 +749,12 @@ async fn dispatch_assistant(
                     work_driver_status,
                     cycle_start: false,
                     persona_revision: false,
+                    inbox: false,
+                    permissions: false,
+                    setup: false,
+                    workbench: false,
+                    settings: false,
+                    lifecycle: false,
                     historical_receipt: false,
                     submit: false,
                 };
@@ -629,9 +795,31 @@ async fn dispatch_assistant(
                     ),
                     (features.submit, ASSISTANT_SUBMIT_FEATURE),
                     (features.history_part, ASSISTANT_HISTORY_PART_FEATURE),
+                    (features.history_observation, ASSISTANT_HISTORY_OBSERVATION_FEATURE),
                 ].into_iter().filter(|(enabled, _)| *enabled).map(|(_, name)| name.into()).collect();
                 Ok(ack)
             }).await)
+        }
+        harw_protocol::endpoint::METHOD if negotiated.endpoint && granted == ClientCaps::OBSERVE => {
+            endpoint::execute(carrier, id, params).await
+        }
+        METHOD_ASSISTANT_LIFECYCLE if negotiated.lifecycle && granted == ASSISTANT_SUBMIT_CAPS => {
+            settings::lifecycle(carrier, id, params).await
+        }
+        METHOD_ASSISTANT_SETTINGS if negotiated.settings && granted == ASSISTANT_SUBMIT_CAPS => {
+            settings::execute(carrier, id, params).await
+        }
+        METHOD_ASSISTANT_INBOX if negotiated.inbox && granted == ClientCaps::OBSERVE => {
+            inbox::read(carrier, id, params).await
+        }
+        METHOD_ASSISTANT_PERMISSIONS if negotiated.permissions && granted == ClientCaps::OBSERVE => {
+            permissions::read(carrier, id, params).await
+        }
+        METHOD_ASSISTANT_SETUP if negotiated.setup && granted == ClientCaps::OBSERVE => {
+            setup::read(carrier, id, params).await
+        }
+        METHOD_ASSISTANT_WORKBENCH if negotiated.workbench && granted == ASSISTANT_SUBMIT_CAPS => {
+            workbench::execute(carrier, id, params).await
         }
         METHOD_ASSISTANT_PERSONA_REVISION
             if negotiated.persona_revision && granted == ClientCaps::OBSERVE =>
@@ -691,8 +879,18 @@ async fn dispatch_assistant(
             let revision = request.config_revision;
             let limit = usize::from(request.limit.get());
             let issue_proof = request.before.is_none() && negotiated.submit && carrier.reader.submit_available();
-            let response = carrier.reader.history(request, issue_proof).await.and_then(|mut private| {
-                let page = &mut private.value;
+            let response = if negotiated.history_observation {
+                if !carrier.reader.observed_history_available() || !carrier.reader.history_part_available() {
+                    return Dispatched::Response(port_error(id, &PortError::NotFound));
+                }
+                carrier.reader.observed_history(request, issue_proof).await
+            } else {
+                carrier.reader.history(request, issue_proof).await.map(|private| PrivateResponse {
+                    value: AssistantObservedHistoryPage { page: private.value, observations: Vec::new() },
+                    guard: private.guard,
+                })
+            }.and_then(|mut private| {
+                let page = &mut private.value.page;
                 if page.instance.key.instance_id != instance_id || page.config_revision != revision {
                     return Err(PortError::NotFound);
                 }
@@ -702,12 +900,21 @@ async fn dispatch_assistant(
                 if !issue_proof {
                     page.submit_proof = None;
                 }
-                page.validate().map_err(|_| PortError::Protocol("invalid Assistant history page".into()))?;
+                let valid = if negotiated.history_observation {
+                    private.value.validate()
+                } else {
+                    page.validate()
+                };
+                valid.map_err(|_| PortError::Protocol("invalid Assistant history page".into()))?;
                 Ok(private)
             });
             match response {
                 Ok(PrivateResponse { value, guard }) => Dispatched::GuardedResponse {
-                    response: encode(id, Ok(value)),
+                    response: if negotiated.history_observation {
+                        encode(id, Ok(value))
+                    } else {
+                        encode(id, Ok(value.page))
+                    },
                     guard,
                 },
                 Err(error) => Dispatched::Response(port_error(id, &error)),
@@ -877,7 +1084,8 @@ async fn dispatch_assistant(
             }
         }
         METHOD_ASSISTANT_CYCLE_PREVIEW | METHOD_ASSISTANT_CYCLE_START
-        | METHOD_ASSISTANT_PERSONA_REVISION
+        | harw_protocol::endpoint::METHOD
+        | METHOD_ASSISTANT_PERSONA_REVISION | METHOD_ASSISTANT_INBOX | METHOD_ASSISTANT_PERMISSIONS | METHOD_ASSISTANT_SETUP | METHOD_ASSISTANT_WORKBENCH | METHOD_ASSISTANT_SETTINGS | METHOD_ASSISTANT_LIFECYCLE
         | METHOD_ASSISTANT_DISCOVERY | METHOD_ASSISTANT_PRESENTATION | METHOD_ASSISTANT_HISTORY
         | METHOD_ASSISTANT_HISTORY_PART | METHOD_ASSISTANT_SUBMIT
         | METHOD_ASSISTANT_SUBMIT_STATUS | METHOD_ASSISTANT_JOB_STATUS | METHOD_ASSISTANT_WORK_DRIVER_STATUS => {
@@ -939,7 +1147,13 @@ async fn dispatch_agent_tools(
     let RequestEnvelope { id, method, params, .. } = request;
     if method == METHOD_SESSION_HELLO {
         return match decode::<HelloParams>(&id, params) {
+            Ok(params) if endpoint::offered(&params) => endpoint::unavailable(id),
             Ok(params) if cycle::offered(&params) => cycle::unavailable(id),
+            Ok(params) if settings::offered(&params) => settings::unavailable(id),
+            Ok(params) if inbox::offered(&params) => inbox::unavailable(id),
+            Ok(params) if permissions::offered(&params) => permissions::unavailable(id),
+            Ok(params) if setup::offered(&params) => setup::unavailable(id),
+            Ok(params) if workbench::offered(&params) => workbench::unavailable(id),
             Ok(params) if persona_revision::offered(&params) => persona_revision::unavailable(id),
             Ok(params) => encode(id, port.hello_agent_tools(params).await),
             Err(response) => *response,
@@ -1085,7 +1299,13 @@ async fn dispatch_with_background_results(
     let response = match method.as_str() {
         METHOD_SESSION_HELLO => {
             match decode::<HelloParams>(&id, params) {
+                Ok(params) if endpoint::offered(&params) => endpoint::unavailable(id),
                 Ok(params) if cycle::offered(&params) => cycle::unavailable(id),
+                Ok(params) if settings::offered(&params) => settings::unavailable(id),
+                Ok(params) if inbox::offered(&params) => inbox::unavailable(id),
+                Ok(params) if permissions::offered(&params) => permissions::unavailable(id),
+                Ok(params) if setup::offered(&params) => setup::unavailable(id),
+                Ok(params) if workbench::offered(&params) => workbench::unavailable(id),
                 Ok(params) if persona_revision::offered(&params) => persona_revision::unavailable(id),
                 Ok(params) => encode(id, port.hello(params).await),
                 Err(response) => *response,
@@ -1319,6 +1539,11 @@ async fn dispatch_with_background_results(
             )
             .await
         }
+        harw_protocol::channel::METHOD_ATTACHMENT_READ => {
+            decoded_call(id, params, |params: harw_protocol::channel::AttachmentRead| {
+                port.attachment_read(params)
+            }).await
+        }
         harw_protocol::methods::METHOD_FILE_READ => {
             decoded_call(
                 id,
@@ -1458,6 +1683,19 @@ async fn dispatch_with_background_results(
                 port.stepup_cancel(params)
             })
             .await
+        }
+        harw_protocol::channel::METHOD_JOB_TABLE => {
+            decoded_call(id, params, |params: JobsListParams| port.job_table(params)).await
+        }
+        harw_protocol::channel::METHOD_JOB_EVENTS => {
+            decoded_call(id, params, |params: harw_protocol::channel::JobEvents| {
+                port.job_events(params)
+            }).await
+        }
+        harw_protocol::channel::METHOD_JOB_CONTROL => {
+            decoded_call(id, params, |params: harw_protocol::channel::JobControl| {
+                port.job_control(params)
+            }).await
         }
         METHOD_JOBS_LIST => {
             decoded_call(id, null_to_object(params), |params: JobsListParams| {

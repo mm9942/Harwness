@@ -216,6 +216,12 @@ pub fn build_recent_dream_context(transcript_root: &Path) -> Result<String, Stri
                     discard_session = true;
                     break;
                 }
+                // A personal conversation may begin with an assistant opening.
+                // There may never be a user item or submit receipt to identify it.
+                Ok(item) if harw_protocol::uia::is_personal_interaction_item_id(item.id()) => {
+                    discard_session = true;
+                    break;
+                }
                 Ok(item) => history.push(item),
                 Err(_) => {
                     discard_session = true;
@@ -642,6 +648,48 @@ mod tests {
         assert!(context.contains("ordinary conversation"));
         assert!(!context.contains("private earlier item"));
         assert!(!context.contains("private incomplete item"));
+        Ok(())
+    }
+
+    #[test]
+    fn dream_context_excludes_a_personal_opening_before_any_user_or_receipt() -> TestResult {
+        use harw_protocol::{
+            items::{AssistantMessageItem, ContentPart},
+            uia::personal_interaction_item_id,
+        };
+        use harw_types::{ContentDigest, MessagePhase};
+
+        let tmp = tempfile::tempdir().map_err(ctx("profile directory"))?;
+        let opening = TurnItem::AssistantMessage(AssistantMessageItem {
+            id: personal_interaction_item_id(ContentDigest::of(b"opening occurrence"))
+                .map_err(ctx("personal opening ID"))?,
+            content: vec![ContentPart::Text {
+                text: "private opening".into(),
+            }],
+            phase: Some(MessagePhase::FinalAnswer),
+        });
+        let row = harw_session_store::TranscriptRecord::new(
+            SessionId::from_str("personal-opening"),
+            ThreadRef::from_str("personal-opening"),
+            0,
+            Timestamp::now(),
+            RecordKind::Item,
+            serde_json::to_value(opening).map_err(ctx("serialize opening"))?,
+        );
+        TranscriptStore::new(tmp.path())
+            .append(&row)
+            .map_err(ctx("append opening"))?;
+        append_user_transcript_item(
+            tmp.path(),
+            &SessionId::from_str("ordinary-session"),
+            ThreadRef::from_str("cli:ordinary-session"),
+            0,
+            "ordinary conversation",
+        )?;
+        let context = build_recent_dream_context(tmp.path()).map_err(ctx("build context"))?;
+        assert!(context.contains("ordinary conversation"));
+        assert!(!context.contains("private opening"));
+        assert!(!context.contains("personal-opening"));
         Ok(())
     }
 

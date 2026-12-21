@@ -5661,6 +5661,7 @@ fn dock_test_job() -> crate::jobs_panel::JobRow {
         reason_source: None,
         origin: None,
         cgroup: None,
+        cgroup_observation: None,
         ended_at: None,
         child_link: crate::jobs_panel::ChildRunLink::NotAChild,
     }

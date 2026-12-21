@@ -76,6 +76,27 @@ fn operator_command_receipt_is_durable_private_and_pinned_to_original_identity()
 }
 
 #[test]
+fn operator_recovery_ignores_corrupt_neighbors_and_rejects_replaced_receipt() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let parent = tempfile::tempdir().unwrap();
+    let source = client("server-a", "11", "caller-a", 4, 443);
+    let intent = source.prepare("ops", "scratch", vec!["/usr/bin/true".into()]).unwrap();
+    let entry = StoredReceipt::new(&intent.receipt(), "ops", "scratch");
+    let store = ReceiptStore::new(parent.path().to_owned()).unwrap();
+    store.save(&entry).unwrap();
+    let broken = store.path(&"00".repeat(32));
+    std::fs::write(&broken, b"{").unwrap();
+    std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(store.entries(&source).unwrap().len(), 1);
+    let path = store.path(&entry.id());
+    let moved = parent.path().join("moved");
+    std::fs::rename(&path, &moved).unwrap();
+    symlink(&moved, &path).unwrap();
+    assert_eq!(store.load(&source, &entry.id()).err(), Some(MobileCommandError::Storage));
+    assert_eq!(store.entries(&source).err(), Some(MobileCommandError::Storage));
+}
+
+#[test]
 fn operator_command_persists_receipt_before_one_submission_and_never_retries_unknown() {
     let parent = tempfile::tempdir().unwrap();
     let source = client("server-a", "11", "caller-a", 4, 443);

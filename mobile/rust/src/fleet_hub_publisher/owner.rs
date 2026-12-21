@@ -722,7 +722,7 @@ impl Run {
                 journal.prepare_local(&view.original, &view.owner, &id, nonce)
             })
             .map_err(|_| Error::Storage)?;
-        self.trust.prepared();
+        self.trust.prepared_at(view.original.revision)?;
         let mut review = self.review.lock().map_err(|_| Error::Unavailable)?;
         *review = Some(BeginRequest {
             id: id.clone(),
@@ -1098,8 +1098,10 @@ async fn observe_publication(
                                         .confirm_preparation(&record.request.preparation)
                                         .is_ok())
                             });
-                            if eligible == Ok(true) {
-                                run.trust.prepared();
+                            if eligible == Ok(true)
+                                && run.trust.prepared_at(record.request.preparation.previous.revision).is_err()
+                            {
+                                return Phase::Revoked;
                             }
                         }
                     }

@@ -182,6 +182,8 @@ pub mod features {
     pub const DOD_ANSWER_RECEIPT_V1: &str = "dod_answer_receipt_v1";
     /// Independently negotiated question pages and exact retained answer lookup.
     pub const DOD_INBOX_PAGES_V1: &str = "dod_inbox_pages_v1";
+    /// Optional read-only incident assignment on the authenticated Owner inbox.
+    pub const DOD_ASSIGNED_V1: &str = "dod_assigned_v1";
     /// Explicitly installed, gateway-owned profile-bound encrypted Library.
     pub const CLOUD_LIBRARY_V1: &str = "cloud_library_v1";
     /// Explicit device-owner empty Cloud work publication with durable operation receipts.

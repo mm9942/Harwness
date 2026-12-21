@@ -396,8 +396,8 @@ mod tests {
         let status = lane.lanes.memory().status();
         assert_eq!((status.limit, status.in_use), (1, 1));
 
-        harw_job_runtime::lanes::write_limit(state.path(), "memory", 2)?;
-        assert_eq!(lane.lanes.apply_overrides(state.path()), vec!["memory"]);
+        harw_job_runtime::lanes::write_limit(store.root(), "memory", 2)?;
+        assert_eq!(lane.lanes.apply_overrides(store.root()), vec!["memory"]);
         poll_ready_jobs(&svc, &mut lane).await;
         wait_running(&store, waiting).await?;
         assert_eq!(lane.lanes.memory().status().in_use, 2);
@@ -412,8 +412,8 @@ mod tests {
             );
         }
         // Lowering stops nothing that runs.
-        harw_job_runtime::lanes::write_limit(state.path(), "memory", 1)?;
-        lane.lanes.apply_overrides(state.path());
+        harw_job_runtime::lanes::write_limit(store.root(), "memory", 1)?;
+        lane.lanes.apply_overrides(store.root());
         assert_eq!(stored(&store, &first)?.job.state, JobState::Running);
         assert_eq!(stored(&store, &second)?.job.state, JobState::Running);
 

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_inventory_count">Expected sensor reports · %1$d of %2$d present</string>
+    <string name="dod_inventory_missing">Missing report · %1$s</string>
+    <string name="session_query_upgrade">The Onion service for session lists is unavailable. Check your connection and whether the server supports isolated session queries.</string>
+</resources>

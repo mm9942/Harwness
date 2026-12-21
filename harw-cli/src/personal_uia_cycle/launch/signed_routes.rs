@@ -113,6 +113,8 @@ impl SignedRoutes {
             journal,
             publications: vec![first, next],
             proposal: None,
+            operator: None,
+            recipients: Default::default(),
             client_limits: AcceptLimits {
                 max_circuits: CLIENT_PUBLICATION_CAPACITY,
                 max_streams: CLIENT_PUBLICATION_CAPACITY,

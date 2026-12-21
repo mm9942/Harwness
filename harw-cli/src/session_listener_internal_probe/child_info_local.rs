@@ -32,12 +32,20 @@ use super::{
     child_info_recipient::{self, ChildInfoOwner, Grant, RecipientKeys},
 };
 
+#[path = "child_info_local/live.rs"]
+pub(super) mod live;
+#[path = "child_info_local/maintenance.rs"]
+mod maintenance;
+pub(crate) use maintenance::recipient_journal;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
     grant: Grant,
     job_root: PathBuf,
     lease_commitment: ContentDigest,
+    #[serde(default)]
+    channels: Option<PathBuf>,
     /// Restrict this direct registration to receipts for one exact sealed wire.
     #[serde(default)]
     receipt_only: Option<ContentDigest>,
@@ -52,9 +60,17 @@ impl Settings {
             toml::from_str(std::str::from_utf8(raw).map_err(|_| "invalid ChildInfo settings")?)
                 .map_err(|_| "invalid ChildInfo settings")?;
         child_info_recipient::DirectAccess::new(settings.receipt_only)?;
+        if settings.channels.is_none() && (settings.grant.journal.as_os_str().is_empty()
+            || settings.grant.checkpoint_floor.as_os_str().is_empty())
+        {
+            return Err("sealed ChildInfo requires an independent ledger and checkpoint".into());
+        }
+        if settings.receipt_only.is_some() && settings.channels.is_some() {
+            return Err("Internal attempt channels cannot extend receipt-only access".into());
+        }
         #[cfg(feature = "onion-child-info-broker")]
-        if settings.receipt_only.is_some() && settings.broker.is_some() {
-            return Err("ChildInfo receipt_only requires direct registration".into());
+        if (settings.receipt_only.is_some() || settings.channels.is_some()) && settings.broker.is_some() {
+            return Err("ChildInfo receipt_only and attempt channels require direct registration".into());
         }
         Ok(settings)
     }
@@ -159,8 +175,9 @@ struct AttemptOwner {
     jobs: JobStore,
     root_identity: (u64, u64),
     commitment: ContentDigest,
+    channels: Option<child_info_recipient::Channels>,
     settings_pin: Arc<ConfigPin>,
-    pins: [ConfigPin; 7],
+    pins: Vec<ConfigPin>,
     #[cfg(feature = "onion-child-info-broker")]
     broker_pin: Option<ConfigPin>,
     withdrawn: AtomicBool,
@@ -179,6 +196,10 @@ impl AttemptOwner {
 }
 
 impl ChildInfoOwner for AttemptOwner {
+    fn channels(&self) -> Option<&child_info_recipient::Channels> {
+        self.channels.as_ref()
+    }
+
     fn is_current(&self, grant: &Grant) -> bool {
         if self.withdrawn.load(Ordering::Acquire) {
             return false;
@@ -201,7 +222,7 @@ impl ChildInfoOwner for AttemptOwner {
     }
 
     fn with_live_attempt<T>(&self, grant: &Grant, effect: impl FnOnce() -> T) -> Option<T> {
-        if !self.is_current(grant) {
+        if !self.is_current(grant) || !crate::embedded_uia::gateway_mounted() {
             return None;
         }
         self.host.with_live_owner_epoch(grant.owner_epoch, || {
@@ -244,10 +265,26 @@ pub(super) fn prepare(
     path: &Path, intake: &InternalProbeIntake, settings_pin: Arc<ConfigPin>,
     host: SessionHost, runtime: Arc<HarwCoreRuntime>,
 ) -> Result<PreparedRegistration, String> {
+    prepare_grant(path, intake, settings_pin, host, runtime, false)
+}
+
+fn prepare_grant(
+    path: &Path, intake: &InternalProbeIntake, settings_pin: Arc<ConfigPin>,
+    host: SessionHost, runtime: Arc<HarwCoreRuntime>, require_channels: bool,
+) -> Result<PreparedRegistration, String> {
     let directory = path.parent().ok_or("ChildInfo settings need a private directory")?;
     owned_directory(directory)?;
     let (config_pin, raw) = read_pin(path, MAX_CONFIG)?;
     let settings = Settings::parse(&raw)?;
+    if require_channels && (settings.channels.is_none() ||
+        !runtime.admits_sealed_child_info(
+            &settings.grant.root,
+            &settings.grant.sender.session,
+            &settings.grant.recipient.session,
+        ))
+    {
+        return Err("dynamic registration requires a direct, active, channel-granted child".into());
+    }
     let (sender_pin, sender_transport) = read_pin(
         &directory.join("sender-transport.pub"), harw_node_transport::ML_DSA_65_PUBLIC_KEY_LEN as u64,
     )?;
@@ -255,7 +292,6 @@ pub(super) fn prepare(
     let (sender_credential_pin, sender_credential) = read_pin(&directory.join("sender.credential"), 8192)?;
     let (recipient_credential_pin, recipient_credential) = read_pin(&directory.join("recipient.credential"), 8192)?;
     let (signer_pin, signer_seed) = read_pin(&directory.join("recipient-signing.seed"), 32)?;
-    let (recipient_pin, recipient_seed) = read_pin(&directory.join("recipient-encryption.seed"), 32)?;
 
     let grant = settings.grant;
     #[cfg(feature = "onion-child-info-broker")]
@@ -266,7 +302,7 @@ pub(super) fn prepare(
         }
         None => (None, None),
     };
-    let keys = RecipientKeys {
+    let direct = child_info_recipient::DirectKeys {
         issuer: issuer.as_slice().try_into().map_err(|_| "invalid ChildInfo issuer key")?,
         sender_credential: sender_credential.to_vec(),
         recipient_credential: recipient_credential.to_vec(),
@@ -274,27 +310,47 @@ pub(super) fn prepare(
             grant.recipient.signing_version,
             signer_seed.as_slice().try_into().map_err(|_| "invalid ChildInfo signer seed")?,
         ).map_err(|_| "ChildInfo signer unavailable")?,
-        recipient: SealedRecipientKey::from_seed(
-            grant.recipient.recipient_version,
-            recipient_seed.as_slice().try_into().map_err(|_| "invalid ChildInfo recipient seed")?,
-        ).map_err(|_| "ChildInfo recipient unavailable")?,
     };
 
     let work_id = WorkId::try_from_str(&grant.work_id).map_err(|_| "invalid ChildInfo work identity")?;
     if settings.lease_commitment.as_bytes() == &[0; 32] {
         return Err("invalid ChildInfo lease commitment".into());
     }
-    let owner = AttemptOwner {
-        host, runtime, work_id, root_identity: directory_identity(&settings.job_root)?,
-        jobs: JobStore::new(&settings.job_root), commitment: settings.lease_commitment,
+    let channels = settings.channels.as_deref().map(|path| {
+        child_info_recipient::Channels::load(
+            path, &grant, runtime.clone(), &settings.job_root, settings.lease_commitment,
+        )
+    }).transpose()?;
+    let jobs = JobStore::new(&settings.job_root);
+    let mut owner = AttemptOwner {
+        channels,
+        host, runtime, work_id, root_identity: directory_identity(jobs.root())?,
+        jobs, commitment: settings.lease_commitment,
         settings_pin,
-        pins: [
+        pins: vec![
             config_pin, sender_pin, issuer_pin, sender_credential_pin, recipient_credential_pin,
-            signer_pin, recipient_pin,
+            signer_pin,
         ],
         #[cfg(feature = "onion-child-info-broker")]
         broker_pin,
         withdrawn: AtomicBool::new(false),
+    };
+    if owner.channels.is_some() {
+        return child_info_recipient::register_direct(
+            intake, grant, sender_transport.to_vec(), direct, owner,
+        ).map(PreparedRegistration::Direct);
+    }
+    let (recipient_pin, recipient_seed) = read_pin(&directory.join("recipient-encryption.seed"), 32)?;
+    owner.pins.push(recipient_pin);
+    let keys = RecipientKeys {
+        issuer: direct.issuer,
+        sender_credential: direct.sender_credential,
+        recipient_credential: direct.recipient_credential,
+        signer: direct.signer,
+        recipient: SealedRecipientKey::from_seed(
+            grant.recipient.recipient_version,
+            recipient_seed.as_slice().try_into().map_err(|_| "invalid ChildInfo recipient seed")?,
+        ).map_err(|_| "ChildInfo recipient unavailable")?,
     };
     #[cfg(feature = "onion-child-info-broker")]
     if let Some((target, tor)) = broker {

@@ -21,6 +21,10 @@ mod assistant;
 #[cfg(all(target_os = "linux", feature = "onion-files"))]
 mod assistant_receipt;
 #[cfg(all(target_os = "linux", feature = "onion-files"))]
+mod endpoint;
+#[cfg(all(target_os = "linux", feature = "onion-files"))]
+pub use endpoint::ServerDiagnostics;
+#[cfg(all(target_os = "linux", feature = "onion-files"))]
 mod assistant_submission;
 #[cfg(all(target_os = "linux", feature = "onion-files"))]
 mod persistent_uia_send;
@@ -69,10 +73,7 @@ use harw_node_transport::{
     AuthenticatedPeer, NodeBody, NodeTransportServer, OwnerProcessChannelBinding, UpgradeError,
     owner_process_channel_binding_of, peer_of,
 };
-use harw_protocol::channel::{
-    CLIENT_ASSISTANT_PATH, CLIENT_DOD_PATH, CLIENT_FILES_PATH, ClientChannel,
-    MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES, is_dod_method, is_files_method,
-};
+use harw_protocol::channel::{ClientChannel, MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES};
 use harw_protocol::onion_rollover::hub_observer::HUB_SUCCESSOR_PROOF_PATH;
 #[cfg(all(target_os = "linux", feature = "onion-files"))]
 use harw_protocol::channel::{
@@ -146,6 +147,8 @@ pub struct UpgradeHandler {
     live: LiveConnections,
     #[cfg(all(target_os = "linux", feature = "onion-files"))]
     personal_uia_submit: OnceLock<Arc<dyn PersonalUiaSubmitPort>>,
+    #[cfg(all(target_os = "linux", feature = "onion-files"))]
+    endpoints: Arc<endpoint::Relay>,
 }
 
 /// Removes a connection from the live table when dropped: after the session
@@ -327,12 +330,19 @@ struct ClientConnectionAdmission {
 }
 
 impl ConnectionAdmission for ClientConnectionAdmission {
+    fn isolated_domain(&self) -> Option<ClientChannel> {
+        self.channel.domain_route().map(|_| self.channel)
+    }
+
     fn admit_request(&self) -> Result<(), CloseReason> {
         if *self.revoked.borrow() || !self.port.identity_is_current() {
             return Err(CloseReason::Revoked);
         }
         if !self.scope.current() {
             return Err(CloseReason::Draining);
+        }
+        if !self.port.client_domain_current() {
+            return Err(CloseReason::Revoked);
         }
         Ok(())
     }
@@ -341,13 +351,16 @@ impl ConnectionAdmission for ClientConnectionAdmission {
         if *self.revoked.borrow() || !self.port.identity_is_current() {
             return Err(CloseReason::Revoked);
         }
-        let current = if self.channel == ClientChannel::Assistant {
+        let current = if matches!(self.channel, ClientChannel::Assistant | ClientChannel::Endpoint) || self.channel.domain_route().is_some() {
             self.scope.current()
         } else {
             self.scope.replying()
         };
         if !current {
             return Err(CloseReason::Draining);
+        }
+        if !self.port.client_domain_current() {
+            return Err(CloseReason::Revoked);
         }
         Ok(())
     }
@@ -356,7 +369,7 @@ impl ConnectionAdmission for ClientConnectionAdmission {
         let mut revoked = self.revoked.clone();
         Box::pin(async move {
             let retired = async {
-                if self.channel == ClientChannel::Assistant {
+                if matches!(self.channel, ClientChannel::Assistant | ClientChannel::Endpoint) || self.channel.domain_route().is_some() {
                     self.scope.current_retired().await;
                 } else {
                     self.scope.retired().await;
@@ -370,6 +383,20 @@ impl ConnectionAdmission for ClientConnectionAdmission {
         })
     }
 }
+
+// A domain has one versioned path and exactly one compatible protocol.
+// Terminal version selection continues to use its own multi-offer handshake.
+fn exact_client_upgrade<B>(request: &Request<B>, subprotocol: &str) -> bool {
+    let offers = request.headers().get_all(http::header::SEC_WEBSOCKET_PROTOCOL);
+    let mut values = offers.iter();
+    request.version() == http::Version::HTTP_11
+        && request.uri().query().is_none()
+        && values.next().and_then(|value| value.to_str().ok()) == Some(subprotocol)
+        && values.next().is_none()
+}
+
+#[cfg(test)]
+mod client_upgrade_tests;
 
 fn status(code: StatusCode, reason: &'static str) -> Response<Full<Bytes>> {
     let mut response = Response::new(Full::new(Bytes::from_static(reason.as_bytes())));
@@ -401,6 +428,8 @@ impl UpgradeHandler {
             live: LiveConnections::new(),
             #[cfg(all(target_os = "linux", feature = "onion-files"))]
             personal_uia_submit: OnceLock::new(),
+            #[cfg(all(target_os = "linux", feature = "onion-files"))]
+            endpoints: Arc::default(),
         }
     }
 
@@ -504,7 +533,12 @@ impl UpgradeHandler {
             return status(StatusCode::FORBIDDEN, "");
         }
         #[cfg(all(target_os = "linux", feature = "onion-files"))]
-        if matches!(channel, ClientChannel::Dod | ClientChannel::Assistant) && !identity.caps.observe {
+        if matches!(channel, ClientChannel::Dod | ClientChannel::Assistant | ClientChannel::Endpoint | ClientChannel::DodAction) && !identity.caps.observe {
+            return status(StatusCode::FORBIDDEN, "");
+        }
+        if channel.domain_route().is_some() && (!exact_client_upgrade(&request, subprotocol)
+            || scope.is_none() || !self.mapper.client_domain_identity_current(&identity))
+        {
             return status(StatusCode::FORBIDDEN, "");
         }
         #[cfg(not(all(target_os = "linux", feature = "onion-files")))]
@@ -532,7 +566,32 @@ impl UpgradeHandler {
             live: self.live.clone(),
             connection,
         };
-        let mut port = match self.host.connect(identity) {
+        let connected = if channel.domain_route().is_some() {
+            #[cfg(all(target_os = "linux", feature = "onion-files"))]
+            {
+                let policy = Arc::clone(&self.mapper);
+                let admitted = identity.clone();
+                let connection_closed = closed.clone();
+                let Some(route) = scope.clone() else { return status(StatusCode::FORBIDDEN, ""); };
+                self.host.connect_client_domain(identity, channel, Arc::new(move |write| {
+                    let retired = connection_closed.borrow();
+                    if *retired { return Err(harw_protocol::PortError::Revoked); }
+                    let result = policy.with_human_policy(&mut || {
+                        if !policy.client_domain_identity_current(&admitted) {
+                            return Err(harw_protocol::PortError::Revoked);
+                        }
+                        route.with_live_mutation(&mut *write).ok_or(harw_protocol::PortError::Revoked)?
+                    });
+                    drop(retired);
+                    result
+                }))
+            }
+            #[cfg(not(all(target_os = "linux", feature = "onion-files")))]
+            { Err(HostError::Revoked) }
+        } else {
+            self.host.connect(identity)
+        };
+        let mut port = match connected {
             Ok(port) => port,
             Err(HostError::Revoked | HostError::Denied(_)) => {
                 return status(StatusCode::FORBIDDEN, "refused by host");
@@ -543,7 +602,10 @@ impl UpgradeHandler {
             }
         };
         if let Some(scope) = scope.clone() {
-            port.bind_transport_admission(Arc::new(move || scope.current()));
+            let policy = Arc::clone(&self.mapper);
+            let admitted = port.identity().clone();
+            port.bind_transport_admission(Arc::new(move || scope.current()
+                && (channel.domain_route().is_none() || policy.client_domain_identity_current(&admitted))));
         }
         #[cfg(all(target_os = "linux", feature = "onion-files"))]
         let mut assistant_delivery = None;
@@ -597,7 +659,8 @@ impl UpgradeHandler {
                 #[cfg(not(feature = "onion-rollover"))]
                 port.bind_fleet_turn_onion(&ingress);
             }
-            if channel == ClientChannel::Dod || (channel == ClientChannel::Session && !managed) {
+            if matches!(channel, ClientChannel::Dod | ClientChannel::DodAction)
+                || (channel == ClientChannel::Session && !managed) {
                 let dod_identity = port.identity().clone();
                 let dod_mapper = Arc::clone(&self.mapper);
                 let dod_admission = admission.clone();
@@ -608,6 +671,7 @@ impl UpgradeHandler {
                 let connection_closed = closed.clone();
                 let dod_bound = port.bind_dod_read(
                     &ingress,
+                    channel,
                     Arc::new(move || {
                         dod_admission
                             .as_ref()
@@ -632,7 +696,7 @@ impl UpgradeHandler {
                         result
                     }),
                 );
-                if channel == ClientChannel::Dod && !dod_bound {
+                if matches!(channel, ClientChannel::Dod | ClientChannel::DodAction) && !dod_bound {
                     return status(StatusCode::FORBIDDEN, "");
                 }
             }
@@ -656,11 +720,34 @@ impl UpgradeHandler {
         if scope.as_ref().is_some_and(|scope| !scope.current()) {
             return status(StatusCode::SERVICE_UNAVAILABLE, "publication draining");
         }
-        let limits = if channel == ClientChannel::Assistant {
+        let limits = if let Some((bytes, items)) = channel.domain_limits() {
+            WsLimits {
+                max_message_bytes: self.limits.max_message_bytes.min(bytes),
+                max_frame_bytes: self.limits.max_frame_bytes.min(bytes),
+                max_in_flight: self.limits.max_in_flight.min(items),
+                response_buffer: self.limits.response_buffer.min(items + 1),
+                ..self.limits
+            }
+        } else if matches!(channel, ClientChannel::Assistant | ClientChannel::Endpoint) {
             let ceiling = MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES;
             #[cfg(all(target_os = "linux", feature = "onion-files"))]
             let ceiling = if assistant_submit.is_some() {
                 harw_protocol::uia::MAX_ASSISTANT_SUBMIT_MESSAGE_BYTES
+            } else {
+                ceiling
+            };
+            // Only a bound human owner can negotiate the notebook. The
+            // codec still enforces the smaller per-method limits, including
+            // the 16 KiB chat ceiling, on this same Assistant path.
+            #[cfg(all(target_os = "linux", feature = "onion-files"))]
+            let ceiling = if channel == ClientChannel::Assistant
+                && assistant_delivery.is_some()
+                && port.identity().caps.approve
+                && port.identity().caps.steer
+                && port.identity().principal.tier() == harw_types::PermissionTier::Owner
+                && self.host.persistent_uia_workbench_available()
+            {
+                harw_protocol::channel::MAX_ASSISTANT_WORKBENCH_MESSAGE_BYTES
             } else {
                 ceiling
             };
@@ -674,7 +761,9 @@ impl UpgradeHandler {
             self.limits
         };
         #[cfg(all(target_os = "linux", feature = "onion-files"))]
-        let assistant_host = (channel == ClientChannel::Assistant).then(|| self.host.clone());
+        let assistant_host = matches!(channel, ClientChannel::Assistant | ClientChannel::Endpoint).then(||
+            (self.host.clone(), self.endpoints.clone(), self.mapper.clone())
+        );
         match upgrade::upgrade_server_for(
             request,
             limits.tungstenite_config(),
@@ -704,11 +793,19 @@ impl UpgradeHandler {
                     Ports::session_only(port.clone())
                 };
                 #[cfg(all(target_os = "linux", feature = "onion-files"))]
-                let ports = if let Some(host) = assistant_host {
-                    let slot = assistant_delivery.clone();
+                let ports = if let Some((host, relay, mapper)) = assistant_host {
+                    // A diagnostics-only host may have no personal Assistant.
+                    // Give its independent authenticated visit a socket gate,
+                    // without creating an Assistant delivery or send grant.
+                    let mut slot = assistant_delivery.clone();
+                    let endpoint = scope.clone().filter(|_| channel == ClientChannel::Endpoint && host.endpoint_memberships_available())
+                        .and_then(|scope| endpoint::Binding::new(
+                            relay, port.clone(), scope, mapper, closed.clone(),
+                            slot.get_or_insert_with(Default::default).clone(),
+                        ));
                     let reader = Arc::new(assistant::Reader::new(
                         port.clone(), host, assistant_submit, assistant_delivery,
-                    ));
+                    ).with_endpoint(endpoint));
                     if let Some(slot) = slot {
                         Ports::assistant_with_carrier_gate(port.clone(), reader, move |gate| {
                             let _ = slot.set(gate);
@@ -719,17 +816,17 @@ impl UpgradeHandler {
                 } else {
                     ports
                 };
-                let ports = if channel == ClientChannel::Dod || (channel == ClientChannel::Session && !managed) {
+                let ports = if matches!(channel, ClientChannel::Dod | ClientChannel::DodAction)
+                    || (channel == ClientChannel::Session && !managed) {
                     let port = Arc::clone(&port);
                     ports.with_dod_carrier(move |gate| port.bind_dod_carrier(gate))
+                } else if channel.domain_route().is_some() {
+                    let port = Arc::clone(&port);
+                    ports.with_client_carrier(move |gate| port.bind_client_domain_carrier(gate))
                 } else {
                     ports
                 };
-                let allowed = move |method: &str| {
-                    channel.session_method_allowed(method)
-                        && !(channel == ClientChannel::Session && managed
-                            && (is_files_method(method) || is_dod_method(method)))
-                };
+                let allowed = move |method: &str| channel.admits_on_visit(method, managed);
                 let end = if let Some(scope) = scope {
                     let authority = Arc::new(ClientConnectionAdmission {
                         channel,
@@ -994,10 +1091,11 @@ impl tower_service::Service<Request<Incoming>> for ListenerService {
             });
         }
         let channel = match request.uri().path() {
-            CLIENT_FILES_PATH => ClientChannel::Files,
-            CLIENT_DOD_PATH => ClientChannel::Dod,
-            CLIENT_ASSISTANT_PATH => ClientChannel::Assistant,
-            _ => ClientChannel::Session,
+            "/v1/provider-link/chatgpt" => ClientChannel::Session,
+            path => match ClientChannel::from_session_path(path) {
+                Some(channel) => channel,
+                None => return Box::pin(async { Ok(box_response(status(StatusCode::NOT_FOUND, ""))) }),
+            },
         };
         if channel != ClientChannel::Session {
             #[cfg(all(target_os = "linux", feature = "onion-files"))]
@@ -1012,9 +1110,10 @@ impl tower_service::Service<Request<Incoming>> for ListenerService {
             }
         }
         #[cfg(all(target_os = "linux", feature = "onion-files"))]
-        if channel == ClientChannel::Assistant
-            && (!self.handler.host.persistent_uia_presentation_available()
-                || request.uri().query().is_some())
+        if (channel == ClientChannel::Assistant
+            && (!self.handler.host.persistent_uia_presentation_available() || request.uri().query().is_some()))
+            || (channel == ClientChannel::Endpoint
+                && (!self.handler.host.endpoint_memberships_available() || request.uri().query().is_some()))
         {
             return Box::pin(async { Ok(box_response(status(StatusCode::NOT_FOUND, ""))) });
         }
@@ -1102,13 +1201,7 @@ fn managed_client_path(path: &str) -> bool {
     if path == harw_protocol::operator_command::PATH {
         return true;
     }
-    [
-        harw_protocol::session_wire::SESSION_WS_PATH,
-        CLIENT_FILES_PATH,
-        CLIENT_DOD_PATH,
-        CLIENT_ASSISTANT_PATH,
-    ]
-    .contains(&path)
+    ClientChannel::from_session_path(path).is_some()
 }
 
 /// Explicit ingress for the fixed owner route and fenced device reservation.
@@ -1166,6 +1259,15 @@ impl NodeListener {
             admission: Arc::new(OnceLock::new()),
             handler: Arc::new(UpgradeHandler::new(host, mapper, limits)),
         }
+    }
+
+    /// Expose a separately authorized local diagnostic source. Reverse
+    /// Android visits do not require a local recording policy.
+    #[cfg(all(target_os = "linux", feature = "onion-files"))]
+    #[must_use]
+    pub fn with_endpoint_diagnostics(self, port: Arc<dyn ServerDiagnostics>) -> Self {
+        let _ = self.handler.endpoints.server.set(port);
+        self
     }
 
     /// Opt in locally to submission on the exact authenticated Assistant

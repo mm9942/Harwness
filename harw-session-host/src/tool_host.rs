@@ -37,6 +37,7 @@ use harw_authority::Permission;
 #[cfg(feature = "read-only-workspace-tools")]
 use harw_extension_api::contributors::ToolProvider;
 use harw_protocol::session_wire::{ToolCallParams, ToolCallResultFrame};
+use harw_protocol::dod::ApplicationEvent;
 use harw_protocol::{
     ApprovalKind, ApprovalRequest, ResultTrust, ToolApproval, ToolCallResult, ToolDescriptor,
     ToolPlacement, ToolRefusal, TurnEvent,
@@ -896,6 +897,7 @@ impl ToolHost {
         call: AdmittedCall<'_>,
         events: Option<&dyn ToolEvents>,
         authority: Option<StandaloneToolAuthority>,
+        audit: &crate::ApplicationAudit,
     ) -> ToolCallResultFrame {
         if let Some(events) = events {
             events.turn_event(TurnEvent::ToolCallRequested {
@@ -905,12 +907,13 @@ impl ToolHost {
                 arguments: call.params.arguments.clone(),
             });
         }
-        let (result, trust) = self.execute(&call, events, authority).await;
+        let (result, trust) = self.execute(&call, events, authority, audit).await;
         // A withdrawal while the executor was running must suppress the
         // payload in both the session completion event and the direct reply.
         #[cfg(feature = "read-only-workspace-tools")]
         let (result, trust) = if let Some(policy) = &self.workspace_policy {
             if policy.check().await.is_err() {
+                audit.record(ApplicationEvent::ToolResultWithheld);
                 runtime_error("workspace tool policy revoked")
             } else if call.cancel.is_cancelled() {
                 runtime_error(cancelled(&call.why))
@@ -949,13 +952,16 @@ impl ToolHost {
         call: &AdmittedCall<'_>,
         events: Option<&dyn ToolEvents>,
         authority: Option<StandaloneToolAuthority>,
+        audit: &crate::ApplicationAudit,
     ) -> (ToolCallResult, ResultTrust) {
         let params = &call.params;
         let Some(entry) = self.tools.get(&params.tool_name) else {
             // Admission already refused unknown tools; never run anything else.
+            audit.record(ApplicationEvent::ToolRefused);
             return runtime_error(format!("unknown tool `{}`", params.tool_name));
         };
         if let Err(reason) = check_arguments(&entry.schema, &params.arguments) {
+            audit.record(ApplicationEvent::ToolRefused);
             return runtime_error(format!(
                 "invalid arguments for `{}`: {reason}",
                 params.tool_name
@@ -963,9 +969,11 @@ impl ToolHost {
         }
         if asks_human(entry.descriptor.approval) {
             let Some(events) = events else {
+                audit.record(ApplicationEvent::ToolRefused);
                 return runtime_error("private readonly calls cannot request approval");
             };
             if let Err(reason) = self.approve(call, events).await {
+                audit.record(ApplicationEvent::ToolRefused);
                 return runtime_error(reason);
             }
         }
@@ -991,8 +999,12 @@ impl ToolHost {
             (GatewayExecutor::StandaloneReadOnly(executor), Some(authority)) => {
                 executor.execute(&context, &invocation, authority)
             }
-            _ => return runtime_error("private readonly tool authority required"),
+            _ => {
+                audit.record(ApplicationEvent::ToolRefused);
+                return runtime_error("private readonly tool authority required");
+            }
         };
+        audit.record(ApplicationEvent::ToolAdmitted);
         tokio::select! {
             biased;
             () = call.cancel.cancelled() => runtime_error(cancelled(&call.why)),
@@ -1309,6 +1321,51 @@ mod tests {
                 ..
             })
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn executor_observations_do_not_retain_arguments_results_or_call_ids()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let home = tempfile::tempdir()?;
+        std::fs::create_dir(home.path().join("workspace"))?;
+        let tenant = TenantId::try_from_str("local")?;
+        let workspace = WorkspaceId::try_from_str("w")?;
+        let registry = WorkspaceRegistry::build(home.path(), [harw_authority::WorkspaceRegistration {
+            tenant: tenant.clone(),
+            workspace: workspace.clone(),
+            root: "workspace".into(),
+        }])?;
+        let sandbox = SandboxSpec::from_resolved(
+            registry.resolve(&tenant, &workspace)?,
+            PermissionSet::from_policy([harw_authority::Permission::ReadWorkspace]),
+        );
+        let host = ToolHost::builder(Arc::new(NoGatewaySandbox))
+            .tool(ToolRegistration::new(spec("fs.read"), Arc::new(Echo)).approval(ToolApproval::Never))
+            .build()?;
+        let audit = crate::ApplicationAudit::new(None);
+        for (id, arguments) in [
+            ("secret-call-a", json!({"path":"secret-path"})),
+            ("secret-call-b", json!({"path":false, "password":"secret"})),
+        ] {
+            let params = ToolCallParams {
+                session_id: SessionId::new(),
+                turn_id: harw_types::TurnId::try_from_str("turn-1")?,
+                call_id: ToolCallId::try_from_str(id)?,
+                tool_name: "fs.read".into(),
+                arguments,
+                parent_call_id: None,
+            };
+            let call = host.reserve(params, sandbox.clone(), "agent:uia", ConnectionId::next())?;
+            let _frame = host.run(call, None, None, &audit).await;
+        }
+        let window = audit.snapshot(1, i64::MAX).ok_or("window")?;
+        assert_eq!(
+            window.rows.iter().map(|row| row.event).collect::<Vec<_>>(),
+            [ApplicationEvent::ToolAdmitted, ApplicationEvent::ToolRefused],
+        );
+        let wire = serde_json::to_string(&window)?;
+        assert!(!wire.contains("secret") && !wire.contains("password") && !wire.contains("fs.read"));
         Ok(())
     }
 }

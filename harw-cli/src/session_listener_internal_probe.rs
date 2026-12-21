@@ -27,8 +27,14 @@ use super::{HubSign, ONION_HANDSHAKE_TIMEOUT, project_onion_locator};
 mod child_info_broker;
 #[path = "session_listener_internal_probe/child_info_local.rs"]
 mod child_info_local;
+pub(crate) use child_info_local::recipient_journal;
 #[path = "session_listener_internal_probe/child_info_recipient.rs"]
 mod child_info_recipient;
+#[path = "session_listener_internal_probe/peer_work.rs"]
+mod peer_work;
+pub(crate) use peer_work::{
+    Pins as MemoryPins, Route as MemoryRoute, memory_source_pins, open_memory_route, open_peer_route,
+};
 
 const MAX_CONFIG: u64 = 320 * 1024;
 const MAX_PEERS: usize = 64;
@@ -46,6 +52,10 @@ struct Settings {
     locator: String,
     locator_generation: u64,
     peers: Vec<Peer>,
+    #[serde(default)]
+    peer_work: Option<peer_work::Settings>,
+    #[serde(default)]
+    memory: Option<peer_work::Settings>,
     #[serde(default)]
     rollover_probe_policy: Option<ProbePolicy>,
     #[serde(default)]
@@ -142,6 +152,7 @@ struct ConfigPin {
     path: PathBuf,
     file: File,
     revision: FileRevision,
+    retired: std::sync::atomic::AtomicBool,
 }
 
 impl ConfigPin {
@@ -149,16 +160,34 @@ impl ConfigPin {
         let file = open_config(path)?;
         let revision = file_revision(&file.metadata()
             .map_err(|_| "internal probe settings unavailable")?);
-        Ok(Self { path: path.to_owned(), file, revision })
+        Ok(Self { path: path.to_owned(), file, revision,
+            retired: std::sync::atomic::AtomicBool::new(false) })
     }
 
     fn current(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        if self.retired.load(Ordering::Acquire) {
+            return false;
+        }
+        if !self.same_revision() {
+            self.retired.store(true, Ordering::Release);
+            return false;
+        }
+        !self.retired.load(Ordering::Acquire)
+    }
+
+    fn same_revision(&self) -> bool {
+        #[cfg(all(target_os = "linux", any(feature = "eop-client-gateway", feature = "eop-dual-plane")))]
+        if !crate::embedded_uia::profiled::current() {
+            return false;
+        }
         let Ok(current) = open_config(&self.path).and_then(|file| file.metadata()
             .map_err(|_| "internal probe settings unavailable".to_owned()))
         else { return false; };
         // Compare against the immutable startup revision, not another live
         // metadata read of the same inode, which would miss in-place edits.
         file_revision(&current) == self.revision
+            && self.file.metadata().is_ok_and(|meta| file_revision(&meta) == self.revision)
     }
 }
 
@@ -203,23 +232,11 @@ fn private_publisher_paths(dir: &Path) -> Result<(PathBuf, PathBuf), String> {
     Ok((state, cache))
 }
 
-async fn pinned_client_paths(
-    dir: &Path,
-    missing_pin: &'static str,
-) -> Result<(OnionLocator, PathBuf, PathBuf), String> {
-    let dir = dir.to_owned();
-    tokio::task::spawn_blocking(move || {
-        let locator = crate::onion_identity::expected_locator(&dir)?.ok_or(missing_pin)?;
-        let (state, cache) = private_publisher_paths(&dir)?;
-        Ok((locator, state, cache))
-    })
-    .await
-    .map_err(|_| "pinned client Onion setup interrupted".to_owned())?
-}
-
 pub(super) struct Prepared {
     spec: IsolatedOnionSpec,
     intake: InternalProbeIntake,
+    peer_work_device: Option<harw_types::DeviceId>,
+    memory_device: Option<harw_types::DeviceId>,
     settings_pin: Arc<ConfigPin>,
     #[cfg(feature = "onion-child-info-broker")]
     child_info_identity: harw_node_transport::LocalNode,
@@ -228,6 +245,42 @@ pub(super) struct Prepared {
 }
 
 impl Prepared {
+    pub(super) fn register_live_attempts(
+        &self, directory: PathBuf, host: harw_session_host::SessionHost,
+        core: Arc<harw_session_driver::HarwCoreRuntime>,
+    ) -> Result<Box<dyn std::any::Any + Send + Sync>, String> {
+        let task = child_info_local::live::start(
+            directory, self.intake.clone(), self.settings_pin.clone(), host, core,
+        )?;
+        Ok(Box::new(task))
+    }
+
+    pub(super) fn mount_owner_services(
+        &mut self,
+        home: &Path,
+        remote: &Path,
+        host: harw_session_host::SessionHost,
+        private_writer: bool,
+    ) -> Result<(), String> {
+        if let Some(device) = self.memory_device.take() {
+            if private_writer {
+                return Err("Personal memory sharing requires the ordinary coordinator.".into());
+            }
+            let handler = crate::personal_uia_memory::MemorySource::new(
+                home, remote, device, host.clone(),
+            );
+            self.intake = self.intake.clone().with_memory(Arc::new(handler));
+        }
+        if let Some(device) = self.peer_work_device.take() {
+            if private_writer {
+                return Err("Personal peer review requires the ordinary coordinator.".into());
+            }
+            let handler = crate::personal_uia_team::peer::Receiver::new(home, remote, device, host);
+            self.intake = self.intake.clone().with_peer_work(Arc::new(handler));
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "onion-child-info-broker")]
     pub(super) async fn mount_broker(self, path: PathBuf) -> Result<Self, String> {
         let prepared = tokio::task::spawn_blocking(move || child_info_broker::mount(self, &path))
@@ -263,13 +316,8 @@ impl Prepared {
     }
 }
 
-pub(super) async fn prepare(
-    path: &Path,
-    infrastructure: &InfrastructureSection,
-    client: &NodeIdentity,
-) -> Result<Prepared, String> {
-    let path = path.to_owned();
-    let (pin, settings) = tokio::task::spawn_blocking(move || {
+async fn read_settings(path: PathBuf) -> Result<(ConfigPin, Settings), String> {
+    tokio::task::spawn_blocking(move || {
         let pin = ConfigPin::open(&path)?;
         let mut raw = Vec::new();
         (&pin.file).take(MAX_CONFIG + 1).read_to_end(&mut raw)
@@ -283,7 +331,17 @@ pub(super) async fn prepare(
         Ok::<_, String>((pin, settings))
     })
     .await
-    .map_err(|_| "internal probe settings read interrupted".to_owned())??;
+    .map_err(|_| "internal probe settings read interrupted".to_owned())?
+}
+
+pub(super) async fn prepare(
+    path: &Path,
+    infrastructure: &InfrastructureSection,
+    client: &NodeIdentity,
+) -> Result<Prepared, String> {
+    let (pin, settings) = read_settings(path.to_owned()).await?;
+    let peer_work_device = peer_work::recipient(&settings)?;
+    let memory_device = peer_work::memory_recipient(&settings)?;
     if settings.peers.is_empty() || settings.peers.len() > MAX_PEERS {
         return Err("internal probe peer list out of bounds".into());
     }
@@ -342,7 +400,7 @@ pub(super) async fn prepare(
         let intake = InternalProbeIntake::new(
             trial_spec.id.clone(), LocatorVersion::new(generation, locator), identity,
             hub, &client, pins,
-            move |_, _| probe_pin.current(),
+            move |_, _| probe_pin.current() && crate::embedded_uia::gateway_mounted(),
         ).map_err(|e| e.to_string())?;
         let trial = AgentProbeTrial::load(
             settings.rollover_probe_policy.as_ref(),
@@ -358,6 +416,8 @@ pub(super) async fn prepare(
     Ok(Prepared {
         spec: IsolatedOnionSpec { id: service, locator_generation: generation, publisher },
         intake,
+        peer_work_device,
+        memory_device,
         settings_pin,
         #[cfg(feature = "onion-child-info-broker")]
         child_info_identity,
@@ -367,22 +427,18 @@ pub(super) async fn prepare(
 }
 
 pub(super) async fn launch_pair(
-    dir: &Path,
+    pin: &crate::onion_identity::client::Prepared,
     intake: StreamIntake,
     probe: Prepared,
 ) -> Result<IsolatedOnionPair, String> {
     // The existing client must already have an independently pinned identity.
     // Opting in cannot provision a replacement or silently fall back.
-    let (locator, state, cache) = pinned_client_paths(
-        dir, "internal probe requires an existing pinned client Onion locator",
-    ).await?;
-    let mut client = OnionServerConfig::new(state, cache);
-    client.virtual_port = locator.port();
-    client.expected_locator = Some(locator.clone());
+    let mut client = pin.config.clone();
+    let locator = client.expected_locator.clone().ok_or("missing verified Client identity")?;
     client.limits = probe.client_limits;
     let client = IsolatedOnionSpec {
         id: OnionServiceId::new("harw-session").map_err(|e| e.to_string())?,
-        locator_generation: LocatorGeneration::FIRST,
+        locator_generation: pin.generation,
         publisher: client,
     };
     let pair = IsolatedOnionPlan::prepare(client, probe.spec, PublisherBudget { circuits: PAIR_LIMIT, streams: PAIR_LIMIT })
@@ -612,24 +668,19 @@ pub(super) async fn launch_managed_pair(
 }
 
 pub(super) async fn launch_managed_internal_pair(
-    dir: &Path,
+    pin: &crate::onion_identity::client::Prepared,
     intake: StreamIntake,
     mut probe: Prepared,
     startup: super::InitialOnionDispatch,
 ) -> Result<ManagedProbePair, String> {
     use super::{ONION_STARTUP_TIMEOUT, wait_for_initial_onion_pair};
 
-    let (locator, state, cache) = pinned_client_paths(
-        dir, "Internal rollover requires an existing pinned Client Onion locator",
-    ).await?;
-    let mut config = OnionServerConfig::new(state, cache);
-    config.virtual_port = locator.port();
-    config.expected_locator = Some(locator);
+    let mut config = pin.config.clone();
     config.limits = probe.client_limits;
     let client = harw_onion::OnionServiceSpec {
         id: OnionServiceId::new(harw_protocol::channel::CLIENT_ONION_SERVICE).map_err(|error| error.to_string())?,
         plane: OnionPlane::Client,
-        locator_generation: LocatorGeneration::FIRST,
+        locator_generation: pin.generation,
         config,
     };
     let internal = probe.scoped_spec()?;
@@ -669,6 +720,27 @@ pub(super) async fn launch_managed_internal_pair(
 #[cfg(test)]
 mod inventory_tests {
     use super::*;
+
+    #[test]
+    fn observed_internal_withdrawal_stays_retired_after_the_original_path_returns()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir()?;
+        let original = dir.path().join("selected");
+        let retired = dir.path().join("withdrawn");
+        std::fs::create_dir(&original)?;
+        let path = original.join("internal.toml");
+        std::fs::write(&path, "fixture")?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        let pin = ConfigPin::open(&path)?;
+        assert!(pin.current());
+        std::fs::rename(&original, &retired)?;
+        assert!(!pin.current());
+        std::fs::rename(&retired, &original)?;
+        assert!(!pin.current());
+        assert!(ConfigPin::open(&path)?.current());
+        Ok(())
+    }
 
     #[test]
     fn custom_capacity_accounts_for_a_third_publisher_and_both_physical_limits()

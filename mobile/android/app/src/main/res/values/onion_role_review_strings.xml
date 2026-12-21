@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="onion_review_title">Verify Onion rollover key</string>
+    <string name="onion_review_details">Confirm the fingerprint and starting generation independently with your server operator. This profile will then use Onion connections exclusively.</string>
+    <string name="onion_review_server">Server %1$s\nService %2$s\nDeployment %3$s\nTenant %4$s</string>
+    <string name="onion_review_client">Device %1$s\nEnrollment revision %2$s\nPolicy revision %3$s\nStarting generation %4$s</string>
+    <string name="onion_review_authority">Key %1$s, version %2$s</string>
+    <string name="onion_review_accept">Confirm key</string>
+    <string name="onion_review_high_water">Highest reserved generation %1$s</string>
+</resources>

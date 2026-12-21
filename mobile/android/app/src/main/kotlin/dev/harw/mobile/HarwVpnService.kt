@@ -133,7 +133,7 @@ internal class HarwVpnService : VpnService() {
     override fun onCreate() {
         super.onCreate()
         notifications.createNotificationChannel(
-            NotificationChannel(CHANNEL, getString(R.string.vpn_title), NotificationManager.IMPORTANCE_LOW),
+            NotificationChannel(CHANNEL, harwDisplayContext().getString(R.string.vpn_title), NotificationManager.IMPORTANCE_LOW),
         )
         connectivity.registerNetworkCallback(
             NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
@@ -328,7 +328,7 @@ internal class HarwVpnService : VpnService() {
     }
 
     private fun establishTun(settings: ResolvedVpnSettings): ParcelFileDescriptor? {
-        val builder = Builder().setSession(getString(R.string.vpn_title)).setMtu(1280).setBlocking(false)
+        val builder = Builder().setSession(harwDisplayContext().getString(R.string.vpn_title)).setMtu(1280).setBlocking(false)
             .addAddress("10.8.0.2", 32).addAddress("fd68:6172:7700::fffc", 128)
             .addRoute("0.0.0.0", 0).addRoute("::", 0)
             .addDnsServer("198.19.255.254").addDnsServer("fd68:6172:7700::fffe")
@@ -423,8 +423,8 @@ internal class HarwVpnService : VpnService() {
 
     private fun notification(state: VpnPhase) = NotificationCompat.Builder(this, CHANNEL)
         .setSmallIcon(R.drawable.ic_harw_notification)
-        .setContentTitle(getString(R.string.vpn_title))
-        .setContentText(getString(state.text))
+        .setContentTitle(harwDisplayContext().getString(R.string.vpn_title))
+        .setContentText(harwDisplayContext().getString(state.text))
         .setContentIntent(PendingIntent.getActivity(
             this, NOTIFICATION, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,

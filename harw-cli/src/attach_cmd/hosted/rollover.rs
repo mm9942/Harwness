@@ -21,7 +21,8 @@ use super::{Enrollment, PinnedSource, Route, selected_pin};
 mod checkpoint;
 #[cfg(test)]
 pub(crate) use checkpoint::FileCheckpointOwner as FixtureCheckpoint;
-use checkpoint::{FileCheckpointOwner, MountSetting, independent_layout};
+pub(crate) use checkpoint::FileCheckpointOwner;
+use checkpoint::{MountSetting, independent_layout};
 
 const CONFIG_DIR: &str = "onion-rollover-clients";
 const CONFIG_LIMIT: u64 = 64 * 1024;
@@ -38,6 +39,9 @@ struct Config {
     version: u16,
     alias: String,
     genesis_locator: String,
+    /// Absent in original generation-one enrollments.
+    genesis_generation: Option<u64>,
+    genesis_high_water: Option<u64>,
     scope: RouteScope,
     authority_public_key_hex: String,
     journal: PathBuf,
@@ -81,6 +85,8 @@ impl TargetRole {
             || config.scope.plane != RolloverPlane::Client
             || config.scope.service != CLIENT_ONION_SERVICE
             || config.genesis_locator != locator.to_string()
+            || config.genesis_generation == Some(0)
+            || config.genesis_high_water.is_some_and(|floor|floor < config.genesis_generation.unwrap_or(1))
             || !independent_layout(&config.journal, &config.checkpoint_directory, &profile_root)
         {
             return Err(
@@ -121,12 +127,18 @@ impl TargetRole {
             config.scope.authority_version,
             key,
         )?;
-        let enrollment = RolloverEnrollment::from_trusted_profile(
+        let genesis = LocatorGeneration::new(config.genesis_generation.unwrap_or(1))
+            .map_err(|_| RolloverError::Scope)?;
+        let high_water=LocatorGeneration::new(config.genesis_high_water.unwrap_or(genesis.get()))
+            .map_err(|_|RolloverError::Scope)?;
+        let enrollment = RolloverEnrollment::from_trusted_profile_at_floor(
             config.scope.clone(),
             &profile,
             &source.enrollment.local.identity,
             authority,
-            LocatorGeneration::FIRST,
+            genesis,
+            high_water,
+            genesis,
         )?;
         let witness = TargetWitness {
             home: source.enrollment.home.clone(),

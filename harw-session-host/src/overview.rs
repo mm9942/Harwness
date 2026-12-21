@@ -14,6 +14,7 @@
 use std::sync::Arc;
 
 use harw_job_core::{JobDisposition, JobKind, JobOutcome, JobState, StoredJob};
+use harw_protocol::channel::{JobCursor, JobTable};
 use harw_protocol::session_wire::{
     AgentDefinition, CommandEffect, CommandRunResult, JobDetail, JobHistoryEntry, JobRow,
     JobsListParams, JobsListResult, MAX_OVERVIEW_ROWS,
@@ -25,6 +26,8 @@ use harw_types::{ApprovalActor, TenantId, WorkId};
 use jiff::Timestamp;
 
 use crate::error::HostError;
+
+mod events;
 
 /// Source of the agent library (built-in roster and custom definitions).
 pub type AgentLibrary = Arc<dyn Fn() -> Vec<AgentDefinition> + Send + Sync>;
@@ -91,17 +94,27 @@ impl Overview {
         tenant: Option<&TenantId>,
         params: &JobsListParams,
     ) -> Result<JobsListResult, HostError> {
+        self.job_table(tenant, params, harw_types::ContentDigest::of(b"local overview"))
+            .map(|table| table.snapshot)
+    }
+
+    pub(crate) fn job_table(
+        &self,
+        tenant: Option<&TenantId>,
+        params: &JobsListParams,
+        audience: harw_types::ContentDigest,
+    ) -> Result<JobTable, HostError> {
         let Some(store) = &self.jobs else {
-            return Ok(JobsListResult {
-                jobs: Vec::new(),
-                truncated: false,
+            return Ok(JobTable {
+                snapshot: JobsListResult { jobs: Vec::new(), truncated: false },
+                cursors: Vec::new(),
             });
         };
         let limit = params
             .limit
             .map_or(MAX_OVERVIEW_ROWS, |limit| limit.clamp(1, MAX_OVERVIEW_ROWS))
             as usize;
-        let mut rows: Vec<(Timestamp, JobRow)> = Vec::new();
+        let mut rows: Vec<(Timestamp, JobRow, JobCursor)> = Vec::new();
         let mut cursor = None;
         let mut scanned = 0usize;
         loop {
@@ -118,7 +131,7 @@ impl Overview {
                 }
                 let row = row_of(record, Timestamp::now());
                 if params.states.is_empty() || params.states.iter().any(|s| *s == row.state) {
-                    rows.push((record.submitted_at, row));
+                    rows.push((record.submitted_at, row, events::cursor(record, audience)?));
                 }
             }
             match page.next_cursor {
@@ -129,10 +142,8 @@ impl Overview {
         rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.work_id.cmp(&b.1.work_id)));
         let truncated = rows.len() > limit;
         rows.truncate(limit);
-        Ok(JobsListResult {
-            jobs: rows.into_iter().map(|(_, row)| row).collect(),
-            truncated,
-        })
+        let (jobs, cursors) = rows.into_iter().map(|(_, row, cursor)| (row, cursor)).unzip();
+        Ok(JobTable { snapshot: JobsListResult { jobs, truncated }, cursors })
     }
 
     /// `jobs.get`: spec summary, status history and output tail of one job.
@@ -145,14 +156,7 @@ impl Overview {
         work_id: &str,
     ) -> Result<JobDetail, HostError> {
         let record = self.visible_job(tenant, work_id)?;
-        let now = Timestamp::now();
-        Ok(JobDetail {
-            job: row_of(&record, now),
-            spec_summary: spec_summary(&record.input),
-            history: history_of(&record),
-            holder: active_lease(&record, now).map(|lease| lease.holder.clone()),
-            output_tail: output_tail(&record),
-        })
+        Ok(events::detail(&record))
     }
 
     /// `jobs.cancel`: the store's cancel transition (the same one `/cancel`

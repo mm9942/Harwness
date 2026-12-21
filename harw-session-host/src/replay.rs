@@ -40,6 +40,8 @@ const HISTORY_REPLACED_MARKER: &str = "history_replaced";
 /// A canonical attachment and a cheap freshness check for subsequent chunks.
 pub struct SessionFileOccurrence {
     pub(crate) file: harw_protocol::session_wire::SessionFileRef,
+    pub(crate) sequence: u64,
+    pub(crate) origin: harw_types::ContentDigest,
     source: Option<(std::path::PathBuf, SessionId, harw_session_store::TranscriptReader)>,
 }
 
@@ -67,8 +69,8 @@ pub trait TranscriptSource: Send + Sync {
     ) -> Result<crate::replay::SessionFileOccurrence, HostError> {
         if head > MAX_PAGE as u64 { return Err(HostError::Denied("file history exceeds the read limit".into())); }
         let records = self.read_from(session, 0, head as usize)?;
-        let file = selected_file(records.into_iter().map(Ok), session, item, index, head)?;
-        Ok(SessionFileOccurrence { file, source: None })
+        let (file, sequence, origin) = selected_file(records.into_iter().map(Ok), session, item, index, head)?;
+        Ok(SessionFileOccurrence { file, sequence, origin, source: None })
     }
 
     /// An authoritative read of the visible user/assistant prefix, stopping
@@ -133,13 +135,13 @@ impl TranscriptSource for StoreTranscripts {
     ) -> Result<crate::replay::SessionFileOccurrence, HostError> {
         // Each journal record is size-limited by TranscriptReader. Retain only
         // the selected occurrence while scanning its pinned byte horizon.
-        let mut reader = self.store.snapshot_reader(session, u64::MAX)?;
-        let file = selected_file(reader.by_ref().map(|record| record.map_err(HostError::from)),
+        let mut reader = self.store.snapshot_reader(session, FORK_SCAN_MAX_BYTES)?;
+        let (file, sequence, origin) = selected_file(reader.by_ref().map(|record| record.map_err(HostError::from)),
             session, item, index, head)?;
         if !self.store.snapshot_is_current(session, &reader)? {
             return Err(HostError::Busy("session changed during file lookup".into()));
         }
-        Ok(SessionFileOccurrence { file, source: Some((self.store.root().to_path_buf(), session.clone(), reader)) })
+        Ok(SessionFileOccurrence { file, sequence, origin, source: Some((self.store.root().to_path_buf(), session.clone(), reader)) })
     }
 
     fn fork_prefix(
@@ -285,7 +287,7 @@ fn canonical_floor(
 fn selected_file(
     records: impl Iterator<Item = Result<TranscriptRecord, HostError>>,
     session: &SessionId, item_id: &harw_types::ItemId, index: u32, head: u64,
-) -> Result<harw_protocol::session_wire::SessionFileRef, HostError> {
+) -> Result<(harw_protocol::session_wire::SessionFileRef, u64, harw_types::ContentDigest), HostError> {
     let corrupt = || HostError::Storage("invalid session file history".into());
     let mut next_record = 0_u64;
     let mut item_count = 0_u64;
@@ -295,6 +297,7 @@ fn selected_file(
     let mut last = None;
     let mut previous_match = None;
     let mut selected = None;
+    let mut origin = None;
     let mut thread = None;
     for record in records {
         let record = record?;
@@ -321,6 +324,9 @@ fn selected_file(
             }
             _ if record.kind == RecordKind::Item => {
                 if record.payload.get("id").and_then(serde_json::Value::as_str) == Some(item_id.as_str()) {
+                    let evidence = serde_json::to_vec(&("harw.attachment.origin/v1", session,
+                        &record.thread, record.sequence, &record.payload, index)).map_err(|_| corrupt())?;
+                    origin = Some((record.sequence, harw_types::ContentDigest::of(&evidence)));
                     let decoded: TurnItem = serde_json::from_value(record.payload).map_err(|_| corrupt())?;
                     let occurrence = match decoded {
                         TurnItem::UserMessage(message) => message.files.into_iter().nth(index as usize),
@@ -342,7 +348,8 @@ fn selected_file(
     if last.is_none_or(|position| position < floor) || previous_match.is_some_and(|position| position >= floor) {
         return Err(HostError::NotFound);
     }
-    selected.ok_or(HostError::NotFound)
+    let (sequence, origin) = origin.ok_or(HostError::NotFound)?;
+    Ok((selected.ok_or(HostError::NotFound)?, sequence, origin))
 }
 
 fn canonical_fork_items(
@@ -793,7 +800,18 @@ mod tests {
         } else {
             record(n, RecordKind::Lifecycle, serde_json::Value::Null)
         }));
-        assert_eq!(selected_file(history(), &session(), &id, 0, last + 1)?, file);
+        let (selected, sequence, original) = selected_file(history(), &session(), &id, 0, last + 1)?;
+        assert_eq!(selected, file);
+        assert_eq!(sequence, 0);
+        let replacement = [
+            Ok(record(last + 1, RecordKind::Lifecycle, serde_json::json!({"marker":"history_replace_started","item_count":1}))),
+            Ok(record(last + 2, RecordKind::Item, item.clone())),
+            Ok(record(last + 3, RecordKind::Lifecycle, serde_json::json!({"marker":"history_replaced","item_count":1}))),
+        ];
+        let (same, sequence, copied) = selected_file(history().chain(replacement), &session(), &id, 0, last + 4)?;
+        assert_eq!(same, file);
+        assert_eq!(sequence, last + 2);
+        assert_ne!(original, copied);
         let replace = [
             Ok(record(last + 1, RecordKind::Lifecycle, serde_json::json!({"marker":"history_replace_started","item_count":0}))),
             Ok(record(last + 2, RecordKind::Lifecycle, serde_json::json!({"marker":"history_replaced","item_count":0}))),

@@ -1,0 +1,58 @@
+# Gesprächseröffnungen der persönlichen UIA
+
+Die Funktion ist anfangs ausgeschaltet. Eine Freigabe erlaubt dem aktuell ausgewählten Modell, zu einem einzelnen, unbedenklichen und selbst verfassten Eintrag eine kurze persönliche Frage zu erwägen. Das Modell darf schweigen. Die Freigabe erlaubt weder Recherche noch Werkzeuge, Aufträge, Überwachung oder Nachrichten an andere Personen.
+
+## Freigabe
+
+Voraussetzungen sind ein lokal betriebenes, aktives Gateway mit montierter Instanz, ein eigenes registriertes Owner-Gerät mit Lese- und Senderecht und ein festgelegter Modellweg. Die im aktiven Profil installierte Persona muss für diesen Modellweg und die Leserschaft des Chats freigegeben sein. Die Einstellung `initiative = "reactive"` schließt eine Gesprächseröffnung aus.
+
+In `harw uia memory --device "$DEVICE" --instance "$INSTANCE" spaces` den gehosteten Speicher mit `select --read` auswählen. Ein selbst verfasster Fakt braucht zwei eigenständige Freigaben für genau diesen Speicher und diesen Fakt. Für beide zuerst die Vorschau lesen und dieselbe Änderung mit derselben Änderungs-ID und dem jeweiligen Bestätigungscode wiederholen. Die Freigabe für die Persona wird über `harw uia persona` verwaltet.
+
+```sh
+harw uia memory --device "$DEVICE" --instance "$INSTANCE" spaces grant \
+  --mutation-id sketch-read --right read --space ideas --fact sketch \
+  --expires-at "$UNTIL"
+harw uia memory --device "$DEVICE" --instance "$INSTANCE" spaces grant \
+  --mutation-id sketch-background --right outreach --space ideas --fact sketch \
+  --expires-at "$UNTIL" --allow-background --allow-canonical-readership
+```
+
+Die separate Kontaktregel wird mit derselben Geräte- und Instanzbindung angelegt. `$UNTIL` ist ein absoluter RFC-3339-Zeitpunkt innerhalb der nächsten 24 Stunden, spätestens beim Ablauf der ersten benötigten Berechtigung. Der Beispielname `sketch` steht für ein selbst geprüftes, unverfängliches Thema. Persönliche Informationen über Dritte, vertrauliche Arbeitsdaten und sensible Themen gehören hier nicht hinein.
+
+```sh
+harw uia outreach --device "$DEVICE" --instance "$INSTANCE" enable \
+  --space ideas --fact sketch --time-zone Europe/Berlin \
+  --quiet-from 22:00 --quiet-until 08:00 --expires-at "$UNTIL" \
+  --low-risk --allow-canonical-readership
+```
+
+Die Vorschau enthält das Gerät, den Empfängerkreis, das Modell, die Quellrevision, den Anlass und die Gültigkeit. Erst das Wiederholen des Befehls mit `--confirm "$CONFIRMATION"` aktiviert die Regel. Mit `--not-before` kann der früheste Zeitpunkt verschoben werden. Die lokale Ruhezeit gilt auch in der doppelten Stunde bei der Zeitumstellung. Ein verpasster Anlass verfällt ohne Nachholnachricht.
+
+## Steuerung und Zustellung
+
+Alle folgenden Aktionen stehen nach `harw uia outreach --device "$DEVICE" --instance "$INSTANCE"`.
+
+| Aktion | Wirkung |
+| --- | --- |
+| `status` | Freigabestatus, Pause, offene Anlässe und jüngste Ergebnisse ohne Nachrichtentext |
+| `pause --until "$RESUME"` | Noch nicht begonnene Anlässe zurückstellen und einen laufenden Entwurf verwerfen |
+| `mute --space ideas --fact sketch` | Das Thema für die Instanz sperren und offene Anlässe verwerfen |
+| `unmute --space ideas --fact sketch` | Die Sperre aufheben. Verworfene Anlässe bleiben beendet |
+| `withdraw --occurrence "$ID"` | Einen noch offenen Anlass zurückziehen |
+| `off` | Optionale Gespräche abschalten und offene Anlässe verwerfen |
+| `inbox --kind openings` | Die im persönlichen Chat veröffentlichten Fragen abrufen |
+| `inbox --kind reminders` | Getrennt bestellte Erinnerungen auf dem berechtigten Gerät abrufen |
+| `ack --kind openings --event "$EVENT" --read` | Den Empfang auf diesem Gerät und das Lesen für den Nutzer bestätigen |
+| `why --event "$EVENT"` | Anlass und Revisionen anzeigen. Der Themenname erfordert weiter die ursprüngliche Berechtigung |
+
+Die Zustellung erfolgt beim Abruf. Das Gateway versendet keine Push-Nachricht. Der persönliche Chat enthält genau einen normalen Assistentenbeitrag mit stabiler ID. Berechtigte Geräte sehen denselben Beitrag. Im Terminal ist die Initiative der UIA gekennzeichnet. Die Inbox kann mit `--after "$CURSOR" --limit 8` fortgesetzt werden. Für die Inbox sind Lese- und Senderecht nötig. Bereits an das Modell übermittelte Daten lassen sich durch eine Pause oder Sperre nicht zurückholen. Bereits veröffentlichte Chatbeiträge und schon abgerufene Kopien bleiben bestehen. Erinnerungen folgen den eigenen Regeln der Werkbank und funktionieren auch bei ausgeschaltetem Kontakt.
+
+## Grenzen und Wiederanlauf
+
+Pro Instanz darf höchstens eine unbeantwortete Gesprächseröffnung bestehen. Erst eine echte Nachricht des Nutzers beendet diese Sperre. Ein Lesezeichen oder eine Empfangsbestätigung zählt nicht als Antwort. Ein neuer Chatbeitrag während der Modellanfrage verwirft den Entwurf. Die letzten fünf Minuten nach einer Aktivität bleiben frei. Das Modell erhält nur die aktuelle freigegebene Persona und den ausgewählten Fakt als Daten. Der vorherige Chatinhalt wird für diese Anfrage nicht übertragen.
+
+Eine Faktrevision erhält genau eine Gelegenheit. Schon der Versuch verbraucht das Zeitbudget. Der voreingestellte Abstand beträgt 24 Stunden, die Obergrenze drei Versuche pro rollender Woche. Einstellbar sind `--interval-hours` von 24 bis 168 und `--weekly-limit` von 1 bis 7. Die Warteliste nimmt höchstens acht offene Anlässe auf. Die verschlüsselten lokalen Verzeichnisse für Kontakt und Erinnerungen sind unabhängig und auf jeweils 512 Einträge begrenzt. Ist ein Verzeichnis voll, werden neue Einträge abgelehnt. Alte Belege werden dabei nicht gelöscht.
+
+Das Gateway speichert vor dem Modellaufruf den gestarteten Versuch und vor dem Schreiben die Prüfsumme des Entwurfs. Ein abgebrochener Modellaufruf wird nicht wiederholt. Nach einer unklaren Veröffentlichung sucht das Gateway im autorisierten Chat nach genau diesem Beitrag, bevor es den Beleg nachträgt. Fehlt bei der Wiederherstellung der ursprüngliche Versandnachweis, verhindert der vorhandene Chatbeitrag weiterhin eine Wiederholung. Der Posteingang ordnet ihn keiner späteren Freigabe zu.
+
+Erforderliche Rechte, Persona, Modell und Quellrevision werden vor der Verarbeitung und vor der Veröffentlichung erneut geprüft. Bei einer geänderten Berechtigung darf die ursprüngliche Quelle nicht durch eine andere ersetzt werden.

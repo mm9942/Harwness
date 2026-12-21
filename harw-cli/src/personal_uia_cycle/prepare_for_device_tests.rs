@@ -29,7 +29,7 @@ struct Fixture {
     spec: PathBuf,
 }
 
-fn set_approval_opt_in(remote: &Path, enabled: bool) -> TestResult {
+pub(super) fn set_approval_opt_in(remote: &Path, enabled: bool) -> TestResult {
     set_device_approval_opt_in(remote, ORIGIN, enabled)
 }
 

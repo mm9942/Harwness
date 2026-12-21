@@ -24,7 +24,8 @@ use harw_node_transport::{UpgradedIo, node_key_fingerprint, owner_process_channe
 use harw_protocol::{
     channel::{
         ASSISTANT_DISCOVERY_FEATURE, ASSISTANT_HISTORICAL_RECEIPT_FEATURE, ASSISTANT_HISTORY_FEATURE,
-        ASSISTANT_HISTORY_PART_FEATURE, ASSISTANT_PRESENTATION_FEATURE, ASSISTANT_SUBMIT_FEATURE,
+        ASSISTANT_HISTORY_OBSERVATION_FEATURE, ASSISTANT_HISTORY_PART_FEATURE,
+        ASSISTANT_PRESENTATION_FEATURE, ASSISTANT_SUBMIT_FEATURE,
         ASSISTANT_SUBMIT_STATUS_FEATURE, AssistantPresentationRequest, CLIENT_ASSISTANT_PATH,
         CLIENT_ASSISTANT_SUBPROTOCOL, CLIENT_ONION_SERVICE, ONION_LOCATOR_GENERATION_HEADER,
         ONION_PUBLICATION_GENERATION_HEADER, ONION_SERVICE_HEADER,
@@ -159,9 +160,12 @@ impl Owner {
                 ASSISTANT_HISTORY_FEATURE,
                 ASSISTANT_SUBMIT_FEATURE,
                 ASSISTANT_HISTORY_PART_FEATURE,
+                ASSISTANT_HISTORY_OBSERVATION_FEATURE,
             ];
-        let reader =
-            features.as_slice() == [ASSISTANT_HISTORY_FEATURE, ASSISTANT_HISTORY_PART_FEATURE];
+        let reader = features.as_slice() == [
+            ASSISTANT_HISTORY_FEATURE, ASSISTANT_HISTORY_PART_FEATURE,
+            ASSISTANT_HISTORY_OBSERVATION_FEATURE,
+        ];
         let discovery =
             features.as_slice() == [ASSISTANT_PRESENTATION_FEATURE, ASSISTANT_DISCOVERY_FEATURE];
         let status = features.as_slice()
@@ -183,6 +187,10 @@ impl Owner {
             host_epoch: view.instance.coordinator.epoch.get(),
             granted,
         };
+        if chat || reader {
+            // This fixture returns the original page shape with no record times.
+            assert_eq!(ack.features.pop().as_deref(), Some(ASSISTANT_HISTORY_OBSERVATION_FEATURE));
+        }
         if (chat || reader) && !parts {
             // A legacy peer acknowledges only the exact original feature set.
             assert_eq!(

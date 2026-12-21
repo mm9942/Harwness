@@ -153,7 +153,7 @@ pub const MAX_FINDINGS_LIMIT: usize = 200;
 pub const MAX_FIELD_CHARS: usize = 256;
 /// A health report older than this is reported as stale (the sentinel
 /// writes it every poll cycle, by default every 5 s).
-pub const HEALTH_MAX_AGE: Duration = Duration::from_secs(120);
+pub const HEALTH_MAX_AGE: Duration = Duration::from_secs(harw_types::dod_health::MAX_HEALTH_AGE_SECS);
 /// Most findings one `dod.related` call lists.
 pub const MAX_RELATED_FINDINGS: usize = 50;
 /// Default window of `dod.related`, in hours.
@@ -875,10 +875,7 @@ fn attention_view(snapshot: &DodSnapshot) -> Value {
                 "count": count,
                 "lower_bound": !status.findings.complete,
                 "verified": status.export_verified(),
-                "scopes": scopes
-                    .iter()
-                    .map(|entry| json!({ "scope": entry.scope, "count": entry.count }))
-                    .collect::<Vec<_>>(),
+                "scopes": scopes,
                 "other_scopes": other_scopes,
             })
         }
@@ -906,7 +903,7 @@ pub fn attention_scopes(snapshot: &DodSnapshot) -> (Vec<ScopeCount>, usize) {
     let latest = time::Duration::try_from(harw_dod_client::findings::MAX_CLOCK_SKEW)
         .ok()
         .and_then(|skew| summary.as_of.checked_add(skew));
-    let mut counts: HashMap<&str, u32> = HashMap::new();
+    let mut counts: HashMap<(&str, Option<harw_types::ContentDigest>), u32> = HashMap::new();
     for line in &tail.lines {
         if !line.is_high_or_critical()
             || earliest.is_some_and(|bound| line.observed_at < bound)
@@ -915,14 +912,19 @@ pub fn attention_scopes(snapshot: &DodSnapshot) -> (Vec<ScopeCount>, usize) {
             continue;
         }
         if let Some(scope) = line.scope.as_deref() {
-            let count = counts.entry(scope).or_insert(0);
+            let observation = line.scope_identity();
+            if line.requires_scope_identity() && observation.is_none() {
+                continue;
+            }
+            let count = counts.entry((scope, observation)).or_insert(0);
             *count = count.saturating_add(1);
         }
     }
     let mut scopes: Vec<ScopeCount> = counts
         .into_iter()
-        .map(|(scope, count)| ScopeCount {
+        .map(|((scope, observation), count)| ScopeCount {
             scope: bounded(scope),
+            observation,
             count,
         })
         .collect();
@@ -931,6 +933,7 @@ pub fn attention_scopes(snapshot: &DodSnapshot) -> (Vec<ScopeCount>, usize) {
             .count
             .cmp(&left.count)
             .then_with(|| left.scope.cmp(&right.scope))
+            .then_with(|| left.observation.cmp(&right.observation))
     });
     let other = scopes.len().saturating_sub(MAX_ATTENTION_SCOPES);
     scopes.truncate(MAX_ATTENTION_SCOPES);
@@ -1223,6 +1226,8 @@ pub fn parse_findings_cursor(raw: &str) -> Result<FindingsCursor, OpError> {
 /// The job a findings query is narrowed to (PL-97 E4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobFilter {
+    /// Exact boot, scope and kernel-id equality key from the launch proof.
+    pub observation: Option<harw_types::ContentDigest>,
     /// The job id.
     pub job_id: String,
     /// The job's **dedicated** cgroup
@@ -1237,6 +1242,7 @@ impl JobFilter {
     pub fn of(status: &harw_tool_job::JobStatus) -> Self {
         Self {
             job_id: status.meta.job_id.as_str().to_owned(),
+            observation: status.meta.job_cgroup_observation(),
             cgroup: status.job_cgroup_path().map(str::to_owned),
         }
     }
@@ -1245,8 +1251,14 @@ impl JobFilter {
     /// (path-component prefix; findings without a scope never match).
     #[must_use]
     pub fn matches(&self, line: &FindingLine) -> bool {
+        if line.requires_scope_identity()
+            && !line.scope_identity().is_some_and(|id| self.observation == Some(id))
+        {
+            return false;
+        }
         match (&self.cgroup, &line.scope) {
-            (Some(cgroup), Some(scope)) => scope_within(cgroup, scope),
+            (Some(cgroup), Some(scope)) => scope_within(cgroup, scope)
+                && (!line.requires_scope_identity() || scope_within(scope, cgroup)),
             _ => false,
         }
     }
@@ -1675,6 +1687,15 @@ fn insert_v3_fields(view: &mut Value, line: &FindingLine) {
     ];
     for (key, value) in fields {
         object.insert(key.to_owned(), value);
+    }
+    if let Some(digest) = line.config_digest {
+        object.insert("config_digest".to_owned(), json!(digest));
+    }
+    if let Some(digest) = line.listener_history_digest {
+        object.insert("listener_history_digest".to_owned(), json!(digest));
+    }
+    if let Some(digest) = line.process_identity() {
+        object.insert("process_digest".to_owned(), json!(digest));
     }
 }
 
@@ -2423,6 +2444,10 @@ pub fn sensors_view(snapshot: &DodSnapshot) -> Value {
         if let Some(version) = snapshot.status.health_schema_version() {
             object.insert("schema_version".to_owned(), json!(version));
         }
+        if let Some((expected, missing)) = sensor_inventory(snapshot) {
+            object.insert("expected_sensors".to_owned(), json!(expected));
+            object.insert("missing_sensors".to_owned(), json!(missing));
+        }
     }
     with_source_fields(view, source)
 }
@@ -2435,6 +2460,16 @@ pub fn sensors_text(snapshot: &DodSnapshot) -> String {
         Some(note) => format!("{note}\n{body}"),
         None => body,
     }
+}
+
+fn sensor_inventory(snapshot: &DodSnapshot) -> Option<(&[String], Vec<&str>)> {
+    let report = snapshot.status.health.as_ref()?;
+    if !snapshot.status.export_verified() || report.written_at > snapshot.as_of
+        || report.written_at.unix_timestamp() <= 0 || report.is_stale(snapshot.as_of, HEALTH_MAX_AGE)
+    {
+        return None;
+    }
+    Some((report.expected_sensors.as_deref()?, report.missing_sensors()?))
 }
 
 fn sensors_body_text(snapshot: &DodSnapshot) -> String {
@@ -2459,6 +2494,14 @@ fn sensors_body_text(snapshot: &DodSnapshot) -> String {
     )];
     if report.sensors_truncated {
         lines.push("Sensor list incomplete; some rows were omitted.".to_owned());
+    }
+    if let Some((expected, missing)) = sensor_inventory(snapshot) {
+        lines.push(format!("{} sensors expected, {} missing", expected.len(), missing.len()));
+        for id in missing {
+            lines.push(format!("Missing sensor · {id}"));
+        }
+    } else {
+        lines.push("Current configured sensor inventory unavailable.".to_owned());
     }
     lines.extend(sentinel_health_warnings(report));
     lines.push(format!(
@@ -3911,6 +3954,7 @@ mod tests {
                 written_at: now(),
                 config_digest: None,
                 profile: Some("host".to_owned()),
+                expected_sensors: None,
                 sensors: vec![
                     SensorHealthEntry {
                         id: "exec".to_owned(),
@@ -4902,6 +4946,7 @@ mod tests {
         FindingsQuery {
             job: Some(JobFilter {
                 job_id: "job-1".to_owned(),
+                observation: None,
                 cgroup: cgroup.map(str::to_owned),
             }),
             ..FindingsQuery::default()
@@ -4955,14 +5000,17 @@ mod tests {
             vec![
                 ScopeCount {
                     scope: "/harw.slice/harw-job-j-1-e1".to_owned(),
+                    observation: None,
                     count: 1
                 },
                 ScopeCount {
                     scope: "/harw.slice/harw-job-j-1-e10".to_owned(),
+                    observation: None,
                     count: 1
                 },
                 ScopeCount {
                     scope: "/sys/fs/cgroup/harw.slice/harw-job-j-1-e1/sub".to_owned(),
+                    observation: None,
                     count: 1
                 },
             ]
@@ -6365,6 +6413,7 @@ mod tests {
             path: Some(format!("/srv/{}\u{202E}\n", "a".repeat(400))),
             process: Some(harw_dod_client::EvidenceProcess {
                 pid: 9,
+                start_boottime_ns: None,
                 comm: "sh\u{1b}]0;x\u{7}".to_owned(),
             }),
         };

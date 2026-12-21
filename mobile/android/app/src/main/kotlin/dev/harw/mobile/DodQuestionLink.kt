@@ -6,8 +6,6 @@ import java.util.UUID
 
 // Navigation only; no answer or authority is carried in the intent.
 internal const val OpenDodAction = "dev.harw.mobile.OPEN_DOD"
-internal const val ExtraDodScope = "dev.harw.mobile.DOD_SCOPE"
-internal const val ExtraDodInbox = "dev.harw.mobile.DOD_INBOX"
 
 internal data class DodSourceScope(val profile: String, val device: String)
 
@@ -19,11 +17,17 @@ internal data class DodAlertScope(val source: DodSourceScope, val generation: Lo
     }
 
     fun tag() = "dod-alert:${token()}"
+    fun testTag() = "${tag()}:test"
 }
 
 private val DodProcess = UUID.randomUUID().toString()
 
-internal data class DodRoute(val scope: DodAlertScope?, val inbox: Boolean, val visit: UUID = UUID.randomUUID()) {
+internal data class DodRoute(
+    val scope: DodAlertScope?,
+    val inbox: Boolean,
+    val visit: UUID = UUID.randomUUID(),
+    val destination: DodAlertDestination? = null,
+) {
     fun current(active: DodAlertScope?): Boolean = scope == null || scope == active
 }
 

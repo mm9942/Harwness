@@ -2,6 +2,7 @@
 //! requests. A read, discovery or submit never edits the catalog.
 
 use std::{
+    collections::HashMap,
     fs::File,
     os::{fd::AsFd as _, unix::fs::MetadataExt as _},
     path::{Path, PathBuf},
@@ -67,6 +68,7 @@ pub(in crate::session_serve_remote) struct ProfileWatch {
     remote_path: PathBuf,
     remote: File,
     instances: Vec<MountedInstance>,
+    fixed_destinations: HashMap<harw_types::ProviderId, harw_types::ContentDigest>,
     catalog: Arc<PersonalUiaCatalog>,
     routes: Arc<FleetSubmissions>,
     // The synchronous mount refresh runs before the listener is activated.
@@ -102,21 +104,31 @@ impl ProfileWatch {
         instances: &[MountedInstance],
         catalog: Arc<PersonalUiaCatalog>,
         routes: Arc<FleetSubmissions>,
+        config: &harw_config::ResolvedConfig,
     ) -> Option<Self> {
         let instances: Vec<_> = instances
             .iter()
-            .filter(|mounted| mounted.record.profile_policy.is_some())
+            .filter(|mounted| mounted.record.model_route.is_some())
             .cloned()
             .collect();
         if instances.is_empty() {
             return None;
         }
+        let fixed_destinations = instances.iter()
+            .filter(|entry| entry.record.profile_policy.is_none())
+            .filter_map(|entry| entry.record.model_route.as_ref())
+            .filter_map(|route| {
+                let approved = crate::personal_uia_model::profile_destination(config, route.provider.as_str()).ok()?;
+                Some((route.provider.clone(), approved))
+            })
+            .collect();
         let watch = Self {
             home: home.into(),
             profile: profile.into(),
             remote_path: remote_path.into(),
             remote,
             instances,
+            fixed_destinations,
             catalog,
             routes,
             ingress: None,
@@ -200,13 +212,17 @@ impl ProfileWatch {
             .catalog
             .read_for_coordinator(&mounted.instance)?
             .ok_or(HostError::Revoked)?;
-        let policy = current.profile_policy.as_ref().ok_or(HostError::Revoked)?;
-        if current.profile_policy != mounted.record.profile_policy
+        if !current.is_active()
+            || !current.same_route_authority(&mounted.record)
+            || !crate::personal_uia_lifecycle::hosted_here(&self.home, &current)
             || current.definition != mounted.record.definition
             || current.canonical_session != mounted.record.canonical_session
         {
             return Err(HostError::Revoked);
         }
+        let Some(policy) = &current.profile_policy else {
+            return self.resume_fixed(host, mounted, &current);
+        };
         let guard = RouteGuard {
             home: self.home.clone(),
             remote: self.remote_path.clone(),
@@ -256,6 +272,45 @@ impl ProfileWatch {
         if self.stopped() {
             return Err(HostError::Revoked);
         }
+        self.routes.replace(&mounted.instance, Some(submission))
+    }
+
+    // A resumed fixed route has a fresh catalog revision, but must still
+    // resolve to the original endpoint. An operator changing the provider
+    // or route must explicitly remount it.
+    fn resume_fixed(
+        &self,
+        host: &SessionHost,
+        mounted: &MountedInstance,
+        current: &PersonalUiaRecord,
+    ) -> Result<(), HostError> {
+        let route = current.model_route.as_ref().ok_or(HostError::Revoked)?;
+        if mounted.record.model_route.as_ref() != Some(route)
+            || current.config_revision <= mounted.record.config_revision
+        {
+            return Err(HostError::Revoked);
+        }
+        let config = harw_config::discover_config(&[self.home.clone(), self.profile.clone()])
+            .map_err(|_| HostError::Revoked)?;
+        let actual = crate::personal_uia_model::profile_destination(&config, route.provider.as_str())
+            .map_err(|_| HostError::Revoked)?;
+        if self.fixed_destinations.get(&route.provider) != Some(&actual) {
+            return Err(HostError::Revoked);
+        }
+        let submission = Submission::open(
+            &self.home, &self.profile, &config, Arc::clone(&self.catalog), &mounted.instance,
+            current, mounted.recall_directory(), None,
+        ).map_err(|_| HostError::Revoked)?.ok_or(HostError::Revoked)?;
+        let _policy = lock_current_remote(&self.remote_path, &self.remote).map_err(HostError::Storage)?;
+        self.verify_mount(mounted)?;
+        host.with_live_catalog_epoch(mounted.instance.coordinator.epoch, || {
+            self.catalog.with_exact_records(&[current], || {
+                if self.stopped() {
+                    return Err(HostError::Revoked);
+                }
+                Ok(())
+            })
+        }).ok_or(HostError::Revoked)??;
         self.routes.replace(&mounted.instance, Some(submission))
     }
 

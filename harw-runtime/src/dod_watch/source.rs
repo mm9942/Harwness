@@ -29,6 +29,18 @@ pub struct DodSystemSource {
 }
 
 impl DodSystemSource {
+    /// The installed, descriptor-pinned source for an independently authorized
+    /// assigned read. No request path or home fallback is accepted.
+    #[must_use]
+    pub fn verified_export(&self) -> &VerifiedFindingsExport {
+        &self.export
+    }
+
+    #[must_use]
+    pub fn export_host(&self) -> &HostId {
+        &self.identity.host
+    }
+
     /// Resolve the dedicated Sentinel UID and kernel hostname from local installation state.
     pub fn open() -> io::Result<Self> {
         let uid = sentinel_uid()?;

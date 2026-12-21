@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_inbox_unread">Unread · %1$s</string>
+    <string name="uia_inbox_unconfirmed">Read status unconfirmed. Refresh to check.</string>
+    <string name="uia_inbox_denied">This device cannot read the inbox status.</string>
+    <string name="uia_inbox_unsupported">This host does not support read status.</string>
+    <string name="uia_inbox_unknown">Read status unavailable or out of date.</string>
+    <string name="uia_inbox_refresh">Refresh read status</string>
+    <string name="uia_inbox_loading">Checking read status…</string>
+    <string name="uia_inbox_mark">Mark as read</string>
+    <string name="uia_inbox_confirm">Mark messages through the last item on this page as read for %1$s on %2$s? This includes older and partially displayed messages.</string>
+</resources>

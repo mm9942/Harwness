@@ -4,7 +4,7 @@ use std::sync::Weak;
 
 use harw_protocol::uia::{
     AssistantCapability, AssistantPresentationSnapshot, CoordinatorRef, DiscoveryCursor,
-    DiscoveryLimit, DiscoveryPage, DiscoveryRequest,
+    DiscoveryLimit, DiscoveryPage, DiscoveryRequest, MAX_PROFILE_ASSISTANTS,
 };
 use harw_types::ContentDigest;
 
@@ -13,8 +13,9 @@ use super::{
     MobilePersonalUiaSelection, NonZeroU64, PersonalUiaLane, ServerProfile, recovery, unavailable,
 };
 
-// The gateway mounts at most eight personal instances per profile.
-const MAX_CHOICES: u16 = 8;
+// Preserve the original small discovery frames on older gateways. The
+// profile limit applies to the complete set of pages, never to a frame.
+const PAGE_SIZE: u16 = 8;
 
 pub(super) async fn read(
     core: &MobileCore,
@@ -43,7 +44,7 @@ pub(super) async fn read(
                     .await?;
                 let mut pages = Pages::default();
                 let mut request = DiscoveryRequest {
-                    limit: DiscoveryLimit::try_from(MAX_CHOICES).map_err(|_| unavailable())?,
+                    limit: DiscoveryLimit::try_from(PAGE_SIZE).map_err(|_| unavailable())?,
                     cursor: None,
                 };
                 loop {
@@ -95,10 +96,11 @@ impl Pages {
         let count = self.rows.len() + page.entries.len();
         if request.cursor.as_ref() != self.cursors.last()
             || (request.cursor.is_some() && page.entries.is_empty())
-            || count > usize::from(MAX_CHOICES)
-            || page.next.as_ref().is_some_and(|next| {
-                count == usize::from(MAX_CHOICES) || self.cursors.contains(next)
-            })
+            || count > MAX_PROFILE_ASSISTANTS
+            || page
+                .next
+                .as_ref()
+                .is_some_and(|next| count == MAX_PROFILE_ASSISTANTS || self.cursors.contains(next))
         {
             return Err(unavailable());
         }
@@ -329,11 +331,59 @@ mod tests {
     }
 
     #[test]
+    fn full_directory_walk_keeps_the_last_same_named_choice_and_rejects_late_duplicates()
+    -> TestResult {
+        let pin = snapshot("first")?.instance.coordinator;
+        let mut pages = Pages::default();
+        let mut request = DiscoveryRequest {
+            cursor: None,
+            limit: DiscoveryLimit::try_from(PAGE_SIZE)?,
+        };
+        let mut offset = 0usize;
+        while offset < MAX_PROFILE_ASSISTANTS {
+            let end = (offset + usize::from(PAGE_SIZE)).min(MAX_PROFILE_ASSISTANTS);
+            let rows = (offset..end)
+                .map(|index| snapshot(&format!("entry-{index}")))
+                .collect::<TestResult<Vec<_>>>()?;
+            let next = if end == MAX_PROFILE_ASSISTANTS {
+                let prior = snapshot("entry-0")?;
+                let duplicate = DiscoveryPage {
+                    entries: vec![prior],
+                    next: None,
+                };
+                assert!(pages.push(&pin, &request, duplicate).is_err());
+                None
+            } else {
+                Some(DiscoveryCursor::try_from(format!("cursor-{end}"))?)
+            };
+            let page = DiscoveryPage {
+                entries: rows,
+                next,
+            };
+            request.cursor = pages.push(&pin, &request, page)?;
+            assert_eq!(request.cursor.is_some(), end < MAX_PROFILE_ASSISTANTS);
+            offset = end;
+        }
+        let choices = pages.choices(
+            &profile()?,
+            ContentDigest::of(b"source"),
+            ContentDigest::of(b"device"),
+            Weak::new(),
+        );
+        assert_eq!(choices.len(), MAX_PROFILE_ASSISTANTS);
+        assert_eq!(
+            choices.last().ok_or("last choice")?.instance_id,
+            format!("entry-{}", MAX_PROFILE_ASSISTANTS - 1)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn refuse_partial_results_beyond_the_gateway_bound() -> TestResult {
         let mut pages = Pages::default();
         let mut request = DiscoveryRequest::default();
         let pin = snapshot("first")?.instance.coordinator;
-        for i in 1..MAX_CHOICES {
+        for i in 1..MAX_PROFILE_ASSISTANTS {
             let next = format!("next-{i}");
             let part = page(&format!("instance-{i}"), Some(&next))?;
             request.cursor = pages.push(&pin, &request, part)?;
@@ -344,7 +394,7 @@ mod tests {
                 .is_err()
         );
         assert!(pages.push(&pin, &request, page("last", None)?)?.is_none());
-        assert_eq!(pages.rows.len(), usize::from(MAX_CHOICES));
+        assert_eq!(pages.rows.len(), MAX_PROFILE_ASSISTANTS);
         Ok(())
     }
 

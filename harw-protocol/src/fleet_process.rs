@@ -94,6 +94,8 @@ pub trait ProcessAuthorizer: Send + Sync {
 
 pub trait PreparedProcess: Send + Sync {
     fn offer(&self) -> &ProcessOffer;
+    /// Connection-bound liveness, including the selected Fleet role.
+    fn current(&self) -> bool;
     fn admit(&self) -> ProcessFuture<'_, ProcessAdmission>;
 }
 
@@ -102,6 +104,20 @@ pub enum ProcessAdmission {
     Fresh(Box<dyn ProcessEffect>),
 }
 
+/// Deny-only checks carried to both launcher decisions. The independent
+/// Worker epoch lookup must run before taking command and grant locks.
+/// The local policy check precedes the final grant-file read and the
+/// monotonic deadline is cheap enough to check at the release write.
+#[derive(Clone)]
+pub struct ProcessRelease {
+    pub preflight: ProcessCurrent,
+    pub local: ProcessCurrent,
+    pub deadline: std::time::Instant,
+}
+
 pub trait ProcessEffect: Send + Sync {
     fn current(&self) -> bool;
+    /// Additional, deny-only predicate for both launcher stages. It owns
+    /// neither the originating socket nor the C1 execution authority.
+    fn release_checks(&self) -> ProcessRelease;
 }

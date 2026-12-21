@@ -18,7 +18,7 @@ impl MountedAssistantAuthority {
         self.presentation.get()?;
         self.grants
             .mounted_instances()
-            .filter(|entries| (1..=8).contains(&entries.len()))
+            .filter(|entries| (1..=harw_protocol::uia::MAX_PROFILE_ASSISTANTS).contains(&entries.len()))
     }
 }
 

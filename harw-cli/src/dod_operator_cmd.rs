@@ -13,6 +13,8 @@ use harw_session_remote::{ConnectOptions, RemotePort};
 use crate::cli::{DodAnswerArgs, DodInboxArgs, GlobalArgs};
 use crate::dod_cmd::Outcome;
 
+mod evidence;
+
 const DEADLINE: Duration = Duration::from_secs(15);
 const REQUEST_BYTES: u64 = 8192;
 
@@ -197,6 +199,7 @@ async fn connect(source: &Source, answer: bool) -> Result<OperatorConnection> {
         features::DOD_FEED_V1,
         features::DOD_INBOX_V1,
         features::DOD_INBOX_PAGES_V1,
+        features::DOD_ASSIGNED_V1,
     ]
     .iter()
     .map(|feature| (*feature).to_owned())
@@ -254,35 +257,63 @@ async fn connect(source: &Source, answer: bool) -> Result<OperatorConnection> {
         .map_err(|error| error.at(source))
 }
 
+async fn read_inbox(
+    global: &GlobalArgs,
+    socket: Option<PathBuf>,
+    request: SnapshotRequest,
+) -> Result<dod::Snapshot> {
+    let receipt_requested = request.receipt_request_id.is_some();
+    let source = Source::select(global, socket)?;
+    let snapshot = async {
+        let port = connect(&source, receipt_requested).await?;
+        if (request.question_after.is_some() || receipt_requested)
+            && !port
+                .connection()
+                .hello_ack()
+                .features
+                .iter()
+                .any(|feature| feature == features::DOD_INBOX_PAGES_V1)
+        {
+            return Err(Failure::refused(
+                "Gateway unterstützt keine exakte Seiten-/Antwortabfrage",
+            ));
+        }
+        tokio::time::timeout(DEADLINE, port.dod_snapshot(request))
+            .await
+            .map_err(|_| Failure::unavailable("DoD-Leseanfrage abgelaufen"))?
+            .map_err(|_| Failure::unavailable("DoD-Inbox nicht lesbar"))
+    }
+    .await
+    .map_err(|error| error.at(&source))?;
+    snapshot
+        .validate()
+        .map_err(|_| Failure::unavailable("Ungültige Gateway-Inbox").at(&source))?;
+    Ok(snapshot)
+}
+
+/// The owner can inspect an existing receipt during an explicit learning
+/// review. No operator connection or answer method crosses this boundary.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(crate) async fn assigned_snapshot(
+    global: &GlobalArgs,
+    receipt: Option<String>,
+) -> std::result::Result<dod::Snapshot, String> {
+    let request = query(&DodInboxArgs {
+        socket: None,
+        after: None,
+        receipt,
+    })
+    .map_err(|error| error.to_string())?;
+    read_inbox(global, None, request)
+        .await
+        .map_err(|error| error.to_string())
+}
+
 pub(crate) fn inbox(global: &GlobalArgs, args: DodInboxArgs) -> Outcome {
     finish((|| {
         let request = query(&args)?;
         let receipt_requested = request.receipt_request_id.is_some();
-        let source = Source::select(global, args.socket)?;
-        let snapshot = runtime()?
-            .block_on(async {
-                let port = connect(&source, receipt_requested).await?;
-                if (request.question_after.is_some() || receipt_requested)
-                    && !port
-                        .connection()
-                        .hello_ack()
-                        .features
-                        .iter()
-                        .any(|feature| feature == features::DOD_INBOX_PAGES_V1)
-                {
-                    return Err(Failure::refused(
-                        "Gateway unterstützt keine exakte Seiten-/Antwortabfrage",
-                    ));
-                }
-                tokio::time::timeout(DEADLINE, port.dod_snapshot(request))
-                    .await
-                    .map_err(|_| Failure::unavailable("DoD-Leseanfrage abgelaufen"))?
-                    .map_err(|_| Failure::unavailable("DoD-Inbox nicht lesbar"))
-            })
-            .map_err(|error| error.at(&source))?;
-        snapshot
-            .validate()
-            .map_err(|_| Failure::unavailable("Ungültige Gateway-Inbox").at(&source))?;
+        let snapshot = runtime()?.block_on(read_inbox(global, args.socket, request))?;
         Ok((
             inbox_text(&snapshot, receipt_requested),
             serde_json::to_value(snapshot)
@@ -292,10 +323,12 @@ pub(crate) fn inbox(global: &GlobalArgs, args: DodInboxArgs) -> Outcome {
 }
 
 fn inbox_text(snapshot: &dod::Snapshot, receipt_requested: bool) -> String {
+    let mut lines = evidence::summary(snapshot);
     let Some(inbox) = &snapshot.inbox else {
-        return "DoD-Inbox ist derzeit nicht verfügbar.".to_owned();
+        lines.push("DoD-Inbox ist derzeit nicht verfügbar.".to_owned());
+        return lines.join("\n");
     };
-    let mut lines = vec![format!(
+    lines.push(format!(
         "DoD · {} offene Fragen · Quelle {}",
         inbox.pending_total,
         if inbox.source_current {
@@ -303,9 +336,20 @@ fn inbox_text(snapshot: &dod::Snapshot, receipt_requested: bool) -> String {
         } else {
             "nicht aktuell"
         }
-    )];
+    ));
     if inbox.coverage_gap || inbox.question_gap {
         lines.push("Abdeckung unvollständig; gespeicherte Historie prüfen.".to_owned());
+    }
+    if let Some(window) = &snapshot.application {
+        lines.push(format!(
+            "Lokale Anwendungsereignisse · Host-Epoche {} · {} sichtbar · {} verworfen",
+            window.host_epoch, window.rows.len(), window.dropped
+        ));
+        for row in window.rows.iter().rev().take(6) {
+            lines.push(format!("  #{} · {} UTC (Unix) · {:?}", row.sequence, row.observed_unix, row.event));
+        }
+    } else {
+        lines.push("Lokale Anwendungsereignisse nicht verfügbar.".to_owned());
     }
     for question in &inbox.questions {
         lines.push(

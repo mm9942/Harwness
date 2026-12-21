@@ -32,6 +32,9 @@ use tokio::sync::watch;
 use crate::ListenerError;
 use crate::identity::DeviceRegistry;
 
+#[cfg(test)]
+mod client_domains;
+
 /// How long a still-open connection is given to receive the host's own
 /// `Revoked` close (attached streams) before the listener closes it.
 pub const REVOKE_GRACE: Duration = Duration::from_millis(250);
@@ -124,19 +127,36 @@ impl LiveConnections {
         channel: ClientChannel,
     ) -> Option<watch::Receiver<bool>> {
         let mut table = self.table();
-        let total = table.values()
-            .filter(|row| row.device == device && matches!(row.lane, LiveLane::Client(_))).count();
-        let selected = table
-            .values()
-            .filter(|row| row.device == device && row.lane == LiveLane::Client(channel))
-            .count();
+        let mut total = 0;
+        let mut selected = 0;
+        let mut sessions = 0usize;
+        let mut job_control = false;
+        let mut decision = false;
+        for row in table.values().filter(|row| row.device == device) {
+            match row.lane {
+                LiveLane::Client(current) => {
+                    total += 1;
+                    selected += usize::from(current == channel);
+                    sessions += usize::from(current == ClientChannel::Session);
+                    job_control |= current == ClientChannel::JobControl;
+                    decision |= current == ClientChannel::DodAction;
+                }
+                #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+                LiveLane::ManagedOwnerStatus => {}
+            }
+        }
         let channel_limit = match channel {
-            ClientChannel::Dod => 2,
+            ClientChannel::Dod | ClientChannel::DodAction => 2,
             ClientChannel::Files => 4,
             ClientChannel::Session => 8,
             _ => 2,
         };
-        if total >= 12 || selected >= channel_limit || table.contains_key(&connection) {
+        // Account for this new visit before reserving any missing interactive
+        // capacity. Bulk readers cannot lock out control or decision receipts.
+        let remaining = 2usize.saturating_sub(sessions + usize::from(channel == ClientChannel::Session))
+            + usize::from(!job_control && channel != ClientChannel::JobControl)
+            + usize::from(!decision && channel != ClientChannel::DodAction);
+        if total + 1 + remaining > 12 || selected >= channel_limit || table.contains_key(&connection) {
             return None;
         }
         let (tx, rx) = watch::channel(false);

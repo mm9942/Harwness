@@ -3,8 +3,8 @@
 //! Gemäß MCP-Spezifikation startet der Client den Server als Kindprozess und
 //! tauscht zeilenweise getrennte JSON-RPC-2.0-Nachrichten über dessen
 //! `stdin`/`stdout` aus. Jede Nachricht steht in genau einer Zeile ohne
-//! eingebettete Zeilenumbrüche. `stderr` des Servers wird in einem
-//! Hintergrund-Task gelesen und als `tracing::debug`-Zeilen protokolliert.
+//! eingebettete Zeilenumbrüche. Der Server erbt keine Prozessumgebung.
+//! Seine Fehlerausgabe wird verworfen, denn sie kann Zugangsdaten enthalten.
 
 use std::process::Stdio;
 use std::time::Duration;
@@ -23,13 +23,6 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Wartezeit nach dem Schließen von `stdin`, bevor der Prozess beendet wird.
 const CLOSE_GRACE: Duration = Duration::from_secs(2);
-
-/// Obergrenze für die Anzahl der `tools/list`-Seiten, schützt vor Servern,
-/// die endlos neue Cursor liefern.
-const MAX_TOOL_PAGES: usize = 50;
-
-/// Maximale Länge einer protokollierten `stderr`-Zeile in Zeichen.
-const MAX_STDERR_LINE_CHARS: usize = 2048;
 
 /// MCP-Client, der mit einem als Kindprozess gestarteten Server über
 /// `stdin`/`stdout` spricht.
@@ -60,10 +53,10 @@ impl std::fmt::Debug for McpStdioClient {
 impl McpStdioClient {
     /// Startet `command` mit `args` als MCP-Server-Kindprozess.
     ///
-    /// Die Umgebung des aktuellen Prozesses wird geerbt und um die Paare aus
-    /// `env` ergänzt bzw. überschrieben. `stdin`, `stdout` und `stderr` werden
-    /// als Pipes angelegt; `stderr` wird im Hintergrund in `tracing::debug`
-    /// ausgegeben. Muss innerhalb einer Tokio-Laufzeit aufgerufen werden.
+    /// Die Umgebung enthält nur einen festen Suchpfad und explizite
+    /// Einträge aus `env`. Dieser Low-Level-Transport bringt selbst keine
+    /// Namespace-Isolation mit. Die Runtime liefert ein geprüftes
+    /// Bubblewrap-Kommando für den konfigurierten Server.
     ///
     /// # Errors
     /// [`McpError::Transport`], wenn der Prozess nicht gestartet werden kann
@@ -75,16 +68,18 @@ impl McpStdioClient {
     ) -> McpResult<Self> {
         let mut cmd = Command::new(command);
         cmd.args(args)
+            .env_clear()
+            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
             .envs(
                 env.iter()
                     .map(|(key, value)| (key.as_str(), value.as_str())),
             )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null())
             .kill_on_drop(true);
         let mut child = cmd.spawn().map_err(|error| {
-            McpError::Transport(format!("failed to spawn MCP server '{command}': {error}"))
+            McpError::Transport(format!("failed to spawn MCP server: {}", error.kind()))
         })?;
         let stdin = child
             .stdin
@@ -94,10 +89,6 @@ impl McpStdioClient {
             .stdout
             .take()
             .ok_or_else(|| McpError::Transport("MCP server stdout is not piped".to_owned()))?;
-        if let Some(stderr) = child.stderr.take() {
-            let label = command.to_owned();
-            tokio::spawn(drain_stderr(stderr, label));
-        }
         Ok(Self {
             child,
             stdin: Some(stdin),
@@ -134,13 +125,7 @@ impl McpStdioClient {
                 }),
             )
             .await?;
-        self.protocol_version = result
-            .get("protocolVersion")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                McpError::InvalidJsonRpc("initialize result has no protocolVersion".to_owned())
-            })?
-            .to_owned();
+        self.protocol_version = crate::protocol_version(&result)?;
         self.send(&json!({
             "jsonrpc": "2.0",
             "method": "notifications/initialized",
@@ -159,19 +144,15 @@ impl McpStdioClient {
     /// [`McpError::InvalidJsonRpc`] bei ungültigem Ergebnis oder mehr als 50
     /// Seiten, sonst Transport- und Protokollfehler.
     pub async fn list_all_tools(&mut self) -> McpResult<Vec<McpTool>> {
-        let mut all = Vec::new();
-        let mut cursor: Option<String> = None;
-        for _ in 0..MAX_TOOL_PAGES {
+        let mut catalog = crate::catalog::Catalog::default();
+        let mut cursor = None;
+        loop {
             let page = self.list_tools(cursor.as_deref()).await?;
-            all.extend(page.tools);
-            cursor = page.next_cursor;
+            cursor = catalog.append(page)?;
             if cursor.is_none() {
-                return Ok(all);
+                return Ok(catalog.finish());
             }
         }
-        Err(McpError::InvalidJsonRpc(format!(
-            "tools/list exceeded {MAX_TOOL_PAGES} pages"
-        )))
     }
 
     /// Ruft ein MCP-Tool per `tools/call` auf und liefert dessen Inhalt.
@@ -282,7 +263,7 @@ impl McpStdioClient {
                         };
                         self.send(&reply).await?;
                     }
-                    _ => tracing::debug!(method, "ignoring MCP server notification"),
+                    _ => tracing::debug!("ignoring MCP server notification"),
                 }
                 continue;
             }
@@ -339,27 +320,6 @@ where
         reader.consume(consumed);
         if done {
             return Ok(line);
-        }
-    }
-}
-
-/// Liest `stderr` des Servers bis EOF und protokolliert jede Zeile.
-async fn drain_stderr(stderr: tokio::process::ChildStderr, command: String) {
-    let mut reader = BufReader::new(stderr);
-    let mut buffer = Vec::new();
-    loop {
-        buffer.clear();
-        match reader.read_until(b'\n', &mut buffer).await {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {
-                let text = String::from_utf8_lossy(&buffer);
-                let text: String = text
-                    .trim_end()
-                    .chars()
-                    .take(MAX_STDERR_LINE_CHARS)
-                    .collect();
-                tracing::debug!(command = %command, "MCP server stderr: {text}");
-            }
         }
     }
 }
@@ -423,7 +383,9 @@ while True:
                   "isError": True}})
         elif name == "env":
             send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text",
-                  "text": os.environ.get("HARW_STDIO_TEST", "")}]}})
+                  "text": "inherited credentials" if any(k in os.environ for k in [
+                      "HOME", "USER", "HTTP_PROXY", "HTTPS_PROXY", "SSH_AUTH_SOCK", "OPENAI_API_KEY"
+                  ]) else os.environ.get("HARW_STDIO_TEST", "")}]}})
         else:
             send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "unknown tool"}})
     else:

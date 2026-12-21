@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_permissions">Rechte dieses Geräts</string>
+    <string name="uia_permissions_detail">Für diese Auswahl geprüft. Jede Aktion prüft den Zugriff erneut.</string>
+    <string name="uia_permission_revision">Freigaberevision %1$s</string>
+    <string name="uia_cap_discover">Diesen UIA finden</string>
+    <string name="uia_cap_read">Unterhaltung lesen</string>
+    <string name="uia_cap_send">Nachrichten senden</string>
+    <string name="uia_cap_configure">Freigegebene Modelleinstellungen ändern</string>
+    <string name="uia_cap_activity">Arbeitsstatus prüfen</string>
+    <string name="uia_cap_delegate">Freigegebene Arbeit delegieren</string>
+    <string name="uia_cap_persona">Persona-Revision lesen</string>
+    <string name="uia_cap_lifecycle">UIA pausieren oder fortsetzen</string>
+    <string name="uia_management_title">Pausieren oder fortsetzen</string>
+    <string name="uia_management_unconfirmed">Änderung unbestätigt. Öffne diesen UIA erneut und prüfe vor dem Fortfahren seinen Zustand.</string>
+    <string name="uia_management_unavailable">Der aktuelle Zugriff konnte nicht geprüft werden.</string>
+    <string name="uia_management_unsupported">Der Koordinator unterstützt diese Aktion nicht.</string>
+    <string name="uia_management_denied">Dieses Gerät hat keine Berechtigung für diese Aktion.</string>
+    <string name="uia_management_check">Aktuelle Rechte werden geprüft…</string>
+    <string name="uia_management_pending">Schließe zuerst deinen Entwurf ab oder prüfe die ausstehende Sendebestätigung.</string>
+    <string name="uia_paused_confirmed">Pause bestätigt. Öffne den UIA erneut, um den neuen Zustand zu prüfen.</string>
+    <string name="uia_resumed_confirmed">Fortsetzung bestätigt. Öffne den UIA erneut, um den neuen Zustand zu prüfen.</string>
+    <string name="uia_review_pause">Dieser UIA ist aktiv. Am Koordinator für alle Geräte pausieren? Prüfe laufende Aufträge separat.</string>
+    <string name="uia_review_resume">Dieser UIA ist pausiert. Am Koordinator für alle Geräte fortsetzen? Frühere Nachrichten werden nicht erneut gesendet.</string>
+    <string name="uia_pause">UIA pausieren</string>
+    <string name="uia_resume">UIA fortsetzen</string>
+</resources>

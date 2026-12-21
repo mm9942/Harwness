@@ -112,6 +112,8 @@ fn seed_scoped(
     };
     let coordinator = NodeId::try_from_str("fixture-coordinator")?;
     let record = PersonalUiaRecord {
+        created_at: None,
+        lifecycle: Default::default(),
         instance: AssistantInstanceKey {
             scope: AssistantScope {
                 issuer: coordinator.clone(),

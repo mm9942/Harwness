@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="workspace_reader_title">Entfernter Arbeitsbereich</string>
+    <string name="workspace_reader_summary">Einen registrierten Agenten prüfen und eine Datei oder ein Verzeichnis über Onion lesen.</string>
+    <string name="workspace_reader_changed">Die Quelle hat sich geändert. Öffne diese Ansicht erneut.</string>
+    <string name="workspace_reader_invalid">Ungültiges oder widersprüchliches Ziel. Prüfe Schlüssel und Adresse des Gateways.</string>
+    <string name="workspace_reader_agent">Diese Freigabe gehört zu einem anderen Arbeitsbereichsagenten.</string>
+    <string name="workspace_reader_denied">Der Arbeitsbereich hat den Zugriff verweigert oder entzogen.</string>
+    <string name="workspace_reader_invalid_path">Gib einen relativen Pfad ohne übergeordnete Verzeichnisse ein.</string>
+    <string name="workspace_reader_failed">Der Arbeitsbereich konnte diesen Pfad nicht lesen.</string>
+    <string name="workspace_reader_unavailable">Der Arbeitsbereich ist nicht erreichbar. Kein automatischer Neuversuch.</string>
+    <string name="workspace_reader_storage">Die geschützte Identität oder die ausgewählte Datei konnte nicht geöffnet werden.</string>
+    <string name="workspace_reader_close">Schließen</string>
+    <string name="workspace_reader_onion">Verbinde zuerst ein bestätigtes Onion-Profil.</string>
+    <string name="workspace_reader_enrollment">Registriere diesen separaten Leseagenten über einen vertrauenswürdigen Kanal beim Betreiber.</string>
+    <string name="workspace_reader_pin">Agent %1$s\nFingerabdruck %2$s</string>
+    <string name="workspace_reader_export">Öffentlichen Agentenschlüssel speichern</string>
+    <string name="workspace_reader_select">TOML-Zieldatei auswählen</string>
+    <string name="workspace_reader_saved">Öffentlicher Schlüssel gespeichert.</string>
+    <string name="workspace_reader_source">Gateway %1$s\nFingerabdruck %2$s\nSitzung %3$s</string>
+    <string name="workspace_reader_check">Prüfe vor dem Verbinden Schlüssel und Sitzung mit dem Betreiber.</string>
+    <string name="workspace_reader_connect">Verbinden und Rechte prüfen</string>
+    <string name="workspace_reader_once">Wähle einen erlaubten Lesevorgang. Jeder Versuch schließt diese Verbindung.</string>
+    <string name="workspace_reader_path">Relativer Pfad</string>
+    <string name="workspace_reader_read">Datei lesen</string>
+    <string name="workspace_reader_list">Verzeichnis auflisten</string>
+    <string name="workspace_reader_wait">Bitte warten…</string>
+    <string name="workspace_reader_untrusted">Ungeprüfte Daten aus dem Arbeitsbereich. Diese private Ansicht schließt sich beim Verlassen.</string>
+    <string name="workspace_reader_truncated">Nur die ersten 64 KiB werden angezeigt.</string>
+</resources>

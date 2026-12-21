@@ -2,6 +2,8 @@
 
 #[cfg(feature = "onion")]
 pub(crate) mod rollover;
+#[cfg(feature = "onion")]
+mod domains;
 
 use std::future::Future;
 use std::io;
@@ -52,9 +54,9 @@ use crate::{AgentToolConnection, AgentToolTarget, RemoteError};
 #[cfg(feature = "onion-files")]
 use crate::{
     AssistantActivityConnection, AssistantWorkDriverConnection, AssistantConversationConnection, AssistantHistoryConnection, AssistantPresentationConnection,
-    AssistantCycleStartConnection, AssistantPersonaRevisionConnection,
+    AssistantCycleStartConnection, AssistantInboxConnection, AssistantPermissionsConnection, AssistantSetupConnection, AssistantWorkbenchConnection, AssistantPersonaRevisionConnection, AssistantSettingsConnection, AssistantLifecycleConnection,
     AssistantSubmitStatusConnection, assistant_conversation, assistant_cycle_start,
-    assistant_history, assistant_persona_revision, assistant_presentation,
+    assistant_history, assistant_inbox, assistant_permissions, assistant_setup, assistant_workbench, assistant_persona_revision, assistant_presentation, assistant_settings, assistant_lifecycle,
     assistant_activity, assistant_submit_receipt::{self, AssistantReceiptSource},
 };
 
@@ -300,6 +302,48 @@ pub async fn connect_agent_tools(
     budgets: OnionConnectBudgets,
     cancellation: &ConnectCancellation,
 ) -> Result<AgentToolConnection, ConnectFailure> {
+    let verifier = agent_verifier(target, local, cancellation)?;
+    checked_deadline(checked_deadline(Instant::now(), budgets.bootstrap)?, budgets.dial)?;
+    let dial = client.dial_agent_tools_retaining_client(
+        target.locator(), budgets.bootstrap, budgets.dial,
+    );
+    let io = tokio::select! {
+        biased;
+        () = cancellation.cancelled() => return Err(cancelled(ConnectStage::Dial)),
+        result = Box::pin(dial) => result.map_err(onion_failure)?,
+    };
+    authenticate_agent_tools(target, local, io, &verifier, budgets, cancellation).await
+}
+
+/// Circuit isolation label also used by a platform-owned protected Tor client.
+#[cfg(feature = "onion")]
+pub fn agent_tool_isolation() -> Result<harw_onion::IsolationScope, ConnectFailure> {
+    harw_onion::IsolationScope::from_label(b"harw.agent-tools.r18").map_err(onion_failure)
+}
+
+/// Authenticate one sealed agent-tools stream. Unlike a general stream, its
+/// selected v3 locator and isolation scope are attested by the Arti dialer.
+#[cfg(feature = "onion")]
+pub async fn connect_agent_tools_over(
+    target: &AgentToolTarget,
+    local: &LocalNode,
+    stream: harw_onion::DialedIsolatedOnionStream,
+    budgets: OnionConnectBudgets,
+    cancellation: &ConnectCancellation,
+) -> Result<AgentToolConnection, ConnectFailure> {
+    if stream.locator() != target.locator() || stream.scope() != agent_tool_isolation()? {
+        return Err(ConnectFailure::new(ConnectStage::Trust, ConnectFailureKind::PinMismatch));
+    }
+    let verifier = agent_verifier(target, local, cancellation)?;
+    authenticate_agent_tools(target, local, stream.into_io(), &verifier, budgets, cancellation).await
+}
+
+#[cfg(feature = "onion")]
+fn agent_verifier(
+    target: &AgentToolTarget,
+    local: &LocalNode,
+    cancellation: &ConnectCancellation,
+) -> Result<impl harw_node_transport::NodeVerifier, ConnectFailure> {
     check_cancelled(cancellation, ConnectStage::Configuration)?;
     let agent_key = node_key_fingerprint(&local.identity.public_key).ok_or_else(|| {
         ConnectFailure::new(ConnectStage::Configuration, ConnectFailureKind::Configuration)
@@ -312,15 +356,18 @@ pub async fn connect_agent_tools(
         ConnectFailure::caused_by(ConnectStage::Trust, ConnectFailureKind::PinMismatch, error)
     })?;
     let verifier = harw_node_transport::TranscriptWrappedVerifier::new(pins);
-    checked_deadline(checked_deadline(Instant::now(), budgets.bootstrap)?, budgets.dial)?;
-    let dial = client.dial_agent_tools_retaining_client(
-        target.locator(), budgets.bootstrap, budgets.dial,
-    );
-    let io = tokio::select! {
-        biased;
-        () = cancellation.cancelled() => return Err(cancelled(ConnectStage::Dial)),
-        result = Box::pin(dial) => result.map_err(onion_failure)?,
-    };
+    Ok(verifier)
+}
+
+#[cfg(feature = "onion")]
+async fn authenticate_agent_tools(
+    target: &AgentToolTarget,
+    local: &LocalNode,
+    io: harw_onion::OnionStream,
+    verifier: &dyn harw_node_transport::NodeVerifier,
+    budgets: OnionConnectBudgets,
+    cancellation: &ConnectCancellation,
+) -> Result<AgentToolConnection, ConnectFailure> {
     let transport = ClientOptions {
         handshake_timeout: budgets.node_handshake,
         ..ClientOptions::default()
@@ -333,7 +380,7 @@ pub async fn connect_agent_tools(
         ))?;
     let deadline = checked_deadline(Instant::now(), options.limits.hello_timeout)?;
     let connection = crate::conn::connect_verified_node_onion(
-        io, target.node(), Some(target.fingerprint()), local, &verifier, options, &transport,
+        io, target.node(), Some(target.fingerprint()), local, verifier, options, &transport,
     );
     let wire = during(ConnectStage::NodeHandshake, deadline, cancellation, connection).await?
         .map_err(|error| {
@@ -442,8 +489,11 @@ impl OnionConnector {
                     .await
             }
             RoutePolicy::OnionOnly => {
-                self.connect_profile_onion(profile, OnionPurpose::Session, LocatorGeneration::FIRST, options, cancellation)
-                    .await
+                let network = self.network_generation();
+                let locator = profile.onion().ok_or_else(missing_route)?;
+                let connection = self.connect_profile_onion(profile, OnionPurpose::Session, LocatorGeneration::FIRST, options, cancellation)
+                    .await?;
+                Ok(self.with_domain_route(connection, locator, network))
             }
         }
     }
@@ -473,6 +523,18 @@ impl OnionConnector {
     ) -> Result<RemoteConnection, ConnectFailure> {
         self.connect_profile_onion(profile, OnionPurpose::Dod, LocatorGeneration::FIRST, options, cancellation)
             .await
+    }
+
+    /// Open a separately authorized human decision visit. The DoD snapshot
+    /// connection can never submit the answer on behalf of this visit.
+    pub async fn connect_dod_action(
+        &self,
+        profile: &ConnectionProfile,
+        options: ConnectOptions,
+        cancellation: &ConnectCancellation,
+    ) -> Result<RemoteConnection, ConnectFailure> {
+        self.connect_profile_onion(profile, OnionPurpose::Domain(ClientChannel::DodAction),
+            LocatorGeneration::FIRST, options, cancellation).await
     }
 
     /// Connect to the exact pinned Client Onion on its presentation lane.
@@ -560,6 +622,111 @@ impl OnionConnector {
         .map(AssistantWorkDriverConnection::new)
     }
 
+    /// Open an independently negotiated endpoint diagnostics visit.
+    pub async fn connect_endpoint(
+        &self,
+        profile: &ConnectionProfile,
+        cancellation: &ConnectCancellation,
+    ) -> Result<crate::EndpointConnection, ConnectFailure> {
+        self.connect_assistant(
+            profile,
+            crate::endpoint::connect_options(),
+            cancellation,
+        )
+        .await
+        .map(crate::EndpointConnection::new)
+    }
+
+    /// Open a dedicated visit for exactly one lifecycle request.
+    pub async fn connect_assistant_lifecycle(
+        &self,
+        profile: &ConnectionProfile,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantLifecycleConnection, ConnectFailure> {
+        self.connect_assistant(
+            profile,
+            assistant_lifecycle::connect_options(),
+            cancellation,
+        )
+        .await
+        .map(AssistantLifecycleConnection::new)
+    }
+
+    /// Open a dedicated visit for exactly one settings request.
+    pub async fn connect_assistant_settings(
+        &self,
+        profile: &ConnectionProfile,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantSettingsConnection, ConnectFailure> {
+        self.connect_assistant(
+            profile,
+            assistant_settings::connect_options(),
+            cancellation,
+        )
+        .await
+        .map(AssistantSettingsConnection::new)
+    }
+
+    /// Open a dedicated OBSERVE-only visit for the selected inbox.
+    pub async fn connect_assistant_inbox(
+        &self,
+        profile: &ConnectionProfile,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantInboxConnection, ConnectFailure> {
+        self.connect_assistant(
+            profile,
+            assistant_inbox::connect_options(),
+            cancellation,
+        )
+        .await
+        .map(AssistantInboxConnection::new)
+    }
+
+    /// Open a dedicated OBSERVE-only visit for the selected device’s permissions.
+    pub async fn connect_assistant_permissions(
+        &self,
+        profile: &ConnectionProfile,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantPermissionsConnection, ConnectFailure> {
+        self.connect_assistant(
+            profile,
+            assistant_permissions::connect_options(),
+            cancellation,
+        )
+        .await
+        .map(AssistantPermissionsConnection::new)
+    }
+
+    /// Open a dedicated OBSERVE-only visit for the selected device’s setup.
+    pub async fn connect_assistant_setup(
+        &self,
+        profile: &ConnectionProfile,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantSetupConnection, ConnectFailure> {
+        self.connect_assistant(
+            profile,
+            assistant_setup::connect_options(),
+            cancellation,
+        )
+        .await
+        .map(AssistantSetupConnection::new)
+    }
+
+    /// Open a dedicated visit for the selected personal notebook.
+    pub async fn connect_assistant_workbench(
+        &self,
+        profile: &ConnectionProfile,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantWorkbenchConnection, ConnectFailure> {
+        self.connect_assistant(
+            profile,
+            assistant_workbench::connect_options(),
+            cancellation,
+        )
+        .await
+        .map(AssistantWorkbenchConnection::new)
+    }
+
     /// Open a dedicated OBSERVE-only visit for one selected Persona revision.
     pub async fn connect_assistant_persona_revision(
         &self,
@@ -588,7 +755,11 @@ impl OnionConnector {
         let connection = self.connect_onion(
             locator,
             peer,
-            OnionPurpose::Assistant,
+            if options.features.as_slice() == [harw_protocol::endpoint::FEATURE] {
+                OnionPurpose::Domain(ClientChannel::Endpoint)
+            } else {
+                OnionPurpose::Assistant
+            },
             LocatorGeneration::FIRST,
             options,
             cancellation,
@@ -613,6 +784,7 @@ impl OnionConnector {
             ClientChannel::Files => OnionPurpose::Files,
             ClientChannel::Dod => OnionPurpose::Dod,
             ClientChannel::Session => OnionPurpose::Session,
+            domain if domain.domain_route().is_some() => OnionPurpose::Domain(domain),
             _ => {
                 return Err(ConnectFailure::new(
                     ConnectStage::Configuration,
@@ -758,8 +930,10 @@ impl OnionConnector {
             node,
             fingerprint: None,
         };
-        self.connect_onion(locator, peer, OnionPurpose::Session, LocatorGeneration::FIRST, options, cancellation)
-            .await
+        let network = self.network_generation();
+        let connection = self.connect_onion(locator, peer, OnionPurpose::Session, LocatorGeneration::FIRST, options, cancellation)
+            .await?;
+        Ok(self.with_domain_route(connection, locator, network))
     }
 
     async fn connect_profile_onion(
@@ -796,6 +970,10 @@ impl OnionConnector {
         checked_deadline(checked_deadline(Instant::now(), bootstrap)?, dial)?;
         // A shared connector is awaited inside callers' futures. Keep the
         // generated layout of the Arti dial future behind a pointer here.
+        let domain = match purpose {
+            OnionPurpose::Domain(channel) => Some(domain_isolation(channel)?),
+            _ => None,
+        };
         let dial_stream: Pin<Box<dyn Future<Output = Result<OnionDial, OnionError>> + Send + '_>> =
             Box::pin(async {
                 match purpose {
@@ -819,6 +997,10 @@ impl OnionConnector {
                         .dial_assistant_retaining_client(locator, bootstrap, dial)
                         .await
                         .map(OnionDial::Assistant),
+                    OnionPurpose::Domain(channel) => self.client
+                        .dial_sealed_retaining_client(locator,
+                            domain.ok_or(OnionError::Config("missing domain scope".into()))?,
+                            bootstrap, dial).await.map(|stream| OnionDial::Domain(channel, stream)),
                 }
             });
         let dialed = tokio::select! {
@@ -831,6 +1013,7 @@ impl OnionConnector {
             OnionDial::Files(io) => (io.into_io(), ClientChannel::Files),
             OnionDial::Dod(io) => (io.into_io(), ClientChannel::Dod),
             OnionDial::Assistant(io) => (io.into_io(), ClientChannel::Assistant),
+            OnionDial::Domain(channel, io) => (io.into_io(), channel),
         };
         options.limits.hello_timeout = options.limits.hello_timeout.max(Duration::from_secs(60));
         let deadline = checked_deadline(Instant::now(), options.limits.hello_timeout)?;
@@ -1113,6 +1296,7 @@ enum OnionPurpose {
     Files,
     Dod,
     Assistant,
+    Domain(ClientChannel),
 }
 
 #[cfg(feature = "onion")]
@@ -1121,6 +1305,7 @@ enum OnionDial {
     Files(DialedOnionStream),
     Dod(DialedDodOnionStream),
     Assistant(DialedAssistantOnionStream),
+    Domain(ClientChannel, harw_onion::DialedIsolatedOnionStream),
 }
 
 /// A selected isolated stream from the caller's ordinary or protected Onion runtime.
@@ -1128,6 +1313,18 @@ enum OnionDial {
 pub enum IsolatedOnionChannel {
     Files(DialedOnionStream),
     Dod(DialedDodOnionStream),
+    Domain(ClientChannel, harw_onion::DialedIsolatedOnionStream),
+}
+
+/// Return the local circuit group for an authenticated Client domain.
+/// A sealed dial must prove that same group and the enrolled locator.
+#[cfg(feature = "onion-files")]
+pub fn domain_isolation(channel: ClientChannel) -> Result<harw_onion::IsolationScope, ConnectFailure> {
+    let (_, protocol) = match channel {
+        ClientChannel::Endpoint => channel.session_wire_route(),
+        _ => channel.domain_route(),
+    }.ok_or_else(missing_route)?;
+    harw_onion::IsolationScope::from_label(protocol.as_bytes()).map_err(onion_failure)
 }
 
 /// Exact peer and publication supplied by trusted enrollment.
@@ -1160,6 +1357,13 @@ pub async fn connect_onion_channel_over(
         IsolatedOnionChannel::Dod(io) => {
             let locator = io.locator().clone();
             (io.into_io(), locator, ClientChannel::Dod)
+        }
+        IsolatedOnionChannel::Domain(channel, io) => {
+            if io.scope() != domain_isolation(channel)? {
+                return Err(ConnectFailure::new(ConnectStage::Trust, ConnectFailureKind::PinMismatch));
+            }
+            let locator = io.locator().clone();
+            (io.into_io(), locator, channel)
         }
     };
     connect_isolated_channel(stream, &dialed, channel, target, local, verifier, options, transport, cancellation, lifetime).await
@@ -1317,6 +1521,179 @@ pub async fn connect_assistant_work_driver_over(
     .map(AssistantWorkDriverConnection::new)
 }
 
+/// Authenticate a platform's sealed stream for endpoint diagnostics only.
+#[cfg(feature = "onion-files")]
+pub async fn connect_endpoint_over(
+    stream: harw_onion::DialedIsolatedOnionStream,
+    target: PinnedOnionPublication<'_>,
+    local: &LocalNode,
+    verifier: &dyn NodeVerifier,
+    transport: &ClientOptions,
+    cancellation: &ConnectCancellation,
+    lifetime: crate::ChannelLiveness,
+) -> Result<crate::EndpointConnection, ConnectFailure> {
+    let node = target.node.clone();
+    let fingerprint = target.key_fingerprint;
+    let source = AssistantReceiptSource::pinned(&local.identity, target.locator);
+    let channel = connect_onion_channel_over(
+        IsolatedOnionChannel::Domain(ClientChannel::Endpoint, stream),
+        target, local, verifier, crate::endpoint::connect_options(), transport, cancellation, lifetime,
+    ).await?;
+    Ok(crate::EndpointConnection::new(AssistantPresentationConnection::new(
+        channel, node, fingerprint, source,
+    )))
+}
+
+/// Authenticate a platform's sealed stream for one lifecycle request.
+#[cfg(feature = "onion-files")]
+pub async fn connect_assistant_lifecycle_over(
+    stream: DialedAssistantOnionStream,
+    target: PinnedOnionPublication<'_>,
+    local: &LocalNode,
+    verifier: &dyn NodeVerifier,
+    transport: &ClientOptions,
+    cancellation: &ConnectCancellation,
+    lifetime: crate::ChannelLiveness,
+) -> Result<AssistantLifecycleConnection, ConnectFailure> {
+    connect_assistant_over(
+        stream,
+        target,
+        local,
+        verifier,
+        assistant_lifecycle::connect_options(),
+        transport,
+        cancellation,
+        lifetime,
+    )
+    .await
+    .map(AssistantLifecycleConnection::new)
+}
+
+/// Authenticate a platform's sealed stream for one settings request.
+#[cfg(feature = "onion-files")]
+pub async fn connect_assistant_settings_over(
+    stream: DialedAssistantOnionStream,
+    target: PinnedOnionPublication<'_>,
+    local: &LocalNode,
+    verifier: &dyn NodeVerifier,
+    transport: &ClientOptions,
+    cancellation: &ConnectCancellation,
+    lifetime: crate::ChannelLiveness,
+) -> Result<AssistantSettingsConnection, ConnectFailure> {
+    connect_assistant_over(
+        stream,
+        target,
+        local,
+        verifier,
+        assistant_settings::connect_options(),
+        transport,
+        cancellation,
+        lifetime,
+    )
+    .await
+    .map(AssistantSettingsConnection::new)
+}
+
+/// Authenticate a platform's sealed stream for one inbox request.
+#[cfg(feature = "onion-files")]
+pub async fn connect_assistant_inbox_over(
+    stream: DialedAssistantOnionStream,
+    target: PinnedOnionPublication<'_>,
+    local: &LocalNode,
+    verifier: &dyn NodeVerifier,
+    transport: &ClientOptions,
+    cancellation: &ConnectCancellation,
+    lifetime: crate::ChannelLiveness,
+) -> Result<AssistantInboxConnection, ConnectFailure> {
+    connect_assistant_over(
+        stream,
+        target,
+        local,
+        verifier,
+        assistant_inbox::connect_options(),
+        transport,
+        cancellation,
+        lifetime,
+    )
+    .await
+    .map(AssistantInboxConnection::new)
+}
+
+/// Authenticate a platform's sealed stream for one device permissions read.
+#[cfg(feature = "onion-files")]
+pub async fn connect_assistant_permissions_over(
+    stream: DialedAssistantOnionStream,
+    target: PinnedOnionPublication<'_>,
+    local: &LocalNode,
+    verifier: &dyn NodeVerifier,
+    transport: &ClientOptions,
+    cancellation: &ConnectCancellation,
+    lifetime: crate::ChannelLiveness,
+) -> Result<AssistantPermissionsConnection, ConnectFailure> {
+    connect_assistant_over(
+        stream,
+        target,
+        local,
+        verifier,
+        assistant_permissions::connect_options(),
+        transport,
+        cancellation,
+        lifetime,
+    )
+    .await
+    .map(AssistantPermissionsConnection::new)
+}
+
+/// Authenticate a platform's sealed stream for one device setup read.
+#[cfg(feature = "onion-files")]
+pub async fn connect_assistant_setup_over(
+    stream: DialedAssistantOnionStream,
+    target: PinnedOnionPublication<'_>,
+    local: &LocalNode,
+    verifier: &dyn NodeVerifier,
+    transport: &ClientOptions,
+    cancellation: &ConnectCancellation,
+    lifetime: crate::ChannelLiveness,
+) -> Result<AssistantSetupConnection, ConnectFailure> {
+    connect_assistant_over(
+        stream,
+        target,
+        local,
+        verifier,
+        assistant_setup::connect_options(),
+        transport,
+        cancellation,
+        lifetime,
+    )
+    .await
+    .map(AssistantSetupConnection::new)
+}
+
+/// Authenticate a platform's sealed stream for one personal notebook operation.
+#[cfg(feature = "onion-files")]
+pub async fn connect_assistant_workbench_over(
+    stream: DialedAssistantOnionStream,
+    target: PinnedOnionPublication<'_>,
+    local: &LocalNode,
+    verifier: &dyn NodeVerifier,
+    transport: &ClientOptions,
+    cancellation: &ConnectCancellation,
+    lifetime: crate::ChannelLiveness,
+) -> Result<AssistantWorkbenchConnection, ConnectFailure> {
+    connect_assistant_over(
+        stream,
+        target,
+        local,
+        verifier,
+        assistant_workbench::connect_options(),
+        transport,
+        cancellation,
+        lifetime,
+    )
+    .await
+    .map(AssistantWorkbenchConnection::new)
+}
+
 /// Authenticate a platform's sealed stream for one Persona revision read.
 #[cfg(feature = "onion-files")]
 pub async fn connect_assistant_persona_revision_over(
@@ -1470,10 +1847,25 @@ async fn finish(
     cancellation: &ConnectCancellation,
     lifetime: Option<crate::ChannelLiveness>,
 ) -> Result<RemoteConnection, ConnectFailure> {
+    let mut bounded;
+    let options = if let Some((bytes, items)) = channel.domain_limits() {
+        if !options.requested_caps.is_some_and(|caps| channel.domain_hello(
+            harw_protocol::session_wire::SESSION_WIRE_MINOR, caps, &options.features,
+        )) {
+            return Err(ConnectFailure::new(ConnectStage::Configuration, ConnectFailureKind::UnsupportedRoute));
+        }
+        bounded = options.clone();
+        bounded.limits.max_message_bytes = bytes.min(options.limits.max_message_bytes);
+        bounded.limits.max_frame_bytes = bytes.min(options.limits.max_frame_bytes);
+        bounded.limits.max_in_flight = items.min(options.limits.max_in_flight);
+        bounded.limits.response_buffer = (items + 1).min(options.limits.response_buffer);
+        &bounded
+    } else { options };
     // Bind profile connects to the exact key that verified the handshake.
     // The preflight snapshot alone is insufficient for a dynamic verifier.
+    let authenticated_key = verified_node_key(&client, peer.node);
     if (peer.fingerprint.is_some() || channel != ClientChannel::Session)
-        && !verified_node_key(&client, peer.node)
+        && !authenticated_key
             .is_some_and(|key| peer.fingerprint.is_none_or(|expected| key == expected))
     {
         return Err(ConnectFailure::new(
@@ -1494,7 +1886,7 @@ async fn finish(
     )
     .await?
     .map_err(upgrade_failure)?;
-    let connection = during(
+    let mut connection = during(
         ConnectStage::SessionHello,
         deadline,
         cancellation,
@@ -1502,6 +1894,11 @@ async fn finish(
     )
     .await?
     .map_err(hello_failure)?;
+    #[cfg(feature = "onion-files")]
+    { connection.authenticated_key = authenticated_key; }
+    if channel.domain_route().is_some() {
+        connection.isolated_domain = Some(channel);
+    }
     if channel == ClientChannel::Files
         && (connection.hello_ack().granted != harw_protocol::session_wire::ClientCaps::NONE
             || connection.require_cloud_files().is_err())
@@ -1511,6 +1908,15 @@ async fn finish(
             ConnectStage::SessionHello,
             ConnectFailureKind::UnsupportedRoute,
         ));
+    }
+    #[cfg(feature = "onion-files")]
+    if channel.domain_route().is_some() && !connection.exact_hello_ack().is_some_and(|ack| {
+        Some(ack.granted) == options.requested_caps
+            && channel.domain_hello(ack.wire_minor, ack.granted, &ack.features)
+            && ack.features.iter().all(|feature| options.features.contains(feature))
+    }) {
+        connection.abort_transport();
+        return Err(ConnectFailure::new(ConnectStage::SessionHello, ConnectFailureKind::UnsupportedRoute));
     }
     if channel == ClientChannel::Dod {
         use harw_protocol::session_wire::{ClientCaps, features};
@@ -1528,6 +1934,7 @@ async fn finish(
             features::DOD_ANSWER_V1,
             features::DOD_ANSWER_RECEIPT_V1,
             features::DOD_INBOX_PAGES_V1,
+            features::DOD_ASSIGNED_V1,
         ];
         if ack.granted != caps
             || ack.features.iter().any(|feature| !allowed.contains(&feature.as_str()))
@@ -1541,8 +1948,9 @@ async fn finish(
         }
     }
     #[cfg(feature = "onion-files")]
-    if channel == ClientChannel::Assistant
-        && !assistant_presentation::negotiated_connection(&connection, options)
+    if matches!(channel, ClientChannel::Assistant | ClientChannel::Endpoint)
+        && ((channel == ClientChannel::Endpoint) != (options.features.as_slice() == [harw_protocol::endpoint::FEATURE])
+            || !assistant_presentation::negotiated_connection(&connection, options))
     {
         connection.abort_transport();
         return Err(ConnectFailure::new(

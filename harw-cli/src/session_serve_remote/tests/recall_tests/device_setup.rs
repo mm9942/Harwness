@@ -180,6 +180,7 @@ description = "Private fixture text"
     assert!(fs::read_dir(state.join("transcripts"))?.next().is_none());
     assert!(fs::read_dir(slot.join("transcripts"))?.next().is_none());
     first.profile_policy = Some(harw_session_host::uia_catalog::PersonalUiaProfilePolicy {
+        device_choices: None,
         owner_device: b,
         membership_revision: 2,
         destinations: [(

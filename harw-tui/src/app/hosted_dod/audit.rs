@@ -15,7 +15,7 @@ impl<'a> History<'a> {
     pub(super) fn from_snapshot(view: &'a DodSnapshot) -> Self {
         Self::new(
             view.as_of_unix,
-            view.defense_audit_state,
+            view.current_defense_audit_state(),
             view.defense_audit.as_ref(),
         )
     }
@@ -24,7 +24,7 @@ impl<'a> History<'a> {
         let (status, published, audit) = match (state, audit) {
             (DodDefenseAuditState::Missing, None) => ("unavailable", None, None),
             (DodDefenseAuditState::Stale, Some(history)) if history.validate_at(as_of) => {
-                ("out of date at snapshot", Some(history.written_unix), None)
+                ("out of date · refresh the source", Some(history.written_unix), None)
             }
             (DodDefenseAuditState::Verified, Some(history)) if history.validate_at(as_of) => (
                 "verified history at snapshot",
@@ -58,14 +58,14 @@ impl<'a> History<'a> {
             };
             line.push_str(&format!(" · {} recorded outcomes{scope}", audit.rows.len()));
         }
-        line.push_str(" · current containment unknown");
+        line.push_str(" · journal only, current containment unknown from history");
         line
     }
 
     pub(super) fn body(&self, selected: usize) -> String {
         let mut lines = vec![
             format!("Snapshot {} · {}", self.as_of, self.status),
-            "Current containment and Warden holds are unknown.".into(),
+            "Current containment and Warden holds are unknown. Check live evidence in Findings.".into(),
         ];
         if let Some(time) = self.published {
             lines.push(format!("Journal published {time}"));

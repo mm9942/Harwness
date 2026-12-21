@@ -125,7 +125,7 @@ pub fn format_request_diagnostics(d: &harw_types::RequestDiagnostics) -> String 
     let s = &d.size;
     let observed = d.observed_usage.as_ref();
     let prompt = observed.map(harw_types::TokenUsage::prompt_tokens);
-    format!(
+    let mut report = format!(
         "Letzte Modellrunde (geschätzt): {} Tokens / {} Byte\n  System: {}, Instruktionen: {}, Daten: {}, Verlauf: {}, Medienäquivalent: {}, Tool-Schemas: {} Byte\n  Legacy-Kontext (nicht im HTTP-Prompt): {} Byte\n  Tools: {}, Fragmente: {} aufgenommen / {} ausgelassen, Verlaufseinträge entfernt: {}\n  Gemeldet: Prompt {}, Cache-Read {}, Cache-Write {}, Output {}, Reasoning {} Tokens",
         d.estimated_prompt_tokens,
         s.total_bytes(),
@@ -145,7 +145,35 @@ pub fn format_request_diagnostics(d: &harw_types::RequestDiagnostics) -> String 
         opt(observed.and_then(|usage| usage.cache_write_tokens)),
         opt(observed.map(|usage| usage.output_tokens)),
         opt(observed.and_then(|usage| usage.reasoning_tokens)),
-    )
+    );
+    if let Some(i) = d.inspector.as_deref().filter(|i| i.valid_labels()) {
+        let e = &i.estimated;
+        let o = &i.omissions;
+        let model = i.model_id.as_deref().unwrap_or("n/v");
+        let revision = i.revision.as_deref().unwrap_or("n/v");
+        let compacted = if i.preflight_compaction { "ja" } else { "nein" };
+        let residual = d.residual_tokens().map_or_else(|| "n/v".to_owned(), |v| format!("{v:+}"));
+        let cost = i.ceiling.map_or_else(|| "n/v".to_owned(), |c| {
+            format!("{} von {} Kosteneinheiten (gewährt {})", c.spent, c.limit, c.granted)
+        });
+        report.push_str(&format!(
+            "\n  Runde {} · {} · {} · Modell {} · Quellrevision {}\n  Geschätzte Tokens für System {}, Instruktionen {}, Daten {}, Verlauf {}, Medien {}, Tool-Schemas {}\n  Abweichung zum gemeldeten Prompt {} Tokens (u. a. Rahmen, Replay, Tokenisierung)\n  Kontextbudget {} · vor dem Senden verdichtet {}\n  Ausgelassen wegen Budget {}, Obergrenze {}, Programm {}, Ersetzung {}, sonstige {}",
+            i.round, i.mode, i.role, model, revision, e.system, e.instructions, e.data, e.history,
+            e.media, e.tool_schemas, residual, cost, compacted, o.over_budget,
+            o.below_ceiling, o.excluded_by_program, o.superseded, o.other,
+        ));
+        for (kind, ids, count) in [
+            ("Tool", &i.tool_ids, d.offered_tools),
+            ("Skill", &i.skill_ids, i.skill_count),
+        ] {
+            report.push_str(&format!("\n  {kind}-IDs ({} von {count})", ids.len()));
+            if !ids.is_empty() {
+                report.push(' ');
+                report.push_str(&ids.join(" "));
+            }
+        }
+    }
+    report
 }
 
 /// Leerer Argument-Container für die `/status`-Operation.
@@ -662,6 +690,37 @@ mod tests {
              Ausgabe-Reserve 20000, letzte Kompaktierung: 150000→40000 Tokens \
              (auto, zusammengefasst, 3 Ergebnisse ausgelassen)"
         );
+    }
+
+    #[test]
+    fn request_inspector_formats_cost_aliases_and_signed_residual_without_untrusted_labels() {
+        let mut d = harw_types::RequestDiagnostics {
+            estimated_prompt_tokens: 120,
+            inspector: Some(Box::new(harw_types::RequestInspector {
+                round: 2,
+                mode: "plan".to_owned(),
+                role: "agent".to_owned(),
+                skill_ids: vec!["a2b3c4d5e6f78901".to_owned()],
+                skill_count: 1,
+                ceiling: Some(harw_types::AdmittedContextCost { spent: 5, limit: 6, granted: 20 }),
+                ..Default::default()
+            })),
+            observed_usage: Some(harw_types::TokenUsage {
+                input_tokens: 10, cached_tokens: Some(90), cache_write_tokens: Some(5),
+                cache_separate: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let report = super::format_request_diagnostics(&d);
+        assert!(report.contains("Runde 2"));
+        assert!(report.contains("5 von 6 Kosteneinheiten (gewährt 20)"));
+        assert!(report.contains("Prompt -15 Tokens"));
+        assert!(report.contains("a2b3c4d5e6f78901"));
+        if let Some(i) = d.inspector.as_mut() {
+            i.tool_ids.push("private label".to_owned());
+        }
+        assert!(!super::format_request_diagnostics(&d).contains("private label"));
     }
 
     #[test]

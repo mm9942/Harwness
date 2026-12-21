@@ -12,6 +12,28 @@ pub const MAX_ASSISTANT_SUBMIT_TEXT_BYTES: usize = 4 * 1024;
 pub const MAX_ASSISTANT_SUBMIT_MESSAGE_BYTES: usize = 16 * 1024;
 const MAX_REQUEST_ID_BYTES: usize = 96;
 const PERSONAL_AUTHOR_ITEM_PREFIX: &str = "personal-";
+const PERSONAL_INTERACTION_PREFIX: &str = "uia-opening-v1-";
+
+/// Encode the coordinator-derived source digest for an assistant opening.
+/// It does not identify a user request, approval or completed work origin.
+///
+/// # Errors
+/// Returns the item identifier validation error if the encoding is invalid.
+pub fn personal_interaction_item_id(digest: ContentDigest) -> Result<ItemId, InvalidId> {
+    ItemId::try_from_str(format!("{PERSONAL_INTERACTION_PREFIX}{digest}"))
+}
+
+/// An origin indicator for private transcript exclusion and presentation.
+/// Matching an identifier supplies no authority.
+#[must_use]
+pub fn is_personal_interaction_item_id(id: &ItemId) -> bool {
+    id.as_str()
+        .strip_prefix(PERSONAL_INTERACTION_PREFIX)
+        .is_some_and(|suffix| {
+            suffix.len() == 64
+                && suffix.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        })
+}
 
 /// Encode the coordinator-derived source digest for a canonical user item.
 /// The digest must come from the trusted coordinator's provenance check.

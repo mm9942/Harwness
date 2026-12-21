@@ -67,9 +67,18 @@ pub struct RolloverAdmission {
     genesis: OnionLocator,
     routes: watch::Receiver<CommittedRoutes>,
     receipts: mpsc::Sender<CommitReceiptRequest>,
+    pub(super) policy_revision: u64,
+    others: Arc<[RequiredRecipient]>,
+    pub(super) roster: Option<Arc<dyn Fn()->bool+Send+Sync>>,
+}
+
+struct RequiredRecipient {
+    admission: RolloverAdmission,
+    probes: watch::Receiver<Vec<RolloverProbeRoute>>,
 }
 
 pub struct CommitReceiptRequest {
+    scope: Arc<RouteScope>,
     action: CommitReceiptAction,
     result: oneshot::Sender<Result<Option<CommittedAck>, ()>>,
 }
@@ -80,6 +89,10 @@ pub enum CommitReceiptAction {
 }
 
 impl CommitReceiptRequest {
+    pub fn scope(&self) -> &RouteScope {
+        self.scope.as_ref()
+    }
+
     pub fn into_parts(
         self,
     ) -> (
@@ -108,6 +121,7 @@ impl AuthenticatedCommitAck {
             && self.witness.is_live()
             && !self.witness.is_dialer()
             && !self.host.is_draining()
+            && self.route.admission.roster.as_ref().is_none_or(|check|check())
             && matches_version(&self.ack.candidate, &self.route.publication)
     }
 
@@ -118,7 +132,7 @@ impl AuthenticatedCommitAck {
                 .verify_rollover_recipient(
                     &self.identity,
                     self.ack.scope.enrollment_revision,
-                    self.ack.scope.policy_revision,
+                    self.route.admission.policy_revision,
                 )
                 .await
                 .ok()?
@@ -155,6 +169,9 @@ impl RolloverAdmissionOwner {
         Ok((
             Self(owner),
             RolloverAdmission {
+                policy_revision: scope.policy_revision,
+                others: Arc::from([]),
+                roster: None,
                 scope: Arc::new(scope),
                 genesis,
                 routes,
@@ -178,6 +195,51 @@ impl RolloverAdmissionOwner {
 }
 
 impl RolloverAdmission {
+    /// Mount independently enrolled journals on one physical Client service.
+    /// No client-provided selector can change its channel-bound recipient.
+    pub fn with_required_recipients(
+        mut self,
+        policy_revision: u64,
+        participants: Vec<(Self, watch::Receiver<Vec<RolloverProbeRoute>>)>,
+        roster: Arc<dyn Fn()->bool+Send+Sync>,
+    ) -> Result<Self,ListenerError> {
+        if participants.is_empty() || participants.len() > 8 || !self.others.is_empty()
+            || policy_revision < self.scope.policy_revision
+        {
+            return Err(ListenerError::UnknownPeer);
+        }
+        let mut others: Vec<RequiredRecipient> = Vec::new();
+        for (mut child,probes) in participants {
+            let scope = child.scope.as_ref();
+            if !child.others.is_empty()
+                || scope.deployment != self.scope.deployment || scope.node != self.scope.node
+                || scope.tenant != self.scope.tenant || scope.service != self.scope.service
+                || scope.plane != self.scope.plane
+                || scope.transport_fingerprint != self.scope.transport_fingerprint
+                || scope.policy_revision > policy_revision
+                || self.routes.borrow().active != child.routes.borrow().active
+                || std::iter::once(self.scope.as_ref()).chain(others.iter().map(|r| r.admission.scope.as_ref())).any(|other|
+                      other.recipient_node == scope.recipient_node ||
+                      other.recipient_fingerprint == scope.recipient_fingerprint)
+            {
+                return Err(ListenerError::UnknownPeer);
+            }
+            child.receipts = self.receipts.clone();
+            child.policy_revision = policy_revision;
+            child.roster = Some(Arc::clone(&roster));
+            others.push(RequiredRecipient { admission: child, probes });
+        }
+        self.policy_revision = policy_revision;
+        self.roster = Some(roster);
+        self.others = Arc::from(others);
+        Ok(self)
+    }
+
+    async fn enrolled_group(&self) -> bool {
+        let Some(check) = self.roster.clone() else { return true; };
+        tokio::task::spawn_blocking(move || check()).await.unwrap_or(false)
+    }
+
     /// Check the exact live publisher currently admitted for new work.
     pub fn current_publication(&self, publication: &OnionPublication) -> bool {
         self.with_current_publication(publication, || ()).is_some()
@@ -368,9 +430,41 @@ impl ScopedPublication {
         listener: &ListenerAdmission,
         request: Request<Incoming>,
     ) -> Response<NodeBody> {
+        if !self.admission.others.is_empty() {
+            if !self.controls() {
+                return box_response(status(StatusCode::NOT_FOUND, ""));
+            }
+            if let Some(witness) = owner_process_channel_binding_of(&request)
+                && let Some(other) = self.admission.others.iter().find(|recipient| {
+                    let scope = &recipient.admission.scope;
+                    witness.peer().node_id.as_str() == scope.recipient_node
+                        && witness.verified_peer_key_fingerprint() == Some(scope.recipient_fingerprint)
+                })
+            {
+                let mut selected = self.clone();
+                selected.admission = other.admission.clone();
+                selected.probe = self.probe.as_ref().and_then(|probe| {
+                    let mut probe = probe.clone();
+                    probe.route = other.probes.borrow().iter()
+                        .find(|route| route.matches_publication(&self.publication))?.clone();
+                    probe.rollover = Some(selected.admission.clone());
+                    Some(probe)
+                });
+                return selected.scoped_control(handler,listener,request).await;
+            }
+        }
+        self.scoped_control(handler,listener,request).await
+    }
+
+    async fn scoped_control(
+        &self,
+        handler: &UpgradeHandler,
+        listener: &ListenerAdmission,
+        request: Request<Incoming>,
+    ) -> Response<NodeBody> {
         let missing = || box_response(status(StatusCode::NOT_FOUND, ""));
         let refusal = || box_response(status(StatusCode::FORBIDDEN, ""));
-        if !self.controls() || !listener.enabled() {
+        if !self.controls() || !listener.enabled() || !self.admission.enrolled_group().await {
             return missing();
         }
         if request.uri().path() == PROBE_PATH {
@@ -392,7 +486,7 @@ impl ScopedPublication {
         let Some(witness) = owner_process_channel_binding_of(&request) else {
             return refusal();
         };
-        if !member_is_current(handler, scope, &witness).await
+        if !member_is_current(handler, scope, &witness, self.admission.policy_revision).await
             || !self.controls()
             || !listener.enabled()
         {
@@ -411,6 +505,9 @@ impl ScopedPublication {
         if body.len() > MAX_ROLLOVER_STATE {
             return missing();
         }
+        if !self.admission.enrolled_group().await || !self.controls() || !listener.enabled() {
+            return refusal();
+        }
         json_response(body)
     }
 
@@ -427,7 +524,7 @@ impl ScopedPublication {
         let Some(witness) = owner_process_channel_binding_of(&request) else {
             return denied();
         };
-        let Some(identity) = current_member(handler, scope, &witness).await else {
+        let Some(identity) = current_member(handler, scope, &witness, self.admission.policy_revision).await else {
             return denied();
         };
         let action = if request.method() == Method::GET {
@@ -469,7 +566,7 @@ impl ScopedPublication {
         if self
             .admission
             .receipts
-            .try_send(CommitReceiptRequest { action, result })
+            .try_send(CommitReceiptRequest { scope: Arc::clone(scope), action, result })
             .is_err()
         {
             return unavailable();
@@ -478,7 +575,8 @@ impl ScopedPublication {
             Ok(Ok(Ok(Some(ack)))) => {
                 if !self.controls()
                     || !listener.enabled()
-                    || !member_is_current(handler, scope, &witness).await
+                    || !self.admission.enrolled_group().await
+                    || !member_is_current(handler, scope, &witness, self.admission.policy_revision).await
                 {
                     return denied();
                 }
@@ -566,8 +664,9 @@ impl StreamIntake {
 /// Take the exact Commit from the trusted controller's durable route state.
 /// A candidate or an uncommitted handover cannot provide this record.
 fn hub_successor_record(routes: &CommittedRoutes, scope: &RouteScope) -> Option<Digest> {
-    // The local signed controller bounds its complete history to 32 entries.
-    if routes.active.generation <= 1 || routes.completed.len() > 32 {
+    if routes.active.generation <= 1
+        || routes.completed.len() > harw_protocol::onion_rollover::MAX_RETAINED_DECISIONS
+    {
         return None;
     }
     let mut record = None;

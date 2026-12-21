@@ -378,6 +378,7 @@ pub(crate) fn assemble_personal_uia_work(
     definition: harw_protocol::uia::DefinitionRef,
     route: harw_session_host::uia_catalog::PersonalUiaModelRoute,
     admission: harw_runtime::model::PersonalWorkAdmission,
+    driver: Option<Arc<dyn harw_ops::work_driver::personal::PersonalDriverControl>>,
 ) -> Result<(Arc<RuntimeAssembly>, TuiSessionWiring), String> {
     let (mut config, agents) = load_chat_config(&spec)?;
     config.harness.active_agent_definition = None;
@@ -401,6 +402,7 @@ pub(crate) fn assemble_personal_uia_work(
     let factory = ChatTuiFactory::new(inputs, configured_model_source, Vec::new());
     factory.assemble_with(Some(root_id), |builder| {
         builder.personal_work(definition, route.provider, route.model, admission)
+            .personal_driver_control(driver)
     })
 }
 

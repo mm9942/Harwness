@@ -11,7 +11,9 @@ use tokio::sync::OnceCell;
 
 use super::{PinnedSource, Route};
 
+mod assigned;
 mod journal;
+pub(crate) use assigned::AssignmentVisit;
 
 pub(super) struct Source {
     pinned: Arc<PinnedSource>,
@@ -25,6 +27,10 @@ impl Source {
     pub(super) async fn from_pinned(
         pinned: Arc<PinnedSource>,
     ) -> Result<Arc<dyn HostedDodSource>, String> {
+        Ok(Arc::new(Self::open(pinned).await?))
+    }
+
+    async fn open(pinned: Arc<PinnedSource>) -> Result<Self, String> {
         let Route::Onion(locator) = &pinned.route else {
             return Err("DoD requires this worker's pinned Onion route.".into());
         };
@@ -60,13 +66,13 @@ impl Source {
         } else {
             (binding, previous_binding)
         };
-        Ok(Arc::new(Self {
+        Ok(Self {
             pinned,
             profile,
             client: OnceCell::new(),
             binding,
             previous_binding,
-        }))
+        })
     }
 
     async fn verify(&self) -> Result<(), String> {

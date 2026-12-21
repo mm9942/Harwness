@@ -1,12 +1,18 @@
 //! Explicit owner review of instance-local descriptive Persona changes.
 
+pub(crate) mod calendar;
+pub(crate) mod learning;
 mod store;
 
 use std::{fs::File, io::Read, path::Path};
 
 pub(crate) use store::Snapshot;
 
-use harw_runtime::personal_persona::PersonalPersonaOverrides;
+use harw_agent_dsl::persona::{Initiative, PersonaAge};
+use harw_core::turn_loop::PersonalTurnPurpose;
+use harw_runtime::personal_persona::{
+    PersonaFields, PersonalPersonaOverrides, PreferenceField, PreferenceScope,
+};
 use harw_session_host::{HostError, uia_catalog::PersonalUiaRecord};
 use harw_types::ContentDigest;
 use serde::Deserialize;
@@ -41,6 +47,52 @@ pub(crate) fn disclosure_digest(revision: u64, projection: ContentDigest) -> Con
     ContentDigest::of(&bytes)
 }
 
+/// Only a leading Persona selection can change the trusted conversation
+/// purpose. Quoted options and all fact selectors stay ordinary conversation.
+pub(crate) fn purpose(text: &str) -> PersonalTurnPurpose {
+    checked_purpose(text).unwrap_or(PersonalTurnPurpose::Converse)
+}
+
+pub(crate) fn checked_purpose(text: &str) -> Option<PersonalTurnPurpose> {
+    use PersonalTurnPurpose::*;
+    let Some(rest) = text.strip_prefix("/persona --purpose=") else {
+        return Some(Converse);
+    };
+    let (kind, body) = rest.split_once(' ')?;
+    if body.trim().is_empty() {
+        return None;
+    }
+    Some(match kind {
+        "converse" => Converse,
+        "plan" => Plan,
+        "explain" => Explain,
+        "explore-idea" => ExploreIdea,
+        "draft" => Draft,
+        _ => return None,
+    })
+}
+
+/// Preserve exact historical Converse approvals. A projection with identical
+/// bytes in two different contexts still needs the selected purpose's grant.
+pub(crate) fn purpose_disclosure_digest(
+    purpose: PersonalTurnPurpose,
+    revision: u64,
+    projection: ContentDigest,
+) -> ContentDigest {
+    let digest = disclosure_digest(revision, projection);
+    let tag = match purpose {
+        PersonalTurnPurpose::Converse => return digest,
+        PersonalTurnPurpose::Explain => 1,
+        PersonalTurnPurpose::ExploreIdea => 2,
+        PersonalTurnPurpose::Draft => 3,
+        PersonalTurnPurpose::Plan => 4,
+    };
+    let mut bytes = b"harw.personal-uia.persona-purpose/v1\0".to_vec();
+    bytes.push(tag);
+    bytes.extend_from_slice(digest.to_string().as_bytes());
+    ContentDigest::of(&bytes)
+}
+
 pub(crate) enum Edit {
     Show,
     Change(Changes),
@@ -48,31 +100,45 @@ pub(crate) enum Edit {
 }
 
 /// Missing members leave their current override unchanged. Unknown fields fail.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub(crate) struct Changes {
-    #[serde(default)]
-    name: Field,
-    #[serde(default)]
-    self_description: Field,
-    #[serde(default)]
-    communication_style: Field,
+    name: Field<String>,
+    self_description: Field<String>,
+    communication_style: Field<String>,
+    gender: Field<String>,
+    pronouns: Field<Vec<String>>,
+    form_of_address: Field<String>,
+    age: Field<PersonaAge>,
+    traits: Field<Vec<String>>,
+    interests: Field<Vec<String>>,
+    humor: Field<String>,
+    relationship_style: Field<String>,
+    language: Field<String>,
+    initiative: Field<Initiative>,
+    user_form_of_address: Field<String>,
+    working_style: Field<String>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Field {
-    #[default]
+enum Field<T> {
     #[serde(skip)]
     Unchanged,
     Inherit,
-    Set(String),
+    Set(T),
 }
 
-impl Field {
-    fn resolve(self, previous: Option<&str>) -> Option<String> {
+impl<T> Default for Field<T> {
+    fn default() -> Self {
+        Self::Unchanged
+    }
+}
+
+impl<T: Clone> Field<T> {
+    fn resolve(self, previous: &Option<T>) -> Option<T> {
         match self {
-            Self::Unchanged => previous.map(str::to_owned),
+            Self::Unchanged => previous.clone(),
             Self::Inherit => None,
             Self::Set(value) => Some(value),
         }
@@ -84,13 +150,56 @@ impl Changes {
         self,
         previous: &PersonalPersonaOverrides,
     ) -> Result<PersonalPersonaOverrides, HostError> {
-        PersonalPersonaOverrides::new(
-            self.name.resolve(previous.name()),
-            self.self_description.resolve(previous.self_description()),
-            self.communication_style
-                .resolve(previous.communication_style()),
-        )
-        .map_err(|_| HostError::Protocol("Ungültige beschreibende Persona-Felder.".into()))
+        // An explicit edit clears the former learned layer for just that
+        // field, including when the owner chooses to inherit the base again.
+        let preferences = previous
+            .preferences()
+            .iter()
+            .copied()
+            .filter(|row| match row.value.field() {
+                PreferenceField::SelfDescription => {
+                    matches!(self.self_description, Field::Unchanged)
+                }
+                PreferenceField::CommunicationStyle => {
+                    matches!(self.communication_style, Field::Unchanged)
+                }
+                PreferenceField::Interests => matches!(self.interests, Field::Unchanged),
+                PreferenceField::WorkingStyle => matches!(self.working_style, Field::Unchanged),
+            })
+            .collect();
+        macro_rules! fields {
+            ($($field:ident),+ $(,)?) => {
+                PersonaFields { $($field: self.$field.resolve(&previous.owner().$field)),+ }
+            };
+        }
+        let fields = fields!(
+            name,
+            self_description,
+            communication_style,
+            gender,
+            pronouns,
+            form_of_address,
+            age,
+            traits,
+            interests,
+            humor,
+            relationship_style,
+            language,
+            initiative,
+            user_form_of_address,
+            working_style,
+        );
+        let text = serde_json::to_string(&fields).map_err(|_| HostError::Revoked)?;
+        if harw_memory::facts::redact(&text) != text
+            || harw_memory::learning_gate::looks_like_instruction(&text)
+        {
+            return Err(HostError::Denied(
+                "Persona-Felder enthalten vertrauliche Daten oder Anweisungen.".into(),
+            ));
+        }
+        PersonalPersonaOverrides::try_from(fields)
+            .map(|fields| fields.with_preferences(preferences))
+            .map_err(|_| HostError::Protocol("Ungültige beschreibende Persona-Felder.".into()))
     }
 }
 
@@ -103,6 +212,9 @@ impl Edit {
             .map_err(|_| "Persona-Patch konnte nicht gelesen werden.")?;
         if bytes.len() > MAX_PATCH_BYTES {
             return Err("Persona-Patch ist zu groß.".into());
+        }
+        if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
+            return Err("Persona-Patch muss ein JSON-Objekt sein.".into());
         }
         serde_json::from_slice(&bytes)
             .map(Self::Change)
@@ -121,8 +233,9 @@ pub(crate) fn apply(
         .with_current_work_directory(move |directory, record| {
             let (base, _) = installed_persona_base(home, target, record)?;
             let previous = store::current(directory, record)?;
+            let now = jiff::Timestamp::now();
             let current = base
-                .with_owner_overrides(&previous.fields)
+                .at(&previous.fields, PreferenceScope::Converse, now)
                 .map_err(|_| HostError::Revoked)?;
             let (next_fields, restored) = match action {
                 Edit::Show => {
@@ -130,6 +243,10 @@ pub(crate) fn apply(
                         "state": "current", "instance": record.instance.instance_id,
                         "definition": record.definition, "config_revision": record.config_revision,
                         "persona_revision": previous.revision, "projection": current,
+                        "owner": previous.fields.owner(), "age_anchor": current.age_anchor(),
+                        "created_at": record.created_at,
+                        "calendar": calendar::status(current.age_anchor(), now),
+                        "learning": learning::summary(directory, record, &previous)?,
                     }));
                 }
                 Edit::Change(fields) => (fields.apply(&previous.fields)?, None),
@@ -143,9 +260,15 @@ pub(crate) fn apply(
                     )
                 }
             };
+            learning::validate_all(&base, &next_fields, now)?;
             let next = base
-                .with_owner_overrides(&next_fields)
+                .at(&next_fields, PreferenceScope::Converse, now)
                 .map_err(|_| HostError::Protocol("Ungültige effektive Persona.".into()))?;
+            if next.age_anchor() != current.age_anchor() && !calendar::available(next.age_anchor(), now) {
+                return Err(HostError::Denied(
+                    "Der Altersanker ist am aktuellen lokalen Datum nicht gültig.".into(),
+                ));
+            }
             let name_changes = current.name() != next.name();
             let changed = next_fields != previous.fields || restored.is_some();
             if confirmation.is_some() && name_changes && !allow_discover_readership {
@@ -188,6 +311,11 @@ pub(crate) fn apply(
                 "persona_revision": revision, "previous_persona_revision": previous.revision,
                 "restore_source": restored, "name_visible_to_discover": name_changes,
                 "previous": current, "proposed": next,
+                "previous_age_anchor": current.age_anchor(), "proposed_age_anchor": next.age_anchor(),
+                "created_at": record.created_at,
+                "previous_calendar": calendar::status(current.age_anchor(), now),
+                "proposed_calendar": calendar::status(next.age_anchor(), now),
+                "owner": next.owner_fields(),
                 "confirmation": confirmation.is_none().then_some(token),
             }))
         })
@@ -213,7 +341,9 @@ fn review_token(
         member.issued_revision,
         record,
         previous,
+        previous.fields.preferences(),
         fields,
+        fields.preferences(),
         restored,
         allow_discover_readership,
     ))

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="chat_fork_unavailable">L’archive de la conversation est indisponible.</string>
+    <string name="chat_fork_identify">Pour modifier ou régénérer, chargez le message exact sur un hôte qui permet de modifier l’historique.</string>
+    <string name="chat_fork_images">Les images des versions antérieures exigent une connexion vérifiée à l’archive.</string>
+    <string name="chat_fork_loading">Attendez que cette discussion soit chargée, puis réessayez de la dupliquer.</string>
+    <string name="chat_fork_failed">Duplication non confirmée. %1$s</string>
+    <string name="chat_fork_read_error">Impossible de vérifier complètement la version antérieure affichée.</string>
+    <string name="chat_fork_mismatch">Cet hôte n’a pas pu confirmer la version antérieure affichée.</string>
+    <string name="chat_fork_disconnected">Après la reconnexion, ouvrez la même duplication pour vérifier son résultat.</string>
+    <string name="chat_fork_stream">%1$s · Réponse en cours</string>
+    <string name="live_change_confirm">Confirmer la modification</string>
+    <string name="live_browser_missing">Aucun navigateur disponible.</string>
+    <string name="live_usage_failed">Android n’a pas pu ouvrir les paramètres d’utilisation de ChatGPT.</string>
+</resources>

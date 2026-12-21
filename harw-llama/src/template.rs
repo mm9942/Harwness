@@ -107,7 +107,7 @@ pub(crate) fn render_prompt(
         match render_jinja(source, input) {
             Ok(prompt) if !prompt.trim().is_empty() => return Ok(prompt),
             Ok(_) => tracing::warn!("chat template rendered an empty prompt; using ChatML"),
-            Err(error) => tracing::warn!(%error, "chat template failed; using ChatML"),
+            Err(_) => tracing::warn!("chat template failed; using ChatML"),
         }
     }
     Ok(chatml_prompt(input))
@@ -212,6 +212,17 @@ mod tests {
             bos_token: "",
             eos_token: "<|im_end|>",
         }
+    }
+
+    #[test]
+    fn private_template_error_cannot_echo_input_or_render_a_fallback() {
+        let messages = [ChatMessage::new("user", "private-fixture-content")];
+        let result = render_private_prompt(
+            Some("{{ raise_exception(messages[0].content) }}"),
+            &input(&messages, false),
+        );
+        assert!(result.is_err());
+        assert!(!format!("{result:?}").contains("private-fixture-content"));
     }
 
     #[test]

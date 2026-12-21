@@ -1,0 +1,152 @@
+package dev.harw.mobile
+
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import uniffi.harw_mobile_ffi.Domain
+import uniffi.harw_mobile_ffi.MobileEndpoint
+import uniffi.harw_mobile_ffi.MobileEndpointActivity
+import uniffi.harw_mobile_ffi.MobileEndpointReview
+import uniffi.harw_mobile_ffi.MobileEndpointVisit
+
+/** Memory-only. No invitation, viewer, cursor or endpoint survives a pause. */
+internal data class EndpointDisclosure(
+    val node: String,
+    val domain: Domain,
+    val capturePermitted: Boolean,
+    val activity: MobileEndpointActivity,
+)
+
+internal fun endpointInvitation(text: String): ULong? =
+    text.takeIf { it.length == 16 && !it.startsWith('0') && it.all { c -> c in '0'..'9' } }?.toULongOrNull()
+
+internal fun WorkspaceState.endpointAnchor() = PinnedOnionAnchor.of(this)?.takeUnless { stopping }
+
+/** Main-thread owner. The native visit independently rechecks the exact carrier. */
+internal class EndpointAccess(
+    private val scope: CoroutineScope,
+    private val states: StateFlow<WorkspaceState>,
+    private val dial: suspend (PinnedOnionAnchor) -> MobileEndpointVisit?,
+) {
+    private val mutableDisclosure = MutableStateFlow<EndpointDisclosure?>(null)
+    val disclosure = mutableDisclosure.asStateFlow()
+    val captures = EndpointCaptureReceipts()
+    private var generation = Any()
+    private val visits = mutableSetOf<MobileEndpointVisit>()
+    private var sharing: MobileEndpointVisit? = null
+
+    suspend fun open(anchor: PinnedOnionAnchor): MobileEndpointVisit? {
+        val epoch = generation
+        if (states.value.endpointAnchor() != anchor || visits.size >= 2) return null
+        val visit = dial(anchor) ?: return null
+        var retained = false
+        try {
+            currentCoroutineContext().ensureActive()
+            if (epoch !== generation || states.value.endpointAnchor() != anchor || visits.size >= 2) return null
+            visits.add(visit)
+            retained = true
+            return visit
+        } finally {
+            if (!retained) retire(visit)
+        }
+    }
+
+    fun current(visit: MobileEndpointVisit, anchor: PinnedOnionAnchor) =
+        visit in visits && states.value.endpointAnchor() == anchor
+
+    fun closeViewer(visit: MobileEndpointVisit) {
+        if (sharing !== visit && visits.remove(visit)) retire(visit)
+    }
+
+    fun stopSharing() {
+        val active = sharing ?: return
+        sharing = null
+        mutableDisclosure.value = null
+        closeViewer(active)
+    }
+
+    fun stopAll() {
+        generation = Any()
+        stopSharing()
+        visits.toList().forEach(::closeViewer)
+    }
+
+    private fun retire(visit: MobileEndpointVisit) {
+        try {
+            visit.retire()
+        } finally {
+            visit.close()
+        }
+    }
+
+    suspend fun share(
+        visit: MobileEndpointVisit, anchor: PinnedOnionAnchor,
+        reviewer: MobileEndpointReview, domain: Domain, allowCapture: Boolean,
+    ): Boolean {
+        if (!current(visit, anchor) || sharing != null) return false
+        var retained = false
+        try {
+            visit.share(reviewer.reviewId, domain, allowCapture, 600u.toUShort())
+            currentCoroutineContext().ensureActive()
+            if (!current(visit, anchor) || sharing != null) return false
+            val first = visit.activity() ?: return false
+            sharing = visit
+            retained = true
+            mutableDisclosure.value = EndpointDisclosure(reviewer.node, domain, allowCapture, first)
+            scope.launch {
+                try {
+                    while (sharing === visit && current(visit, anchor)) {
+                        delay(1_000)
+                        if (sharing !== visit || !current(visit, anchor)) break
+                        val next = visit.activity() ?: break
+                        mutableDisclosure.value = EndpointDisclosure(reviewer.node, domain, allowCapture, next)
+                    }
+                } finally {
+                    if (sharing === visit) stopSharing()
+                }
+            }
+            return true
+        } finally {
+            if (!retained) closeViewer(visit)
+        }
+    }
+}
+
+/** Volatile correlation only, with no report data, viewer code or reusable
+ * command. Changing the authenticated owner, route, runtime or grant cannot
+ * resurrect the operation. Only a fresh status query can settle a lost ACK. */
+internal class EndpointCaptureReceipts {
+    private class Receipt(val endpoint: MobileEndpoint, val id: ULong, val started: Long)
+    private val pending = ArrayList<Receipt>()
+    private fun same(a: MobileEndpoint, b: MobileEndpoint) =
+        a.copy(remainingSecs = b.remainingSecs) == b
+
+    fun id(endpoint: MobileEndpoint, now: Long): ULong? {
+        pending.removeAll { now < it.started || now - it.started > 600_000L }
+        return pending.firstOrNull { same(it.endpoint, endpoint) }?.id
+    }
+
+    fun reserve(endpoint: MobileEndpoint, id: ULong, now: Long): Boolean {
+        if (id == 0uL || now < 0L || this.id(endpoint, now) != null || pending.size >= 12) return false
+        pending.add(Receipt(endpoint, id, now))
+        return true
+    }
+
+    fun resolved(endpoint: MobileEndpoint, id: ULong) {
+        pending.removeAll { it.id == id && same(it.endpoint, endpoint) }
+    }
+
+    fun clear() = pending.clear()
+}
+
+internal fun endpointDuration(remaining: UShort, started: Long, now: Long): UShort {
+    if (started < 0L || now < started) return 0u
+    // Include directory request transit and the time spent reviewing the target.
+    val age = (now - started) / 1_000L
+    return (remaining.toLong() - age - 3L).coerceIn(0L, 300L).toUShort()
+}

@@ -16,6 +16,7 @@ use harw_session_host::{HostError, uia_catalog::PersonalUiaRecord};
 use harw_types::ContentDigest;
 use serde::{Deserialize, Serialize};
 
+use super::learning::State;
 use crate::personal_uia_provision::open_private;
 
 const MAX_HISTORY_BYTES: usize = 2 * 1024 * 1024;
@@ -44,6 +45,8 @@ struct Ledger {
     version: u8,
     scope: ContentDigest,
     entries: Vec<Revision>,
+    #[serde(default, skip_serializing_if = "State::is_empty")]
+    learning: State,
 }
 
 impl Ledger {
@@ -52,6 +55,7 @@ impl Ledger {
             version: VERSION,
             scope,
             entries: Vec::new(),
+            learning: State::default(),
         }
     }
 
@@ -64,7 +68,10 @@ impl Ledger {
             .last()
             .map_or_else(Snapshot::default, |entry| Snapshot {
                 revision: self.revision(),
-                fields: entry.fields.clone(),
+                fields: entry
+                    .fields
+                    .clone()
+                    .with_preferences(self.learning.at(self.revision())),
             })
     }
 
@@ -78,7 +85,12 @@ impl Ledger {
             previous => self
                 .entries
                 .get(usize::try_from(previous - 1).ok()?)
-                .map(|entry| entry.fields.clone()),
+                .map(|entry| {
+                    entry
+                        .fields
+                        .clone()
+                        .with_preferences(self.learning.at(previous))
+                }),
         }
     }
 }
@@ -137,6 +149,39 @@ pub(super) fn current(instance: &File, record: &PersonalUiaRecord) -> Result<Sna
     Ok(read(instance, scope(record)?)?.current())
 }
 
+pub(super) fn load_learning(
+    instance: &File,
+    record: &PersonalUiaRecord,
+) -> Result<(Snapshot, State), HostError> {
+    let ledger = read(instance, scope(record)?)?;
+    Ok((ledger.current(), ledger.learning))
+}
+
+/// Capability inspection must never anchor, migrate or create a journal.
+/// Legacy and partially published data require an explicit Persona read.
+pub(super) fn peek_learning(
+    instance: &File,
+    record: &PersonalUiaRecord,
+) -> Result<(Snapshot, State), HostError> {
+    let scope = scope(record)?;
+    let head = read_head(instance, scope)?;
+    let ledger = match &head {
+        Some(head) if head.journal != Some(Journal::Legacy) => read_committed(instance, head)?,
+        Some(_) => return Err(unavailable()),
+        None => {
+            require_no_alternates(instance, scope)?;
+            if entry_type_at(instance.as_fd(), Path::new(&Journal::Legacy.name(scope)))?.is_some() {
+                return Err(unavailable());
+            }
+            Ledger::empty(scope)
+        }
+    };
+    if read_head(instance, scope)? != head {
+        return Err(conflict());
+    }
+    Ok((ledger.current(), ledger.learning))
+}
+
 /// Keep the reviewed Persona record stable through one bounded local check
 /// or publication. The action never performs inference or transport I/O.
 pub(super) fn with_current_snapshot<T>(
@@ -185,6 +230,70 @@ pub(super) fn append(
     receipt: ContentDigest,
     restored_revision: Option<u64>,
 ) -> Result<Snapshot, HostError> {
+    publish(instance, instance_path, record, |ledger| {
+        if ledger.current() != *expected
+            || (restored_revision.is_none() && fields == expected.fields)
+        {
+            return Err(conflict());
+        }
+        if restored_revision
+            .is_some_and(|source| !ledger.valid_restore(expected.revision, source, &fields))
+        {
+            return Err(conflict());
+        }
+        ledger.learning.owner_edit(&expected.fields, &fields);
+        let revision = ledger.revision() + 1;
+        ledger
+            .learning
+            .record_version(revision, fields.preferences())?;
+        ledger.entries.push(Revision {
+            fields,
+            receipt,
+            restored_revision,
+        });
+        Ok(())
+    })
+}
+
+/// The observation cursor, receipt, policy budget and optional new field
+/// revision share one private head. A cursor-only check leaves the public
+/// Persona revision and all exact disclosure grants undisturbed.
+pub(super) fn commit_learning(
+    instance: &File,
+    instance_path: &Path,
+    record: &PersonalUiaRecord,
+    expected: &Snapshot,
+    mut state: State,
+    fields: PersonalPersonaOverrides,
+    receipt: ContentDigest,
+) -> Result<Snapshot, HostError> {
+    publish(instance, instance_path, record, |ledger| {
+        if ledger.current() != *expected
+            || ledger.learning.generation != state.generation
+            || expected.fields.owner() != fields.owner()
+        {
+            return Err(conflict());
+        }
+        state.generation = state.generation.checked_add(1).ok_or_else(conflict)?;
+        if fields != expected.fields {
+            state.record_version(ledger.revision() + 1, fields.preferences())?;
+            ledger.entries.push(Revision {
+                fields,
+                receipt,
+                restored_revision: None,
+            });
+        }
+        ledger.learning = state;
+        Ok(())
+    })
+}
+
+fn publish(
+    instance: &File,
+    instance_path: &Path,
+    record: &PersonalUiaRecord,
+    change: impl FnOnce(&mut Ledger) -> Result<(), HostError>,
+) -> Result<Snapshot, HostError> {
     let _lock = write_lock(instance)?;
     let reopened = open_private(instance_path)?;
     if (instance.metadata()?.dev(), instance.metadata()?.ino())
@@ -194,19 +303,8 @@ pub(super) fn append(
     }
     let scope = scope(record)?;
     let (head, mut ledger) = under_write_lock(instance, scope)?;
-    if ledger.current() != *expected || (restored_revision.is_none() && fields == expected.fields) {
-        return Err(conflict());
-    }
-    if restored_revision
-        .is_some_and(|source| !ledger.valid_restore(expected.revision, source, &fields))
-    {
-        return Err(conflict());
-    }
-    ledger.entries.push(Revision {
-        fields,
-        receipt,
-        restored_revision,
-    });
+    change(&mut ledger)?;
+    ledger.learning.validate(ledger.revision())?;
     let bytes = encode_ledger(&ledger)?;
     let next = Journal::alternate(head.journal);
     write_private(instance, &next.name(scope), &bytes)?;
@@ -320,13 +418,17 @@ fn decode_ledger(scope: ContentDigest, bytes: &[u8]) -> Result<Ledger, HostError
     if ledger.version != VERSION || ledger.scope != scope {
         return Err(unavailable());
     }
+    ledger.learning.validate(ledger.revision())?;
     // Before anchoring legacy bytes, enforce the same source and content
     // checks as append. Each index is the revision just before that entry.
     for (before, entry) in ledger.entries.iter().enumerate() {
-        if entry
-            .restored_revision
-            .is_some_and(|source| !ledger.valid_restore(before as u64, source, &entry.fields))
-        {
+        if entry.restored_revision.is_some_and(|source| {
+            let restored = entry
+                .fields
+                .clone()
+                .with_preferences(ledger.learning.at(before as u64 + 1));
+            !ledger.valid_restore(before as u64, source, &restored)
+        }) {
             return Err(unavailable());
         }
     }
@@ -457,4 +559,4 @@ fn unavailable() -> HostError {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

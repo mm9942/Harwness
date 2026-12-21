@@ -1,0 +1,699 @@
+//! Native job-scoped worker mounts. A single foreground worker holds the
+//! original signed owner receipt and an independently refreshed live stream.
+use std::{
+    collections::BTreeSet,
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use harw_agent_artifact::{ArtifactDigest, TransportProfile};
+use harw_agent_dsl::{ir_v2::Budget, roles::AgentRoleId};
+use harw_job_store::{RecordLock, RecordStore, StoreError};
+use harw_node_transport::{LocalNode, OwnerProcessChannelBinding};
+use harw_onion::{OnionClient, OnionClientConfig};
+use harw_protocol::internal_probe::runtime::{
+    Permit, Request, ResultBody, Route, Stage, WorkerOperation, WorkerProfile,
+};
+use harw_session_remote::{
+    ConnectCancellation,
+    endpoint_credentials::AttemptEndpoints,
+    internal_probe::{AttemptChannel, InternalProbeDialer, InternalProbeTarget},
+};
+use harw_types::{
+    ContentDigest, SessionId,
+    cancel::{CancelReason, CancelToken},
+};
+use serde_json::json;
+use tokio::{sync::{mpsc, oneshot}, task::JoinHandle};
+
+use super::{Deployment, Pin, now_ms, refused};
+use crate::{EmbeddedAgent, RuntimeResult, embedded::EffectiveRights};
+
+mod identity;
+mod model;
+use identity::{Credentials, Settings, stores};
+#[cfg(feature = "eop-agent-peer")]
+mod peer;
+
+// A cold Arti bootstrap and the independent AgentPeer publication share
+// the approved worker wall budget. A warm acquisition is much shorter.
+const BOOT: Duration = Duration::from_secs(240);
+const FIRST_DIAL: Duration = Duration::from_secs(120);
+const DIAL: Duration = Duration::from_secs(20);
+const FRESH: Duration = Duration::from_secs(10);
+const REFRESH: Duration = Duration::from_secs(3);
+
+struct Owner {
+    settings: Settings,
+    credentials: Credentials,
+    local: LocalNode,
+    target: InternalProbeTarget,
+    onion: OnionClient,
+    scope: ContentDigest,
+    stop: ConnectCancellation,
+}
+
+impl Owner {
+    async fn connect(&self, route: Route, lease: &Lease, budget: Duration) -> Option<AttemptChannel> {
+        lease.current_time()?;
+        let budget = budget.min(lease.deadline.saturating_duration_since(Instant::now()));
+        let channel = AttemptChannel::open(
+            &InternalProbeDialer::Onion(&self.onion),
+            &self.target,
+            &self.local,
+            self.scope,
+            route,
+            budget,
+            &self.stop,
+        )
+        .await
+        .ok()?;
+        lease.current_time()?;
+        Some(channel)
+    }
+
+    fn request(&self, index: usize, worker: Option<WorkerOperation>) -> Option<Request> {
+        let mut request = self.settings.policy.request(self.scope, index, 0)?;
+        request.worker = worker;
+        self.settings
+            .policy
+            .admits(self.scope, &request)
+            .then_some(request)
+    }
+
+    async fn exchange(
+        &self,
+        stream: &mut AttemptChannel,
+        lease: &Lease,
+        request: Request,
+        subject: &Request,
+        expected: WorkerOperation,
+    ) -> Option<()> {
+        let now = lease.current_time()?;
+        let (runtime, owner) = self.credentials.resolve(&self.settings, now)?;
+        let endpoints = AttemptEndpoints {
+            runtime: &runtime,
+            owner: &owner,
+            signer: &self.credentials.signer,
+        };
+        let response = stream
+            .send(request, &endpoints, || lease.current_time())
+            .await
+            .ok()?;
+        let ResultBody::Receipt { observation } = response.body else {
+            return None;
+        };
+        (observation.operation == subject.operation
+            && observation.stage == Stage::Consumed
+            && observation.evidence == Some(expected.commitment()?)
+            && observation.work.is_none()
+            && observation.choice.is_none())
+        .then_some(())
+    }
+
+    async fn confirm(
+        &self,
+        stream: &mut AttemptChannel,
+        lease: &Lease,
+        start: Request,
+    ) -> Option<()> {
+        let WorkerOperation::Start { nonce } = start.worker? else {
+            return None;
+        };
+        let query = WorkerOperation::Refresh {
+            nonce,
+            challenge: ContentDigest::of(SessionId::new().as_str().as_bytes()),
+        };
+        let sent = Instant::now();
+        self.exchange(stream, lease, self.request(1, Some(query))?, &start, start.worker?)
+            .await?;
+        let binding = stream.binding()?;
+        if sent.elapsed() >= FRESH || !binding.is_live() {
+            return None;
+        }
+        let mut status = lease.confirmed.lock().ok()?;
+        if status
+            .as_ref()
+            .is_some_and(|(prior, at)| !prior.is_live() || at.elapsed() >= FRESH)
+        {
+            return None;
+        }
+        *status = Some((binding, sent));
+        Some(())
+    }
+}
+
+struct Lease {
+    deployment: Deployment,
+    session: SessionId,
+    sandbox: std::path::PathBuf,
+    sandbox_id: (u64, u64),
+    task: ContentDigest,
+    started: AtomicBool,
+    model: model::Meter,
+    route: model::ApprovedRoute,
+    stop: CancelToken,
+    deadline: Instant,
+    valid_until_ms: u64,
+    confirmed: Mutex<Option<(OwnerProcessChannelBinding, Instant)>>,
+    dispatch: mpsc::Sender<oneshot::Sender<()>>,
+    roots: Vec<(std::path::PathBuf, [(u64, u64); 3])>,
+    #[cfg(feature = "eop-agent-peer")]
+    publication: std::sync::OnceLock<harw_onion::OnionPublication>,
+}
+
+impl Lease {
+    fn current_time(&self) -> Option<u64> {
+        let now = now_ms()?;
+        (now < self.valid_until_ms
+            && Instant::now() < self.deadline
+            && !self.stop.is_cancelled()
+            && self.deployment.current()
+            && super::directory(&self.sandbox) == Some(self.sandbox_id)
+            && self
+                .roots
+                .iter()
+                .all(|(path, original)| stores(path).as_ref() == Some(original)))
+        .then_some(now)
+    }
+
+    fn confirmed(&self) -> bool {
+        self.current_time().is_some()
+            && self.confirmed.lock().is_ok_and(|status| {
+                status
+                    .as_ref()
+                    .is_some_and(|(channel, sent)| channel.is_live() && sent.elapsed() < FRESH)
+            })
+    }
+
+    fn ready(&self) -> bool {
+        #[cfg(feature = "eop-agent-peer")]
+        if self.deployment.selection.profile == TransportProfile::AgentPeer
+            && !self
+                .publication
+                .get()
+                .is_some_and(harw_onion::OnionPublication::is_live)
+        {
+            return false;
+        }
+        self.confirmed()
+    }
+
+    /// Periodic lease confirmations do not authorize a new model effect.
+    /// Ask the owning task to revalidate this exact attempt over its
+    /// authenticated channel after the request and budget have been checked.
+    async fn confirm_dispatch(&self) -> Option<()> {
+        if !self.ready() || !self.started.load(Ordering::Acquire) {
+            return None;
+        }
+        let (ready, response) = oneshot::channel();
+        self.dispatch.try_send(ready).ok()?;
+        tokio::select! {
+            biased;
+            () = self.stop.cancelled() => None,
+            result = tokio::time::timeout(FRESH, response) => {
+                result.ok()?.ok()?;
+                self.ready().then_some(())
+            }
+        }
+    }
+}
+
+/// Weak evidence is scoped to one artifact, one exact prompt and a single
+/// turn. It remains inert before full startup and after retirement.
+#[derive(Clone, Debug)]
+pub struct NetworkMountEvidence(Weak<Lease>);
+
+impl PartialEq for NetworkMountEvidence {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
+impl Eq for NetworkMountEvidence {}
+
+impl NetworkMountEvidence {
+    pub(crate) fn session(
+        &self,
+        agent: &EmbeddedAgent,
+        home: &std::path::Path,
+        workspace: &std::path::Path,
+    ) -> Option<SessionId> {
+        let lease = self.0.upgrade()?;
+        (self.matches(agent) && home == lease.sandbox && workspace == lease.sandbox)
+            .then(|| lease.session.clone())
+    }
+
+    pub(crate) fn matches(&self, agent: &EmbeddedAgent) -> bool {
+        self.0.upgrade().is_some_and(|lease| {
+            let selected = &lease.deployment.selection;
+            agent
+                .transport()
+                .is_some_and(|m| m.profile == selected.profile)
+                && agent.digest() == &selected.bundle
+                && agent.root_id() == selected.agent
+                && lease.ready()
+        })
+    }
+
+    pub(crate) fn turn_token(&self, agent: &EmbeddedAgent, prompt: &str) -> Option<CancelToken> {
+        let lease = self.0.upgrade()?;
+        if !self.matches(agent)
+            || ContentDigest::of(prompt.as_bytes()) != lease.task
+            || lease.started.swap(true, Ordering::AcqRel)
+            || !lease.ready()
+        {
+            return None;
+        }
+        Some(lease.stop.child())
+    }
+}
+
+struct Launch {
+    store: RecordStore<()>,
+    _guard: RecordLock,
+    slot: String,
+    nonce: ContentDigest,
+}
+
+impl Launch {
+    fn reserve(directory: &std::path::Path, scope: ContentDigest, lease: &Lease) -> Option<Self> {
+        let store = RecordStore::create_ambient(directory).ok()?;
+        let slot = scope.to_string();
+        let guard = store.lock(&slot).ok()?;
+        if store.read_sidecar("native_boot", &slot).ok()?.is_some() {
+            return None;
+        }
+        let nonce = ContentDigest::of(SessionId::new().as_str().as_bytes());
+        let this = Self {
+            store,
+            _guard: guard,
+            slot,
+            nonce,
+        };
+        this.note(lease, "reserved", None)?;
+        Some(this)
+    }
+
+    fn note(&self, lease: &Lease, state: &str, outcome: Option<WorkerOperation>) -> Option<()> {
+        let bytes = serde_json::to_vec(&json!({
+            "version": 1, "scope": self.slot, "nonce": self.nonce, "state": state, "outcome": outcome
+        })).ok()?;
+        self.store
+            .write_sidecar_checked("native_boot", &self.slot, &bytes, || {
+                if lease.current_time().is_some() {
+                    Ok(())
+                } else {
+                    Err(StoreError::Io(std::io::ErrorKind::PermissionDenied.into()))
+                }
+            })
+            .ok()
+    }
+}
+
+/// The only owner of the ephemeral transport, the refresh task and the
+/// optional independently keyed peer inlet.
+pub struct MountedNetworkWorker {
+    owner: Arc<Owner>,
+    lease: Arc<Lease>,
+    launch: Launch,
+    refresh: Option<JoinHandle<()>>,
+    watch: Option<JoinHandle<()>>,
+    #[cfg(feature = "eop-agent-peer")]
+    publisher: Option<harw_onion::OnionSupervisor>,
+}
+
+impl MountedNetworkWorker {
+    /// Resolve the signed binary and operator selection, ask the enrolled
+    /// owner for its unique start slot and wait for every required service.
+    pub async fn mount(agent: EmbeddedAgent) -> RuntimeResult<(Self, EmbeddedAgent, String)> {
+        tokio::time::timeout(BOOT, Self::open(agent))
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(refused)
+    }
+
+    async fn open(agent: EmbeddedAgent) -> Option<(Self, EmbeddedAgent, String)> {
+        let profile = agent.transport()?.profile;
+        if !matches!(
+            profile,
+            TransportProfile::AgentOutbound | TransportProfile::AgentPeer
+        ) || agent.agent_ids().count() != 1
+            || agent.root_ir().role != AgentRoleId::Worker
+            || agent.rights().full_access
+        {
+            return None;
+        }
+        let (deployment, config, scope, keys, prompt) = tokio::task::spawn_blocking({
+            let artifact = *agent.digest();
+            let id = agent.root_id().to_owned();
+            move || material(artifact, &id, profile)
+        })
+        .await
+        .ok()??;
+        let Permit::StartWorker {
+            profile: requested,
+            agent: ref name,
+            artifact,
+            task,
+            max_tokens,
+            max_seconds,
+        } = *config.policy.grants.first()?
+        else {
+            return None;
+        };
+        if !matches!(
+            (profile, requested),
+            (
+                TransportProfile::AgentOutbound,
+                WorkerProfile::AgentOutbound
+            ) | (TransportProfile::AgentPeer, WorkerProfile::AgentPeer)
+        ) || name != agent.root_id()
+            || artifact.as_bytes() != agent.digest().as_bytes()
+            || ContentDigest::of(prompt.as_bytes()) != task
+            || (config.peer.is_some() != (profile == TransportProfile::AgentPeer))
+        {
+            return None;
+        }
+        let agent = agent.with_rights(EffectiveRights {
+            tools: BTreeSet::new(),
+            network_hosts: BTreeSet::new(),
+            network_open: false,
+            write: false,
+            shell: false,
+            host: false,
+            full_access: false,
+            budget: Some(Budget {
+                max_tokens: Some(max_tokens.get()),
+                max_tool_calls: Some(0),
+                max_wall_secs: Some(u64::from(max_seconds.get())),
+                ..Budget::default()
+            }),
+        });
+        let mut roots = vec![(config.directory.clone(), stores(&config.directory)?)];
+        if let Some(peer) = &config.peer {
+            let ids = stores(&peer.directory)?;
+            if ids.iter().any(|id| roots[0].1.contains(id))
+                || config.directory.starts_with(&peer.directory)
+                || peer.directory.starts_with(&config.directory)
+            {
+                return None;
+            }
+            roots.push((peer.directory.clone(), ids));
+        }
+        let sandbox = config.directory.join("session");
+        let sandbox_id = super::directory(&sandbox)?;
+        if roots.iter().any(|(_, ids)| ids.contains(&sandbox_id)) {
+            return None;
+        }
+        let valid_until_ms = config.policy.valid_until_ms.get();
+        let route = model::ApprovedRoute::select(
+            agent.root_id(),
+            agent.root_ir().models.as_ref()?,
+            &config.provider,
+            &config.model,
+        )?;
+        let limits = agent.rights().budget.as_ref()?;
+        let tokens = limits.max_tokens?.min(max_tokens.get());
+        let seconds = limits.max_wall_secs?.min(u64::from(max_seconds.get()));
+        if tokens == 0 || seconds == 0 {
+            return None;
+        }
+        let ttl = Duration::from_millis(valid_until_ms.checked_sub(now_ms()?)?)
+            .min(Duration::from_secs(seconds));
+        let (dispatch, admissions) = mpsc::channel(1);
+        let lease = Arc::new(Lease {
+            deployment,
+            session: config.policy.child.clone(),
+            sandbox,
+            sandbox_id,
+            task,
+            started: AtomicBool::new(false),
+            model: model::Meter::new(tokens),
+            route,
+            stop: CancelToken::new(),
+            deadline: Instant::now().checked_add(ttl)?,
+            valid_until_ms,
+            confirmed: Mutex::new(None),
+            dispatch,
+            roots,
+            #[cfg(feature = "eop-agent-peer")]
+            publication: std::sync::OnceLock::new(),
+        });
+        let launch = Launch::reserve(&config.directory, scope, &lease)?;
+        let (local, target) = keys.transport(&config).await?;
+        let root = config.directory.clone();
+        let onion = tokio::task::spawn_blocking(move || {
+            OnionClient::launch(&OnionClientConfig::new(
+                root.join("state"),
+                root.join("cache"),
+            ))
+        })
+        .await
+        .ok()?
+        .ok()?;
+        let owner = Arc::new(Owner {
+            settings: config,
+            credentials: keys,
+            local,
+            target,
+            onion,
+            scope,
+            stop: ConnectCancellation::new(),
+        });
+        let operation = WorkerOperation::Start {
+            nonce: launch.nonce,
+        };
+        let start = owner.request(0, Some(operation))?;
+        let (init, lookup) = tokio::join!(
+            owner.connect(Route::AgentControl, &lease, FIRST_DIAL),
+            owner.connect(Route::OwnerCoordination, &lease, FIRST_DIAL)
+        );
+        let mut lookup = lookup?;
+        let mut init = init?;
+        owner
+            .exchange(&mut init, &lease, start, &start, operation)
+            .await?;
+        drop(init);
+        owner.confirm(&mut lookup, &lease, start).await?;
+        let refresh = tokio::spawn(refresh(owner.clone(), lease.clone(), lookup, start, admissions));
+        let watch = tokio::spawn(watch(lease.clone()));
+        #[allow(unused_mut)]
+        let mut this = Self {
+            owner,
+            lease,
+            launch,
+            refresh: Some(refresh),
+            watch: Some(watch),
+            #[cfg(feature = "eop-agent-peer")]
+            publisher: None,
+        };
+        if profile == TransportProfile::AgentPeer {
+            #[cfg(feature = "eop-agent-peer")]
+            {
+                this.publisher = Some(peer::start(&this.owner, &this.lease).await?);
+            }
+            #[cfg(not(feature = "eop-agent-peer"))]
+            return None;
+        }
+        if !this.lease.ready() {
+            return None;
+        }
+        this.launch.note(&this.lease, "ready", None)?;
+        let agent = agent
+            .with_network_mount(NetworkMountEvidence(Arc::downgrade(&this.lease)))
+            .ok()?;
+        Some((this, agent, prompt))
+    }
+
+    #[must_use]
+    pub fn cancellation(&self) -> CancelToken {
+        self.lease.stop.child()
+    }
+
+    /// Dedicated home and cwd for a tool-free, ephemeral worker session.
+    #[must_use]
+    pub fn session_directory(&self) -> &std::path::Path {
+        &self.lease.sandbox
+    }
+
+    /// The authorized handoff contains the digest and bounded usage only.
+    /// No response is replayed automatically after an uncertain submission.
+    pub async fn handoff(&self, text: &str, tokens: u64, completed: bool) -> RuntimeResult<()> {
+        if !self.lease.started.load(Ordering::Acquire)
+            || !self.lease.ready()
+            || !self.lease.model.take(text, tokens, completed)
+        {
+            return Err(refused());
+        }
+        let op = WorkerOperation::Finish {
+            nonce: self.launch.nonce,
+            outcome: ContentDigest::of(text.as_bytes()),
+            tokens,
+            completed,
+        };
+        let request = self.owner.request(2, Some(op)).ok_or_else(refused)?;
+        let mut stream = self
+            .owner
+            .connect(Route::AgentHandoff, &self.lease, DIAL)
+            .await
+            .ok_or_else(refused)?;
+        if !self.lease.ready() {
+            return Err(refused());
+        }
+        self.launch
+            .note(&self.lease, "handing_off", Some(op))
+            .ok_or_else(refused)?;
+        self.owner
+            .exchange(&mut stream, &self.lease, request, &request, op)
+            .await
+            .ok_or_else(refused)?;
+        self.launch
+            .note(&self.lease, "handed_off", Some(op))
+            .ok_or_else(refused)
+    }
+
+    /// Stop issuing credentials before draining the peer and refresh tasks.
+    pub async fn shutdown(mut self) {
+        self.retire();
+        if let Some(task) = self.refresh.take() {
+            let _ = task.await;
+        }
+        if let Some(task) = self.watch.take() {
+            let _ = task.await;
+        }
+        #[cfg(feature = "eop-agent-peer")]
+        if let Some(publisher) = self.publisher.take() {
+            publisher.stop_and_join().await;
+        }
+    }
+
+    fn retire(&self) {
+        self.lease.stop.cancel(CancelReason::Shutdown);
+        self.owner.stop.cancel();
+    }
+}
+
+impl Drop for MountedNetworkWorker {
+    fn drop(&mut self) {
+        self.retire();
+        if let Some(task) = &self.refresh {
+            task.abort();
+        }
+        if let Some(task) = &self.watch {
+            task.abort();
+        }
+    }
+}
+
+fn material(
+    bundle: ArtifactDigest,
+    agent: &str,
+    profile: TransportProfile,
+) -> Option<(Deployment, Settings, ContentDigest, Credentials, String)> {
+    let mut deployment = Deployment::load(&bundle, agent, profile).ok()?;
+    let (settings, scope) = Settings::load(&mut deployment)?;
+    let path = deployment.pins.first()?.path.parent()?.join("task.txt");
+    let (pin, text) = Pin::read(&path, 16 * 1024)?;
+    let prompt = String::from_utf8(text).ok()?;
+    if prompt.trim().is_empty() || prompt.contains('\0') {
+        return None;
+    }
+    deployment.pins.push(pin);
+    let keys = Credentials::load(&mut deployment, &settings)?;
+    Some((deployment, settings, scope, keys, prompt))
+}
+
+async fn confirm_due(
+    owner: &Owner,
+    lease: &Lease,
+    stream: &mut AttemptChannel,
+    start: Request,
+    admissions: &mut mpsc::Receiver<oneshot::Sender<()>>,
+) -> Option<()> {
+    let admission = tokio::select! {
+        biased;
+        () = lease.stop.cancelled() => return None,
+        request = admissions.recv() => Some(request?),
+        () = tokio::time::sleep(REFRESH) => None,
+    };
+    if !lease.confirmed() {
+        return None;
+    }
+    owner.confirm(stream, lease, start).await?;
+    if let Some(ready) = admission {
+        ready.send(()).ok()?;
+    }
+    Some(())
+}
+
+async fn refresh(
+    owner: Arc<Owner>,
+    lease: Arc<Lease>,
+    mut stream: AttemptChannel,
+    start: Request,
+    mut admissions: mpsc::Receiver<oneshot::Sender<()>>,
+) {
+    'monitor: loop {
+        if stream.remaining_lifetime() < Duration::from_secs(17) {
+            // A new circuit can take longer than one lease freshness window.
+            // Keep the old stream proving ownership during acquisition. Never
+            // cancel a request already being signed or read on that stream.
+            let dial = owner.connect(Route::OwnerCoordination, &lease, DIAL);
+            tokio::pin!(dial);
+            let mut next = loop {
+                let admission = tokio::select! {
+                    biased;
+                    () = lease.stop.cancelled() => return,
+                    result = &mut dial => match result {
+                        Some(channel) => break channel,
+                        None => break 'monitor,
+                    },
+                    pending = admissions.recv() => match pending {
+                        Some(pending) => Some(pending),
+                        None => break 'monitor,
+                    },
+                    () = tokio::time::sleep(REFRESH) => None,
+                };
+                if !lease.confirmed() || owner.confirm(&mut stream, &lease, start).await.is_none()
+                    || admission.is_some_and(|pending| pending.send(()).is_err())
+                {
+                    break 'monitor;
+                }
+            };
+            if owner.confirm(&mut next, &lease, start).await.is_none() {
+                break;
+            }
+            stream = next;
+        } else if confirm_due(&owner, &lease, &mut stream, start, &mut admissions).await.is_none() {
+            break;
+        }
+    }
+    lease.stop.cancel(CancelReason::LeaseLost);
+}
+
+async fn watch(lease: Arc<Lease>) {
+    loop {
+        tokio::select! {
+            biased;
+            () = lease.stop.cancelled() => return,
+            () = tokio::time::sleep(Duration::from_millis(250)) => {}
+        }
+        if !lease.confirmed() {
+            break;
+        }
+        #[cfg(feature = "eop-agent-peer")]
+        if lease
+            .publication
+            .get()
+            .is_some_and(|publication| !publication.is_live())
+        {
+            break;
+        }
+    }
+    lease.stop.cancel(CancelReason::LeaseLost);
+}

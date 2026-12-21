@@ -5,14 +5,16 @@ use harw_fsutil::{
     AtomicWriteOptions, AtomicWriteOutcome, unlink_at, write_atomic_at_with_outcome,
 };
 use harw_protocol::onion_rollover::{CommittedAck, HandoverProgress, HandoverState};
+use harw_session_remote::rollover::archive::DecisionArchive;
 
 use super::*;
 
 const STATE: &str = "controller-v1.json";
 const LOCK: &str = "controller.lock";
 const WAL: &str = "controller-v1.pending";
+const WITHDRAWN: &str = "controller-v1.withdrawn";
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_HISTORY: usize = 32;
+const MAX_HISTORY: usize = harw_protocol::onion_rollover::MAX_RETAINED_DECISIONS;
 
 /// One private writer across processes and restarts. A disk image is usable
 /// only after its whole signed history and independently retained floor verify.
@@ -21,6 +23,7 @@ pub(crate) struct Journal {
     writer: File,
     signer: LocatorSigner,
     genesis: RouteVersion,
+    genesis_high_water:u64,
     floor: Digest,
     uncertain: bool,
 }
@@ -30,6 +33,8 @@ pub(crate) struct Journal {
 struct State {
     version: u16,
     anchor: Digest,
+    #[serde(default, skip_serializing_if = "DecisionArchive::is_empty")]
+    archive: DecisionArchive,
     history: Vec<Completed>,
     pending: Option<SignedOffer>,
     staged: Option<StageReceipt>,
@@ -68,6 +73,7 @@ pub(crate) struct View {
     pub(crate) pending: Option<SignedOffer>,
     pub(crate) completed: Arc<[HandoverState]>,
     pub(crate) staged: bool,
+    pub(super) stage_until_ms: Option<u64>,
     pub(crate) checkpoint: Digest,
     active_record: Digest,
     lineage: Digest,
@@ -104,7 +110,44 @@ impl Journal {
         floor: Digest,
         provision: bool,
     ) -> Result<Self> {
+        if genesis.generation != LocatorGeneration::FIRST.get() {
+            return Err("rollover genesis must be explicit generation one");
+        }
+        Self::open_recipient(path, signer, genesis, floor, provision)
+    }
+
+    /// Only separately and explicitly enrolled recipients may start at a
+    /// later verified active generation. This does not rebase the primary.
+    pub(super) fn open_recipient(
+        path: &Path,
+        signer: LocatorSigner,
+        genesis: RouteVersion,
+        floor: Digest,
+        provision: bool,
+    ) -> Result<Self> {
+        let initial=genesis.generation;
+        Self::open_recipient_at(path,signer,genesis,initial,floor,provision)
+    }
+
+    pub(super) fn open_recipient_at(
+        path:&Path,
+        signer:LocatorSigner,
+        genesis:RouteVersion,
+        genesis_high_water:u64,
+        floor:Digest,
+        provision:bool,
+    )->Result<Self> {
+        if genesis.generation==0 || genesis_high_water<genesis.generation {
+            return Err("invalid rollover enrollment generation or floor");
+        }
         let directory = PrivateDirectory::open(path)?;
+        // A second journal cannot sign concurrently with the same authority.
+        // Read-only checks by enrollment and independent recipients remain possible.
+        signer.require_custody()?;
+        signer.custody.try_lock().map_err(|_| "locator signing authority already in use")?;
+        if directory.file(WITHDRAWN)?.is_some() {
+            return Err("this controller was withdrawn and requires independent re-enrollment");
+        }
         let writer = open_beneath(
             directory.dir.as_fd(),
             Path::new(LOCK),
@@ -127,6 +170,7 @@ impl Journal {
             writer,
             signer,
             genesis,
+            genesis_high_water,
             floor,
             uncertain: false,
         };
@@ -134,7 +178,7 @@ impl Journal {
         if provision {
             if journal.directory.file(STATE)?.is_some()
                 || journal.directory.file(WAL)?.is_some()
-                || floor != checkpoint(anchor, anchor, anchor, 1, None)
+                || floor != checkpoint(anchor, anchor, anchor, journal.genesis_high_water, None)
             {
                 return Err("rollover controller journal was already provisioned");
             }
@@ -145,6 +189,7 @@ impl Journal {
             let state = State {
                 version: VERSION,
                 anchor,
+                archive: DecisionArchive::default(),
                 history: Vec::new(),
                 pending: None,
                 staged: None,
@@ -156,6 +201,19 @@ impl Journal {
             journal.floor = view.checkpoint;
         }
         Ok(journal)
+    }
+
+    pub(super) fn directory(&self) -> &PrivateDirectory {
+        &self.directory
+    }
+
+    pub(super) fn authority_directory(&self) -> &PrivateDirectory {
+        &self.signer.directory
+    }
+
+    pub(super) fn withdraw(&self) -> Result<()> {
+        self.require_owner()?;
+        self.write(WITHDRAWN, &encode(&(VERSION, self.anchor()?, now_ms()?))?)
     }
 
     pub(crate) fn current(&self) -> Result<View> {
@@ -385,7 +443,7 @@ impl Journal {
         candidate: &OnionPublication,
         staging: &RolloverStageObservation,
         drain_ms: u64,
-        fence: impl FnOnce(),
+        fence: impl FnOnce() -> Result<()>,
     ) -> Result<SignedDecision> {
         let view = self.current()?;
         if !matches_publication(self.scope(), &view.active, primary) {
@@ -410,10 +468,58 @@ impl Journal {
                     return Err("rollover predecessor publication retired before commit");
                 }
                 require_live_client_stage(staging, candidate, &offer, observed_at_ms)?;
-                fence();
-                Ok(())
+                fence()
             },
         )
+    }
+
+    /// Prepare one private member of a single, all-required decision group.
+    /// Only the primary's durable commit may release any prepared decisions.
+    pub(super) async fn prepare_group_commit(
+        &self,
+        expected: Digest,
+        primary: &OnionPublication,
+        candidate: &OnionPublication,
+        staging: &RolloverStageObservation,
+        decided_at_ms: u64,
+        drain_until_ms: u64,
+    ) -> Result<SignedDecision> {
+        let (stage, pending) = self.stage_receipt(expected, candidate, staging).await?;
+        let (doc, _, view) = self.editable(expected)?;
+        let offer = doc.pending.ok_or("group reservation absent")?;
+        if !matches_publication(self.scope(), &view.active, primary)
+            || offer.offer != pending || doc.staged.as_ref() != Some(&stage)
+            || !pending.is_live(decided_at_ms) || decided_at_ms > now_ms()?
+            || decided_at_ms < stage.observed_at_ms
+            || drain_until_ms.checked_sub(decided_at_ms).is_none_or(|ms| ms > MAX_OFFER_LIFETIME_MS)
+        {
+            return Err("group commit lacks a current stage or matching deadline");
+        }
+        require_live_client_stage(staging, candidate, &pending, stage.observed_at_ms)?;
+        self.sign_decision(&offer, &view, decided_at_ms, DecisionKind::Commit { drain_until_ms })
+    }
+
+    pub(super) fn finalize_group_commit(
+        &mut self,
+        expected: Digest,
+        decision: &SignedDecision,
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let (mut doc, bytes, _) = self.editable(expected)?;
+        let offer = doc.pending.take().ok_or("group reservation absent")?;
+        let stage = doc.staged.take().ok_or("group stage absent")?;
+        if !matches!(decision.decision.kind, DecisionKind::Commit { .. }) {
+            return Err("group commit requires a signed commit decision");
+        }
+        doc.history.push(Completed {
+            offer,
+            decision: decision.clone(),
+            stage: Some(stage),
+            confirmation: None,
+        });
+        // Full replay verifies scope, signer, lineage, generation, stage
+        // receipt and epoch before the write-ahead record can be installed.
+        self.replace_checked(&bytes, &doc, check)
     }
 
     #[cfg(feature = "onion-internal-probe")]
@@ -422,7 +528,7 @@ impl Journal {
         expected: Digest,
         primary: &OnionPublication,
         candidate: &OnionPublication,
-        request: &harw_node_listener::internal_probe::InternalStageRequest,
+        request: &harw_node_listener::internal_probe::InternalStageObservation,
         drain_ms: u64,
         fence: impl FnOnce(),
     ) -> Result<SignedDecision> {
@@ -529,8 +635,20 @@ impl Journal {
         if matches!(kind, DecisionKind::Commit { .. }) && (stage.is_none() || recorded != stage) {
             return Err("rollover commit lacks the original durable stage receipt");
         }
-        let decision = self.signer.decision(
-            &offer,
+        let decision = self.sign_decision(&offer, &view, now, kind)?;
+        doc.history.push(Completed {
+            offer,
+            decision: decision.clone(),
+            stage: recorded,
+            confirmation: None,
+        });
+        self.replace_checked(&bytes, &doc, check)?;
+        Ok(decision)
+    }
+
+    fn sign_decision(&self, offer: &SignedOffer, view: &View, now: u64, kind: DecisionKind) -> Result<SignedDecision> {
+        self.signer.decision(
+            offer,
             RouteDecision {
                 version: VERSION,
                 offer_digest: offer
@@ -546,15 +664,7 @@ impl Journal {
                     .ok_or("rollover decision epoch exhausted")?,
                 kind,
             },
-        )?;
-        doc.history.push(Completed {
-            offer,
-            decision: decision.clone(),
-            stage: recorded,
-            confirmation: None,
-        });
-        self.replace_checked(&bytes, &doc, check)?;
-        Ok(decision)
+        )
     }
 
     pub(crate) fn read_confirmation(&self, id: Digest) -> Result<Option<CommittedAck>> {
@@ -653,6 +763,9 @@ impl Journal {
 
     fn require_clean(&self) -> Result<()> {
         self.require_owner()?;
+        if self.directory.file(WITHDRAWN)?.is_some() {
+            return Err("rollover controller was withdrawn");
+        }
         if self.uncertain || self.marker()?.is_some() {
             return Err("rollover journal outcome remains uncertain");
         }
@@ -660,6 +773,7 @@ impl Journal {
     }
 
     fn require_owner(&self) -> Result<()> {
+        self.signer.require_custody()?;
         self.directory.still_owned()?;
         if !self.directory.same_file(LOCK, &self.writer)? {
             return Err("rollover controller lease was replaced");
@@ -674,11 +788,13 @@ impl Journal {
             .file(STATE)?
             .ok_or("rollover journal is absent")?;
         let bytes = read_bounded(file, MAX_BYTES)?;
-        let doc =
+        let mut doc =
             serde_json::from_slice::<State>(&bytes).map_err(|_| "rollover journal is invalid")?;
-        if encode(&doc)? != bytes {
+        if encode(&doc)? != bytes || doc.anchor != self.anchor()? {
             return Err("rollover journal is noncanonical");
         }
+        std::mem::take(&mut doc.archive).restore(&self.directory.dir, doc.anchor, &mut doc.history)
+            .map_err(|_| "signed decision archive is unavailable or inconsistent")?;
         let view = self.verify(&doc, digest(&bytes))?;
         Ok((doc, bytes, view))
     }
@@ -692,7 +808,7 @@ impl Journal {
             active: self.genesis.clone(),
             active_record: anchor,
             lineage: anchor,
-            high_water: 1,
+            high_water: self.genesis_high_water,
             decision_epoch: 0,
             pending: None,
             reservation_ids: HashSet::new(),
@@ -741,16 +857,15 @@ impl Journal {
                 .collect::<Vec<_>>()
                 .into(),
             staged: doc.staged.is_some(),
+            stage_until_ms: doc.staged.as_ref()
+                .map(|stage| stage.observed_at_ms.saturating_add(STAGE_FRESHNESS_MS)),
         })
     }
 
     pub(super) fn anchor(&self) -> Result<Digest> {
-        if self.genesis.generation != LocatorGeneration::FIRST.get() {
-            return Err("rollover genesis must be explicit generation one");
-        }
         locator(&self.genesis)?;
         self.genesis
-            .anchor(&self.signer.scope, digest(self.signer.public_key()))
+            .anchor_at_floor(&self.signer.scope, digest(self.signer.public_key()), self.genesis_high_water)
             .map_err(|_| "invalid rollover genesis")
     }
 
@@ -767,13 +882,17 @@ impl Journal {
         doc: &State,
         check: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
-        let after = encode(doc)?;
+        let view = self.verify(doc, [0; 32])?;
+        let mut compact = doc.clone();
+        compact.archive = DecisionArchive::seal(&self.directory.dir, doc.anchor, &mut compact.history)
+            .map_err(|_| "signed decision archive could not be retained")?;
+        let after = encode(&compact)?;
         let marker = WriteAhead {
             anchor: doc.anchor,
             before: digest(before),
             after: digest(&after),
         };
-        let view = self.verify(doc, marker.after)?;
+        self.require_owner()?;
         check()?;
         self.uncertain = true;
         self.write(WAL, &encode(&marker)?)?;
@@ -1064,6 +1183,71 @@ mod tests {
     }
 
     #[test]
+    fn archived_signed_decisions_preserve_aborts_receipts_and_floor_after_32() -> TestResult {
+        use super::super::recovery_export::RecoveryExport;
+        use harw_session_remote::rollover::{MAX_RECOVERY_BUNDLE_BYTES,RecoveryBundle};
+
+        let fixture = Fixture::new()?;
+        let mut writer = fixture.open(fixture.root_checkpoint(),true)?;
+        let mut expected = Vec::new();
+        let mut first_ack = None;
+        for generation in 2u8..=36 {
+            // Distinct deterministic v3 test locators, no publisher or dial.
+            let mut address = vec![generation;32];
+            let material = [b".onion checksum".as_slice(),address.as_slice(),&[3]].concat();
+            let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA3_256,&material);
+            address.extend_from_slice(&hash.as_ref()[..2]);
+            address.push(3);
+            let host = data_encoding::BASE32_NOPAD.encode(&address).to_ascii_lowercase();
+            let target = OnionLocator::new(&format!("{host}.onion"),443)?;
+            let now = u64::from(generation)*1000;
+            let offer = writer.reserve_at(writer.current()?.revision,&target,now,200,|_| Ok(()))?;
+            let revision = writer.current()?.revision;
+            let decision = if matches!(generation,2|22|34) {
+                let receipt = StageReceipt {
+                    publication:u64::from(generation),challenge:[generation;32],
+                    checkpoint:offer.offer.staged_checkpoint(fixture.anchor)?,observed_at_ms:now+5,
+                };
+                let revision = writer.retain_stage(revision,receipt.clone(),|| Ok(()))?;
+                let decision = writer.finish(revision,now+10,DecisionKind::Commit {drain_until_ms:now+20},Some(receipt),|| {})?;
+                let ack = CommittedAck::from_transition(&offer.offer,&decision.decision,fixture.anchor)?;
+                writer.confirm_committed(&ack)?;
+                first_ack.get_or_insert(ack);
+                decision
+            } else {
+                writer.finish(revision,now+220,DecisionKind::Abort,None,|| {})?
+            };
+            expected.push((offer,decision));
+        }
+        let retained = writer.current()?.checkpoint;
+        drop(writer);
+        let writer = fixture.open(retained,false)?;
+        let current = writer.current()?;
+        assert_eq!(current.high_water,36);
+        assert_eq!(current.active.generation,34);
+        assert_eq!(current.completed.len(),35);
+        let first = first_ack.ok_or("missing first confirmation")?;
+        assert!(writer.read_confirmation(first.commitment()?)? == Some(first));
+        let directory = fixture.directory.path();
+        let hot:State = serde_json::from_slice(&std::fs::read(directory.join(STATE))?)?;
+        assert!(!hot.archive.is_empty() && hot.history.len() < 16);
+        let exchange = tempfile::tempdir()?;
+        std::fs::set_permissions(exchange.path(),std::fs::Permissions::from_mode(0o700))?;
+        RecoveryExport::open(exchange.path(),&fixture.scope)?.publish(&current)?;
+        let name = format!("client-recovery-{}.json",blake3::Hash::from_bytes(fixture.scope.commitment()?));
+        let bytes = std::fs::read(exchange.path().join(name))?;
+        assert!(bytes.len() <= MAX_RECOVERY_BUNDLE_BYTES);
+        assert!(RecoveryBundle::from_json(&bytes)?.transitions() == expected);
+        drop(writer);
+        let page = std::fs::read_dir(directory)?.filter_map(std::result::Result::ok)
+            .find(|f| f.file_name().to_string_lossy().starts_with("signed-history-v1-"))
+            .ok_or("missing signed page")?;
+        std::fs::write(page.path(),b"{}")?;
+        assert!(fixture.open(retained,false).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn committed_confirmation_is_idempotent_and_requires_live_authority_for_write() -> TestResult {
         let fixture = Fixture::new()?;
         let mut writer = fixture.open(fixture.root_checkpoint(), true)?;
@@ -1243,6 +1427,25 @@ mod tests {
         fixture.open(latest, false)?;
         std::fs::write(fixture.directory.path().join(STATE), before)?;
         assert!(fixture.open(latest, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn signer_writer_is_exclusive_across_journals_and_emergency_is_sticky() -> TestResult {
+        let fixture = Fixture::new()?;
+        let current = fixture.open(fixture.root_checkpoint(), true)?;
+        let dir = tempfile::tempdir()?;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        let signer = LocatorSigner::open(
+            fixture.directory.path(), fixture.scope.clone(), fixture.public.clone(),
+        )?;
+        assert!(Journal::open(
+            dir.path(), signer, fixture.genesis.clone(), fixture.root_checkpoint(), true,
+        ).is_err());
+        assert!(!dir.path().join(STATE).exists());
+        current.withdraw()?;
+        drop(current);
+        assert!(fixture.open(fixture.root_checkpoint(), false).is_err());
         Ok(())
     }
 

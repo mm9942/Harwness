@@ -13,6 +13,7 @@
 // `WebRouteDescriptor`-Wert aus `WEB_ROUTES`, kein `string` — ein Aufruf
 // eines nicht deklarierten Pfads ist damit ein Typfehler, kein Laufzeitpfad.
 import { WEB_ROUTES, type WebRouteDescriptor } from "./generated/operations";
+import { readReply } from "./assistant";
 
 export { WEB_ROUTES };
 export type { WebRouteDescriptor };
@@ -91,4 +92,38 @@ export async function callOperation(
     status: response.status,
     error: payload.error ?? `unerwartete Antwort (Status ${response.status})`,
   };
+}
+
+/** One authenticated Assistant operation. Credentials are sent only to
+ * the registered same-origin POST route, never to a redirect or in a URL. */
+export async function callAssistant(
+  command: import("./assistant").Action,
+  csrf: string,
+  selection: string | null,
+  signal: AbortSignal,
+  code?: string,
+): Promise<import("./assistant").Reply> {
+  const route = findRoute("assistant.client");
+  if (!route || route.method !== "POST") return { state: "unsupported" };
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    "x-harw-assistant-csrf": csrf,
+  };
+  if (code !== undefined) headers["x-harw-assistant-code"] = code;
+  const response = await fetch(route.path, {
+    method: route.method,
+    mode: "same-origin",
+    credentials: "same-origin",
+    cache: "no-store",
+    redirect: "error",
+    referrerPolicy: "same-origin",
+    headers, signal,
+    keepalive: command.action === "close_endpoints",
+    body: JSON.stringify({ selection, command }),
+  });
+  if ([401, 403].includes(response.status)) return { state: "withdrawn" };
+  if ([404, 405, 501].includes(response.status)) return { state: "unsupported" };
+  if (!response.ok) return { state: "offline" };
+  const payload = (await response.json()) as { data?: unknown };
+  return readReply(payload.data);
 }

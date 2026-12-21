@@ -147,23 +147,22 @@ import uniffi.harw_mobile_ffi.TranscriptKind
 internal fun ManageState.modelCatalogFor(sessionId: String?) =
     catalog?.takeIf { catalogSessionId == sessionId }
 
-internal fun modelChipLabel(sessionModel: String?, liveModel: String?, liveProvider: String? = null): String =
+internal fun modelChipLabel(sessionModel: String?, liveModel: String?, liveProvider: String? = null): String? =
     when {
         liveModel != null && liveProvider != null -> "$liveProvider/$liveModel"
-        else -> liveModel ?: sessionModel ?: "Modell"
+        else -> liveModel ?: sessionModel
     }
 
-/** Aktiver Provider/Modell des On-Device-Hosts als "provider/modell" (nächster Turn nutzt genau dieses). */
-internal fun localModelLabel(provider: String?, model: String?): String = when {
-    provider.isNullOrBlank() || model.isNullOrBlank() -> "Modell"
-    provider == "local-gguf" -> "Gerät/$model"
+private fun localModelLabel(context: android.content.Context, provider: String?, model: String?): String = when {
+    provider.isNullOrBlank() || model.isNullOrBlank() -> context.getString(R.string.live_chat_model)
+    provider == "local-gguf" -> context.getString(R.string.live_chat_device_model, model)
     else -> "$provider/$model"
 }
 
 /** Whether the vision projector of the on-device model is on the phone, so it reads images. */
 internal fun localModelSeesImages(context: android.content.Context, modelId: String?): Boolean {
     if (modelId.isNullOrBlank()) return false
-    if (localVisionFailure(modelId) != null) return false
+    if (localVisionFailure(context, modelId) != null) return false
     return try {
         uniffi.harw_mobile_ffi.modelProjector(ModelStore(context.applicationContext).modelsDir().path, modelId)
             ?.compatible == true
@@ -184,20 +183,20 @@ internal fun localVisionLoaded(modelId: String?): Boolean {
 }
 
 /** Fehlertext, wenn die Projektor-Datei des Modells vorhanden ist, aber beim letzten Laden nicht benutzbar war. */
-internal fun localVisionFailure(modelId: String?): String? {
+private fun localVisionFailure(context: android.content.Context, modelId: String?): String? {
     val status = try {
         uniffi.harw_mobile_ffi.localVisionStatus()
     } catch (_: Exception) {
         null
     } ?: return null
     if (status.modelId != modelId || !status.projectorPresent || status.loaded) return null
-    return status.error ?: "unbekannter Fehler"
+    return status.error ?: context.getString(R.string.live_vision_unavailable)
 }
 
-internal fun modelChipBlock(support: ManageSupport?, active: Boolean): String? = when {
-    !active -> "Session nicht live"
-    support == null || !support.manage -> NO_MANAGE_TEXT
-    !support.control -> "Modellwechsel braucht Profil Voll"
+internal fun modelChipBlock(support: ManageSupport?, active: Boolean): Int? = when {
+    !active -> R.string.live_chat_not_active
+    support == null || !support.manage -> R.string.live_chat_no_manage
+    !support.control -> R.string.live_chat_no_control
     else -> null
 }
 
@@ -497,7 +496,7 @@ internal fun SessionConversation(
                                 if (controller != null && actual == expected) {
                                     archiveSheet = OpenArchiveSheet(controller, actual)
                                 } else {
-                                    android.widget.Toast.makeText(ctx, "Das Verlaufsarchiv ist nicht verfügbar.", android.widget.Toast.LENGTH_SHORT).show()
+                                    android.widget.Toast.makeText(ctx, ctx.getString(R.string.chat_fork_unavailable), android.widget.Toast.LENGTH_SHORT).show()
                                 }
                             } finally {
                                 archiveOpening = false
@@ -538,26 +537,26 @@ internal fun SessionConversation(
         ) {
             Column(Modifier.fillMaxWidth().heightIn(max = 740.dp).padding(horizontal = 16.dp, vertical = 8.dp)) {
                 if (!archiveState.matches(attached)) {
-                    Text("Das Verlaufsarchiv ist auf dieser Verbindung nicht verfügbar.")
+                    Text(stringResource(R.string.live_chat_archive_off))
                 } else {
                     if (archiveRevision != null && !archiveState.outcomeUnknown) {
                         if (archiveState.checkpoint == null) {
-                            Text("Sichere eine vom Host bestätigte Fassung. Nicht bestätigte ältere Fassungen bleiben davon getrennt.")
+                            Text(stringResource(R.string.live_chat_archive_tip))
                         }
                         TextButton(
                             enabled = !archiveState.busy,
                             onClick = { archiveCoroutine.launch { controller.issue(archiveRevision) } },
-                        ) { Text("Diesen Stand sichern") }
+                        ) { Text(stringResource(R.string.live_chat_archive_save)) }
                     }
                     if (attached?.archiveRetainedRewriteV1 == true && !archiveState.outcomeUnknown) {
                         archiveState.predecessor?.let { prior ->
-                            val reason = if (prior.userEdit) "Vor der Bearbeitung" else "Vor der Verlaufsersetzung"
+                            val reason = if (prior.userEdit) stringResource(R.string.live_chat_before_edit) else stringResource(R.string.live_chat_before_replace)
                             Text("$reason · ${prior.recordedAt}", style = MaterialTheme.typography.bodySmall)
                         }
                         TextButton(
                             enabled = !archiveState.busy && !archiveState.noOlderPredecessor,
                             onClick = { archiveCoroutine.launch { controller.openPreviousRevision() } },
-                        ) { Text(if (archiveState.predecessor == null) "Frühere bestätigte Fassung öffnen" else "Noch frühere Fassung öffnen") }
+                        ) { Text(if (archiveState.predecessor == null) stringResource(R.string.live_chat_previous_saved) else stringResource(R.string.live_chat_even_older)) }
                         TextButton(
                             enabled = !archiveState.busy,
                             onClick = {
@@ -860,7 +859,7 @@ internal fun SessionConversation(
                     ?.takeIf { it.value.kind == TranscriptKind.USER }?.index
                 val currentHead = snapshot?.head
                 if (!rewindAvailable || !isDurableRewriteItemId(entryId) || at == null) {
-                    forkError("Bearbeiten und Neu generieren brauchen eine eindeutig geladene Nachricht und einen aktuellen Host mit exakter Verlaufsbearbeitung.")
+                    forkError(ctx.getString(R.string.chat_fork_identify))
                 } else if (generation != null && currentHead != null) {
                     val anchor = ChatVersions.anchorOf(all, at)
                     val previous = ChatVersion(
@@ -1130,7 +1129,7 @@ internal fun SessionConversation(
                                 val current = connection.archiveAttachment(sessionId)
                                 val controller = connection.archiveAccess(sessionId)
                                 if (current == null || controller == null) {
-                                    forkError("Für Bilder älterer Fassungen wird die bestätigte Archivverbindung benötigt.")
+                                    forkError(ctx.getString(R.string.chat_fork_images))
                                     return@launch
                                 }
                                 if (window.sessionId != sessionId || window.projectKey != project ||
@@ -1152,7 +1151,7 @@ internal fun SessionConversation(
                     val head = snapshot?.head
                     val epoch = generation
                     if (!active || head == null || epoch == null || reloading || replyRunning) {
-                        forkError("Warte, bis der angezeigte Chat vollständig geladen ist, und versuche Fork erneut.")
+                        forkError(ctx.getString(R.string.chat_fork_loading))
                     } else if (!forkPreparing) {
                         val project = window.projectKey
                         val profile = state.profile
@@ -1167,7 +1166,7 @@ internal fun SessionConversation(
                                 throw cancelled
                             } catch (failure: Exception) {
                                 if (window.sessionId == sessionId && connection.state.value.profile == profile) {
-                                    forkError("Fork nicht bestätigt: ${displayedForkFailure(failure)}")
+                                    forkError(ctx.getString(R.string.chat_fork_failed, displayedForkFailure(ctx, failure)))
                                 }
                             } finally { forkPreparing = false }
                         }
@@ -1176,7 +1175,7 @@ internal fun SessionConversation(
                 onHistoricalFork = { rows ->
                     val selection = retainedDisplayedSelection(rows)
                     if (selection == null) {
-                        forkError("Die angezeigte ältere Fassung kann nicht vollständig geprüft werden.")
+                        forkError(ctx.getString(R.string.chat_fork_read_error))
                     } else if (!forkPreparing) {
                         val project = window.projectKey
                         val profile = state.profile
@@ -1193,7 +1192,7 @@ internal fun SessionConversation(
                                 }
                                 if (current == null || controller == null) {
                                     if (window.sessionId == sessionId && viewing == pickedVersion) {
-                                        forkError("Die angezeigte ältere Fassung ist auf diesem Host nicht bestätigt.")
+                                        forkError(ctx.getString(R.string.chat_fork_mismatch))
                                     }
                                     return@launch
                                 }
@@ -1203,9 +1202,9 @@ internal fun SessionConversation(
                                 if (child != null) {
                                     window.select(child)
                                 } else if (controller.state.value.outcomeUnknown) {
-                                    forkError("Fork unbestätigt. Tippe denselben Fork erneut, um nur diesen Vorgang zu prüfen.")
+                                    forkError(ctx.getString(R.string.chat_history_retained_fork_unconfirmed))
                                 } else {
-                                    forkError(controller.state.value.notice ?: "Diese ältere Fassung konnte nicht exakt geprüft werden.")
+                                    forkError(controller.state.value.notice ?: ctx.getString(R.string.chat_fork_read_error))
                                 }
                             } finally { forkPreparing = false }
                         }
@@ -1214,12 +1213,12 @@ internal fun SessionConversation(
                 liveText = snapshot?.liveText?.takeUnless { it.isEmpty() },
                 liveReasoning = snapshot?.liveReasoning?.takeIf { !it.isBlank() },
                 showReasoning = readShowReasoningPref(ctx),
-                replyStatus = replyStatus,
+                replyStatus = replyStatus?.let { stringResource(it) },
                 jumpToLatest = transcriptJump,
                 emptyMessage = when {
-                    snapshot == null && state.online -> "Session wird geöffnet …"
-                    !active -> "Warte auf eine aktive Session."
-                    else -> "Noch keine Nachrichten."
+                    snapshot == null && state.online -> stringResource(R.string.live_chat_opening)
+                    !active -> stringResource(R.string.live_chat_waiting)
+                    else -> stringResource(R.string.live_chat_empty)
                 },
                 modifier = Modifier.weight(1f).fillMaxWidth(),
             )
@@ -1433,7 +1432,7 @@ internal fun SessionConversation(
                                             !window.submitCloudLibraryImage(connection, picked.target, finalScope, originalDraft, head, payload.jpeg)
                                         ) {
                                             if (libraryTargetCurrent(picked.target, finalScope)) {
-                                                window.failImage(fileSlot, "Chat oder Entwurf hat sich geändert. Es wurde nichts gesendet.")
+                                                window.failImage(fileSlot, ctx.getString(R.string.live_chat_changed))
                                             }
                                             return@launch
                                         }
@@ -1444,14 +1443,14 @@ internal fun SessionConversation(
                                 } catch (_: Exception) {
                                     if (libraryTargetCurrent(picked.target, picked.target.scope)) {
                                         cloudLibraryItem = null
-                                        window.failImage(fileSlot, "Das Cloud-Bild ist nicht mehr verfügbar. Es wurde nichts gesendet; wähle es erneut.")
+                                        window.failImage(fileSlot, ctx.getString(R.string.live_chat_image_changed))
                                     }
                                 } finally { resolvingLibrarySend = false }
                             }
                         }
                     }
                 },
-                hint = composerHint(access, turnId != null),
+                hint = stringResource(composerHint(access, turnId != null)),
                 onCommands = when {
                     !manageOn -> null
                     state.local && active -> ({ managedRead = ComposerManagedRequest("/") })
@@ -1557,13 +1556,13 @@ internal fun chatReplyStatus(
     hasReplyText: Boolean,
     reloading: Boolean,
     approval: Boolean,
-): String? = when {
-    reloading -> "Antwort wird nachgeladen …"
+): Int? = when {
+    reloading -> R.string.live_chat_reloading
     !running -> null
-    !attached -> "Antwortstatus wird abgeglichen …"
-    approval -> "Wartet auf Freigabe."
-    hasReplyText -> "Antwort wird gestreamt …"
-    else -> "Antwort wird erstellt … Noch kein Antworttext empfangen."
+    !attached -> R.string.live_chat_sync
+    approval -> R.string.live_chat_pending
+    hasReplyText -> R.string.live_chat_streaming
+    else -> R.string.live_chat_generating
 }
 
 internal fun isIncompleteResponseNotice(text: String): Boolean =
@@ -1628,7 +1627,7 @@ private fun ChatErrorNotice(
             }
         }
         IconButton(onClick = { ledger.dismiss(key) }) {
-            Icon(Icons.Outlined.Close, contentDescription = "Fehlermeldung schließen", Modifier.size(18.dp))
+            Icon(Icons.Outlined.Close, contentDescription = stringResource(R.string.live_chat_error_close), Modifier.size(18.dp))
         }
     }
     if (onChooseModel != null) {
@@ -1717,7 +1716,7 @@ private fun ConversationFeed(
         if (visibleReply != null) {
             item(key = "live-reply") {
                 val preview = remember(visibleReply) { liveReplyPreviewLabel(visibleReply) }
-                MessageBlock("$agentName · Streaming", visibleReply, TranscriptKind.ASSISTANT, replyLabel = preview)
+                MessageBlock(stringResource(R.string.chat_fork_stream, agentName), visibleReply, TranscriptKind.ASSISTANT, replyLabel = preview)
             }
         }
         if (visibleStatus != null) {
@@ -1734,12 +1733,13 @@ private fun ConversationFeed(
                 return@items
             }
             val label = when (entry.kind) {
-                TranscriptKind.USER -> "Du"
+                TranscriptKind.USER -> stringResource(R.string.personal_uia_history_you)
                 TranscriptKind.ASSISTANT -> agentName
-                TranscriptKind.TOOL -> entry.toolState?.let { "Werkzeug · ${it.displayName()}" } ?: "Werkzeug"
-                TranscriptKind.ERROR -> "Fehler"
-                TranscriptKind.REASONING -> "Denkprozess"
-                TranscriptKind.NOTICE -> "Hintergrundmeldung"
+                TranscriptKind.TOOL -> entry.toolState?.let { stringResource(R.string.live_chat_tool) + " · " + stringResource(it.toolLabel()) }
+                    ?: stringResource(R.string.live_chat_tool)
+                TranscriptKind.ERROR -> stringResource(R.string.live_chat_error_label)
+                TranscriptKind.REASONING -> stringResource(R.string.live_chat_reasoning_label)
+                TranscriptKind.NOTICE -> stringResource(R.string.live_chat_notice_label)
             }
             val exactRow = entry.id.isNotBlank() && entry.id !in ambiguousIds
             val fork = when {
@@ -1792,10 +1792,10 @@ private fun ConversationFeed(
                             )
                         } else if (!canAct && forkSelection != null && onHistoricalMedia != null) {
                             TextButton(onClick = { onHistoricalMedia(forkSelection) }) {
-                                Text("Server-Archiv öffnen")
+                                Text(stringResource(R.string.live_chat_open_archive))
                             }
                         } else {
-                            Text("Bildreferenz nicht eindeutig bestätigt", style = MaterialTheme.typography.labelSmall)
+                            Text(stringResource(R.string.live_chat_unverified_image), style = MaterialTheme.typography.labelSmall)
                         }
                     },
                     onRegenerate = if (canRewrite) onRegenerate?.let { cb -> { cb(entry.id) } } else null,
@@ -1899,7 +1899,7 @@ private fun MessageBlock(
                 }
                 if (!user && onFork != null) {
                     IconButton(onClick = onFork, modifier = Modifier.align(Alignment.End).size(36.dp)) {
-                        Icon(Icons.Outlined.CallSplit, contentDescription = "Bis hier in neuem Chat fortsetzen (Fork)", modifier = Modifier.size(20.dp))
+                        Icon(Icons.Outlined.CallSplit, contentDescription = stringResource(R.string.live_chat_fork), modifier = Modifier.size(20.dp))
                     }
                 }
                 if (user && (onRegenerate != null || onFork != null || onEdit != null || nav != null)) {
@@ -1908,43 +1908,43 @@ private fun MessageBlock(
                     if (editing && onEdit != null) {
                         androidx.compose.material3.OutlinedTextField(
                             value = draftText, onValueChange = { draftText = it }, modifier = Modifier.fillMaxWidth(),
-                            label = { Text("Nachricht bearbeiten") },
+                            label = { Text(stringResource(R.string.live_chat_edit)) },
                         )
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                            TextButton(onClick = { editing = false; draftText = text }) { Text("Abbrechen") }
+                            TextButton(onClick = { editing = false; draftText = text }) { Text(stringResource(R.string.common_cancel)) }
                             TextButton(
                                 enabled = draftText.isNotBlank(),
                                 onClick = { editing = false; onEdit(draftText.trim()) },
-                            ) { Text("Senden") }
+                            ) { Text(stringResource(R.string.personal_uia_submit_send)) }
                         }
                     } else {
                         if (oldVersion) {
-                            Text("Ältere Fassung (nur Ansicht)", style = MaterialTheme.typography.labelSmall)
+                            Text(stringResource(R.string.live_chat_version_readonly), style = MaterialTheme.typography.labelSmall)
                         }
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                             if (nav != null) {
                                 IconButton(onClick = { nav.onPrev?.invoke() }, enabled = nav.onPrev != null, modifier = Modifier.size(32.dp)) {
-                                    Icon(Icons.AutoMirrored.Outlined.KeyboardArrowLeft, contentDescription = "Ältere Fassung", modifier = Modifier.size(20.dp))
+                                    Icon(Icons.AutoMirrored.Outlined.KeyboardArrowLeft, contentDescription = stringResource(R.string.live_chat_older), modifier = Modifier.size(20.dp))
                                 }
                                 Text("${nav.current}/${nav.total}", style = MaterialTheme.typography.labelSmall)
                                 IconButton(onClick = { nav.onNext?.invoke() }, enabled = nav.onNext != null, modifier = Modifier.size(32.dp)) {
-                                    Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, contentDescription = "Neuere Fassung", modifier = Modifier.size(20.dp))
+                                    Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, contentDescription = stringResource(R.string.live_chat_newer), modifier = Modifier.size(20.dp))
                                 }
                             }
                             androidx.compose.foundation.layout.Spacer(Modifier.weight(1f))
                             if (onFork != null) {
                                 IconButton(onClick = onFork, modifier = Modifier.size(36.dp)) {
-                                    Icon(Icons.Outlined.CallSplit, contentDescription = "Bis hier in neuem Chat fortsetzen (Fork)", modifier = Modifier.size(20.dp))
+                                    Icon(Icons.Outlined.CallSplit, contentDescription = stringResource(R.string.live_chat_fork), modifier = Modifier.size(20.dp))
                                 }
                             }
                             if (onRegenerate != null) {
                                 IconButton(onClick = onRegenerate, modifier = Modifier.size(36.dp)) {
-                                    Icon(Icons.Outlined.Refresh, contentDescription = "Neu generieren", modifier = Modifier.size(20.dp))
+                                    Icon(Icons.Outlined.Refresh, contentDescription = stringResource(R.string.live_chat_regenerate), modifier = Modifier.size(20.dp))
                                 }
                             }
                             if (onEdit != null) {
                                 IconButton(onClick = { editing = true }, modifier = Modifier.size(36.dp)) {
-                                    Icon(Icons.Outlined.Edit, contentDescription = "Nachricht bearbeiten", modifier = Modifier.size(20.dp))
+                                    Icon(Icons.Outlined.Edit, contentDescription = stringResource(R.string.live_chat_edit), modifier = Modifier.size(20.dp))
                                 }
                             }
                         }
@@ -2008,33 +2008,33 @@ internal fun conversationAccess(
     else -> ConversationAccess.Writable
 }
 
-internal fun composerHint(access: ConversationAccess, turnRunning: Boolean = false): String = when (access) {
-    ConversationAccess.Writable -> if (turnRunning) "Nachricht schreiben, Senden nach der Antwort" else "Nachricht an Harw"
-    ConversationAccess.Offline -> "Nur lesen, bis die Verbindung wieder steht"
-    ConversationAccess.HeldElsewhere -> "Nachricht schreiben, Senden sobald die Session frei ist"
-    ConversationAccess.RunningOnGateway -> "Nachricht schreiben, Senden nach der Antwort"
-    ConversationAccess.ReadOnly -> "Nur lesen, der Server nimmt hier keine Eingaben an"
+internal fun composerHint(access: ConversationAccess, turnRunning: Boolean = false): Int = when (access) {
+    ConversationAccess.Writable -> if (turnRunning) R.string.live_chat_after_reply else R.string.live_chat_compose
+    ConversationAccess.Offline -> R.string.live_chat_offline
+    ConversationAccess.HeldElsewhere -> R.string.live_chat_held
+    ConversationAccess.RunningOnGateway -> R.string.live_chat_after_reply
+    ConversationAccess.ReadOnly -> R.string.live_chat_readonly
 }
 
 /** Abzeichen-Text für den aktuellen Halter; `null` = frei. */
-internal fun holderBadge(holder: MobileHolder?, local: Boolean = false): String? = holder?.let {
+internal fun holderBadge(holder: MobileHolder?, local: Boolean = false): Int? = holder?.let {
     when (it.kind) {
-        MobileHolderKind.GATEWAY -> if (local) "Läuft auf diesem Gerät" else "Läuft auf Gateway"
-        MobileHolderKind.TUI -> "Belegt im Terminal"
-        MobileHolderKind.JOB -> "Belegt durch Job"
-        MobileHolderKind.UNKNOWN -> "Belegt"
+        MobileHolderKind.GATEWAY -> if (local) R.string.live_chat_on_device else R.string.live_chat_on_gateway
+        MobileHolderKind.TUI -> R.string.live_chat_in_terminal
+        MobileHolderKind.JOB -> R.string.live_chat_in_job
+        MobileHolderKind.UNKNOWN -> R.string.live_chat_busy
     }
 }
 
-internal fun holderBannerText(access: ConversationAccess, holder: MobileHolder?, local: Boolean = false): String? = when (access) {
+internal fun holderBannerText(access: ConversationAccess, holder: MobileHolder?, local: Boolean = false): Int? = when (access) {
     ConversationAccess.HeldElsewhere -> when (holder?.kind) {
-        MobileHolderKind.TUI -> "Die Session ist im Terminal geöffnet. Senden ist pausiert, bis sie dort frei wird."
-        MobileHolderKind.JOB -> "Ein Job schreibt gerade in diese Session. Senden ist pausiert."
-        else -> "Die Session ist gerade belegt. Senden ist pausiert."
+        MobileHolderKind.TUI -> R.string.live_chat_terminal_lock
+        MobileHolderKind.JOB -> R.string.live_chat_job_lock
+        else -> R.string.live_chat_unknown_lock
     }
     ConversationAccess.RunningOnGateway ->
-        if (local) "Auf diesem Gerät läuft gerade eine Antwort." else "Auf dem Gateway läuft gerade ein Turn. Du kannst mitlesen."
-    ConversationAccess.ReadOnly -> "Nur lesen: Diese Session nimmt keine Eingaben an."
+        if (local) R.string.live_chat_local_running else R.string.live_chat_gateway_running
+    ConversationAccess.ReadOnly -> R.string.live_chat_readonly_banner
     else -> null
 }
 
@@ -2045,7 +2045,7 @@ internal fun rendersMarkdown(kind: TranscriptKind): Boolean = kind == Transcript
 private fun HolderBanner(access: ConversationAccess, holder: MobileHolder?, modifier: Modifier, local: Boolean, onResume: () -> Unit) {
     // The composer and collapsible monitor already show the ordinary running state.
     if (access == ConversationAccess.RunningOnGateway) return
-    val text = holderBannerText(access, holder, local) ?: return
+    val text = stringResource(holderBannerText(access, holder, local) ?: return)
     val badge = holderBadge(holder?.takeUnless { it.kind == MobileHolderKind.GATEWAY }, local)
     Column(modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
         if (badge != null) {
@@ -2054,12 +2054,12 @@ private fun HolderBanner(access: ConversationAccess, holder: MobileHolder?, modi
                 color = MaterialTheme.colorScheme.secondaryContainer,
                 contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
             ) {
-                Text(badge, Modifier.padding(horizontal = 10.dp, vertical = 3.dp), style = MaterialTheme.typography.labelMedium)
+                Text(stringResource(badge), Modifier.padding(horizontal = 10.dp, vertical = 3.dp), style = MaterialTheme.typography.labelMedium)
             }
         }
         StatusMessage(text)
         if (access == ConversationAccess.ReadOnly) {
-            OutlinedButton(onClick = onResume) { Text("Fortsetzen") }
+            OutlinedButton(onClick = onResume) { Text(stringResource(R.string.live_chat_resume)) }
         }
     }
 }
@@ -2133,7 +2133,7 @@ internal fun PromptComposer(
                                 async {
                                     val index = existing + batchIndex * 2 + offset + 1
                                     val image = withContext(Dispatchers.IO) {
-                                        prepareImage(context, uri, "Bild ${index}")
+                                        prepareImage(context, uri, context.getString(R.string.live_chat_image, index))
                                     }
                                     preparedImages += 1
                                     image
@@ -2194,14 +2194,14 @@ internal fun PromptComposer(
     Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         draft.error?.let { StatusMessage(it, error = true) }
         if (draft.uncertain) {
-            StatusMessage("Zustellung unbekannt – prüfe den Verlauf, bevor du erneut sendest", error = true)
+            StatusMessage(stringResource(R.string.live_chat_uncertain), error = true)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                OutlinedButton(onClick = onReview) { Text("Neuesten Verlauf ansehen") }
-                TextButton(enabled = !draft.sending, onClick = onDiscard) { Text("Entwurf verwerfen") }
+                OutlinedButton(onClick = onReview) { Text(stringResource(R.string.live_chat_review_latest)) }
+                TextButton(enabled = !draft.sending, onClick = onDiscard) { Text(stringResource(R.string.live_chat_discard)) }
             }
         }
         if (preparingImages > 0) {
-            Text("Bilder vorbereiten: ${preparedImages}/${preparingImages}", style = MaterialTheme.typography.labelSmall)
+            Text(stringResource(R.string.live_chat_images_ready, preparedImages, preparingImages), style = MaterialTheme.typography.labelSmall)
         }
         if (files != null) ChatFileDraftRows(files, enabled && !busy && !draft.sending && !draft.uncertain)
         if (draft.images.isNotEmpty()) {
@@ -2217,7 +2217,7 @@ internal fun PromptComposer(
         beforeInput?.invoke()
         Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             if (onCommands != null) {
-                IconButton(onClick = onCommands) { Icon(Icons.Outlined.Terminal, "Befehle") }
+                IconButton(onClick = onCommands) { Icon(Icons.Outlined.Terminal, stringResource(R.string.live_chat_commands)) }
             }
             if (files != null) ChatFilePicker(files, enabled && !busy && !draft.sending && !draft.uncertain)
             if (onAttachImage != null) {
@@ -2275,7 +2275,7 @@ internal fun PromptComposer(
                     if (busy) {
                         CircularProgressIndicator(Modifier.size(19.dp), strokeWidth = 2.dp)
                     } else {
-                        Icon(Icons.AutoMirrored.Outlined.Send, "Nachricht senden")
+                        Icon(Icons.AutoMirrored.Outlined.Send, stringResource(R.string.personal_uia_submit_send))
                     }
                 }
             }
@@ -2654,10 +2654,10 @@ private fun ApprovalScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     item {
-                        Text("Anfrage prüfen", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
+                        Text(stringResource(R.string.review_request), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
                     }
                     item {
-                        Text("Risiko: ${approval.risk.displayName()}", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.titleSmall)
+                        Text(stringResource(R.string.review_risk, stringResource(approval.risk.reviewLabel())), color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.titleSmall)
                     }
                     item {
                         SelectionContainer {
@@ -2670,9 +2670,9 @@ private fun ApprovalScreen(
                     remainingMs?.let { ms ->
                         item {
                             if (ms <= 0L) {
-                                Text("Abgelaufen", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+                                Text(stringResource(R.string.review_expired), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
                             } else {
-                                Text("Läuft ab in ${formatRemaining(ms)}", style = MaterialTheme.typography.bodySmall)
+                                Text(stringResource(R.string.review_expires, formatRemaining(ms)), style = MaterialTheme.typography.bodySmall)
                             }
                         }
                     }
@@ -2699,7 +2699,7 @@ private fun ApprovalScreen(
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
                                         RadioButton(selected, onClick = null, enabled = allowed && !busy && !expired)
-                                        Text(decision.displayName(), modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+                                        Text(stringResource(decision.reviewLabel()), modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
                                     }
                                 }
                             }
@@ -2720,7 +2720,7 @@ private fun ApprovalScreen(
                     horizontalArrangement = Arrangement.End,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    TextButton(onClick = onClose) { Text("Schließen") }
+                    TextButton(onClick = onClose) { Text(stringResource(R.string.review_close)) }
                     Button(
                         enabled = allowed && !busy && !expired && response != null,
                         modifier = Modifier.drawWithContent {
@@ -2731,7 +2731,7 @@ private fun ApprovalScreen(
                             val confirmed = if (allowRejectionReason) review.confirm(approvalVisit, response) else response
                             confirmed?.let { (decision, reply) -> onDecide(decision, reply) }
                         },
-                    ) { Text(if (busy) "Wird bestätigt …" else "Entscheidung bestätigen") }
+                    ) { Text(stringResource(if (busy) R.string.review_confirming else R.string.review_confirm)) }
                 }
             }
         }
@@ -2747,15 +2747,15 @@ internal fun SessionActivityPanel(state: WorkspaceState, sessionId: String, sess
         modifier, contentPadding = PaddingValues(13.dp),
         verticalArrangement = Arrangement.spacedBy(9.dp),
     ) {
-        item { Text("Aktivität", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold) }
-        sessionStatus(state, session, view)?.let { status -> item { StatusMessage(status) } }
+        item { Text(stringResource(R.string.live_chat_activity), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold) }
+        sessionStatus(state, session, view)?.let { status -> item { StatusMessage(stringResource(status)) } }
         currentTurnContext(state, sessionId)?.let { context ->
             item { SessionContextUsage(context) }
         }
         snapshot?.lastSyncMillis?.let { millis ->
             item {
                 val time = Instant.ofEpochMilli(millis).atZone(ZoneId.systemDefault()).format(ShortTime)
-                Text("Zuletzt abgeglichen $time", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(stringResource(R.string.live_chat_sync_time, time), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
         items(tools, key = { it.id }) { tool ->
@@ -2767,35 +2767,37 @@ internal fun SessionActivityPanel(state: WorkspaceState, sessionId: String, sess
     }
 }
 
-private fun sessionStatus(state: WorkspaceState, session: MobileSession?, view: WindowState?): String? = when {
+private fun sessionStatus(state: WorkspaceState, session: MobileSession?, view: WindowState?): Int? = when {
     !state.online -> null
     view?.generation == null || view.generation != state.generation || view.snapshot?.online != true ||
         view.answerReloadPending -> null
-    view.snapshot.approvals.isNotEmpty() -> "Wartet auf Freigabe"
-    view.snapshot.runningTurnId != null -> "Antwort läuft"
-    else -> session?.state?.displayName() ?: "Bereit"
+    view.snapshot.approvals.isNotEmpty() -> R.string.unified_home_approval
+    view.snapshot.runningTurnId != null -> R.string.unified_home_running
+    else -> session?.state?.let(::homeStateLabel) ?: R.string.unified_home_ready
 }
 
-private fun toolSummary(entry: TranscriptEntry): String = listOfNotNull(entry.toolState?.displayName(), entry.text.takeIf { it.isNotBlank() })
-    .joinToString(" · ")
+@Composable
+private fun toolSummary(entry: TranscriptEntry): String =
+    listOfNotNull(entry.toolState?.let { stringResource(it.toolLabel()) }, entry.text.takeIf { it.isNotBlank() })
+        .joinToString(" · ")
 
-private fun MobileToolState.displayName() = when (this) {
-    MobileToolState.RUNNING -> "Läuft"
-    MobileToolState.DONE -> "Fertig"
-    MobileToolState.FAILED -> "Fehlgeschlagen"
+private fun MobileToolState.toolLabel() = when (this) {
+    MobileToolState.RUNNING -> R.string.unified_home_running
+    MobileToolState.DONE -> R.string.live_chat_tool_done
+    MobileToolState.FAILED -> R.string.unified_home_failed
 }
 
-private fun ApprovalRisk.displayName() = when (this) {
-    ApprovalRisk.LOW -> "Niedrig"
-    ApprovalRisk.MEDIUM -> "Mittel"
-    ApprovalRisk.HIGH -> "Hoch"
-    ApprovalRisk.CRITICAL -> "Kritisch"
+internal fun ApprovalRisk.reviewLabel() = when (this) {
+    ApprovalRisk.LOW -> R.string.review_low
+    ApprovalRisk.MEDIUM -> R.string.review_medium
+    ApprovalRisk.HIGH -> R.string.review_high
+    ApprovalRisk.CRITICAL -> R.string.review_critical
 }
 
-internal fun ApprovalDecision.displayName() = when (this) {
-    ApprovalDecision.APPROVED_ONCE -> "Einmal erlauben"
-    ApprovalDecision.APPROVED -> "Genehmigen"
-    ApprovalDecision.REJECTED -> "Ablehnen"
+internal fun ApprovalDecision.reviewLabel() = when (this) {
+    ApprovalDecision.APPROVED_ONCE -> R.string.review_allow_once
+    ApprovalDecision.APPROVED -> R.string.review_approve
+    ApprovalDecision.REJECTED -> R.string.review_reject
 }
 
 private val ShortTime = DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT)
@@ -2823,21 +2825,25 @@ internal fun ModelSwitchSheet(
     Column(Modifier.fillMaxWidth().padding(horizontal = 15.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
-                if (provider == null) "Provider wählen" else "Modell wählen",
+                if (provider == null) stringResource(R.string.live_chat_choose_provider) else stringResource(R.string.live_chat_choose_model),
                 style = MaterialTheme.typography.titleMedium,
                 modifier = Modifier.weight(1f),
             )
-            if (provider != null) TextButton(onClick = { provider = null; error = null }) { Text("Zurück") }
+            if (provider != null) TextButton(onClick = { provider = null; error = null }) { Text(stringResource(R.string.common_back)) }
         }
         Text(
-            "Aktuell: " + (pending ?: modelChipLabel(null, liveCatalog?.liveModel, liveCatalog?.liveProvider)) + " · gilt ab der nächsten Nachricht.",
+            stringResource(
+                R.string.live_chat_next_model,
+                pending ?: modelChipLabel(null, liveCatalog?.liveModel, liveCatalog?.liveProvider)
+                    ?: stringResource(R.string.live_chat_model),
+            ),
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         manage.catalogError?.let { StatusMessage(it, error = true) }
         error?.let { StatusMessage(it, error = true) }
         if (models.isEmpty()) {
-            StatusMessage("Keine Modelle im Katalog.")
+            StatusMessage(stringResource(R.string.live_chat_catalog_empty))
         } else if (provider == null) {
             LazyColumn(Modifier.fillMaxWidth().heightIn(max = 420.dp)) {
                 items(providers.keys.toList(), key = { it }) { name ->
@@ -2853,7 +2859,7 @@ internal fun ModelSwitchSheet(
                         Column(Modifier.weight(1f)) {
                             Text(name, style = MaterialTheme.typography.bodyMedium)
                             Text(
-                                "${providers[name]?.size ?: 0} Modell(e)",
+                                stringResource(R.string.live_chat_models_count, providers[name]?.size ?: 0),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -2951,20 +2957,20 @@ internal fun rememberLocalModelLabel(
     pendingSelection: String? = null,
 ): androidx.compose.runtime.State<String> {
     val context = LocalContext.current
-    return produceState("Modell", refresh, sessionId, pendingSelection) {
+    return produceState(stringResource(R.string.live_chat_model), refresh, sessionId, pendingSelection) {
         value = withContext(Dispatchers.IO) {
             try {
                 val (provider, model) = ProviderStore(context.filesDir.path, AndroidPlatformKeystore(context)).use {
                     effectiveLocalModel(it, sessionId, pendingSelection)
                 }
-                val base = localModelLabel(provider, model)
+                val base = localModelLabel(context, provider, model)
                 if (provider == "local-gguf" && localVisionLoaded(model)) {
-                    "$base · Bilder"
+                    context.getString(R.string.live_chat_vision_tag, base)
                 } else {
                     base
                 }
             } catch (_: Exception) {
-                "Modell"
+                context.getString(R.string.live_chat_model)
             }
         }
     }
@@ -2978,13 +2984,12 @@ private fun rememberImportedProjectorHint(
     modelId: String,
     hasImages: Boolean,
     onActivated: () -> Unit,
-    scoped: Boolean = false,
 ): @Composable () -> Unit {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
-    val failure = localVisionFailure(modelId)
+    val failure = localVisionFailure(context, modelId)
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
         busy = true
@@ -2996,11 +3001,12 @@ private fun rememberImportedProjectorHint(
                 if (result.info == null) {
                     error = result.message
                 } else {
-                    if (!scoped) ModelManager(ModelStore(context.applicationContext)).useLocal(context.filesDir.path, modelId)
+                    // The native chat cache notices projector changes on the next
+                    // turn. A late picker result must not change the active route.
                     onActivated()
                 }
             } catch (e: Exception) {
-                error = e.message ?: "Projektor konnte nicht übernommen werden"
+                error = e.message ?: context.getString(R.string.live_vision_import)
             } finally {
                 busy = false
             }
@@ -3010,19 +3016,19 @@ private fun rememberImportedProjectorHint(
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             if (failure != null) {
                 Text(
-                    "Die Projektor-Datei ließ sich nicht laden ($failure). Bilder werden ignoriert.",
+                    stringResource(R.string.live_vision_invalid, failure),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error,
                 )
             }
             if (hasImages) {
                 Text(
-                    "Dieses Modell ignoriert Bilder, bis ein Projektor gewählt ist.",
+                    stringResource(R.string.live_vision_missing),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error,
                 )
             }
-            OutlinedButton(enabled = !busy, onClick = { picker.launch(arrayOf("*/*")) }) { Text("Projektor wählen") }
+            OutlinedButton(enabled = !busy, onClick = { picker.launch(arrayOf("*/*")) }) { Text(stringResource(R.string.live_vision_choose)) }
             error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
         }
     }
@@ -3062,7 +3068,7 @@ internal fun rememberLocalVisionHint(
     val offered = offer ?: return {}
     val current = offered.addon
     if (current == null) {
-        return rememberImportedProjectorHint(offered.modelId, hasImages, onActivated, scoped = sessionId != null)
+        return rememberImportedProjectorHint(offered.modelId, hasImages, onActivated)
     }
     val fileId = current.file.id
     var lastFinished by remember { mutableStateOf<ModelDownloadState?>(null) }
@@ -3071,20 +3077,14 @@ internal fun rememberLocalVisionHint(
         if (d is ModelDownloadState.Finished && d.modelId == fileId && d != lastFinished) {
             lastFinished = d
             when (val r = d.result) {
-                is DownloadResult.Done -> try {
-                    val modelId = current.modelIds.firstOrNull() ?: return@LaunchedEffect
-                    val info = withContext(Dispatchers.IO) {
-                        ProviderStore(context.filesDir.path, AndroidPlatformKeystore(context)).use { it.homeInfo() }
-                    }
-                    val active = info.activeModel?.takeIf { it in current.modelIds } ?: modelId
-                    if (sessionId == null) ModelManager(ModelStore(context.applicationContext)).useLocal(context.filesDir.path, active)
+                is DownloadResult.Done -> {
+                    // This add-on can be shared by several models. Reload the
+                    // status without ever selecting a model for the owner.
                     error = null
                     onActivated()
-                } catch (e: Exception) {
-                    error = e.message ?: "Modell konnte nicht neu aktiviert werden"
                 }
                 is DownloadResult.Failed -> error = r.message
-                is DownloadResult.NoSpace -> error = "Nicht genug freier Speicher"
+                is DownloadResult.NoSpace -> error = context.getString(R.string.live_vision_space)
                 else -> Unit
             }
         }
@@ -3093,9 +3093,9 @@ internal fun rememberLocalVisionHint(
         error = null
         when (ModelDownloads.start(context, fileId)) {
             StartResult.Started -> tick++
-            StartResult.AlreadyRunning -> error = "Ein Download läuft bereits"
-            StartResult.Refused -> error = "Das System hat den Download nicht gestartet"
-            StartResult.UnknownModel -> error = "Unbekanntes Modell"
+            StartResult.AlreadyRunning -> error = context.getString(R.string.live_vision_running)
+            StartResult.Refused -> error = context.getString(R.string.live_vision_refused)
+            StartResult.UnknownModel -> error = context.getString(R.string.live_vision_unknown)
         }
     }
     return {
@@ -3105,37 +3105,37 @@ internal fun rememberLocalVisionHint(
                     val run = download as ModelDownloadState.Running
                     if (run.phase == DownloadPhase.Verifying) {
                         LinearProgressIndicator(Modifier.fillMaxWidth())
-                        Text("Bildverständnis: prüfe …", style = MaterialTheme.typography.bodySmall)
+                        Text(stringResource(R.string.live_vision_verify), style = MaterialTheme.typography.bodySmall)
                     } else {
                         LinearProgressIndicator(progress = { downloadFraction(run.done, run.total) }, modifier = Modifier.fillMaxWidth())
                         Text(
-                            "Bildverständnis: lade ${downloadPercent(run.done, run.total)}%",
+                            stringResource(R.string.live_vision_progress, downloadPercent(run.done, run.total).toString()),
                             style = MaterialTheme.typography.bodySmall,
                         )
                     }
                 }
                 download is ModelDownloadState.WaitingForNetwork && (download as ModelDownloadState.WaitingForNetwork).modelId == fileId -> {
-                    Text("Bildverständnis: warte auf WLAN", style = MaterialTheme.typography.bodySmall)
-                    OutlinedButton(onClick = { start() }) { Text("Fortsetzen") }
+                    Text(stringResource(R.string.live_vision_wait), style = MaterialTheme.typography.bodySmall)
+                    OutlinedButton(onClick = { start() }) { Text(stringResource(R.string.live_chat_resume)) }
                 }
                 else -> {
-                    val failure = current.modelIds.firstNotNullOfOrNull { localVisionFailure(it) }
+                    val failure = current.modelIds.firstNotNullOfOrNull { localVisionFailure(context, it) }
                     if (failure != null) {
                         Text(
-                            "Die Datei für das Bildverständnis ist da, ließ sich aber nicht laden ($failure). Bilder werden ignoriert.",
+                            stringResource(R.string.live_vision_invalid, failure),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error,
                         )
                     }
                     if (hasImages) {
                         Text(
-                            "Dieses Modell ignoriert Bilder, bis das Bildverständnis geladen ist.",
+                            stringResource(R.string.live_vision_required),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error,
                         )
                     }
                     OutlinedButton(onClick = { start() }) {
-                        Text("Bildverständnis laden (${gb(current.file.sizeBytes.toLong())})")
+                        Text(stringResource(R.string.live_vision_download, gb(current.file.sizeBytes.toLong())))
                     }
                 }
             }
@@ -3174,10 +3174,10 @@ internal fun LocalModelSheet(
                 }
                 val localModels = ModelManager(ModelStore(context.applicationContext)).local()
                     .filter { it.state == ModelFileState.COMPLETE }
-                val local = if (localModels.isNotEmpty()) listOf(Provider(localId, "Auf diesem Gerät", "")) else emptyList()
+                val local = if (localModels.isNotEmpty()) listOf(Provider(localId, context.getString(R.string.live_chat_device), "")) else emptyList()
                 Triple(local + cloud, selection.first, selection.second)
             } catch (e: Exception) {
-                error = e.message ?: "Provider konnten nicht gelesen werden"
+                error = e.message ?: context.getString(R.string.live_chat_provider_failed)
                 Triple(emptyList(), null, null)
             }
         }
@@ -3209,7 +3209,7 @@ internal fun LocalModelSheet(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    error = e.message ?: "Modelle konnten nicht gelesen werden"
+                    error = e.message ?: context.getString(R.string.live_chat_models_failed)
                     emptyList()
                 }
             }
@@ -3225,14 +3225,14 @@ internal fun LocalModelSheet(
 
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
-                if (provider == null) "Provider wählen" else "Modell wählen",
+                if (provider == null) stringResource(R.string.live_chat_choose_provider) else stringResource(R.string.live_chat_choose_model),
                 style = MaterialTheme.typography.titleMedium,
                 modifier = Modifier.weight(1f),
             )
-            if (provider != null) TextButton(onClick = { provider = null; error = null }) { Text("Zurück") }
+            if (provider != null) TextButton(onClick = { provider = null; error = null }) { Text(stringResource(R.string.common_back)) }
         }
         Text(
-            "Gilt ab der nächsten Antwort.",
+            stringResource(R.string.live_chat_next_reply),
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -3254,19 +3254,19 @@ internal fun LocalModelSheet(
                         }
                     } catch (e: Exception) {
                         if (e is kotlinx.coroutines.CancellationException) throw e
-                        error = e.message ?: "Standardmodell konnte nicht gewählt werden"
+                        error = e.message ?: context.getString(R.string.live_chat_default_failed)
                     } finally {
                         busy = false
                     }
                 }
-            }) { Text("Profil-Standardmodell verwenden") }
+            }) { Text(stringResource(R.string.live_chat_profile_default)) }
         }
         val (providers, activeProvider, activeModel) = overview ?: Triple(emptyList(), null, null)
         if (provider == null) {
             if (overview == null) {
                 CircularProgressIndicator()
             } else if (providers.isEmpty()) {
-                StatusMessage("Keine Provider eingerichtet. Richte sie unter Einstellungen ein.")
+                StatusMessage(stringResource(R.string.live_chat_no_providers))
             } else {
                 LazyColumn(Modifier.fillMaxWidth().heightIn(max = 420.dp)) {
                     items(providers, key = { it.id }) { item ->
@@ -3278,7 +3278,7 @@ internal fun LocalModelSheet(
                                 Text(item.title, style = MaterialTheme.typography.bodyMedium)
                                 if (item.id == activeProvider) {
                                     Text(
-                                        "aktiv: ${activeModel.orEmpty()}",
+                                        stringResource(R.string.live_chat_active_model, activeModel.orEmpty()),
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.primary,
                                     )
@@ -3297,12 +3297,11 @@ internal fun LocalModelSheet(
                 val settings = stringResource(R.string.settings_hub_title)
                 if (provider == localId) {
                     val models = stringResource(R.string.settings_hub_local_models)
-                    StatusMessage("Lade oder importiere ein Modell unter $settings → $models.")
+                    StatusMessage(stringResource(R.string.live_chat_missing_local, settings, models))
                 } else {
                     val routes = stringResource(R.string.settings_hub_device_providers)
                     StatusMessage(
-                        "Keine Modelle hinterlegt. Öffne $settings → $routes → Lokal → API " +
-                            "und tippe beim Anbieter auf „Modelle“.",
+                        stringResource(R.string.live_chat_missing_api, settings, routes),
                     )
                 }
             } else {
@@ -3346,7 +3345,7 @@ internal fun LocalModelSheet(
                                             }
                                         } catch (e: Exception) {
                                             if (e is kotlinx.coroutines.CancellationException) throw e
-                                            error = e.message ?: "Modell konnte nicht gewählt werden"
+                                            error = e.message ?: context.getString(R.string.live_chat_model_failed)
                                         } finally {
                                             busy = false
                                         }

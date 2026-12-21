@@ -1,4 +1,4 @@
-//! `harw jobs list|show|approve|deny|cancel|retry`: Hintergrund-Jobs von
+//! `harw jobs list|show|approve|deny|cancel|retry|permits`: Hintergrund-Jobs von
 //! der Kommandozeile aus verwalten.
 //!
 //! Jede Aktion ruft dieselbe Operation auf wie der entsprechende
@@ -35,6 +35,14 @@ pub fn run(g: &GlobalArgs, a: JobsAction) -> Result<(), String> {
 /// Übersetzt eine `jobs`-Aktion in Operationspfad und Argumente.
 fn operation_for(a: JobsAction) -> Result<(&'static str, Vec<String>), String> {
     let result = match a {
+        JobsAction::Permits { lane, limit } => {
+            let args = match (lane, limit) {
+                (Some(lane), Some(limit)) => vec!["permits".into(), lane, limit.to_string()],
+                (None, None) => vec!["permits".into()],
+                _ => return Err("Angabe von Jobart und Limit ist unvollständig.".into()),
+            };
+            ("/jobs", args)
+        }
         // Art zuerst: `/ps` erkennt sie an erster Stelle, der Status folgt.
         JobsAction::List { filter, kind } => ("/ps", kind.into_iter().chain(filter).collect()),
         JobsAction::Show { id } => ("/review", vec![id]),
@@ -91,6 +99,22 @@ pub(crate) fn run_and_print(g: &GlobalArgs, path: &str, args: Vec<String>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn operator_profile_permits_use_the_jobs_operation() -> Result<(), String> {
+        let (path, args) = operation_for(JobsAction::Permits {
+            lane: None,
+            limit: None,
+        })?;
+        assert_eq!(path, "/jobs");
+        assert_eq!(args, ["permits"]);
+        let (_, args) = operation_for(JobsAction::Permits {
+            lane: Some("work_driver".into()),
+            limit: Some(3),
+        })?;
+        assert_eq!(args, ["permits", "work_driver", "3"]);
+        Ok(())
+    }
 
     #[test]
     fn deny_without_reason_is_rejected() {

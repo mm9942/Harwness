@@ -25,6 +25,7 @@ import { useEffect, useMemo, useState, type JSX } from "react";
 import { connectWebEventStream, type WebEventStreamHandle } from "@/lib/sse";
 import { DataBlock } from "@/components/ui/DataBlock";
 
+import { AssistantWorkspace } from "../../../(assistant)/assistant/_components/AssistantWorkspace";
 import { ChatComposer } from "./ChatComposer";
 import { ChatTurnList } from "./ChatTurnList";
 import { GapBanner } from "./GapBanner";
@@ -72,6 +73,11 @@ export interface ChatViewProps {
  * Die vollständige Chat-Ansicht.
  */
 export function ChatView({ scope, title }: ChatViewProps): JSX.Element {
+  if (scope.kind === "master") return <AssistantWorkspace />;
+  return <SessionChat scope={scope} title={title} />;
+}
+
+function SessionChat({ scope, title }: ChatViewProps): JSX.Element {
   const [turns, setTurns] = useState<readonly ChatTurn[]>([]);
   const [gapNotices, setGapNotices] = useState<readonly ChatGapNotice[]>([]);
   const [historyText, setHistoryText] = useState<string | null>(null);

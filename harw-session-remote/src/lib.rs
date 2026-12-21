@@ -30,6 +30,30 @@ mod assistant_history;
 #[cfg(feature = "onion-files")]
 mod assistant_persona_revision;
 #[cfg(feature = "onion-files")]
+mod assistant_inbox;
+#[cfg(feature = "onion-files")]
+pub use assistant_inbox::AssistantInboxConnection;
+#[cfg(feature = "onion-files")]
+mod assistant_permissions;
+#[cfg(feature = "onion-files")]
+pub use assistant_permissions::AssistantPermissionsConnection;
+#[cfg(feature = "onion-files")]
+mod assistant_setup;
+#[cfg(feature = "onion-files")]
+pub use assistant_setup::AssistantSetupConnection;
+#[cfg(feature = "onion-files")]
+mod assistant_workbench;
+#[cfg(feature = "onion-files")]
+pub use assistant_workbench::AssistantWorkbenchConnection;
+#[cfg(feature = "onion-files")]
+mod assistant_lifecycle;
+#[cfg(feature = "onion-files")]
+mod assistant_settings;
+#[cfg(feature = "onion-files")]
+mod endpoint;
+#[cfg(feature = "onion-files")]
+pub use endpoint::EndpointConnection;
+#[cfg(feature = "onion-files")]
 mod assistant_presentation;
 #[cfg(feature = "onion-files")]
 mod assistant_submit_receipt;
@@ -63,17 +87,22 @@ pub use conn::{
 };
 #[cfg(feature = "onion-files")]
 pub use conn::{connect_node_files_channel_over, connect_node_onion_over};
+#[cfg(feature = "onion-files")]
+pub use connector::domain_isolation;
 pub use connector::{
     ConnectCancellation, ConnectFailure, ConnectFailureKind, ConnectStage, DirectConnector,
     RoutePolicy, connect_pinned_direct,
 };
 #[cfg(feature = "onion")]
-pub use connector::{OnionConnectBudgets, OnionConnector, connect_agent_tools};
+pub use connector::{
+    OnionConnectBudgets, OnionConnector, agent_tool_isolation, connect_agent_tools,
+    connect_agent_tools_over,
+};
 #[cfg(feature = "onion-files")]
 pub use assistant_activity::{AssistantActivityConnection, AssistantWorkDriverConnection};
 #[cfg(feature = "onion-files")]
 pub use assistant_conversation::{
-    AssistantConversationConnection, AssistantConversationPage, AssistantConversationPageWithParts,
+    AssistantConversationConnection, AssistantConversationObservation, AssistantConversationPage, AssistantConversationPageWithParts,
     AssistantSubmissionError, AssistantSubmitIntent, AssistantSubmitOutcome,
     MAX_ASSISTANT_SUBMIT_TEXT_BYTES,
 };
@@ -82,11 +111,15 @@ pub use assistant_cycle_start::AssistantCycleStartConnection;
 #[cfg(feature = "onion-files")]
 pub use assistant_history::{
     AssistantHistoryConnection, AssistantHistoryCursor, AssistantHistoryMessage,
-    AssistantHistoryPage, AssistantHistoryPageWithParts, AssistantHistoryPart,
+    AssistantHistoryObservation, AssistantHistoryPage, AssistantHistoryPageWithParts, AssistantHistoryPart,
     AssistantHistoryPartCursor, AssistantHistoryRole,
 };
 #[cfg(feature = "onion-files")]
 pub use assistant_persona_revision::AssistantPersonaRevisionConnection;
+#[cfg(feature = "onion-files")]
+pub use assistant_lifecycle::AssistantLifecycleConnection;
+#[cfg(feature = "onion-files")]
+pub use assistant_settings::AssistantSettingsConnection;
 #[cfg(feature = "onion-files")]
 pub use assistant_presentation::AssistantPresentationConnection;
 #[cfg(feature = "onion-files")]
@@ -99,8 +132,10 @@ pub use connector::{
     IsolatedOnionChannel, PinnedOnionPublication, connect_assistant_activity_over, connect_assistant_work_driver_over,
     connect_assistant_conversation_over, connect_assistant_cycle_start_over,
     connect_assistant_history_over,
-    connect_assistant_persona_revision_over, connect_assistant_presentation_over,
-    connect_assistant_submit_status_over,
+    connect_assistant_inbox_over, connect_assistant_permissions_over, connect_assistant_persona_revision_over, connect_assistant_presentation_over, connect_assistant_settings_over, connect_assistant_lifecycle_over,
+    connect_assistant_setup_over,
+    connect_assistant_workbench_over,
+    connect_assistant_submit_status_over, connect_endpoint_over,
     connect_onion_channel_over,
 };
 #[cfg(feature = "operator-command")]

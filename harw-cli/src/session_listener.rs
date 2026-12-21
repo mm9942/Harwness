@@ -46,7 +46,14 @@
 #[path = "session_listener_internal_probe.rs"]
 mod internal_probe;
 #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
-pub(crate) use internal_probe::ManagedProbePair;
+pub(crate) use internal_probe::{ManagedProbePair, recipient_journal};
+#[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+pub(crate) use internal_probe::{
+    MemoryPins, MemoryRoute, memory_source_pins, open_memory_route, open_peer_route,
+};
+#[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+#[path = "session_listener_internal_probe/attempt_journal.rs"]
+pub(crate) mod attempt_journal;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -457,6 +464,7 @@ pub async fn start_from_config(
     let plan = plan(section)?;
     let internal_probe_config = std::env::var_os("HARW_INTERNAL_PROBE_CONFIG");
     let child_info_config = std::env::var_os("HARW_SEALED_CHILD_INFO_CONFIG");
+    let active_attempts = std::env::var_os("HARW_INTERNAL_ATTEMPT_DIRECTORY");
     let child_info_broker_config = std::env::var_os("HARW_AGENT_INTERNAL_BROKER_CONFIG");
     if child_info_broker_config.is_some()
         && (!plan.onion || internal_probe_config.is_none()
@@ -464,7 +472,7 @@ pub async fn start_from_config(
     {
         return Err("sealed ChildInfo broker requires the independent Internal Onion configuration".into());
     }
-    if child_info_config.is_some()
+    if (child_info_config.is_some() || active_attempts.is_some())
         && (!plan.onion || internal_probe_config.is_none()
             || !cfg!(all(target_os = "linux", feature = "onion-internal-probe")))
     {
@@ -649,6 +657,9 @@ pub async fn start_from_config(
     };
     #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
     if let Some(probe) = &internal_probe {
+        if crate::embedded_uia::gateway_selected() && probe.has_trial() {
+            return Err("embedded gateway requires a fixed Internal enrollment".into());
+        }
         let client_candidate = match &rollover {
             Some(client) => client.has_candidate_proposal()?,
             None => false,
@@ -672,7 +683,7 @@ pub async fn start_from_config(
         if internal_probe_config.is_some() {
             return Err("Select one independent Internal Onion configuration".into());
         }
-        Some(crate::onion_internal::PreparedService::prepare(settings, Some(infrastructure), Some(&local.identity)).await?)
+        Some(crate::onion_internal::PreparedService::prepare(home, settings, Some(infrastructure), Some(&local.identity)).await?)
     } else {
         None
     };
@@ -696,7 +707,50 @@ pub async fn start_from_config(
     };
     #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
     let fleet_identity = local.identity.clone();
+    #[cfg(all(unix, feature = "onion"))]
+    let fixed_client = if plan.onion && !configured_rollover {
+        use crate::onion_identity::{client::{Operation, Service, prepare}, sealed::Authority};
+        let path = plan.onion_dir.clone().unwrap_or_else(|| state_dir.join(ONION_DIR));
+        let authority = Authority::client(&local.identity)?;
+        // Probe mode may only reuse a pre-existing, independently pinned client.
+        let operation = if internal_probe_config.is_some() || crate::embedded_uia::gateway_selected() {
+            Operation::Existing
+        } else {
+            Operation::Startup
+        };
+        let root = home.to_owned();
+        Some(tokio::task::spawn_blocking(move || {
+            prepare(&root, &path, &authority, Service::Client, operation)
+        }).await.map_err(|_| "Client Onion identity check interrupted")??)
+    } else {
+        None
+    };
+    #[cfg(all(target_os = "linux", any(feature = "eop-client-gateway", feature = "eop-dual-plane")))]
+    crate::embedded_uia::profiled::gateway_pins(&local.identity, &peers_text, fixed_client.as_ref())?;
     let mut ingress = start_remote_ingress(&config, model, local, verifier, listener).await?;
+    #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+    if let Some(probe) = &mut internal_probe
+        && let Err(error) = probe.mount_owner_services(home, &remote_dir, ingress.host.clone(), private_remote_writer)
+    {
+        ingress.shutdown().await;
+        return Err(error);
+    }
+    #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+    if let Some(directory) = active_attempts {
+        let result = match (internal_probe.as_ref(), ingress.child_info_core.clone()) {
+            (Some(probe), Some(core)) => probe.register_live_attempts(
+                PathBuf::from(directory), ingress.host.clone(), core,
+            ),
+            _ => Err("dynamic Internal operations require the running owner".into()),
+        };
+        match result {
+            Ok(registration) => ingress.attach(registration),
+            Err(error) => {
+                ingress.shutdown().await;
+                return Err(error);
+            }
+        }
+    }
     #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
     if let Some(path) = child_info_config {
         let result = match (internal_probe.as_ref(), ingress.child_info_core.clone()) {
@@ -728,8 +782,7 @@ pub async fn start_from_config(
     let separate_internal = internal.is_some();
     #[cfg(all(target_os = "linux", feature = "onion"))]
     let rollover = if let Some(internal) = internal {
-        let dir = plan.onion_dir.clone().unwrap_or_else(|| state_dir.join(ONION_DIR));
-        if let Err(error) = publish_configured_services(&mut ingress, plan.onion.then_some(dir.as_path()), internal, rollover, &remote_dir).await {
+        if let Err(error) = publish_configured_services(&mut ingress, fixed_client.as_ref(), internal, rollover, &remote_dir).await {
             ingress.shutdown().await;
             return Err(error);
         }
@@ -739,8 +792,7 @@ pub async fn start_from_config(
     };
     #[cfg(all(unix, not(target_os = "linux"), feature = "onion"))]
     if let Some(internal) = internal {
-        let dir = plan.onion_dir.clone().unwrap_or_else(|| state_dir.join(ONION_DIR));
-        if let Err(error) = publish_configured_services(&mut ingress, plan.onion.then_some(dir.as_path()), internal).await {
+        if let Err(error) = publish_configured_services(&mut ingress, fixed_client.as_ref(), internal).await {
             ingress.shutdown().await;
             return Err(error);
         }
@@ -785,14 +837,14 @@ pub async fn start_from_config(
     }
     #[cfg(all(unix, feature = "onion"))]
     if plan.onion && !configured_rollover && !separate_internal {
-        let dir = plan.onion_dir.clone().unwrap_or_else(|| state_dir.join(ONION_DIR));
         let intake = ingress.intake();
         let result: Result<(), String> = async {
+            let pin = fixed_client.as_ref().ok_or("missing verified Client Onion identity")?;
             #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
             if let Some(probe) = internal_probe {
                 if probe.has_trial() || release.is_some() {
                     let pair = internal_probe::launch_managed_internal_pair(
-                        &dir,
+                        pin,
                         intake,
                         probe,
                         startup.clone(),
@@ -800,23 +852,20 @@ pub async fn start_from_config(
                     .await?;
                     ingress.attach(Box::new(pair));
                 } else {
-                    let pair = internal_probe::launch_pair(&dir, intake, probe).await?;
+                    let pair = internal_probe::launch_pair(pin, intake, probe).await?;
                     ingress.attach(Box::new(pair));
                 }
                 return Ok(());
             }
-            let publisher = if release.is_some() {
-                let spec = prepared_managed_client(&dir)?;
-                let id = spec.id.clone();
-                let manager = harw_onion::OnionServiceManager::new(
-                    crate::onion_internal::DUAL_LIMITS,
-                    [spec],
-                )
-                .map_err(|error| error.to_string())?;
-                start_onion(&dir, intake, Some((&manager, &id)), startup.clone()).await?
-            } else {
-                start_onion(&dir, intake, None, InitialOnionDispatch::default()).await?
-            };
+            let mut spec = prepared_managed_client(pin)?;
+            if release.is_none() {
+                spec.config = pin.config.clone();
+            }
+            let id = spec.id.clone();
+            let manager = harw_onion::OnionServiceManager::new(
+                crate::onion_internal::DUAL_LIMITS, [spec],
+            ).map_err(|error| error.to_string())?;
+            let publisher = start_onion(pin, intake, &manager, &id, startup.clone()).await?;
             ingress.attach_onion(publisher);
             Ok(())
         }.await;
@@ -840,6 +889,10 @@ pub async fn start_from_config(
     {
         ingress.shutdown().await;
         return Err(error);
+    }
+    #[cfg(all(unix, feature = "onion"))]
+    if let Some(pin) = fixed_client {
+        ingress.attach(Box::new(pin));
     }
     #[cfg(target_os = "linux")]
     if let Some(fence) = legacy_fence {
@@ -1024,7 +1077,7 @@ pub(crate) async fn wait_for_initial_onion_pair(
 #[cfg(all(unix, feature = "onion"))]
 async fn publish_configured_services(
     ingress: &mut RemoteIngress,
-    client_dir: Option<&Path>,
+    fixed_client: Option<&crate::onion_identity::client::Prepared>,
     internal: crate::onion_internal::PreparedService,
     #[cfg(target_os = "linux")] rollover: Option<crate::onion_rollover::ConfiguredRollover>,
     #[cfg(target_os = "linux")] remote_dir: &Path,
@@ -1058,11 +1111,11 @@ async fn publish_configured_services(
         .await;
     }
     let mut specs = vec![internal.spec.clone()];
-    let client = if let Some(dir) = client_dir {
-        let spec = prepared_managed_client(dir)?;
+    let client = if let Some(pin) = fixed_client {
+        let spec = prepared_managed_client(pin)?;
         let id = spec.id.clone();
         specs.push(spec);
-        Some((dir, id))
+        Some((pin, id))
     } else {
         None
     };
@@ -1071,9 +1124,9 @@ async fn publish_configured_services(
     let internal_supervisor = internal.start_with_gate(&manager, move || gate.is_open())?;
     let internal_status = internal_supervisor.status();
     ingress.attach_onion(internal_supervisor);
-    if let Some((dir, id)) = client {
+    if let Some((pin, id)) = client {
         let publisher = start_client_with_initial_peer(
-            start_onion(dir, ingress.intake(), Some((&manager, &id)), startup),
+            start_onion(pin, ingress.intake(), &manager, &id, startup),
             Some(&internal_status), deadline,
         ).await?;
         let client_status = publisher.status();
@@ -1090,56 +1143,49 @@ pub(crate) async fn start_static_chat_for_workspace_test(
     intake: harw_node_listener::StreamIntake,
     startup: InitialOnionDispatch,
 ) -> Result<harw_onion::OnionSupervisor, String> {
-    let spec = prepared_managed_client(dir)?;
+    let pin = test_client_identity(dir)?;
+    let spec = prepared_managed_client(&pin)?;
     let id = spec.id.clone();
     let manager = harw_onion::OnionServiceManager::new(crate::onion_internal::DUAL_LIMITS, [spec])
         .map_err(|error| error.to_string())?;
-    start_onion(dir, intake, Some((&manager, &id)), startup).await
+    start_onion(&pin, intake, &manager, &id, startup).await
 }
 
-/// Put a static Client alongside a second publisher without changing its
-/// identity. New identities are only provisioned for a fresh, unpinned store.
-#[cfg(all(unix, feature = "onion"))]
-fn prepared_managed_client(dir: &Path) -> Result<harw_onion::OnionServiceSpec, String> {
-    use harw_onion::{OnionPlane, OnionServer, OnionServiceId, OnionServiceSpec};
-    use harw_onion::rotation::LocatorGeneration;
-    use crate::onion_internal::MANAGED_CLIENT_LIMIT;
+#[cfg(all(test, unix, feature = "onion"))]
+fn test_client_identity(dir: &Path) -> Result<crate::onion_identity::client::Prepared, String> {
+    use crate::onion_identity::{client::{Operation, Service, prepare}, sealed::Authority};
+    let home = dir.parent().ok_or("no test custody root")?;
+    prepare(home, dir, &Authority::fixture(8), Service::Client, Operation::Startup)
+}
 
-    let mut config = prepare_client_onion(dir)?;
-    let stored = OnionServer::stored_identity(&config).map_err(|error| error.to_string())?;
-    if let Some(expected) = &config.expected_locator {
-        if stored.as_ref() != Some(expected) {
-            return Err("unavailable or changed Client Onion identity".into());
-        }
-    } else {
-        let locator = match stored {
-            Some(locator) => locator,
-            None => OnionServer::provision_identity(&config).map_err(|error| error.to_string())?,
-        };
-        write_locator(&dir.join(ONION_LOCATOR_FILE), &locator)?;
-        crate::onion_identity::backup_now(dir)?;
-        config.expected_locator = Some(locator);
-    }
+/// The static publisher keeps the exact verified pin and generation for all
+/// supervisor restarts, including pairing with another service.
+#[cfg(all(unix, feature = "onion"))]
+fn prepared_managed_client(pin: &crate::onion_identity::client::Prepared) -> Result<harw_onion::OnionServiceSpec, String> {
+    use harw_onion::{OnionPlane, OnionServiceId, OnionServiceSpec};
+    use crate::onion_internal::MANAGED_CLIENT_LIMIT;
+    let mut config = pin.config.clone();
     config.limits.max_circuits = MANAGED_CLIENT_LIMIT;
     config.limits.max_streams = MANAGED_CLIENT_LIMIT;
     Ok(OnionServiceSpec {
         id: OnionServiceId::new(harw_protocol::channel::CLIENT_ONION_SERVICE)
             .map_err(|error| error.to_string())?,
         plane: OnionPlane::Client,
-        locator_generation: LocatorGeneration::FIRST,
+        locator_generation: pin.generation,
         config,
     })
 }
 
 /// Launches the onion service and feeds its streams into `intake`.
-#[cfg(feature = "onion")]
+#[cfg(all(unix, feature = "onion"))]
 async fn start_onion(
-    dir: &Path,
+    pin: &crate::onion_identity::client::Prepared,
     intake: harw_node_listener::StreamIntake,
-    managed: Option<(&harw_onion::OnionServiceManager, &harw_onion::OnionServiceId)>,
+    manager: &harw_onion::OnionServiceManager,
+    id: &harw_onion::OnionServiceId,
     startup: InitialOnionDispatch,
 ) -> Result<harw_onion::OnionSupervisor, String> {
-    use harw_onion::{BootstrapProgress, OnionServer, OnionSupervisor};
+    use harw_onion::BootstrapProgress;
 
     eprintln!("  session onion  : starting Tor (the first start can take several minutes)");
     let mut last_bucket: Option<u8> = None;
@@ -1168,51 +1214,23 @@ async fn start_onion(
             }
         }
     };
-    let (locator, supervisor) = if let Some((manager, id)) = managed {
-        let supervisor = manager.start(id, on_progress, handler).map_err(|error| error.to_string())?;
-        let Some(publication) = supervisor.wait_published(ONION_STARTUP_TIMEOUT).await else {
-            supervisor.stop_and_join().await;
-            return Err("client Onion service could not publish".into());
-        };
-        (publication.locator().clone(), supervisor)
-    } else {
-        let config = prepare_client_onion(dir)?;
-        let server = OnionServer::launch_verified(config.clone(), on_progress.clone(), handler.clone())
-            .await.map_err(|error| format!("[session_listener] onion: {error}"))?;
-        let locator = server.locator().clone();
-        (locator, OnionSupervisor::start_verified(server, config, on_progress, handler))
+    let supervisor = manager.start(id, on_progress, handler).map_err(|error| error.to_string())?;
+    let Some(publication) = supervisor.wait_published(ONION_STARTUP_TIMEOUT).await else {
+        supervisor.stop_and_join().await;
+        return Err("client Onion service could not publish".into());
     };
-    if let Err(error) = write_locator(&dir.join(ONION_LOCATOR_FILE), &locator) {
+    let locator = publication.locator().clone();
+    if let Err(error) = pin.require_locator(&locator) {
         supervisor.stop_and_join().await;
         return Err(error);
-    }
-    match crate::onion_identity::backup_now(dir) {
-        Ok(true) => eprintln!("  session onion  : Identität gesichert ({})", crate::onion_identity::backup_dir(dir).display()),
-        Ok(false) => {}
-        Err(error) => eprintln!("  session onion  : Sicherung fehlgeschlagen: {error}"),
     }
     if startup.is_open() { project_onion_locator(Some(&locator)); }
     tracing::info!(onion = %locator.redacted(), "embedded onion service started");
     Ok(supervisor)
 }
 
-#[cfg(feature = "onion")]
-fn prepare_client_onion(dir: &Path) -> Result<harw_onion::OnionServerConfig, String> {
-    crate::session_serve::private_dir(dir)?;
-    let state = dir.join("state");
-    let cache = dir.join("cache");
-    crate::session_serve::private_dir(&state)?;
-    crate::session_serve::private_dir(&cache)?;
-    if crate::onion_identity::restore_if_missing(dir).map_err(|error| format!("[session_listener] onion identity recovery: {error}"))? {
-        eprintln!("  session onion  : Identität aus der Sicherung wiederhergestellt");
-    }
-    let mut config = harw_onion::OnionServerConfig::new(state, cache);
-    config.expected_locator = crate::onion_identity::expected_locator(dir)?;
-    Ok(config)
-}
-
 /// Writes `<locator>\n` atomically (tmp file, mode 0600, rename).
-#[cfg(feature = "onion")]
+#[cfg(all(feature = "onion", any(test, feature = "onion-agent-tools")))]
 pub(crate) fn write_locator(path: &Path, locator: &harw_onion::OnionLocator) -> Result<(), String> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
@@ -1265,7 +1283,12 @@ mod tests {
     fn managed_client_reuses_the_same_pin_and_never_adopts_another_key()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
         let path = dir.path().join("client");
+        let prepared_managed_client = |path: &Path| -> Result<_, String> {
+            super::prepared_managed_client(&test_client_identity(path)?)
+        };
         let first = prepared_managed_client(&path)?;
         assert_eq!(first.plane, harw_onion::OnionPlane::Client);
         assert_eq!(first.config.limits.max_circuits, 40);
@@ -1294,7 +1317,7 @@ mod tests {
         );
         std::fs::remove_file(&live)?;
         std::fs::remove_file(
-            crate::onion_identity::backup_dir(&path).join("ks_hs_id.ed25519_expanded_private"),
+            crate::onion_identity::backup_dir(&path).join(crate::onion_identity::client::SEALED),
         )?;
         assert!(prepared_managed_client(&path).is_err());
         assert!(!live.exists());

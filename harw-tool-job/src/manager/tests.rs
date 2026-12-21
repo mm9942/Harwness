@@ -2522,6 +2522,7 @@ mod cgroup_proof {
     fn attested(attempt_id: &str, delegated_root: &str) -> harw_command::AttemptCgroup {
         harw_command::AttemptCgroup {
             attempt_id: attempt_id.to_owned(),
+            observation: None,
             delegated_root: delegated_root.to_owned(),
         }
     }
@@ -2530,7 +2531,10 @@ mod cgroup_proof {
     fn proof_is_written_from_the_attestation_and_bound_to_the_job() -> TestResult {
         let path = "/harw.slice/harw-job-job-1-e1";
         let mut meta = previous_meta_with("job-1", 42, Some(7), Some(identity(path)))?;
-        attach_cgroup_proof(&mut meta, Some(&attested("job-1-e1", "/harw.slice")));
+        let mut launch = attested("job-1-e1", "/harw.slice");
+        launch.observation = Some(harw_types::ContentDigest::of(b"launch"));
+        attach_cgroup_proof(&mut meta, Some(&launch));
+        assert_eq!(meta.job_cgroup_observation(), launch.observation);
         let proof = meta
             .identity
             .as_ref()
@@ -2543,6 +2547,7 @@ mod cgroup_proof {
         // The same record under another job id is not attributed.
         let mut copied = meta;
         copied.job_id = JobId::parse("job-2").ok_or(TestError::Missing("job id"))?;
+        assert_eq!(copied.job_cgroup_observation(), None);
         assert_eq!(status_of(copied).job_cgroup_path(), None);
         Ok(())
     }
@@ -2581,11 +2586,15 @@ mod cgroup_proof {
         attach_cgroup_proof(&mut meta, Some(&attested("job-1-e1", "/harw.slice")));
         let fresh = carry_cgroup_proof(meta.identity.as_ref(), identity(path));
         assert_eq!(Some(&fresh), meta.identity.as_ref());
-        // A process that left its cgroup keeps the proof but no longer matches.
+        let mut reused = identity(path);
+        reused.start_ticks = 8;
+        assert!(carry_cgroup_proof(meta.identity.as_ref(), reused).dedicated_cgroup.is_none());
+        // A process that leaves and returns cannot recover its old proof.
         meta.identity = Some(carry_cgroup_proof(
             meta.identity.as_ref(),
             identity("/user.slice"),
         ));
+        meta.identity = Some(carry_cgroup_proof(meta.identity.as_ref(), identity(path)));
         assert_eq!(status_of(meta).job_cgroup_path(), None);
         Ok(())
     }

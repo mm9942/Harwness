@@ -37,6 +37,9 @@ use crate::limits::WsLimits;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+mod domain_pressure;
+mod frame_pressure;
+
 struct ChannelSource(mpsc::Receiver<FrameEnvelope>);
 
 impl FrameSource for ChannelSource {
@@ -932,6 +935,7 @@ async fn transient_denial_after_reply_reservation_discards_all_waiting_replies()
     done_tx
         .send(super::Finished {
             request_id: "already-buffered".into(),
+            _slot: Arc::new(tokio::sync::Semaphore::new(1)).try_acquire_owned()?,
             dispatched: Dispatched::Response(crate::codec::ok_response(
                 "already-buffered".into(),
                 serde_json::Value::Null,
@@ -1427,6 +1431,7 @@ async fn driver_drop_fences_queued_effects_without_shutdown_signal() -> TestResu
 mod assistant_cycle;
 mod assistant_discovery;
 mod assistant_persona_revision;
+mod endpoint;
 mod legacy_background;
 
 #[tokio::test]

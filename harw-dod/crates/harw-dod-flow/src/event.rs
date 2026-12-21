@@ -425,6 +425,7 @@ mod tests {
                 ppid: 8,
                 uid: 1000,
                 cgroup_id: 77,
+                start_boottime_ns: None,
             },
             payload,
         };

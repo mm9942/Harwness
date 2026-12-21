@@ -1,90 +1,263 @@
 #!/usr/bin/env bash
-# Veroeffentlicht eine APK im Update-Dienst.
-# Aufruf: harw-publish-update <apk> "<Release Notes>"   (Version wird aus der APK gelesen)
+# harw-publish-update <apk> "<Release Notes>"
+# The installed publisher is a single script, including its locked transaction.
 set -euo pipefail
 ROOT="${HARW_UPD_ROOT:-$HOME/harw-updates}"
 BASE="${HARW_UPD_BASE:-https://upd.harw.dev}"
-SOURCE_APK="${1:?apk}"; NOTES="${2:-}"
+SOURCE_APK="${1:?apk}"
+NOTES="${2:-}"
 CHANNEL="${HARW_UPD_CHANNEL:-stable}"
 case "$CHANNEL" in
-    stable) MANIFEST=latest.json; PREFIX=harw ;;
-    beta) MANIFEST=latest-beta.json; PREFIX=harw-beta ;;
+    stable|beta) ;;
     *) echo "Unknown update channel: $CHANNEL" >&2; exit 2 ;;
 esac
-[ -f "$NOTES" ] && NOTES="$(cat "$NOTES")"
-AAPT="$(ls "${ANDROID_HOME:-$HOME/Android/Sdk}"/build-tools/*/aapt2 2>/dev/null | sort -V | tail -1)"
-[ -x "$AAPT" ] || { echo "aapt2 nicht gefunden"; exit 1; }
-# Metadaten und Signatur genau der Kopie prüfen, die später veröffentlicht wird.
+SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
+if [[ -n "${MOBILE_BUILD_TOOLS:-}" ]]; then
+    AAPT="$SDK/build-tools/$MOBILE_BUILD_TOOLS/aapt2"
+else
+    AAPT="$(ls "$SDK"/build-tools/*/aapt2 2>/dev/null | sort -V | tail -1)"
+fi
+[[ -x "$AAPT" && -x "${AAPT%/*}/apksigner" ]] || { echo "Android build tools fehlen." >&2; exit 1; }
+[[ -f "$SOURCE_APK" && ! -L "$SOURCE_APK" ]] || { echo "APK fehlt." >&2; exit 1; }
+[[ ! -L "$ROOT" && ! -L "$ROOT/apk" ]] || { echo "Update-Verzeichnis ist ein Link." >&2; exit 1; }
 mkdir -p "$ROOT/apk"
 APK=$(mktemp "$ROOT/apk/.upload.XXXXXXXX.part")
-trap 'if [[ -f "$APK" ]]; then rm -- "$APK"; fi' EXIT
+trap 'rm -f -- "$APK"' EXIT
 cp --reflink=auto -- "$SOURCE_APK" "$APK"
-B="$("$AAPT" dump badging "$APK" | grep '^package:' || true)"
-CODE="$(sed -E "s/.*versionCode='([0-9]+)'.*/\1/" <<<"$B")"
-NAME="$(sed -E "s/.*versionName='([^']*)'.*/\1/" <<<"$B")"
-[[ "$B" == "package: name='dev.harw.mobile' "* && "$CODE" =~ ^[1-9][0-9]*$ ]] ||
-    { echo "Invalid Harw APK metadata" >&2; exit 1; }
-SIGNER="${AAPT%/*}/apksigner"
-"$SIGNER" verify "$APK"
-if [[ -f "${HARW_FCM_KEY:-$ROOT/fcm-service-account.json}" ]]; then
-    resources=$("$AAPT" dump resources "$APK" | awk '$1 == "resource" {print $3}')
-    for required in google_app_id google_api_key gcm_defaultSenderId project_id; do
-        if ! grep -Fxq "string/$required" <<<"$resources"; then
-            echo "Firebase-Ressource $required fehlt in der APK. OTA-Push benötigt die Android-App-Konfiguration." >&2
-            exit 1
-        fi
-    done
-fi
-# Signierer und Versionsgrenze müssen zur selben Stable-Ausgabe gehören.
-exec 9>"$ROOT/.publish.lock"
-flock 9
-if [[ "$CHANNEL" == beta && -f "$ROOT/latest.json" ]]; then
-    python3 -I - "$ROOT" "$SIGNER" "$APK" <<'PY_SIGN'
-import json, pathlib, re, subprocess, sys
-from urllib.parse import urlsplit
-root, signer, apk = sys.argv[1:]
-root = pathlib.Path(root)
-release = json.loads((root / "latest.json").read_text())
-stable = root / "apk" / pathlib.Path(urlsplit(release["apkUrl"]).path).name
-def certs(path):
-    result = subprocess.run([signer, "verify", "--print-certs", str(path)], check=True, text=True, capture_output=True)
-    return set(re.findall(r"certificate SHA-256 digest: ([a-fA-F0-9]{64})", result.stdout))
-expected = certs(stable)
-if len(expected) != 1 or certs(apk) != expected:
-    sys.exit("Beta-APK muss denselben Signierer wie Stabil verwenden.")
-PY_SIGN
-fi
-python3 -I - "$ROOT" "$MANIFEST" "$CODE" <<'PY_CHECK'
-import json, pathlib, sys
-root, manifest, code = sys.argv[1:]
-target = pathlib.Path(root) / manifest
-if target.exists() and int(code) <= json.loads(target.read_text())["versionCode"]:
-    sys.exit("Versioncode muss im gewählten Update-Kanal steigen.")
-stable = pathlib.Path(root) / "latest.json"
-if manifest == "latest-beta.json" and stable.exists() and int(code) <= json.loads(stable.read_text())["versionCode"]:
-    sys.exit("Beta-Versioncode muss höher als Stabil sein.")
-PY_CHECK
-FILE="$PREFIX-$CODE.apk"
-chmod 0644 "$APK"
-mv -T -- "$APK" "$ROOT/apk/$FILE"
-trap - EXIT
-python3 -I - "$ROOT" "$BASE" "$FILE" "$CODE" "$NAME" "$NOTES" "$CHANNEL" "$MANIFEST" <<'PY'
-import hashlib, json, os, sys, time
-root, base, file, code, name, notes, channel, manifest = sys.argv[1:]
-p = os.path.join(root, "apk", file)
-h = hashlib.sha256()
-with open(p, "rb") as f:
-    while c := f.read(1 << 20): h.update(c)
-m = {"channel": channel, "versionCode": int(code), "versionName": name, "notes": notes,
-     "apkUrl": f"{base}/apk/{file}", "sha256": h.hexdigest(),
-     "size": os.path.getsize(p), "publishedAt": int(time.time())}
-tmp = os.path.join(root, f"{manifest}.tmp")
-with open(tmp, "w") as f: json.dump(m, f, ensure_ascii=False)
-os.replace(tmp, os.path.join(root, manifest))
-print(json.dumps(m, ensure_ascii=False, indent=1))
-PY
-# Push-Hinweis (FCM), falls ein Dienstkonto-Schluessel hinterlegt ist
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-if [[ "$CHANNEL" == stable ]]; then
-    python3 -I "$HERE/../update-service/fcm_send.py" "$CODE" "$NAME" || true
-fi
+python3 -I - "$ROOT" "$BASE" "$CHANNEL" "$APK" "$NOTES" "$AAPT" "$HERE" <<'PY'
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import urlsplit
+
+root, base, channel, upload, notes, aapt, here = sys.argv[1:]
+root, upload = Path(root), Path(upload)
+signer = Path(aapt).with_name("apksigner")
+apks = root / "apk"
+feeds = {"stable": ("latest.json", "harw"), "beta": ("latest-beta.json", "harw-beta")}
+fcm = Path(os.environ.get("HARW_FCM_KEY") or root / "fcm-service-account.json")
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def open_regular(path, flags=os.O_RDONLY):
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise ValueError("Keine reguläre Datei")
+    return os.fdopen(fd, "rb")
+
+
+def unique(fields):
+    result = dict(fields)
+    require(len(fields) == len(result), "Doppeltes JSON-Feld")
+    return result
+
+
+def read(path):
+    with open_regular(path) as src:
+        data = src.read(1048577)
+    require(len(data) <= 1048576, "Metadaten zu groß")
+    return data
+
+
+def parsed(data):
+    value = json.loads(data, object_pairs_hook=unique)
+    require(type(value) is dict, "Ungültige Metadaten")
+    return value
+
+
+def inspect(path):
+    with open_regular(path) as src:
+        before = os.fstat(src.fileno())
+        require(before.st_size > 0, "Leere APK")
+        digest = hashlib.file_digest(src, "sha256").hexdigest()
+        certs = subprocess.check_output(
+            [signer, "verify", "--print-certs", "--verbose", path], text=True,
+        )
+        lines = subprocess.check_output([aapt, "dump", "badging", path], text=True)
+        after = path.lstat()
+        require(os.path.samestat(before, after) and before.st_ctime_ns == after.st_ctime_ns,
+                "APK während der Prüfung geändert")
+    require(re.findall(r"^Number of signers: ([0-9]+)\s*$", certs, re.M) == ["1"],
+            "Genau ein Signierer erforderlich")
+    matches = re.findall(
+        r"^(V[0-9]+(?:\.[0-9]+)? )?Signer(?: #([0-9]+))?:? certificate SHA-256 digest: ([a-fA-F0-9]{64})\s*$",
+        certs, re.M,
+    )
+    hashes = {digest.lower() for _, _, digest in matches}
+    require(len(hashes) == 1 and len({scheme for scheme, _, _ in matches}) == len(matches)
+            and all(index in ("", "1") for _, index, _ in matches),
+            "Signatur nicht eindeutig")
+    rows = [line for line in lines.splitlines() if line.startswith("package:")]
+    require(len(rows) == 1, "APK-Paket nicht eindeutig")
+    package = re.fullmatch(
+        r"package: name='dev\.harw\.mobile' versionCode='([1-9][0-9]{0,9})' "
+        r"versionName='([^'\x00-\x1f]{1,256})'(?: (.*))?", rows[0],
+    )
+    require(package and package[2].strip() and int(package[1]) <= 2100000000
+            and not re.search(r"(?:^| )(?:name|versionCode|versionName)=", package[3] or ""),
+            "Ungültige Harw-APK")
+    return (int(package[1]), package[2], next(iter(hashes)), digest, before.st_size, before)
+
+
+def predecessor(which, expected_cert):
+    manifest, prefix = feeds[which]
+    try:
+        raw = read(root / manifest)
+    except FileNotFoundError:
+        return None
+    data = parsed(raw)
+    code = data["versionCode"]
+    require(type(code) is int and code > 0 and data["channel"] == which, "Falscher Vorgänger")
+    filename = f"{prefix}-{code}.apk"
+    require(data["apkUrl"] == f"{base}/apk/{filename}", "Falsche Vorgänger-URL")
+    seen, name, cert, digest, size, _ = inspect(apks / filename)
+    require(seen == code and name == data["versionName"] and cert == expected_cert
+            and digest == data["sha256"] and type(data["size"]) is int and size == data["size"],
+            "APK, Signierer und Vorgängermanifest stimmen nicht überein")
+    return code, raw
+
+
+def durable(directory):
+    fd = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def stage(path, data):
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".publish-", delete=False) as target:
+        temp = Path(target.name)
+        try:
+            target.write(data)
+            target.flush()
+            os.fchmod(target.fileno(), 0o644)
+            os.fsync(target.fileno())
+        except BaseException:
+            temp.unlink(missing_ok=True)
+            raise
+    return temp
+
+
+def immutable(source, final):
+    # A previous interruption may have installed exactly these bytes already.
+    try:
+        os.link(source, final, follow_symlinks=False)
+        return True
+    except FileExistsError:
+        with open_regular(source) as src, open_regular(final) as dst:
+            require(hashlib.file_digest(src, "sha256").digest() ==
+                    hashlib.file_digest(dst, "sha256").digest(), "Versionsdatei bereits belegt")
+        return False
+
+
+def provenance(code, name, cert, digest):
+    source = os.environ.get("HARW_UPD_PROVENANCE")
+    if not source:
+        return None
+    raw = read(Path(source))
+    p = parsed(raw)
+    commit = p["source"]["commit"]
+    require(re.fullmatch(r"[a-f0-9]{40,64}", commit) and p["channel"] == channel
+            and p["versionName"] == name and type(p["versionCode"]) is int
+            and p["versionCode"] == code and p["apkSha256"] == digest
+            and {value.lower() for value in p["signerCertificateSha256"]} == {cert}
+            and p["verification"]["apk"] == "passed", "Buildnachweis passt nicht zur APK")
+    return raw, (commit + "\n").encode()
+
+
+def publish():
+    url = urlsplit(base)
+    require(url.scheme == "https" and url.hostname and not url.username and not url.password
+            and not url.query and not url.fragment and not base.endswith("/"), "Ungültige Update-URL")
+    code, name, cert, digest, size, original = inspect(upload)
+    proof = provenance(code, name, cert, digest)
+    if fcm.is_file():
+        resources = subprocess.check_output([aapt, "dump", "resources", upload], text=True)
+        keys = set(re.findall(r"^\s*resource\s+\S+\s+string/(\w+)", resources, re.M))
+        require({"google_app_id", "google_api_key", "gcm_defaultSenderId", "project_id"} <= keys,
+                "Firebase-Ressourcen für OTA-Push fehlen")
+    previous = {key: predecessor(key, cert) for key in feeds}
+    require(previous["stable"] or (channel == "stable" and not previous["beta"]),
+            "Stable-Vorgänger fehlt")
+    for key in ("stable", channel):
+        require(not previous[key] or code > previous[key][0], "Versionscode muss steigen")
+    manifest, prefix = feeds[channel]
+    filename = f"{prefix}-{code}.apk"
+    data = {"channel": channel, "versionCode": code, "versionName": name, "notes": notes,
+            "apkUrl": f"{base}/apk/{filename}", "sha256": digest, "size": size,
+            "publishedAt": int(time.time())}
+    encoded = json.dumps(data, ensure_ascii=False).encode()
+    require(len(encoded) <= 1048576, "Manifest zu groß")
+    marker = root / ("last-commit-beta" if channel == "beta" else "last-commit")
+    temp = stage(root / manifest, encoded)
+    staged = [temp]
+    created = []
+    committed = False
+    try:
+        with open_regular(upload) as src:
+            now = os.fstat(src.fileno())
+            require(os.path.samestat(original, now) and original.st_ctime_ns == now.st_ctime_ns,
+                    "APK vor Veröffentlichung geändert")
+            os.fchmod(src.fileno(), 0o644)
+            os.fsync(src.fileno())
+        if proof:
+            sidecar = root / f"{channel}-{code}-provenance.json"
+            prov = stage(sidecar, proof[0])
+            staged.append(prov)
+            commit_file = stage(marker, proof[1])
+            staged.append(commit_file)
+            if immutable(prov, sidecar):
+                created.append(sidecar)
+        if immutable(upload, apks / filename):
+            created.append(apks / filename)
+        durable(apks)
+        durable(root)
+        for key, old in previous.items():
+            dest = root / feeds[key][0]
+            require((read(dest) == old[1]) if old else not os.path.lexists(dest),
+                    "Manifest wurde zwischenzeitlich geändert")
+        os.replace(temp, root / manifest)
+        committed = True
+        durable(root)
+        # Advisory Git history cursor. Never advance it before the manifest.
+        if proof:
+            try:
+                os.replace(commit_file, marker)
+                durable(root)
+            except OSError:
+                print("Update veröffentlicht, Git-Marker nicht aktualisiert.", file=sys.stderr)
+    finally:
+        for path in staged + ([] if committed else created):
+            path.unlink(missing_ok=True)
+    print(json.dumps(data, ensure_ascii=False, indent=1))
+    if channel == "stable" and fcm.is_file():
+        subprocess.run([sys.executable, "-I", Path(here) / "../update-service/fcm_send.py",
+                        str(code), name], stdout=sys.stderr, check=False)
+
+
+try:
+    lock = root / ".publish.lock"
+    with open_regular(lock, os.O_CREAT | os.O_RDWR) as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        require(os.path.samestat(os.fstat(guard.fileno()), lock.lstat()), "Publikationssperre geändert")
+        publish()
+except subprocess.CalledProcessError as error:
+    sys.exit(error.returncode)
+except (OSError, KeyError, TypeError, ValueError, AttributeError) as error:
+    sys.exit(f"OTA-Veröffentlichung fehlgeschlagen: {error}")
+PY

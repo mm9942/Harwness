@@ -160,7 +160,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use harw_agent_dsl::roles::AgentRoleId;
@@ -190,6 +190,10 @@ use harw_types::{SessionId, ThreadRef, WorkId};
 use crate::runtime_jobs::{JobAssemblyInputs, JobEntry, job_assembly, job_principal};
 use jiff::{SignedDuration, Timestamp};
 use tokio::sync::watch;
+
+mod profile;
+#[cfg(all(target_os="linux",feature="onion"))]
+pub(crate) use profile::personal_admission;
 
 #[path = "job_worker_kanban.rs"]
 mod kanban_card;
@@ -229,6 +233,11 @@ mod tool_call_tests;
 #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
 #[path = "job_worker/child_info_sender.rs"]
 mod child_info_sender;
+#[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+pub(crate) use child_info_sender::sender_journal;
+#[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+#[path = "job_worker/native_worker.rs"]
+pub(crate) mod native_worker;
 
 const WORKER_ID: &str = "harw-serve-job-worker";
 pub(crate) const PERSONAL_CYCLE_WORKER_ID: &str = "personal-uia-cycle";
@@ -548,52 +557,14 @@ impl WorkerServices {
         (control, (self.executor)(task))
     }
 
-    // Recheck the approved launch after acquiring the lane. The store
-    // compares the exact reviewed row under the lock that creates its lease.
+    #[cfg(test)]
     async fn run_ready_driver(
         &self,
         record: harw_job_runtime::StoredJob,
         detached: Option<crate::chat_work_driver::DetachedLaunch>,
     ) -> bool {
-        let store = Arc::clone(&self.store);
-        let context = Arc::clone(&self.context);
-        let ttl = SignedDuration::from_secs(LEASE_TTL_SECONDS);
-        let checked = tokio::task::spawn_blocking(move || {
-            let cwd = context.runtime_root.as_ref().map(|root| root.cwd.as_path());
-            if let Some(launch) = detached {
-                launch.check(&store, cwd.ok_or("WorkDriver workspace unavailable")?, &record)?;
-            } else if !crate::chat_work_driver::serve_can_claim(&store, cwd, &record.job.id) {
-                return Err("WorkDriver launch no longer belongs to this worker".to_owned());
-            }
-            let request = ClaimRequest {
-                worker_id: WORKER_ID.to_owned(),
-                lease_ttl: ttl,
-                now: Timestamp::now(),
-            };
-            let claim = store.claim_exact(&record, &request).map_err(|error| error.to_string())?;
-            Ok::<_, String>((claim.token, record.input))
-        }).await;
-        let (token, input) = match checked {
-            Ok(Ok(pair)) => pair,
-            Ok(Err(error)) => {
-                tracing::debug!(%error, "WorkDriver claim refused");
-                return false;
-            }
-            Err(error) => {
-                tracing::warn!(%error, "WorkDriver claim check failed");
-                return false;
-            }
-        };
-        let runner = DurableJobRunner::new(Arc::clone(&self.store), Arc::clone(&self.executions));
-        let services = self.clone();
-        let result = runner
-            .run_existing_claim(token, ttl, move |claim, _| services.execution(claim, input, None))
-            .await;
-        if let Err(error) = result {
-            tracing::warn!(%error, "WorkDriver execution failed");
-            return false;
-        }
-        true
+        self.run_ready_lane(record, detached, JobWorkerOptions::default())
+            .await.unwrap_or(false)
     }
 
     // Claims `work_id` and drives it to its durable commit under
@@ -662,7 +633,10 @@ struct WorkDriverLane {
     // Work IDs of spawned runs until their task ends, so a run that has not
     // claimed yet is never spawned a second time.
     in_flight: Arc<Mutex<BTreeSet<String>>>,
-    driver_owner: Weak<harw_job_store::RecordLock>,
+    defaults: JobWorkerOptions,
+    /// A legacy owner or malformed control file blocks lane consumers
+    /// without suspending unrelated daemon work.
+    admission_available: bool,
     ready_cursor: Option<WorkId>,
 }
 
@@ -692,26 +666,16 @@ impl WorkDriverLane {
 
     fn with_lanes(lanes: JobLanes) -> Self {
         Self {
+            defaults: JobWorkerOptions {
+                max_work_driver_runs: lanes.work_driver().limit(),
+                max_memory_runs: lanes.memory().limit(),
+            },
             lanes,
             runs: tokio::task::JoinSet::new(),
             in_flight: Arc::new(Mutex::new(BTreeSet::new())),
-            driver_owner: Weak::new(),
+            admission_available: true,
             ready_cursor: None,
         }
-    }
-
-    fn driver_owner(
-        &mut self,
-        store: &JobStore,
-    ) -> Result<Option<Arc<harw_job_store::RecordLock>>, String> {
-        if let Some(owner) = self.driver_owner.upgrade() {
-            return Ok(Some(owner));
-        }
-        let owner = crate::chat_work_driver::try_worker_owner(store)?.map(Arc::new);
-        if let Some(owner) = &owner {
-            self.driver_owner = Arc::downgrade(owner);
-        }
-        Ok(owner)
     }
 
     // Spawns `run` for `work_id` if a permit is free and the job is not in
@@ -877,13 +841,7 @@ async fn poll_ready_jobs(services: &WorkerServices, lane: &mut WorkDriverLane) -
         {
             continue;
         }
-        if work_driver_job::is_work_driver_kind(&record.job.kind)
-            && !crate::chat_work_driver::serve_can_claim(
-                &services.store,
-                services.context.runtime_root.as_ref().map(|root| root.cwd.as_path()),
-                &record.job.id,
-            )
-        {
+        if !profile::may_serve(&services.store, services.context.runtime_root.as_ref(), &record) {
             continue;
         }
         // Arbeitstreiber: eigene Lane, damit ein langer Lauf die übrigen
@@ -897,6 +855,9 @@ async fn poll_ready_jobs(services: &WorkerServices, lane: &mut WorkDriverLane) -
             || retention_job::is_retention_kind(&record.job.kind)
             || learning_job::is_learning_kind(&record.job.kind)
         {
+            if !lane.admission_available {
+                continue;
+            }
             let run_services = services.clone();
             let work_id = record.job.id.clone();
             let lane_name = if memory_job::is_memory_kind(&record.job.kind)
@@ -907,24 +868,14 @@ async fn poll_ready_jobs(services: &WorkerServices, lane: &mut WorkDriverLane) -
             } else {
                 harw_job_runtime::lanes::LANE_WORK_DRIVER
             };
-            let driver_owner = if lane_name == harw_job_runtime::lanes::LANE_WORK_DRIVER {
-                match lane.driver_owner(&services.store) {
-                    Ok(Some(owner)) => Some(owner),
-                    Ok(None) => continue,
-                    Err(error) => {
-                        tracing::warn!(%error, "could not reserve the profile WorkDriver lane");
-                        continue;
-                    }
-                }
-            } else {
-                None
-            };
+            let defaults = lane.defaults;
             lane.try_spawn(&work_id, lane_name, async move {
-                let _driver_owner = driver_owner;
-                if work_driver_job::is_work_driver_kind(&record.job.kind) {
-                    run_services.run_ready_driver(record, None).await
-                } else {
-                    run_services.run_one(record.job.id, record.input, None).await
+                match run_services.run_ready_lane(record, None, defaults).await {
+                    Ok(committed) => committed,
+                    Err(error) => {
+                        tracing::warn!(%error, "durable profile job refused");
+                        false
+                    }
                 }
             });
             continue;
@@ -1025,31 +976,7 @@ pub(crate) async fn run_admitted_work_driver(
         context,
     );
     services.driver_model_route = launch.model_route;
-    let root = store.root().to_path_buf();
-    let prepare_root = root.clone();
-    let (lanes, permit) = tokio::task::spawn_blocking(move || {
-        let lanes = JobLanes::new(options.lane_limit(), options.memory_limit());
-        match std::fs::read(prepare_root.join("lane-limits.json")) {
-            Ok(bytes) => {
-                let _: std::collections::BTreeMap<String, usize> = serde_json::from_slice(&bytes)
-                    .map_err(|error| format!("invalid job lane limits: {error}"))?;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(format!("could not read job lane limits: {error}")),
-        }
-        lanes.apply_overrides(&prepare_root);
-        let permit = lanes.work_driver().try_acquire()
-            .ok_or_else(|| "the WorkDriver lane has no available permit".to_owned())?;
-        lanes.publish_status(&prepare_root).map_err(|error| error.to_string())?;
-        Ok::<_, String>((lanes, permit))
-    }).await.map_err(|error| error.to_string())??;
-    let committed = services.run_ready_driver(record, Some(launch)).await;
-    drop(permit);
-    match tokio::task::spawn_blocking(move || lanes.publish_status(&root)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => tracing::debug!(%error, "could not publish final WorkDriver lane status"),
-        Err(error) => tracing::debug!(%error, "could not publish final WorkDriver lane status"),
-    }
+    let committed = services.run_ready_lane(record, Some(launch), options).await?;
     if committed {
         return Ok(());
     }
@@ -1122,31 +1049,38 @@ async fn drive_worker_loop(
     #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
     let _child_info_receipt_recovery =
         child_info_sender::recover_on_start(Arc::clone(&services.store), shutdown.clone());
-    let mut published: Vec<harw_job_runtime::LaneStatus> = Vec::new();
+    let mut failed = false;
     loop {
         if *shutdown.borrow() {
             break;
         }
-        // Operator overrides (`/jobs permits`) apply between polls: raising
-        // starts waiting jobs at once, lowering never stops a running one.
-        for changed in lane.lanes.apply_overrides(services.store.root()) {
-            tracing::info!(lane = changed, "job lane limit changed by operator");
-        }
-        let _ = poll_ready_jobs(services, &mut lane).await;
-        let status = lane.lanes.status();
-        if status != published {
-            match lane.driver_owner(&services.store) {
-                Ok(Some(_owner)) => {
-                    if let Err(error) = lane.lanes.publish_status(services.store.root()) {
-                        tracing::debug!(%error, "job lane status not published");
-                    } else {
-                        published = status;
+        // The global writer serializes limit changes with all claims.
+        // Adjust the local task pools only after a valid profile read.
+        lane.admission_available = match profile::refresh(Arc::clone(&services.store), options).await {
+            Ok(Some(status)) => {
+                for lane_status in status {
+                    if let Some(pool) = lane.lanes.lane(&lane_status.lane)
+                        && lane_status.limit != pool.limit()
+                    {
+                        pool.set_limit(lane_status.limit);
                     }
                 }
-                Ok(None) => published.clear(),
-                Err(error) => tracing::debug!(%error, "job lane status not published"),
+                failed = false;
+                true
             }
+            Ok(None) => false,
+            Err(error) => {
+                if !failed {
+                    tracing::warn!(%error, "profile admission unavailable, waiting for repair");
+                }
+                failed = true;
+                false
+            }
+        };
+        if *shutdown.borrow() {
+            break;
         }
+        let _ = poll_ready_jobs(services, &mut lane).await;
         tokio::select! {
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
@@ -1334,6 +1268,18 @@ async fn execute_prompt_claim(
         }
     };
 
+    // A native attempt is never an ordinary prompt, even on an unsupported
+    // build, malformed input, missing operator grant or lost receipt.
+    if input.get("embedded_worker").is_some() {
+        #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+        if claim.job.kind == JobKind::Worker && context.runtime_root.is_some() {
+            return native_worker::execute(
+                claim, &input, job_store, &submitter_id, control.cancellation(),
+            ).await;
+        }
+        return JobOutcome::Failed { reason: "native worker owner unavailable".to_owned() };
+    }
+
     let prompt = match prompt_from_input(&input) {
         Ok(prompt) => prompt,
         Err(reason) => return JobOutcome::Blocked { reason },
@@ -1510,11 +1456,31 @@ async fn run_prompt_turn(
     });
 
     #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+    let mount_started = tokio::time::Instant::now();
+    #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
     let child_info = if claim.job.kind == JobKind::Worker {
-        child_info_sender::mount(&claim, Arc::clone(&job_store), control.cancellation()).await
+        let grant = child_info_sender::mount(&claim, Arc::clone(&job_store), control.cancellation());
+        match tokio::time::timeout(wall.duration, grant).await {
+            Ok(Ok(sender)) => sender,
+            Ok(Err(())) => return ledger.finish(JobOutcome::Blocked {
+                reason: "independent Internal worker enrollment unavailable".into(),
+            }).await,
+            Err(_) => return ledger.finish(JobOutcome::Failed { reason: wall.reason }).await,
+        }
     } else {
         None
     };
+    #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+    let wall = PromptWallAllowance {
+        duration: wall.duration.saturating_sub(mount_started.elapsed()),
+        reason: wall.reason,
+    };
+    #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+    if wall.duration.is_zero() {
+        return ledger.finish(JobOutcome::Failed { reason: wall.reason }).await;
+    }
+    #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+    let turn_started = tokio::time::Instant::now();
 
     let assembled = assemble_job_turn(
         JobAssemblyInputs {
@@ -1577,7 +1543,7 @@ async fn run_prompt_turn(
     let outcome = ledger.finish(outcome).await;
     #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
     if let Some(sender) = child_info {
-        sender.publish_completed(&outcome).await;
+        sender.publish_completed(&outcome, wall.duration.saturating_sub(turn_started.elapsed())).await;
     }
     outcome
 }
@@ -6149,6 +6115,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn malformed_native_selection_never_enters_the_local_prompt_path() -> TestResult {
+        let temp = temp_dir()?;
+        let store = Arc::new(JobStore::new(temp.path()));
+        admit(&store, &ready_record("invalid-native", serde_json::json!({
+            "embedded_worker": null,
+            "prompt": "must not run as an ordinary prompt"
+        }))?)?;
+        let provider = Arc::new(RecordingModelProvider::new());
+        run_job_worker_once(
+            store.clone(), Arc::new(JobExecutionRegistry::new()),
+            provider.clone(), None, job_context(temp.path())?,
+        ).await;
+        assert!(provider.recorded().is_empty());
+        assert!(matches!(completion_of(&store, "invalid-native")?, JobOutcome::Failed { .. }));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_run_job_worker_once_blocks_malformed_input_without_calling_model() -> TestResult {
         let temp = temp_dir()?;
         let store = Arc::new(JobStore::new(temp.path()));
@@ -6675,11 +6659,19 @@ mod tests {
                 learning_root,
                 personal_execution: None,
             };
-            ready_record_of_kind(
+            let mut row = ready_record_of_kind(
                 id,
                 JobKind::Custom(INTENT_CYCLE_JOB_KIND.to_owned()),
                 serde_json::to_value(input).map_err(ctx("input json"))?,
-            )
+            )?;
+            let sandbox = harw_runtime::root_sandbox(harw_runtime::EntryKind::Tui, workspace_root)
+                .map_err(ctx("operator workspace"))?;
+            row.scope = JobScope::new(
+                sandbox.workspace().tenant().clone(),
+                sandbox.workspace().workspace().clone(),
+                row.scope.submitter().clone(),
+            );
+            Ok(row)
         }
 
         #[tokio::test]
@@ -6846,18 +6838,54 @@ mod tests {
             Ok(())
         }
 
+        #[test]
+        fn cycle_eligibility_rejects_foreign_scope_root_owner_and_partial_launches() -> TestResult {
+            let temp = temp_dir()?;
+            let root = runtime_root_under(temp.path())?;
+            let store = JobStore::new(temp.path());
+            let cycle = cycle_record("local", MARKER_OBJECTIVE, &root.cwd, None)?;
+            admit(&store, &cycle)?;
+            let eligible = |row| profile::may_serve(&store, Some(&root), row);
+            assert!(eligible(&cycle));
+            let mut foreign = cycle.clone();
+            foreign.scope = JobScope::new(
+                TenantId::from_str("foreign"),
+                cycle.scope.workspace().clone(),
+                cycle.scope.submitter().clone(),
+            );
+            assert!(!eligible(&foreign));
+            foreign.scope = JobScope::new(
+                cycle.scope.tenant().clone(),
+                WorkspaceId::from_str("foreign"),
+                cycle.scope.submitter().clone(),
+            );
+            assert!(!eligible(&foreign));
+            for (name, value) in [
+                ("workspace_root", serde_json::json!(temp.path())),
+                ("requested_by", serde_json::json!("another-owner")),
+                ("tenant", serde_json::json!("foreign")),
+                ("personal_execution", serde_json::Value::Null),
+            ] {
+                let mut row = cycle.clone();
+                row.input[name] = value;
+                assert!(!eligible(&row), "{name}");
+            }
+            harw_job_store::RecordStore::<StoredJob>::create_ambient(store.root())
+                .map_err(ctx("metadata"))?
+                .write_sidecar("personal-cycle-launches", cycle.job.id.as_str(), b"partial")
+                .map_err(ctx("partial launch"))?;
+            assert!(!eligible(&cycle));
+            assert_eq!(store.get(&cycle.job.id).map_err(ctx("unchanged"))?, cycle);
+            Ok(())
+        }
+
         #[tokio::test]
         async fn malformed_cycle_input_fails_without_a_model_call() -> TestResult {
             let temp = temp_dir()?;
             let store = Arc::new(JobStore::new(&temp.path().join("jobs")));
-            admit(
-                &store,
-                &ready_record_of_kind(
-                    "cycle-bad",
-                    JobKind::Custom(INTENT_CYCLE_JOB_KIND.to_owned()),
-                    serde_json::json!({"objective": "x"}),
-                )?,
-            )?;
+            let mut row = cycle_record("cycle-bad", MARKER_OBJECTIVE, temp.path(), None)?;
+            row.input = serde_json::json!({"objective": "x"});
+            admit(&store, &row)?;
             let provider = Arc::new(RecordingModelProvider::new());
             run_job_worker_once(
                 Arc::clone(&store),
@@ -6884,11 +6912,17 @@ mod tests {
         const WAIT: Duration = Duration::from_secs(10);
 
         fn driver_record(id: &str) -> TestResult<StoredJob> {
-            ready_record_of_kind(
+            let mut row = ready_record_of_kind(
                 id,
                 JobKind::Custom(harw_runtime::job_ledger::WORK_DRIVER_JOB_KIND.to_owned()),
                 serde_json::json!({}),
-            )
+            )?;
+            row.scope = JobScope::new(
+                TenantId::from_str("tui"),
+                WorkspaceId::from_str("project"),
+                row.scope.submitter().clone(),
+            );
+            Ok(row)
         }
 
         fn state_of(store: &JobStore, id: &str) -> TestResult<JobState> {
@@ -7051,6 +7085,34 @@ mod tests {
                 .await
                 .map_err(ctx("driver run did not finish"))?;
             assert_eq!(drained, 1);
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn profile_admission_outage_keeps_driver_ready_but_allows_the_prompt() -> TestResult {
+            let temp = temp_dir()?;
+            let store = Arc::new(JobStore::new(temp.path()));
+            let executions = Arc::new(JobExecutionRegistry::new());
+            admit(&store, &driver_record("a-driver")?)?;
+            admit(
+                &store,
+                &ready_record("b-prompt", serde_json::json!({"prompt": "hello"}))?,
+            )?;
+            let (services, drivers) =
+                gated_services(&store, &executions, job_context(temp.path())?);
+            let mut lane = WorkDriverLane::new(MAX_CONCURRENT_WORK_DRIVER_RUNS);
+            lane.admission_available = false;
+            assert_eq!(poll_ready_jobs(&services, &mut lane).await, 1);
+            assert_eq!(drivers.started.load(Ordering::SeqCst), 0);
+            assert_eq!(state_of(&store, "a-driver")?, JobState::Ready);
+            assert!(matches!(completion_of(&store, "b-prompt")?, JobOutcome::Succeeded { .. }));
+            assert!(executions.is_empty());
+            lane.admission_available = true;
+            assert_eq!(poll_ready_jobs(&services, &mut lane).await, 0);
+            drivers.wait_started(1).await?;
+            drivers.release.send_replace(true);
+            assert_eq!(tokio::time::timeout(WAIT, lane.drain()).await
+                .map_err(ctx("driver did not recover after admission resumed"))?, 1);
             Ok(())
         }
 

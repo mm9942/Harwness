@@ -39,6 +39,8 @@ mod agent_cmd;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 mod agent_tool_policy;
 mod attach_cmd;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod diagnose;
 #[cfg(all(unix, feature = "onion-terminal-client"))]
 mod terminal_cmd;
 #[cfg(all(unix, feature = "onion-operator-command-client"))]
@@ -120,11 +122,19 @@ mod personal_uia_capabilities;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 mod personal_uia_cycle;
 #[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_defense;
+#[cfg(all(target_os = "linux", feature = "onion"))]
 mod personal_uia_grant;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_avatar;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_lifecycle;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 mod personal_uia_memory;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 mod personal_uia_model;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_outreach;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 mod personal_uia_persona;
 #[cfg(all(target_os = "linux", feature = "onion"))]
@@ -135,6 +145,8 @@ mod personal_uia_recall;
 mod personal_uia_result;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 mod personal_uia_team;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_workbench;
 mod update_cmd;
 mod verify_sandbox;
 mod web;
@@ -671,6 +683,8 @@ pub(crate) fn main_entry_with_first_use(first_use: impl FnOnce()) -> ExitCode {
     let (cli, log_explicit) = cli;
     let independent_configuration = match &cli.command {
         Some(Command::Setup { .. }) => true,
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        Some(Command::Diagnose(_)) => true,
         Some(Command::Uia { action }) => action.uses_own_configuration_flow(),
         _ => false,
     };
@@ -788,6 +802,8 @@ fn starts_tui(cli: &Cli) -> bool {
         }) => true,
         #[cfg(all(unix, feature = "onion-terminal-client"))]
         Some(Command::Terminal(args)) => args.action.is_interactive(),
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        Some(Command::Diagnose(args)) => args.is_interactive(),
         Some(Command::Session {
             action: SessionAction::Resume { .. },
         }) => true,
@@ -808,6 +824,8 @@ fn command_label(command: Option<&Command>) -> String {
             Command::Analyze(_) => "analyze",
             Command::Session { .. } => "session",
             Command::Attach(_) => "attach",
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            Command::Diagnose(_) => "diagnose",
             #[cfg(all(unix, feature = "onion-terminal-client"))]
             Command::Terminal(_) => "terminal",
             #[cfg(all(unix, feature = "onion-operator-command-client"))]
@@ -943,6 +961,10 @@ fn reject_unsupported_json(command: Option<&Command>, global: &GlobalArgs) -> Re
         #[cfg(all(target_os = "linux", feature = "onion"))]
         Some(Command::Uia { action: cli::UiaAction::Work { export_activity: None, .. } }) => printer.require_text("harw uia work"),
         Some(Command::Uia { action }) if action.uses_own_configuration_flow() => Ok(()),
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        Some(Command::Diagnose(args)) if args.is_interactive() => printer.require_text("harw diagnose"),
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        Some(Command::Diagnose(_)) => Ok(()),
         Some(Command::Session {
             action: SessionAction::Resume { .. },
         }) => printer.require_text("harw session resume"),
@@ -1153,6 +1175,8 @@ fn dispatch(cli: Cli) -> Result<(), String> {
             None => Ok(()),
         },
         Some(Command::Attach(args)) => attach_cmd::run(&args, home_override),
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        Some(Command::Diagnose(args)) => diagnose::run(&global, args),
         #[cfg(all(unix, feature = "onion-terminal-client"))]
         Some(Command::Terminal(args)) => terminal_cmd::run(&args, home_override),
         #[cfg(all(unix, feature = "onion-operator-command-client"))]
@@ -1166,9 +1190,7 @@ fn dispatch(cli: Cli) -> Result<(), String> {
             home::ensure_home(&home).map_err(|error| error.to_string())?;
             onboarding::run_wizard(&home)
         }
-        Some(Command::Setup { action: cli::SetupAction::Status }) => {
-            setup_cmd::status(home_override)
-        }
+        Some(Command::Setup { action }) => setup_cmd::run(home_override, action),
         Some(Command::Channel {
             action: ChannelAction::Connect { channel, pair },
         }) => {
@@ -1384,16 +1406,26 @@ fn dispatch(cli: Cli) -> Result<(), String> {
             #[cfg(all(target_os = "linux", feature = "onion"))]
             cli::UiaAction::Discover { host } => attach_cmd::hosted::discovery::run(&global, &host),
             #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::Chat(args) => attach_cmd::hosted::personal::run(&global, args),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::WebLogin { host, origin, step_up } => {
+                web::assistant::issue(&global, &host, &origin, step_up)
+            }
+            #[cfg(all(target_os = "linux", feature = "onion"))]
             cli::UiaAction::Capabilities {
                 device,
                 instance,
                 purpose,
-            } => personal_uia_capabilities::list(&global, &device, instance.as_deref(), purpose),
+                allow_reviewed_stop,
+            } => personal_uia_capabilities::list(
+                &global, &device, instance.as_deref(), purpose, allow_reviewed_stop,
+            ),
             #[cfg(all(target_os = "linux", feature = "onion"))]
             cli::UiaAction::Work {
                 device,
                 instance,
                 export_activity,
+                allow_reviewed_stop,
             } => {
                 if let Some(work) = export_activity {
                     personal_uia_capabilities::activity::export(
@@ -1403,7 +1435,7 @@ fn dispatch(cli: Cli) -> Result<(), String> {
                         &work,
                     )
                 } else {
-                    personal_uia_capabilities::work(&global, &device, instance.as_deref())
+                    personal_uia_capabilities::work(&global, &device, instance.as_deref(), allow_reviewed_stop)
                 }
             }
             #[cfg(all(target_os = "linux", feature = "onion"))]
@@ -1414,6 +1446,14 @@ fn dispatch(cli: Cli) -> Result<(), String> {
             } => personal_uia_capabilities::activity::workbench::run(
                 &global, &device, &instance, &work_id,
             ),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::Avatar(args) => personal_uia_avatar::run(&global, args),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::Lifecycle(args) => personal_uia_lifecycle::run(&global, args),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::Notebook(args) => personal_uia_workbench::run(&global, args),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::Outreach(args) => personal_uia_outreach::run(&global, args),
             #[cfg(all(target_os = "linux", feature = "onion"))]
             cli::UiaAction::Memory(args) => personal_uia_memory::run(&global, args),
             #[cfg(all(target_os = "linux", feature = "onion"))]
@@ -1437,6 +1477,8 @@ fn dispatch(cli: Cli) -> Result<(), String> {
                 observe_activity,
                 delegate_tasks,
                 read_persona_revision,
+                configure,
+                manage_lifecycle,
                 confirm,
             } => personal_uia_grant::grant(
                 &global,
@@ -1450,6 +1492,8 @@ fn dispatch(cli: Cli) -> Result<(), String> {
                     observe_activity,
                     delegate_tasks,
                     read_persona_revision,
+                    configure,
+                    manage_lifecycle,
                 },
                 confirm.as_deref(),
             ),
@@ -1502,6 +1546,8 @@ fn run_startup_migrations(
 ) -> Result<(), String> {
     let layers = match command {
         Some(Command::Uia { action }) if action.uses_own_configuration_flow() => return Ok(()),
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        Some(Command::Diagnose(_)) => return Ok(()),
         #[cfg(all(target_os = "linux", feature = "onion"))]
         Some(Command::Agent { action: AgentAction::Tools { .. } }) => return Ok(()),
         #[cfg(all(unix, feature = "onion-terminal-client"))]
@@ -1873,6 +1919,7 @@ fn serve_mcp(
     );
     let authenticator = build_authenticator(
         &config,
+        home.as_deref().unwrap_or(&storage_root),
         secret_resolver
             .as_ref()
             .map(|resolver| resolver as &dyn SecretResolver),
@@ -1893,6 +1940,8 @@ fn serve_mcp(
             )
         })?;
     let store = Arc::new(JobStore::new(&storage_root));
+    // Validate profile-wide lane limits before binding any listener.
+    let worker_options = job_worker::JobWorkerOptions::for_serve(home.as_deref(), &store, &config)?;
     let executions = Arc::new(JobExecutionRegistry::new());
     let provider: Arc<dyn ModelProvider> =
         build_serve_provider(&config, home.as_deref(), secret_resolver.as_ref())?.into();
@@ -2002,9 +2051,6 @@ fn serve_mcp(
     );
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    // R18 P4: WorkDriver-Spur nach `[harness.jobs]` (höchstens so viele
-    // Läufe gleichzeitig wie Jobs laufen dürfen, mindestens einer).
-    let worker_options = job_worker::JobWorkerOptions::from_config(&config);
     let worker = spawn_job_worker_thread(worker_runtime, move || {
         job_worker::run_job_worker_with_options(
             store,
@@ -2439,13 +2485,17 @@ fn build_principal_registry(config: &ResolvedConfig) -> Result<PrincipalRegistry
 /// partial or silently-excluded principal set.
 fn build_authenticator(
     config: &ResolvedConfig,
+    credential_home: &Path,
     resolver: Option<&dyn SecretResolver>,
 ) -> Result<Arc<dyn McpAuthenticator>, String> {
     let mut entries = Vec::with_capacity(config.harness.mcp_listener.principals.len());
     for principal in &config.harness.mcp_listener.principals {
-        let credential =
-            mcp_auth::resolve_mcp_credential_with_resolver(&principal.credential_ref, resolver)
-                .map_err(|error| format!("principal '{}': {error}", principal.id))?;
+        let credential = mcp_auth::resolve_mcp_credential_for_home(
+            Some(credential_home),
+            &principal.credential_ref,
+            resolver,
+        )
+        .map_err(|_| format!("principal '{}' has no usable credential", principal.id))?;
         entries.push((principal.id.clone(), credential));
     }
     Ok(Arc::new(StaticBearerAuthenticator::new(entries)))
@@ -5670,10 +5720,15 @@ mod tests {
 
     #[test]
     fn build_authenticator_resolves_file_credentials_for_every_principal() -> TestResult {
+        use std::os::unix::fs::PermissionsExt;
         let dir = unique_temp_dir("build-authenticator-ok")?;
-        let credential_path = dir.join("token");
+        let secrets = dir.join("secrets");
+        std::fs::create_dir_all(&secrets).map_err(ctx("fixture secrets"))?;
+        let credential_path = secrets.join("token");
         std::fs::write(&credential_path, "super-secret-token")
             .map_err(ctx("credential file writes"))?;
+        std::fs::set_permissions(&credential_path, std::fs::Permissions::from_mode(0o600))
+            .map_err(ctx("private listener credential"))?;
 
         let mut config = ResolvedConfig::default();
         config
@@ -5691,11 +5746,14 @@ mod tests {
             });
 
         let authenticator =
-            build_authenticator(&config, None).map_err(ctx("credential resolves"))?;
+            build_authenticator(&config, &dir, None).map_err(ctx("credential resolves"))?;
         let principal = authenticator
             .authenticate(Some("Bearer super-secret-token"))
             .map_err(ctx("token authenticates"))?;
         assert_eq!(principal.principal_key, "alice-local");
+        std::fs::set_permissions(&credential_path, std::fs::Permissions::from_mode(0o644))
+            .map_err(ctx("unprotected listener credential"))?;
+        assert!(build_authenticator(&config, &dir, None).is_err());
         std::fs::remove_dir_all(&dir).ok();
         Ok(())
     }
@@ -5910,7 +5968,7 @@ mod tests {
                 job_capabilities: Vec::new(),
             });
 
-        match build_authenticator(&config, None) {
+        match build_authenticator(&config, std::path::Path::new("."), None) {
             Ok(_) => {
                 return Err(TestError::Unexpected(
                     "missing environment credential must fail closed".into(),

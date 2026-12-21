@@ -221,7 +221,7 @@ impl<T: Transport> Session<T> {
         rule: &CgroupRule,
         marker: &IsolationMarker,
     ) -> NftResult<()> {
-        self.isolate_checked(rule, marker, || true)
+        self.isolate_checked(rule, marker, || true).map(|_| ())
     }
 
     pub(crate) fn isolate_checked(
@@ -229,10 +229,10 @@ impl<T: Transport> Session<T> {
         rule: &CgroupRule,
         marker: &IsolationMarker,
         verify_target: impl FnOnce() -> bool,
-    ) -> NftResult<()> {
+    ) -> NftResult<u32> {
         let before = self.isolation_readback(rule)?;
         if before.marker.is_some() {
-            return verify_target().then_some(()).ok_or(NftError::TargetChanged);
+            return verify_target().then_some(before.generation).ok_or(NftError::TargetChanged);
         }
         let batch = isolate_at(rule, self.next_seq, Some((before.generation, marker)))?;
         let mutation = self.transact(&batch, Intent::Isolate)?;
@@ -242,7 +242,7 @@ impl<T: Transport> Session<T> {
         match (mutation, after.marker) {
             (Ok(_), Some(actual)) if &actual == marker => {
                 if verify_target() {
-                    return Ok(());
+                    return Ok(after.generation);
                 }
                 self.release_snapshot(rule, after)?;
                 Err(NftError::TargetChanged)
@@ -260,20 +260,20 @@ impl<T: Transport> Session<T> {
         }
     }
 
-    pub(crate) fn release_verified(&mut self, rule: &CgroupRule) -> NftResult<()> {
+    pub(crate) fn release_verified(&mut self, rule: &CgroupRule) -> NftResult<u32> {
         let before = self.isolation_readback(rule)?;
         if before.marker.is_none() {
-            return Ok(());
+            return Ok(before.generation);
         }
         self.release_snapshot(rule, before)
     }
 
-    fn release_snapshot(&mut self, rule: &CgroupRule, before: Readback) -> NftResult<()> {
+    fn release_snapshot(&mut self, rule: &CgroupRule, before: Readback) -> NftResult<u32> {
         let batch = release_at(rule.chain_suffix(), self.next_seq, Some(before.generation))?;
         let mutation = self.transact(&batch, Intent::Release)?;
         let after = self.isolation_readback(rule);
         match (mutation, after) {
-            (Ok(_), Ok(Readback { marker: None, .. })) => Ok(()),
+            (Ok(_), Ok(Readback { generation, marker: None, .. })) => Ok(generation),
             (Err(error), Ok(result)) if result.marker == before.marker => Err(error),
             _ => Err(readback_error("isolation release readback inconclusive")),
         }

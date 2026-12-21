@@ -197,6 +197,9 @@ impl GuardedEndpoint {
         let mut builder = reqwest::Client::builder()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
+            // MCP tool calls can commit effects. A connection error is not
+            // permission for the HTTP stack to replay one.
+            .retry(reqwest::retry::never())
             .no_proxy()
             .connect_timeout(GUARD_CONNECT_TIMEOUT)
             .timeout(GUARD_REQUEST_TIMEOUT);

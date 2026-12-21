@@ -6,6 +6,7 @@ mod device_setup;
 mod follow;
 mod history_parts;
 mod local;
+mod outreach;
 mod owner_recall;
 mod owner_role;
 
@@ -62,6 +63,7 @@ mod correction;
 mod persona;
 mod persona_revision;
 mod shared_profile;
+mod spaces;
 mod stale_coordinator;
 
 const OWNER: &str = "u_10000000000000000000000000000000";
@@ -424,6 +426,8 @@ fn publish_catalog(
     let fingerprint = harw_node_transport::node_key_fingerprint(&gateway.identity.public_key)
         .ok_or("fixture coordinator pin unavailable")?;
     let record = PersonalUiaRecord {
+        created_at: None,
+        lifecycle: Default::default(),
         profile_policy: None,
         instance: AssistantInstanceKey {
             scope: AssistantScope {
@@ -1227,6 +1231,7 @@ async fn next_request(requests: &mut mpsc::Receiver<Value>) -> TestResult<Value>
 
 enum ModelReply {
     Paused(oneshot::Receiver<()>),
+    Opening(oneshot::Receiver<()>),
     Long,
     EchoApprovedFact,
 }
@@ -1315,6 +1320,10 @@ async fn model_response(
     }
     sink.try_send(value)?;
     let reply = match next {
+        Some(ModelReply::Opening(release)) => {
+            release.await?;
+            json!({"decision": "open", "message": outreach::OPENING}).to_string()
+        }
         Some(ModelReply::Paused(pause)) => {
             pause.await?;
             MODEL_REPLY.to_owned()

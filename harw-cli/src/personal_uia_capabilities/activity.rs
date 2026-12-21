@@ -20,6 +20,7 @@ use super::{DetachedOrigin, open_target, origin, owner_fingerprint};
 use crate::{cli::GlobalArgs, output::Printer};
 
 pub(crate) mod workbench;
+pub(crate) mod control;
 
 const ATTEMPT_EPOCH: u64 = 1;
 const RETIRED_FIRST_ATTEMPT_FENCE: u64 = ATTEMPT_EPOCH + 1;
@@ -474,7 +475,7 @@ pub(crate) fn export(
 }
 
 #[cfg(test)]
-pub(crate) use tests::complete_fixture;
+pub(crate) use tests::{complete_fixture, control_fixture};
 
 #[cfg(test)]
 mod tests {
@@ -631,6 +632,19 @@ mod tests {
 
     type FixtureAdmission = (DetachedOrigin, WorkId, Timestamp, serde_json::Value);
 
+    pub(crate) fn control_fixture(
+        home: &Path,
+        workspace: &Path,
+        target: &crate::personal_uia_grant::Target,
+    ) -> Result<(WorkId, ContentDigest), Box<dyn std::error::Error>> {
+        let jobs = JobStore::new(&harw_home::profile_dir(home, target.profile_name())?);
+        let state = File::open(target.instance_dir())?;
+        let (origin, id, _, _) = admit_fixture(
+            home, workspace, &state, target.record(), target.member(), &jobs, false,
+        )?;
+        Ok((id, origin.endpoint))
+    }
+
     fn admit_fixture(
         home: &Path,
         workspace: &Path,
@@ -680,7 +694,9 @@ mod tests {
         job.mark_ready(now)?;
         let sandbox = harw_runtime::root_sandbox(harw_runtime::EntryKind::Tui, workspace)?;
         let local = crate::runtime_entry::local_principal(IngressSurface::Tui);
-        let (input, result) = fixture_payload(&work_id, local.id(), plan_only);
+        let (mut input, result) = fixture_payload(&work_id, local.id(), plan_only);
+        input["admitted_launch_digest"] = serde_json::json!(jobs.work_driver_launch_digest(&work_id)?
+            .ok_or("fixture launch absent")?);
         jobs.admit(&StoredJob {
             job,
             scope: JobScope::new(
@@ -744,6 +760,8 @@ mod tests {
         };
         let node = NodeId::try_from_str("coordinator")?;
         let record = PersonalUiaRecord {
+            created_at: None,
+            lifecycle: Default::default(),
             profile_policy: None,
             instance: AssistantInstanceKey {
                 instance_id: AssistantInstanceId::parse("named-assistant")?,

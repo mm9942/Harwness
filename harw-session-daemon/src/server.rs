@@ -260,6 +260,7 @@ impl UdsServer {
         // lifecycle. `PortOffer::All` also serves `tool.*` and `gateway.*`.
         let binder: Arc<dyn ComBinder> = match local_dod {
             Some(service) => {
+                host.bind_application_audit(&service);
                 let host = host.clone();
                 Arc::new(move |identity: ClientIdentity| {
                     if host.is_draining() {

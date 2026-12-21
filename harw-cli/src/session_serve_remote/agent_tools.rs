@@ -27,7 +27,7 @@ use serde::Deserialize;
 use tokio::task::JoinHandle;
 
 use super::PeerPolicyGate;
-use crate::onion_identity::{self, workspace};
+use crate::onion_identity::{self, client, sealed::Authority, workspace};
 use crate::onion_internal::{DUAL_LIMITS, MANAGED_CLIENT_LIMIT};
 use crate::session_listener::{
     HubSign, NODE_IDENTITY_NAMESPACE, ONION_STARTUP_TIMEOUT, decode_hex, write_locator,
@@ -115,27 +115,34 @@ impl Publication {
         Ok((dir, lock))
     }
 
-    fn service(&self, dir: &Path) -> Result<OnionServiceSpec, String> {
+    fn service(
+        &self, dir: &Path, authority: &Authority,
+    ) -> Result<(OnionServiceSpec, Option<client::Prepared>), String> {
+        if matches!(self, Self::Legacy) {
+            let pin = client::prepare(
+                dir.parent().ok_or("missing agent custody root")?,
+                dir, authority, client::Service::Agent, client::Operation::Startup,
+            )?;
+            let spec = OnionServiceSpec {
+                id: OnionServiceId::new(workspace::NICKNAME).map_err(|error| error.to_string())?,
+                plane: OnionPlane::Internal,
+                locator_generation: pin.generation,
+                config: pin.config.clone(),
+            };
+            return Ok((spec, Some(pin)));
+        }
         let mut config = OnionServerConfig::new(dir.join("state"), dir.join("cache"));
         for path in [&config.state_dir, &config.cache_dir] {
             private_dir(path)?;
             private_directory(path)?;
         }
-        let expected = match self {
-            Self::Legacy => {
-                onion_identity::restore_if_missing(dir)?;
-                onion_identity::expected_locator(dir)?
-            }
-            Self::Workspace { chat } => {
-                config.nickname = workspace::NICKNAME.into();
-                if chat.is_some() {
-                    config.limits.max_circuits = DUAL_LIMITS.circuits - MANAGED_CLIENT_LIMIT;
-                    config.limits.max_streams = DUAL_LIMITS.streams - MANAGED_CLIENT_LIMIT;
-                }
-                workspace::restore_if_missing(dir)?;
-                workspace::expected_locator(dir)?
-            }
-        };
+        config.nickname = workspace::NICKNAME.into();
+        if matches!(self, Self::Workspace { chat: Some(_) }) {
+            config.limits.max_circuits = DUAL_LIMITS.circuits - MANAGED_CLIENT_LIMIT;
+            config.limits.max_streams = DUAL_LIMITS.streams - MANAGED_CLIENT_LIMIT;
+        }
+        workspace::restore_if_missing(dir)?;
+        let expected = workspace::expected_locator(dir)?;
         // The manager needs a pin even for the first launch. A recorded
         // identity may only be restored or verified, never replaced.
         let stored = OnionServer::stored_identity(&config).map_err(|error| error.to_string())?;
@@ -146,22 +153,46 @@ impl Publication {
             (None, None) => OnionServer::provision_identity(&config)
                 .map_err(|error| error.to_string())?,
         });
-        Ok(OnionServiceSpec {
+        Ok((OnionServiceSpec {
             id: OnionServiceId::new(workspace::NICKNAME).map_err(|error| error.to_string())?,
             plane: OnionPlane::Internal,
             locator_generation: LocatorGeneration::FIRST,
             config,
-        })
+        }, None))
     }
 
-    fn record(&self, dir: &Path, locator: &OnionLocator) -> Result<(), String> {
-        write_locator(&dir.join("locator"), locator)?;
-        match self {
-            Self::Legacy => onion_identity::backup_now(dir)?,
-            Self::Workspace { .. } => workspace::backup_now(dir)?,
-        };
-        Ok(())
+    fn record(
+        &self, dir: &Path, locator: &OnionLocator, fixed: Option<&client::Prepared>,
+    ) -> Result<(), String> {
+        match (self, fixed) {
+            (Self::Legacy, Some(pin)) => pin.require_locator(locator),
+            (Self::Workspace { .. }, None) => {
+                write_locator(&dir.join("locator"), locator)?;
+                workspace::backup_now(dir)?;
+                Ok(())
+            }
+            _ => Err("agent Onion identity adapter mismatch".into()),
+        }
     }
+}
+
+pub(crate) fn legacy_identity(
+    remote: &Path, config: &harw_config::ResolvedConfig, action: client::Operation,
+) -> Result<(), String> {
+    let policy: AgentToolPolicy = toml::from_str(&read_private_policy(remote)?)
+        .map_err(|_| "invalid R18 owner policy")?;
+    if policy.service_nickname.is_some() {
+        return Err("select the original legacy R18 identity policy first".into());
+    }
+    let authority = Authority::resolve(config, NODE_IDENTITY_NAMESPACE, &policy.listener_node)?;
+    let pin = decode_hex(&policy.listener_fingerprint_hex).ok_or("invalid agent listener key pin")?;
+    if !authority.matches(&pin) {
+        return Err("agent listener authority changed".into());
+    }
+    let (path, _lock) = Publication::Legacy.lock_directory(remote)?;
+    let owner = path.parent().ok_or("missing agent custody root")?;
+    let _verified = client::prepare(owner, &path, &authority, client::Service::Agent, action)?;
+    Ok(())
 }
 
 /// One publication shares a revocation decision across its timer and all
@@ -346,7 +377,8 @@ impl ConfiguredAgentTools {
         ).map_err(|error| error.to_string())?);
 
         let (dir, lock) = self.publication.lock_directory(&self.policy.remote)?;
-        let spec = self.publication.service(&dir)?;
+        let authority = Authority::client(&self.local.identity)?;
+        let (spec, fixed) = self.publication.service(&dir, &authority)?;
         let id = spec.id.clone();
         let manager = OnionServiceManager::new(DUAL_LIMITS, [spec])
             .map_err(|error| format!("agent Onion inventory: {error}"))?;
@@ -384,7 +416,7 @@ impl ConfiguredAgentTools {
                 .wait_published(ONION_STARTUP_TIMEOUT)
                 .await
                 .ok_or("workspace agent Onion service could not publish")?;
-            self.publication.record(&dir, publication.locator())?;
+            self.publication.record(&dir, publication.locator(), fixed.as_ref())?;
             if !self.policy.current() {
                 return Err("workspace agent policy changed during publication".into());
             }
@@ -404,6 +436,7 @@ impl ConfiguredAgentTools {
         let status = supervisor.status();
         let (stop, mut shutdown) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
+            let _identity_lock = fixed;
             let mut tick = tokio::time::interval(Duration::from_secs(1));
             loop {
                 tokio::select! {
@@ -550,22 +583,24 @@ mod tests {
             let (dir, lock) = selected.lock_directory(root.path())?;
             assert!(dir.ends_with(folder));
             assert!(selected.lock_directory(root.path()).is_err());
-            let service = selected.service(&dir)?;
+            let (service, fixed) = selected.service(&dir, &Authority::fixture(91))?;
             assert_eq!(service.config.nickname, nickname);
             assert_eq!(service.config.limits.max_circuits, 64);
             assert_eq!(service.config.limits.max_streams, 64);
             let locator = service.config.expected_locator.as_ref().ok_or("missing pin")?;
-            selected.record(&dir, locator)?;
+            selected.record(&dir, locator, fixed.as_ref())?;
+            drop(fixed);
             drop(lock);
 
             fs::remove_dir_all(&service.config.state_dir)?;
             let (dir, _lock) = selected.lock_directory(root.path())?;
-            let restored = selected.service(&dir)?;
+            let (restored, fixed) = selected.service(&dir, &Authority::fixture(91))?;
             assert_eq!(restored.config.expected_locator.as_ref(), Some(locator));
             assert_eq!(OnionServer::stored_identity(&restored.config)?.as_ref(), Some(locator));
             let mismatched = OnionLocator::new(locator.host(), 9443)?;
             write_locator(&dir.join("locator"), &mismatched)?;
-            assert!(selected.service(&dir).is_err());
+            drop(fixed);
+            assert!(selected.service(&dir, &Authority::fixture(91)).is_err());
             assert_eq!(OnionServer::stored_identity(&restored.config)?.as_ref(), Some(locator));
             assert!(!root.path().join(other).exists());
             assert!(!onion_identity::backup_dir(&root.path().join(other)).exists());
@@ -585,7 +620,7 @@ mod tests {
         let chat = root.path().join("chat");
         let selected = Publication::select(Some("harw-workspace"), Some(chat.clone()))?;
         let (dir, _lock) = selected.lock_directory(root.path())?;
-        let service = selected.service(&dir)?;
+        let (service, _fixed) = selected.service(&dir, &Authority::fixture(91))?;
         assert_eq!(service.id.as_str(), "harw-workspace");
         assert_eq!(service.config.nickname, "harw-workspace");
         assert_eq!(service.plane, OnionPlane::Internal);

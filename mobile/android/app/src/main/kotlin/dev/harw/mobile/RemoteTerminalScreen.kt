@@ -153,10 +153,10 @@ internal fun RemoteTerminalScreen(
     visit.ending?.let { choice ->
         AlertDialog(
             onDismissRequest = { if (current()) visit.dismissEnd() },
-            title = { Text("End remote terminal?") },
+            title = { Text(stringResource(R.string.shell_end_confirm)) },
             text = { TerminalReceipt(choice.status) },
-            dismissButton = { TextButton(onClick = { if (current()) visit.dismissEnd() }) { Text("Back") } },
-            confirmButton = { Button(onClick = { if (current()) visit.end(choice) }) { Text("End this terminal") } },
+            dismissButton = { TextButton(onClick = { if (current()) visit.dismissEnd() }) { Text(stringResource(R.string.common_back)) } },
+            confirmButton = { Button(onClick = { if (current()) visit.end(choice) }) { Text(stringResource(R.string.shell_end_this)) } },
         )
     }
 }
@@ -174,20 +174,20 @@ private fun TerminalOpenDialog(visit: RemoteTerminalVisit, current: () -> Boolea
     }
     AlertDialog(
         onDismissRequest = { if (current()) visit.dismissOpen(plan) },
-        title = { Text("Open remote terminal?") },
-        text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        title = { Text(stringResource(R.string.shell_open_confirm)) },
+        text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             if (receipt.profile == "owner-root" && receipt.account == "root") {
                 Text(stringResource(R.string.owner_host_terminal_notice), color = MaterialTheme.colorScheme.error)
             }
-            Text(
-                "Node: ${receipt.nodeId}\nAccount: ${visibleOperatorCommandArgument(receipt.account)}\n" +
-                    "Profile: ${receipt.profile}\nSize: ${plan.grid.rows} × ${plan.grid.cols}\nOpen receipt: ${receipt.requestId}",
-            )
+            Text(stringResource(
+                R.string.shell_open_detail, receipt.nodeId, visibleOperatorCommandArgument(receipt.account),
+                receipt.profile, plan.grid.rows.toString(), plan.grid.cols.toString(), receipt.requestId,
+            ))
             if (!ready) Text(stringResource(R.string.remote_terminal_measuring_size))
         } },
-        dismissButton = { TextButton(onClick = { if (current()) visit.dismissOpen(plan) }) { Text("Back") } },
+        dismissButton = { TextButton(onClick = { if (current()) visit.dismissOpen(plan) }) { Text(stringResource(R.string.common_back)) } },
         confirmButton = {
-            Button(enabled = ready, onClick = { if (current()) visit.open(plan, currentViewport) }) { Text("Open on this source") }
+            Button(enabled = ready, onClick = { if (current()) visit.open(plan, currentViewport) }) { Text(stringResource(R.string.shell_open)) }
         },
     )
 }
@@ -238,17 +238,17 @@ private fun TerminalSources(visit: RemoteTerminalVisit, current: () -> Boolean, 
             .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Text("Pinned Onion source", style = MaterialTheme.typography.titleMedium)
+        Text(stringResource(R.string.shell_source), style = MaterialTheme.typography.titleMedium)
         for (pin in visit.pins) {
             val label = "${visibleOperatorCommandArgument(serverProfileLabel(pin.label))} · ${pin.serverNodeId}"
             if (visit.selectedPin === pin) Text(label, style = MaterialTheme.typography.titleSmall)
             else OutlinedButton(onClick = { if (current()) visit.selectSource(pin) }, enabled = !visit.busy) { Text(label) }
         }
         if (visit.selectedPin != null) {
-            if (visit.busy) Text("Waiting for the selected terminal source…", style = MaterialTheme.typography.bodyMedium)
-            else TextButton(onClick = { if (current()) visit.refresh() }) { Text("Refresh profiles and receipts") }
+            if (visit.busy) Text(stringResource(R.string.shell_wait), style = MaterialTheme.typography.bodyMedium)
+            else TextButton(onClick = { if (current()) visit.refresh() }) { Text(stringResource(R.string.shell_refresh)) }
         }
-        visit.notice?.let { Text(it) }
+        visit.notice?.let { Text(stringResource(it)) }
         visit.resumeIssue?.let { issue ->
             val message = when (issue) {
                 RemoteTerminalVisit.ResumeIssue.Missing -> R.string.remote_terminal_resume_missing
@@ -261,7 +261,7 @@ private fun TerminalSources(visit: RemoteTerminalVisit, current: () -> Boolean, 
         visit.observed?.let { TerminalReceipt(it) }
         if (visit.profiles.isNotEmpty()) {
             HorizontalDivider()
-            Text("Terminal profiles", style = MaterialTheme.typography.titleMedium)
+            Text(stringResource(R.string.shell_profiles), style = MaterialTheme.typography.titleMedium)
             for (profile in visit.profiles) {
                 OutlinedButton(
                     enabled = !visit.busy && visit.tabs.size < 4 && openingGrid != null,
@@ -293,7 +293,7 @@ private fun TerminalSources(visit: RemoteTerminalVisit, current: () -> Boolean, 
                 }
             }
         }
-        if (visit.tabs.size >= 4) Text("Four terminal tabs are open. Disconnect a tab to open another.")
+        if (visit.tabs.size >= 4) Text(stringResource(R.string.shell_limit))
     }
 }
 
@@ -304,11 +304,11 @@ private fun TerminalSourceChoice(visit: RemoteTerminalVisit, current: () -> Bool
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             val phase = choice.status.phase
             if (phase == MobileTerminalPhase.DETACHED) {
-                OutlinedButton(onClick = { if (current()) visit.attach(choice) }, enabled = !visit.busy && visit.tabs.size < 4) { Text("Attach") }
+                OutlinedButton(onClick = { if (current()) visit.attach(choice) }, enabled = !visit.busy && visit.tabs.size < 4) { Text(stringResource(R.string.shell_attach)) }
             }
-            OutlinedButton(onClick = { if (current()) visit.lookup(choice) }, enabled = !visit.busy) { Text("Status") }
+            OutlinedButton(onClick = { if (current()) visit.lookup(choice) }, enabled = !visit.busy) { Text(stringResource(R.string.shell_status)) }
             if (phase == MobileTerminalPhase.ATTACHED || phase == MobileTerminalPhase.DETACHED) {
-                TextButton(onClick = { if (current()) visit.requestEnd(choice) }, enabled = !visit.busy) { Text("End terminal") }
+                TextButton(onClick = { if (current()) visit.requestEnd(choice) }, enabled = !visit.busy) { Text(stringResource(R.string.shell_end)) }
             }
         }
     }
@@ -327,17 +327,25 @@ private fun TerminalReceipt(
             onTextLayout = { onFieldLayout(TerminalReceiptField.Target, it) },
         )
         Text(
-            "Open receipt: ${status.requestId}", style = MaterialTheme.typography.bodySmall,
+            stringResource(R.string.shell_receipt, status.requestId), style = MaterialTheme.typography.bodySmall,
             onTextLayout = { onFieldLayout(TerminalReceiptField.Request, it) },
         )
         Text(
-            "Terminal: ${status.terminalId}\nWriter epoch: ${status.writerEpoch}",
+            stringResource(R.string.shell_writer, status.terminalId, status.writerEpoch.toString()),
             style = MaterialTheme.typography.bodySmall,
             onTextLayout = { onFieldLayout(TerminalReceiptField.Writer, it) },
         )
-        val name = status.phase.name.lowercase().replaceFirstChar { it.uppercase() }
-        val exit = status.exitCode?.let { " · exit $it" }.orEmpty()
-        val signal = status.signal?.let { " · signal $it" }.orEmpty()
+        val name = stringResource(when (status.phase) {
+            MobileTerminalPhase.ATTACHED -> R.string.shell_attached
+            MobileTerminalPhase.DETACHED -> R.string.shell_detached
+            MobileTerminalPhase.CLOSING -> R.string.shell_closing
+            MobileTerminalPhase.EXITED -> R.string.shell_exited
+            MobileTerminalPhase.REVOKED -> R.string.shell_revoked
+            MobileTerminalPhase.LOST -> R.string.shell_lost
+            MobileTerminalPhase.UNKNOWN -> R.string.shell_unknown
+        })
+        val exit = status.exitCode?.let { " · " + stringResource(R.string.shell_exit, it.toString()) }.orEmpty()
+        val signal = status.signal?.let { " · " + stringResource(R.string.shell_signal, it.toString()) }.orEmpty()
         Text(
             "$name · ${status.rows} × ${status.cols}$exit$signal",
             onTextLayout = { onFieldLayout(TerminalReceiptField.Size, it) },
@@ -368,14 +376,19 @@ private val TerminalButtonHeight = 48.dp
 private val TerminalRowPadding = 4.dp
 
 @Composable
-private fun TerminalControl(label: String, description: String? = null, selected: Boolean = false, onClick: () -> Unit) {
+private fun TerminalControl(label: String, description: String? = null, selected: Boolean? = null, onClick: () -> Unit) {
+    val selectedLabel = selected?.let { stringResource(if (it) R.string.shell_selected else R.string.shell_unselected) }
     Surface(
         onClick = onClick,
-        modifier = Modifier.height(TerminalButtonHeight).semantics {
+        modifier = Modifier.height(TerminalButtonHeight).widthIn(min = 48.dp).semantics {
             if (description != null) contentDescription = description
+            if (selectedLabel != null) stateDescription = selectedLabel
         },
+        border = if (selected == true) androidx.compose.foundation.BorderStroke(
+            2.dp, MaterialTheme.colorScheme.onPrimaryContainer,
+        ) else null,
         shape = RoundedCornerShape(12.dp),
-        color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+        color = if (selected == true) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
     ) {
         Box(Modifier.padding(horizontal = 10.dp), contentAlignment = Alignment.Center) {
             Text(label, style = MaterialTheme.typography.labelMedium, maxLines = 1)
@@ -474,10 +487,10 @@ private fun TerminalWindow(
     }
 
     val actions: @Composable RowScope.(Boolean) -> Unit = { compact ->
-        TerminalControl("←", description = "Leave terminal") { ime?.closeKeyboard(); onBack() }
+        TerminalControl("←", description = stringResource(R.string.shell_leave)) { ime?.closeKeyboard(); onBack() }
         if (compact) TerminalTabButtons(visit, current)
         else TerminalTabRow(visit, current, Modifier.weight(1f))
-        TerminalControl("ⓘ", description = "Terminal connection details", selected = info) { info = !info }
+        TerminalControl("ⓘ", description = stringResource(R.string.shell_details), selected = info) { info = !info }
         Text("Onion", Modifier.padding(horizontal = 3.dp), color = MaterialTheme.colorScheme.tertiary,
             style = MaterialTheme.typography.labelMedium, maxLines = 1)
     }
@@ -554,7 +567,7 @@ private fun TerminalWindow(
                 )
             }
             if (ticket != null && visit.inputReady && attached) {
-                val compositionRejected = stringResource(R.string.remote_terminal_ime_composition_rejected)
+                val compositionRejected = R.string.remote_terminal_ime_composition_rejected
                 key(ticket) {
                     AndroidView(
                         modifier = Modifier.align(Alignment.BottomStart).size(1.dp),
@@ -631,7 +644,7 @@ private fun TerminalWindow(
     if (info) {
         AlertDialog(
             onDismissRequest = { info = false },
-            title = { Text(if (attached) "Attached PTY" else "Terminal details") },
+            title = { Text(stringResource(if (attached) R.string.shell_pty else R.string.shell_detail_title)) },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
                     val snapshot = tab.screen
@@ -639,27 +652,27 @@ private fun TerminalWindow(
                     if (attached && historyNotice != null) Text(historyNotice)
                     displayedTerminalNotice(tab)?.let { Text(it) }
                     val scrollback = snapshot?.scrollback ?: 0u.toUShort()
-                    if (scrollback > 0u) Text("Scrollback · ${scrollback} rows above live view")
+                    if (scrollback > 0u) Text(stringResource(R.string.shell_scrollback, scrollback.toString()))
                     if (attached) {
                         TextButton(onClick = {
                             info = false
                             if (current()) pendingKeyboard = true
-                        }) { Text("Keyboard") }
+                        }) { Text(stringResource(R.string.shell_keyboard)) }
                     }
                     if (attached) {
-                        TextButton(onClick = { info = false; if (current()) visit.detach(tab) }) { Text("Detach") }
+                        TextButton(onClick = { info = false; if (current()) visit.detach(tab) }) { Text(stringResource(R.string.shell_detach)) }
                     }
-                    TextButton(onClick = { info = false; if (current()) visit.disconnect(tab) }) { Text("Disconnect tab") }
+                    TextButton(onClick = { info = false; if (current()) visit.disconnect(tab) }) { Text(stringResource(R.string.shell_disconnect)) }
                     if (snapshot != null) {
                         TextButton(onClick = {
                             if (current()) visit.copyText(tab)?.let { clipboard.setText(AnnotatedString(it)) }
                         }) {
-                            Text("Copy screen")
+                            Text(stringResource(R.string.shell_copy))
                         }
                     }
                 }
             },
-            confirmButton = { TextButton(onClick = { info = false }) { Text("Close") } },
+            confirmButton = { TextButton(onClick = { info = false }) { Text(stringResource(R.string.review_close)) } },
         )
     }
 }
@@ -699,7 +712,7 @@ private fun TerminalAttachReceipt(visit: RemoteTerminalVisit, current: () -> Boo
                 }
                 if (!replayReady()) {
                     Text(
-                        "Restoring terminal output…",
+                        stringResource(R.string.shell_restore),
                         Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
                         color = TerminalForeground,
                         style = MaterialTheme.typography.labelSmall,
@@ -831,15 +844,18 @@ private fun TerminalViewport(
         commitZoom(percent)
         return true
     }
+    val showControls = stringResource(R.string.shell_toggle)
+    val showKeyboard = stringResource(R.string.shell_show_keyboard)
+    val terminalTitle = stringResource(R.string.remote_terminal_title)
     BackHandler(enabled = selected != null) { selection = null }
     BoxWithConstraints(
         modifier.background(TerminalBackground).clipToBounds()
             .semantics {
-                contentDescription = "Terminal"
+                contentDescription = terminalTitle
                 stateDescription = zoomDescription
-                onClick(label = "Show or hide terminal controls") { tap(); true }
+                onClick(label = showControls) { tap(); true }
                 customActions = buildList {
-                    if (canType) add(CustomAccessibilityAction("Show terminal keyboard") { keyboard() })
+                    if (canType) add(CustomAccessibilityAction(showKeyboard) { keyboard() })
                     if (canSelect) add(CustomAccessibilityAction(selectLabel) { selectAt(Offset.Zero) })
                     if (canAdjustZoom) {
                         if (tab.zoomPercent != displayedZoom && tab.rejectedResize?.zoomPercent == tab.zoomPercent) {
@@ -1082,9 +1098,9 @@ private fun TerminalViewport(
 
 @Composable
 private fun displayedTerminalNotice(tab: RemoteTerminalVisit.Tab): String? {
-    tab.notice?.let { return it }
+    tab.notice?.let { return stringResource(it) }
     val current = tab.partialInput
-    val receipt = current ?: tab.previousPartialInput ?: return tab.displayedNotice
+    val receipt = current ?: tab.previousPartialInput ?: return tab.displayedNotice?.let { stringResource(it) }
     val message = when {
         current == null -> R.string.remote_terminal_input_previous_unconfirmed
         receipt.laterInputUnconfirmed -> R.string.remote_terminal_input_partial_unconfirmed
@@ -1172,19 +1188,35 @@ private fun TerminalAccessoryBar(
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        TerminalControl("Ctrl", selected = keys.ctrl) { onModifiers(keys.copy(ctrl = !keys.ctrl)) }
-        TerminalControl("Alt", selected = keys.alt) { onModifiers(keys.copy(alt = !keys.alt)) }
-        TerminalControl("Shift", selected = keys.shift) { onModifiers(keys.copy(shift = !keys.shift)) }
+        TerminalControl("Ctrl", description = stringResource(R.string.shell_key_control), selected = keys.ctrl) { onModifiers(keys.copy(ctrl = !keys.ctrl)) }
+        TerminalControl("Alt", description = stringResource(R.string.shell_key_alt), selected = keys.alt) { onModifiers(keys.copy(alt = !keys.alt)) }
+        TerminalControl("Shift", description = stringResource(R.string.shell_key_shift), selected = keys.shift) { onModifiers(keys.copy(shift = !keys.shift)) }
         for ((label, code) in listOf(
             "Del" to TerminalKey.Delete, "←" to TerminalKey.Left, "↑" to TerminalKey.Up,
             "↓" to TerminalKey.Down, "→" to TerminalKey.Right, "Esc" to TerminalKey.Escape,
             "Tab" to TerminalKey.Tab, "Home" to TerminalKey.Home, "End" to TerminalKey.End,
             "PgUp" to TerminalKey.PageUp, "PgDn" to TerminalKey.PageDown, "Enter" to TerminalKey.Enter,
         )) {
-            TerminalControl(label) { onKey(code) }
+            TerminalControl(label, description = stringResource(code.terminalKeyDescription())) { onKey(code) }
         }
-        TerminalControl("Paste", onClick = onPaste)
+        TerminalControl(stringResource(R.string.shell_key_paste), onClick = onPaste)
     }
+}
+
+internal fun TerminalKey.terminalKeyDescription() = when (this) {
+    TerminalKey.Up -> R.string.shell_key_up
+    TerminalKey.Down -> R.string.shell_key_down
+    TerminalKey.Right -> R.string.shell_key_right
+    TerminalKey.Left -> R.string.shell_key_left
+    TerminalKey.Home -> R.string.shell_key_home
+    TerminalKey.End -> R.string.shell_key_end
+    TerminalKey.Escape -> R.string.shell_key_escape
+    TerminalKey.Tab -> R.string.shell_key_tab
+    TerminalKey.Enter -> R.string.shell_key_enter
+    TerminalKey.Backspace -> R.string.shell_key_backspace
+    TerminalKey.Delete -> R.string.shell_key_delete
+    TerminalKey.PageUp -> R.string.shell_key_page_up
+    TerminalKey.PageDown -> R.string.shell_key_page_down
 }
 
 private fun TerminalKey.nativeCursorKey(): MobileTerminalCursorKey? = when (this) {

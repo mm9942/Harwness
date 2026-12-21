@@ -306,6 +306,17 @@ impl NftNetlink {
         target: &CgroupRule,
         verify_target: impl FnOnce() -> bool,
     ) -> NftResult<()> {
+        self.isolate_with_generation(target, verify_target).map(|_| ())
+    }
+
+    /// Return the exact generation of the two rules after the existing
+    /// verified transaction and target check, including idempotent reads.
+    #[cfg(target_os = "linux")]
+    pub fn isolate_with_generation(
+        &self,
+        target: &CgroupRule,
+        verify_target: impl FnOnce() -> bool,
+    ) -> NftResult<u32> {
         let mut marker = crate::batch::IsolationMarker::default();
         let filled =
             rustix::rand::getrandom(&mut marker[..], rustix::rand::GetRandomFlags::empty())
@@ -331,8 +342,23 @@ impl NftNetlink {
         Err(NftError::Unsupported)
     }
 
+    /// There is no native netfilter generation on this platform.
+    #[cfg(not(target_os = "linux"))]
+    pub fn isolate_with_generation(
+        &self,
+        _target: &CgroupRule,
+        _verify_target: impl FnOnce() -> bool,
+    ) -> NftResult<u32> {
+        Err(NftError::Unsupported)
+    }
+
     /// Remove only a verified exact target and prove both named chains absent.
     pub fn release_verified(&self, target: &CgroupRule) -> NftResult<()> {
+        self.release_with_generation(target).map(|_| ())
+    }
+
+    /// Generation of the stable readback proving both named chains absent.
+    pub fn release_with_generation(&self, target: &CgroupRule) -> NftResult<u32> {
         self.session
             .lock()
             .map_err(|_| crate::NftError::MalformedReply {

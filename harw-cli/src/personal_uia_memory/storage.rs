@@ -454,11 +454,15 @@ impl RecallDirectory {
         Self { path, instance }
     }
 
-    fn require_current(&self) -> Result<(), HostError> {
+    pub(super) fn require_current(&self) -> Result<(), HostError> {
         if !same_identity(&open_private(&self.path)?, &self.instance)? {
             return Err(HostError::Revoked);
         }
         Ok(())
+    }
+
+    pub(super) fn instance_handle(&self) -> &File {
+        &self.instance
     }
 
     pub(crate) fn current_persona(
@@ -1061,7 +1065,7 @@ fn open_disclosures(instance: &File) -> Result<Option<File>, HostError> {
     }
 }
 
-fn open_private_child(parent: &File, child: &str) -> io::Result<File> {
+pub(super) fn open_private_child(parent: &File, child: &str) -> io::Result<File> {
     let directory = open_dir_at(parent.as_fd(), Path::new(child))?;
     ensure_owned_directory(&directory)?;
     if directory.metadata()?.mode() & 0o077 != 0 {
@@ -1099,6 +1103,9 @@ fn storage_error() -> HostError {
 }
 
 #[cfg(test)]
+pub(super) use tests::fixture as policy_fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_support::{TestResult, ctx, some_or};
@@ -1108,7 +1115,7 @@ mod tests {
     use harw_types::{ModelId, ProviderId, TenantId};
     use jiff::SignedDuration;
 
-    fn fixture() -> std::result::Result<
+    pub(in super::super) fn fixture() -> std::result::Result<
         (
             PersonalUiaRecord,
             VerifiedUserMembership,
@@ -1127,6 +1134,8 @@ mod tests {
             issued_revision: 3,
         };
         let record = PersonalUiaRecord {
+            created_at: None,
+            lifecycle: Default::default(),
             profile_policy: None,
             instance: AssistantInstanceKey {
                 scope: AssistantScope {

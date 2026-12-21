@@ -13,6 +13,41 @@ pub struct MobileDodSensor {
     pub reason: Option<String>,
 }
 
+/// Read-only, independently timed observations. Missing rule or freezer
+/// evidence is unknown. A defense journal entry cannot populate this record.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDodContainment {
+    pub target_digest: String,
+    pub observed_unix: i64,
+    pub freeze_requested: Option<bool>,
+    pub kernel_frozen: Option<bool>,
+    pub warden_marker_present: Option<bool>,
+    pub warden_hold_checked_unix: Option<i64>,
+    pub warden_thaw_at_unix: Option<i64>,
+    pub network_observed_unix: Option<i64>,
+    pub network_generation: Option<u32>,
+    pub network_ingress: Option<bool>,
+    pub network_egress: Option<bool>,
+}
+
+impl From<dod::LiveContainment> for MobileDodContainment {
+    fn from(sample: dod::LiveContainment) -> Self {
+        Self {
+            target_digest: sample.target_digest,
+            observed_unix: sample.observed_unix,
+            freeze_requested: sample.freeze_requested,
+            kernel_frozen: sample.kernel_frozen,
+            warden_marker_present: sample.warden_marker_present,
+            warden_hold_checked_unix: sample.warden_hold_checked_unix,
+            warden_thaw_at_unix: sample.warden_thaw_at_unix,
+            network_observed_unix: sample.network_observed_unix,
+            network_generation: sample.network_generation,
+            network_ingress: sample.network_ingress,
+            network_egress: sample.network_egress,
+        }
+    }
+}
+
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct MobileDodFinding {
     pub id: String,
@@ -26,6 +61,8 @@ pub struct MobileDodFinding {
     pub basis: Option<String>,
     pub sensor: Option<String>,
     pub record_digest: Option<String>,
+    #[uniffi(default = None)]
+    pub containment: Option<MobileDodContainment>,
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
@@ -167,7 +204,6 @@ pub struct MobileDodQuery {
     pub include_inbox: bool,
     pub journal_after: Option<MobileDodJournalCursor>,
     pub question_after: Option<MobileDodQuestionCursor>,
-    pub receipt_request_id: Option<String>,
     #[uniffi(default = None)]
     pub verdict_before: Option<MobileDodVerdictCursor>,
 }
@@ -392,6 +428,59 @@ impl From<harw_types::dod_audit::DefenseOutcome> for MobileDodDefenseOutcome {
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
+pub struct MobileDodAssignedIncident {
+    pub finding_id: String,
+    pub record_digest: String,
+    pub rule: String,
+    pub assistant_instance: String,
+    pub assistant_name: String,
+    pub source: String,
+    pub coordinator_epoch: u64,
+    pub sentinel: String,
+    pub sequence: u64,
+    pub assignment_revision: u64,
+    pub grant_revision: u64,
+    pub expires_unix: i64,
+    pub advice: MobileDodAssignmentAdvice,
+    pub ticket: Option<MobileDodTicket>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDodAssignmentAdvice {
+    MonitorOnly,
+    ReviewCoverage,
+    InspectControls,
+    AwaitingOwner,
+}
+
+impl From<dod::AssignedIncident> for MobileDodAssignedIncident {
+    fn from(row: dod::AssignedIncident) -> Self {
+        use dod::AssignmentAdvice as Advice;
+        Self {
+            finding_id: row.finding_id,
+            record_digest: row.record_digest,
+            rule: row.rule,
+            assistant_instance: row.assistant_instance,
+            assistant_name: row.assistant_name,
+            source: row.source,
+            coordinator_epoch: row.coordinator_epoch,
+            sentinel: row.sentinel,
+            sequence: row.sequence,
+            assignment_revision: row.assignment_revision,
+            grant_revision: row.grant_revision,
+            expires_unix: row.expires_unix,
+            advice: match row.advice {
+                Advice::MonitorOnly => MobileDodAssignmentAdvice::MonitorOnly,
+                Advice::ReviewCoverage => MobileDodAssignmentAdvice::ReviewCoverage,
+                Advice::InspectControls => MobileDodAssignmentAdvice::InspectControls,
+                Advice::AwaitingOwner => MobileDodAssignmentAdvice::AwaitingOwner,
+            },
+            ticket: row.ticket.map(Into::into),
+        }
+    }
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
 pub struct MobileDodSnapshot {
     pub as_of_unix: i64,
     pub source: String,
@@ -416,6 +505,12 @@ pub struct MobileDodSnapshot {
     pub inbox: Option<MobileDodInbox>,
     pub verified_empty: bool,
     pub owner_status: Option<String>,
+    #[uniffi(default = None)]
+    pub findings_retained_total: Option<u64>,
+    #[uniffi(default = None)]
+    pub expected_sensors: Option<Vec<String>>,
+    #[uniffi(default = None)]
+    pub assignments: Option<Vec<MobileDodAssignedIncident>>,
 }
 
 fn read_state(state: dod::ReadState) -> String {
@@ -516,6 +611,9 @@ impl From<dod::Snapshot> for MobileDodSnapshot {
             findings_complete: value.findings_complete,
             verified_empty: value.verified_empty,
             owner_status: value.owner_status,
+            findings_retained_total: value.findings_retained_total,
+            expected_sensors: value.expected_sensors,
+            assignments: Some(value.assignments.into_iter().map(Into::into).collect()),
             findings: value.findings.into_iter().map(finding).collect(),
             inbox: value.inbox.map(Into::into),
             feed_head: value.feed_head.map(cursor),
@@ -567,7 +665,8 @@ fn finding(row: dod::FindingRow) -> MobileDodFinding {
             dod::FindingBasis::Correlated => "correlated observation",
             dod::FindingBasis::Inferred => "inference",
             dod::FindingBasis::Unknown => "unknown",
-        }.into()), sensor: row.sensor, record_digest: row.record_digest }
+        }.into()), sensor: row.sensor, record_digest: row.record_digest,
+        containment: row.containment.map(Into::into) }
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
@@ -576,6 +675,26 @@ pub struct MobileDodRead {
     pub feed_supported: bool,
     pub answer_supported: bool,
     pub paging_supported: bool,
+}
+
+// Re-check the recipient on the same socket as the answer or exact
+// receipt lookup, including after auxiliary-route reacquisition.
+async fn require_answer_actor(
+    port: &dyn harw_protocol::SessionPort,
+    expected_recipient: &str,
+) -> Result<(), harw_protocol::PortError> {
+    let snapshot = port.dod_snapshot(dod::SnapshotRequest {
+        include_inbox: true,
+        ..dod::SnapshotRequest::default()
+    }).await?;
+    if snapshot.source != dod::ExportSource::System || snapshot.health_stale != Some(false) ||
+        !snapshot.inbox.as_ref().is_some_and(|inbox| {
+            inbox.source_current && inbox.answer_scope.as_deref() == Some(expected_recipient)
+        })
+    {
+        return Err(harw_protocol::PortError::Denied("DoD answer recipient changed or unavailable".into()));
+    }
+    Ok(())
 }
 
 #[uniffi::export]
@@ -591,6 +710,7 @@ impl MobileCore {
                 let include_inbox = query.include_inbox && supports(features::DOD_INBOX_V1);
                 let include_verdicts = query.include_verdicts && supports(features::DOD_VERDICTS_V1);
                 let request = dod::SnapshotRequest {
+                    assignments_only: false,
                     include_verdicts,
                     verdict_before: query.verdict_before.filter(|_| include_verdicts).map(|cursor| dod::VerdictCursor {
                         sequence: cursor.sequence, verdict_digest: cursor.verdict_digest,
@@ -603,10 +723,34 @@ impl MobileCore {
                     }),
                     question_after: query.question_after.filter(|_| include_inbox && paging_supported).map(|cursor|
                         dod::DodQuestionCursor { owner_epoch: cursor.owner_epoch, revision: cursor.revision }),
-                    receipt_request_id: query.receipt_request_id.filter(|_| include_inbox && paging_supported && answer_supported),
+                    // Only the separately negotiated action socket can resolve a receipt.
+                    receipt_request_id: None,
                 };
-                let snapshot = port.dod_snapshot(request).await?;
-                Ok(MobileDodRead { snapshot: snapshot.into(), feed_supported, answer_supported, paging_supported })
+                let mut snapshot = MobileDodSnapshot::from(port.dod_snapshot(request).await?);
+                if !include_inbox || !supports(features::DOD_ASSIGNED_V1) ||
+                    snapshot.source != "system" || snapshot.health_stale != Some(false) ||
+                    !snapshot.inbox.as_ref().is_some_and(|inbox| inbox.source_current)
+                {
+                    snapshot.assignments = None;
+                }
+                Ok(MobileDodRead { snapshot, feed_supported, answer_supported, paging_supported })
+            })
+        })
+    }
+
+    /// Read the outcome of an exact saved decision, never submit it again.
+    pub fn dod_answer_receipt(
+        &self, expected_link: u64, expected_recipient: String, request: MobileDodAnswerRequest,
+    ) -> Result<Option<MobileDodAnswerReceipt>, MobileError> {
+        let request: dod::AnswerRequest = request.into();
+        self.dod_call(expected_link, features::DOD_ANSWER_RECEIPT_V1, move |port, _| {
+            Box::pin(async move {
+                require_answer_actor(port, &expected_recipient).await?;
+                let receipt = port.dod_answer_receipt(request.clone()).await?;
+                if receipt.as_ref().is_some_and(|found| found.request != request) {
+                    return Err(harw_protocol::PortError::Protocol("DoD receipt mismatch".into()));
+                }
+                Ok(receipt.map(Into::into))
             })
         })
     }
@@ -618,18 +762,7 @@ impl MobileCore {
         let request: dod::AnswerRequest = request.into();
         self.dod_call(expected_link, features::DOD_ANSWER_V1, move |port, _| {
             Box::pin(async move {
-                // Recheck the actor on the very socket that will carry the
-                // mutation, including after auxiliary-route reacquisition.
-                let snapshot = port.dod_snapshot(dod::SnapshotRequest {
-                    include_inbox: true,
-                    ..dod::SnapshotRequest::default()
-                }).await?;
-                if snapshot.source != dod::ExportSource::System || snapshot.health_stale != Some(false) ||
-                    !snapshot.inbox.as_ref().is_some_and(|inbox| {
-                        inbox.source_current && inbox.answer_scope.as_deref() == Some(expected_recipient.as_str())
-                    }) {
-                    return Err(harw_protocol::PortError::Denied("DoD answer recipient changed or unavailable".into()));
-                }
+                require_answer_actor(port, &expected_recipient).await?;
                 port.dod_answer(request).await
             })
         }).map(Into::into)
@@ -639,6 +772,29 @@ impl MobileCore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requested_and_observed_containment_are_independent() {
+        let projected = MobileDodContainment::from(dod::LiveContainment {
+            target_digest: "ab".repeat(32),
+            observed_unix: 54,
+            freeze_requested: Some(true),
+            kernel_frozen: Some(false),
+            warden_marker_present: None,
+            warden_hold_checked_unix: None,
+            warden_thaw_at_unix: None,
+            network_observed_unix: Some(51),
+            network_generation: Some(2),
+            network_ingress: Some(false),
+            network_egress: None,
+        });
+        assert_eq!(projected.freeze_requested, Some(true));
+        assert_eq!(projected.kernel_frozen, Some(false));
+        assert_eq!(projected.observed_unix, 54);
+        assert_eq!(projected.network_observed_unix, Some(51));
+        assert_eq!(projected.network_ingress, Some(false));
+        assert_eq!(projected.network_egress, None);
+    }
 
     #[test]
     fn legacy_health_numbers_without_presence_are_unknown() {
@@ -655,6 +811,7 @@ mod tests {
         let legacy = MobileDodSnapshot::from(serde_json::from_value::<dod::Snapshot>(wire.clone()).unwrap());
         assert_eq!(legacy.health_schema_version, None);
         assert_eq!(legacy.sensors[0].readings, None);
+        assert_eq!(legacy.expected_sensors, None);
         assert_eq!(legacy.probes.unwrap().decode_errors, None);
         assert!(legacy.coverage.is_none());
         wire["sensors"][0]["readings_reported"] = true.into();

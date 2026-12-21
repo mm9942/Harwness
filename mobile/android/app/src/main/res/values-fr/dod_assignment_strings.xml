@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_assigned_title">Assistant désigné · %1$s</string>
+    <string name="dod_assigned_finding">Signalement %1$s · %2$s</string>
+    <string name="dod_assigned_monitor">Poursuivre la surveillance de ce signalement.</string>
+    <string name="dod_assigned_coverage">Vérifier les lacunes de couverture.</string>
+    <string name="dod_assigned_controls">Examiner les mesures de confinement et de protection.</string>
+    <string name="dod_assigned_owner">Décision du propriétaire en attente.</string>
+    <string name="dod_assigned_until">Valide jusqu’au %1$s</string>
+    <string name="dod_assigned_open">Examiner la question initiale</string>
+    <string name="dod_assigned_less">Masquer les détails</string>
+    <string name="dod_assigned_more">Afficher les détails de l’attribution</string>
+    <string name="dod_assigned_instance">Assistant %1$s\nRévision de l’attribution %2$s · autorisation %3$s</string>
+    <string name="dod_assigned_source">Source %1$s\nÉpoque du coordinateur %2$s · Sentinel %3$s · séquence %4$s</string>
+    <string name="dod_assigned_rights">Cette attribution est consultative. Répondre exige une autorisation distincte et votre confirmation.</string>
+    <string name="dod_assigned_stale">L’attribution actuelle et la question initiale n’ont pas pu être vérifiées ensemble.</string>
+</resources>

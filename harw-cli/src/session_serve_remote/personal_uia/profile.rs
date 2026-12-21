@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 use super::{load_config, unavailable};
 
 pub(crate) const FLEET_FILE: &str = "personal-uia-fleet.json";
-const MAX_INDEX_BYTES: u64 = 16 * 1024;
-const MAX_INSTANCES: usize = 8;
+const MAX_INDEX_BYTES: u64 = 128 * 1024;
+const MAX_INSTANCES: usize = harw_protocol::uia::MAX_PROFILE_ASSISTANTS;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum StoreSlot {

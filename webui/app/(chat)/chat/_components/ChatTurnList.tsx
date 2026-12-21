@@ -13,6 +13,13 @@ import type { ChatTurn } from "../_lib/types";
 
 export interface ChatTurnListProps {
   readonly turns: readonly ChatTurn[];
+  /** A verified personal conversation has its own name and read controls. */
+  readonly personal?: {
+    readonly name: string;
+    readonly opening: (id: string) => boolean;
+    readonly recordedAt?: (id: string) => string | null | undefined;
+    readonly continuation: (id: string) => JSX.Element | null;
+  };
   /**
    * Aufgerufen, wenn der Nutzer für einen assistant-Zug Daumen-Runter
    * gibt. `undefined`, solange keine Signal-Route deklariert ist — die
@@ -21,6 +28,13 @@ export interface ChatTurnListProps {
   readonly onNegativeFeedback?: (turn: ChatTurn) => void;
   /** `true`, solange keine Route für das Daumen-Runter-Signal existiert. */
   readonly feedbackRouteMissing: boolean;
+}
+
+function RecordedTime({ stamp }: { stamp?: string | null }): JSX.Element | null {
+  if (!stamp) return null;
+  return <time dateTime={stamp} title={stamp}>
+    {new Date(stamp).toLocaleString("de-DE", { dateStyle: "medium", timeStyle: "medium" })}
+  </time>;
 }
 
 /**
@@ -32,6 +46,7 @@ export interface ChatTurnListProps {
  */
 export function ChatTurnList({
   turns,
+  personal,
   onNegativeFeedback,
   feedbackRouteMissing,
 }: ChatTurnListProps): JSX.Element {
@@ -40,10 +55,13 @@ export function ChatTurnList({
       {turns.map((turn) => (
         <li key={turn.id} className={`harw-chat-turn harw-chat-turn-${turn.role}`}>
           <DataBlock
-            label={turn.role === "user" ? "Du" : "Harwness"}
+            label={turn.role === "user" ? "Du" : personal
+              ? personal.name + (personal.opening(turn.id) ? " · Gesprächsanstoss" : "")
+              : "Harwness"}
             value={turn.text}
           />
-          {turn.role === "assistant" ? (
+          {personal?.recordedAt && <RecordedTime stamp={personal.recordedAt(turn.id)} />}
+          {personal ? personal.continuation(turn.id) : turn.role === "assistant" ? (
             <button
               type="button"
               aria-label="Antwort als negativ bewerten"

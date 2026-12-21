@@ -617,11 +617,19 @@ async fn exercise() -> TestResult {
     assert!(page.can_submit);
     let intent = conversation.prepare_submit(&initial, revision, MESSAGE)?;
     let original = intent.receipt_handle();
-    let checkpoint = original.encode_recovery_checkpoint(
+    let checkpoint = conversation.encode_submit_checkpoint(&initial, revision, &intent)?;
+    let expected = original.encode_recovery_checkpoint(
         &initial,
         revision,
         original_source.binding_digest(),
     )?;
+    assert!(checkpoint == expected);
+    assert!(!String::from_utf8_lossy(&checkpoint).contains(MESSAGE));
+    assert!(
+        conversation
+            .encode_submit_checkpoint(&initial, revision.checked_add(1).ok_or("revision")?, &intent)
+            .is_err()
+    );
     assert!(matches!(
         conversation.submit_prepared(intent, &cancel).await?,
         AssistantSubmitOutcome::RefreshRequired,

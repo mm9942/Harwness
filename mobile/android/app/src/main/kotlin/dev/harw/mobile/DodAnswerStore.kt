@@ -31,19 +31,23 @@ internal data class DodAnswerStatus(
     val receipt: MobileDodAnswerReceipt? = null,
     val messageRes: Int? = null,
     internal val binding: Any = Any(),
+    val checking: MobileDodAnswerRequest? = null,
 ) {
-    fun receiptLookup(activeActor: String?, preferred: String? = null): String? {
-        if (sending || activeActor == null || recipient != activeActor) return null
-        if (preferred != null && unresolved.any { it.requestId == preferred }) return preferred
-        return unresolved.lastOrNull()?.requestId
+    fun receiptRequest(activeActor: String?, preferred: String? = null): MobileDodAnswerRequest? {
+        if (!loaded || sending || activeActor == null || recipient != activeActor) return null
+        val id = preferred ?: unresolved.lastOrNull()?.requestId ?: return null
+        return unresolved.singleOrNull { it.requestId == id }
     }
+
+    fun receiptLookup(activeActor: String?, preferred: String? = null) =
+        receiptRequest(activeActor, preferred)?.requestId
 
     fun exactReceipt(activeActor: String?, candidates: List<MobileDodAnswerReceipt>): MobileDodAnswerReceipt? {
         if (receiptLookup(activeActor) == null) return null
         return candidates.firstOrNull { it.request in unresolved }
     }
 
-    fun mayAnswer(ticket: MobileDodTicket): Boolean = loaded && !sending &&
+    fun mayAnswer(ticket: MobileDodTicket): Boolean = loaded && !sending && checking == null &&
         receipt?.request?.ticket != ticket && unresolved.none { it.ticket == ticket }
 }
 
@@ -81,6 +85,24 @@ internal class DodAnswerStore(
 
     fun recipientCurrent(scope: DodAlertScope, actor: String, binding: Any): Boolean =
         current() == scope && status.value.let { it.scope == scope && it.recipient == actor && it.binding === binding }
+
+    /** All windows share the action channel. Do not admit a second lookup
+     * or put a new answer in the ledger while that channel is occupied. */
+    suspend fun checkReceipt(
+        scope: DodAlertScope, actor: String, request: MobileDodAnswerRequest,
+        readOnly: suspend (Any) -> DodAnswerResult,
+    ): DodAnswerResult {
+        val before = status.value
+        if (!recipientCurrent(scope, actor, before.binding) || before.checking != null ||
+            before.receiptRequest(actor, request.requestId) != request
+        ) return DodAnswerResult.Unavailable
+        status.value = before.copy(checking = request)
+        return try {
+            readOnly(before.binding)
+        } finally {
+            publish(scope, actor, before.binding) { it.copy(checking = null) }
+        }
+    }
 
     fun submit(scope: DodAlertScope, actor: String, request: MobileDodAnswerRequest, viewCurrent: () -> Boolean) {
         val before = status.value

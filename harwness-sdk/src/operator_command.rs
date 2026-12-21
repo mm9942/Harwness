@@ -45,6 +45,9 @@ impl OperatorCommandClient {
         {
             return Err(crate::SdkError::from_rollover(crate::RolloverError::Scope));
         }
+        if self.managed.is_none() {
+            self.scope = Arc::new((*self.scope).clone().with_enrollment(owner.enrollment_digest()));
+        }
         self.managed = Some(owner);
         Ok(self)
     }
@@ -101,7 +104,7 @@ impl OperatorCommandClient {
         Box::pin(owner.synchronize_channel_before(deadline, cancellation))
             .await
             .map_err(crate::SdkError::from_rollover)?;
-        let connection = Box::pin(owner.connect_operator_command(deadline, cancellation))
+        let connection = Box::pin(owner.connect_monitored_operator_command(deadline, cancellation))
             .await
             .map_err(crate::SdkError::from_rollover)?;
         Ok(self.connection(connection))
@@ -485,7 +488,7 @@ impl OperatorCommandConnection {
     /// The fixed profiles that were granted and ready during negotiation.
     #[must_use]
     pub fn profiles(&self) -> &[OperatorCommandProfile] {
-        &self.profiles
+        if self.connection.route_retired() { &[] } else { &self.profiles }
     }
 
     /// Whether this socket is receiving output for a newly submitted command.

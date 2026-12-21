@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_schedule_reminder">Reminder</string>
+    <string name="uia_schedule_research">Research</string>
+    <string name="uia_schedule_setup">Setup checks</string>
+    <string name="uia_schedule_anniversary">Assistant anniversary</string>
+    <string name="uia_schedule_planned">Scheduled</string>
+    <string name="uia_schedule_paused">Paused</string>
+    <string name="uia_schedule_cancelled">Cancelled</string>
+    <string name="uia_schedule_finished">Finished</string>
+    <string name="uia_schedule_expired">Expired</string>
+    <string name="uia_schedule_source_changed">Source changed</string>
+    <string name="uia_schedule_revoked">Access revoked</string>
+    <string name="uia_schedule_zone">Schedule zone %1$s · runs %2$s</string>
+    <string name="uia_schedule_until">Expires %1$s</string>
+    <string name="uia_schedule_next">Next due %1$s</string>
+    <string name="uia_schedule_previous">Last run %1$s</string>
+    <string name="uia_schedule_unknown">No comparison available</string>
+    <string name="uia_schedule_changed">Last comparison found a change</string>
+    <string name="uia_schedule_unchanged">Last comparison found no change</string>
+    <string name="uia_schedule_fetch">Load schedules</string>
+    <string name="uia_schedule_empty">No schedules shared.</string>
+    <string name="uia_schedule_read_only">Schedules are read only. Times are shown in this device’s time zone.</string>
+</resources>

@@ -12,7 +12,8 @@ use harw_protocol::operator_command::{
     Client, CommandSpec, MAX_CONTROL_BYTES, PATH, ProfileInfo, Receipt, Refusal, SUBPROTOCOL,
     Server, decode,
 };
-use harw_session_host::ConnectionId;
+use harw_session_host::{ApplicationAudit, ConnectionId};
+use harw_protocol::dod::ApplicationEvent;
 use harw_session_ws::upgrade;
 use harw_terminal::operator_command::{
     OperatorCommandAccess, OperatorCommandIdentity, OperatorCommandRun, OperatorCommandService,
@@ -118,6 +119,7 @@ impl CommandRoute {
             return status(StatusCode::FORBIDDEN, "");
         };
         let host = Arc::clone(&handler.host);
+        let audit = host.application_audit(Some(&tenant));
         let mapper = Arc::clone(&handler.mapper);
         let revoked = closed.clone();
         let carrier = scope.clone();
@@ -224,7 +226,7 @@ impl CommandRoute {
                         tokio::select! {
                             biased;
                             () = carrier.current_retired() => {}
-                            () = serve(socket, access, closed, available, fleet, requires_owner) => {}
+                            () = serve(socket, access, closed, available, fleet, requires_owner, audit) => {}
                         }
                     },
                 ))
@@ -257,6 +259,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     available: Arc<dyn Fn() -> bool + Send + Sync>,
     fleet: Option<FleetIngress>,
     requires_owner: bool,
+    audit: ApplicationAudit,
 ) {
     if !available() || !matches!(receive(&mut socket, &mut closed).await, Ok(Client::Hello)) {
         return;
@@ -280,7 +283,11 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     let worker = access.clone();
     match operation {
         Client::Submit { spec, receipt } => {
-            let submit = blocking(move || worker.submit_on_ingress(spec, receipt, available.as_ref()));
+            let submit = blocking(move || {
+                let result = worker.submit_on_ingress(spec, receipt, available.as_ref());
+                audit.record(command_event(&result));
+                result
+            });
             let result = if requires_owner {
                 tokio::pin!(submit);
                 loop {
@@ -310,6 +317,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             let Some((fleet, exact_profile)) = fleet.zip(
                 fleet_profiles.and_then(|rows| rows.into_iter().find(|row| row.id == profile)),
             ) else {
+                audit.record(ApplicationEvent::CommandRefused);
                 send(
                     &mut socket,
                     Server::Error {
@@ -329,6 +337,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                 request_id,
             )
             .await;
+            audit.record(command_event(&result));
             submitted(&mut socket, access, result, closed).await;
         }
         Client::Status { receipt } => {
@@ -369,6 +378,17 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             )
             .await;
         }
+    }
+}
+
+fn command_event(result: &Result<OperatorCommandSubmission, Refusal>) -> ApplicationEvent {
+    match result {
+        Ok(submission) if submission.run.is_some() => ApplicationEvent::CommandAdmitted,
+        // This could be a replay or a persisted refusal. A status-only
+        // receipt never proves another execution.
+        Ok(_) => ApplicationEvent::CommandReceiptOnly,
+        Err(Refusal::Unavailable) => ApplicationEvent::CommandUnavailable,
+        Err(_) => ApplicationEvent::CommandRefused,
     }
 }
 
@@ -456,7 +476,7 @@ async fn fleet_submit<S: AsyncRead + AsyncWrite + Unpin>(
         .offer(origin, profile, receipt.clone(), current.clone(), ready)
         .await?;
     let offer = ticket.offer();
-    if !current()
+    if !current() || !ticket.current()
         || offer.placement.receipt != receipt
         || offer.placement.profile != spec.profile
         || offer.placement.profile_fingerprint != fingerprint
@@ -479,21 +499,26 @@ async fn fleet_submit<S: AsyncRead + AsyncWrite + Unpin>(
     // and during pre-effect submission. Dropping this scope retires the
     // closure even when spawn_blocking has already begun.
     let effect = async move {
-        match ticket.admit().await? {
+        let admission = ticket.admit().await?;
+        match admission {
             ProcessAdmission::Existing => {
                 blocking(move || {
-                    if !current() {
+                    if !current() || !ticket.current() {
                         return Err(Refusal::Unavailable);
                     }
-                    access
-                        .status(&receipt)
-                        .map(|status| OperatorCommandSubmission { status, run: None })
+                    let status = access.status(&receipt)?;
+                    if !current() || !ticket.current() {
+                        return Err(Refusal::Unavailable);
+                    }
+                    Ok(OperatorCommandSubmission { status, run: None })
                 })
                 .await
             }
             ProcessAdmission::Fresh(permit) => {
                 blocking(move || {
-                    access.submit_on_ingress(spec, receipt, &|| current() && permit.current())
+                    access.submit_on_fleet_ingress(
+                        spec, receipt, &|| current() && permit.current(), permit.release_checks(),
+                    )
                 })
                 .await
             }

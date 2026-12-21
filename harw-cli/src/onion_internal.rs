@@ -1,19 +1,19 @@
 //! Operator-only settings, identity custody and the internal probe publisher.
 
+mod identity;
+pub(crate) use identity::identity;
+
 use std::fs::{File, Metadata};
 use std::io::{self, Read};
 use std::os::fd::AsFd as _;
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use harw_config::infrastructure_toml::InfrastructureSection;
-use harw_fsutil::{
-    AtomicWriteOptions, OpenMode, ensure_owned_directory, ensure_private_regular, open_beneath,
-    open_dir_nofollow, write_atomic,
-};
+use harw_fsutil::{OpenMode, ensure_private_regular, open_beneath, same_file_at};
 use harw_infra_client::KeyRef;
 use harw_node_listener::internal::AgentInternalIntake;
 use harw_node_transport::{AuthHubNodeSigner, LocalNode, NodeIdentity, node_key_fingerprint};
@@ -90,6 +90,7 @@ pub(crate) struct PreparedService {
 
 impl PreparedService {
     pub(crate) async fn prepare(
+        home: &Path,
         settings: Settings,
         infrastructure: Option<&InfrastructureSection>,
         client: Option<&NodeIdentity>,
@@ -99,7 +100,7 @@ impl PreparedService {
         let record = read_record(&local)?;
         let config = verify_identity(&settings.directory, &local, &record)?;
         let service =
-            OnionServiceId::new(settings.service_id).map_err(|error| error.to_string())?;
+            OnionServiceId::new(&settings.service_id).map_err(|error| error.to_string())?;
         let locator = record.locator()?;
         let client_key = client.and_then(|client| node_key_fingerprint(&client.public_key));
         if client.is_some_and(|client| client.node_id == settings.node_id) {
@@ -116,6 +117,7 @@ impl PreparedService {
             .await
             .map_err(|_| "internal AuthHub service key unavailable")?
             .into_vec();
+        identity::check_publication(home, &settings, &local, &record, &public_key)?;
         let signer = AuthHubNodeSigner::for_service(
             Arc::new(crate::session_listener::HubSign(client)),
             &settings.node_id,
@@ -206,7 +208,9 @@ impl PreparedService {
                     let identity_lock = identity_lock.clone();
                     let accepting = initial_dispatch_open();
                     async move {
-                        if !accepting { return; }
+                        if !accepting {
+                            return;
+                        }
                         let _lock = identity_lock;
                         if intake
                             .serve_onion(stream, Duration::from_secs(8))
@@ -321,113 +325,6 @@ impl IdentityRecord {
     }
 }
 
-pub(crate) enum IdentityOperation {
-    Provision,
-    Backup,
-    Restore,
-}
-
-pub(crate) fn identity(
-    config: &Path,
-    client_directory: &Path,
-    operation: IdentityOperation,
-) -> Result<(), String> {
-    let settings = Settings::read(config)?;
-    if matches!(operation, IdentityOperation::Provision) {
-        create_private_directory(&settings.directory)?;
-    }
-    let path = settings
-        .directory
-        .canonicalize()
-        .map_err(|_| "internal Onion directory unavailable")?;
-    let client = client_directory
-        .canonicalize()
-        .unwrap_or_else(|_| client_directory.to_owned());
-    if path.starts_with(&client) || client.starts_with(&path) {
-        return Err("client and internal Onion directories overlap".into());
-    }
-    let dir = private_directory(&settings.directory)?;
-    let _lock = identity_lock(&dir)?;
-    match operation {
-        IdentityOperation::Provision => provision(&path, &dir),
-        IdentityOperation::Backup => {
-            let record = read_record(&dir)?;
-            verify_identity(&path, &dir, &record)?;
-            let key = secret_key(&dir, KEY_FILE)?;
-            write_private(&path.join(BACKUP_FILE), &key)
-        }
-        IdentityOperation::Restore => restore(&path, &dir),
-    }
-}
-
-fn provision(path: &Path, dir: &File) -> Result<(), String> {
-    match read_private(dir, Path::new(RECORD_FILE), 4096) {
-        Ok(_) => return Err("internal Onion identity already recorded".into()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(_) => return Err("internal Onion identity record cannot be read".into()),
-    }
-    for child in ["state", "cache"] {
-        create_private_directory(&path.join(child))?;
-    }
-    let config = server_config(path);
-    let locator = match OnionServer::stored_identity(&config).map_err(|error| error.to_string())? {
-        Some(existing) => existing,
-        None => {
-            // An orphaned backup might record an earlier provisioning attempt.
-            match read_private(dir, Path::new(BACKUP_FILE), MAX_KEY) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                _ => return Err("internal Onion backup exists without a recorded live key".into()),
-            }
-            OnionServer::provision_identity(&config).map_err(|error| error.to_string())?
-        }
-    };
-    let key = secret_key(dir, KEY_FILE)?;
-    let record = IdentityRecord {
-        version: 1,
-        locator: locator.to_string(),
-        locator_generation: 1,
-        key_digest: blake3::hash(&key).to_hex().to_string(),
-    };
-    write_private(&path.join(BACKUP_FILE), &key)?;
-    let encoded =
-        toml::to_string(&record).map_err(|_| "cannot encode internal Onion identity record")?;
-    write_private(&path.join(RECORD_FILE), encoded.as_bytes())?;
-    println!("{}", locator);
-    Ok(())
-}
-
-fn restore(path: &Path, dir: &File) -> Result<(), String> {
-    let record = read_record(dir)?;
-    match read_private(dir, Path::new(KEY_FILE), MAX_KEY) {
-        Ok(key) => {
-            let key = Zeroizing::new(key);
-            if !record.matches_key(&key) {
-                return Err("live internal Onion key differs from the identity record".into());
-            }
-            verify_identity(path, dir, &record)?;
-            return Ok(());
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(_) => return Err("live internal Onion key cannot be read".into()),
-    }
-    let backup = secret_key(dir, BACKUP_FILE)?;
-    if !record.matches_key(&backup) {
-        return Err("internal Onion backup differs from its identity record".into());
-    }
-    for relative in [
-        "state",
-        "cache",
-        "state/keystore",
-        "state/keystore/hss",
-        "state/keystore/hss/harw-agent-internal",
-    ] {
-        create_private_directory(&path.join(relative))?;
-    }
-    write_private(&path.join(KEY_FILE), &backup)?;
-    verify_identity(path, dir, &record)?;
-    Ok(())
-}
-
 fn read_record(dir: &File) -> Result<IdentityRecord, String> {
     let bytes = read_private(dir, Path::new(RECORD_FILE), 4096)
         .map_err(|_| "recorded internal Onion identity unavailable")?;
@@ -468,9 +365,8 @@ fn server_config(path: &Path) -> OnionServerConfig {
 }
 
 fn secret_key(dir: &File, name: &str) -> Result<Zeroizing<Vec<u8>>, String> {
-    read_private(dir, Path::new(name), MAX_KEY)
-        .map(Zeroizing::new)
-        .map_err(|_| "internal Onion key unavailable".into())
+    crate::onion_identity::sealed::read(dir, name, MAX_KEY)?
+        .ok_or_else(|| "internal Onion key unavailable".into())
 }
 
 fn identity_lock(dir: &File) -> Result<File, String> {
@@ -494,33 +390,16 @@ fn identity_lock(dir: &File) -> Result<File, String> {
     }
     file.try_lock()
         .map_err(|_| "internal Onion identity is in use")?;
+    if !same_file_at(dir.as_fd(), Path::new(LOCK_FILE), &file)
+        .map_err(|_| "internal Onion identity lock unavailable")?
+    {
+        return Err("internal Onion identity lock changed".into());
+    }
     Ok(file)
 }
 
-fn create_private_directory(path: &Path) -> Result<(), String> {
-    match std::fs::DirBuilder::new().mode(0o700).create(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(_) => return Err("cannot create internal Onion identity directory".into()),
-    }
-    private_directory(path).map(|_| ())
-}
-
 fn private_directory(path: &Path) -> Result<File, String> {
-    let dir = File::from(
-        open_dir_nofollow(path).map_err(|_| "private internal Onion directory unavailable")?,
-    );
-    ensure_owned_directory(&dir).map_err(|_| "invalid owner of internal Onion directory")?;
-    if dir
-        .metadata()
-        .map_err(|_| "internal Onion directory metadata unavailable")?
-        .mode()
-        & 0o077
-        != 0
-    {
-        return Err("internal Onion directory is not private".into());
-    }
-    Ok(dir)
+    crate::onion_identity::sealed::directory(path)
 }
 
 fn read_private(dir: &File, path: &Path, max: usize) -> io::Result<Vec<u8>> {
@@ -538,11 +417,6 @@ fn read_private(dir: &File, path: &Path, max: usize) -> io::Result<Vec<u8>> {
         return Err(io::Error::other("private Onion file exceeds byte limit"));
     }
     Ok(bytes)
-}
-
-fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    write_atomic(path, bytes, AtomicWriteOptions::private())
-        .map_err(|_| "internal Onion identity could not be stored".into())
 }
 
 fn file_identity(metadata: &Metadata) -> (u64, u64) {

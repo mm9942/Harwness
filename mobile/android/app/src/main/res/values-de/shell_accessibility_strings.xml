@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="shell_key_escape">Escape</string>
+    <string name="shell_key_tab">Tabulator</string>
+    <string name="shell_key_enter">Eingabe</string>
+    <string name="shell_key_backspace">Rücktaste</string>
+    <string name="shell_key_delete">Entfernen</string>
+    <string name="shell_key_up">Pfeil nach oben</string>
+    <string name="shell_key_down">Pfeil nach unten</string>
+    <string name="shell_key_right">Pfeil nach rechts</string>
+    <string name="shell_key_left">Pfeil nach links</string>
+    <string name="shell_key_home">Pos 1</string>
+    <string name="shell_key_end">Ende</string>
+    <string name="shell_key_page_up">Bild auf</string>
+    <string name="shell_key_page_down">Bild ab</string>
+    <string name="shell_key_control">Steuerung</string>
+    <string name="shell_key_alt">Alt</string>
+    <string name="shell_key_shift">Umschalttaste</string>
+    <string name="shell_key_paste">Einfügen</string>
+    <string name="shell_selected">Ausgewählt</string>
+    <string name="shell_unselected">Nicht ausgewählt</string>
+</resources>

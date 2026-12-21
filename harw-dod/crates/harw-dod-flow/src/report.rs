@@ -301,6 +301,7 @@ mod tests {
                 ppid: None,
                 comm: None,
                 euid: None,
+                start_boottime_ns: None,
             }
         );
         Ok(())

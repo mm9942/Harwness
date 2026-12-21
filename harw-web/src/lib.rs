@@ -148,6 +148,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod assistant;
 pub mod authz;
 pub mod error;
 pub mod events;

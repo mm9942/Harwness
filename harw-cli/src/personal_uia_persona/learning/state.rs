@@ -1,0 +1,406 @@
+//! One instance-local journal. It holds references to committed events and
+//! typed, approved values. There is no transcript or unrestricted prompt here.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::*;
+
+const MAX_OBSERVATIONS: usize = 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Policy {
+    pub slot: Slot,
+    pub binding: ContentDigest,
+    pub code: ContentDigest,
+    pub mode: Mode,
+    pub expires_at: Timestamp,
+    pub remaining: u16,
+    pub interval_seconds: u32,
+    pub allow_model: bool,
+    pub processor: Option<ContentDigest>,
+}
+
+impl Policy {
+    pub fn check(&self, binding: ContentDigest, now: Timestamp) -> Result<(), HostError> {
+        if self.binding != binding || now >= self.expires_at {
+            return Err(HostError::Revoked);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub(super) enum Evidence {
+    OwnerMessage {
+        sequence: u64,
+        message: ContentDigest,
+    },
+    VerifiedWork {
+        attempt: NonZeroU64,
+        checkpoint: NonZeroU64,
+        criteria: std::num::NonZeroU32,
+        outcome: Outcome,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Observation {
+    /// Stable source identity. The witness below also binds the exact revision.
+    pub id: ContentDigest,
+    pub witness: ContentDigest,
+    pub slot: Slot,
+    pub evidence: Evidence,
+    pub value: Option<PreferenceValue>,
+    pub replaces: Option<ContentDigest>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum Verdict {
+    Applied,
+    Unchanged,
+    Rejected,
+    Inconclusive,
+    Reserved,
+    ModelDeclined,
+    ModelUnavailable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Check {
+    pub id: ContentDigest,
+    pub witness: ContentDigest,
+    pub slot: Slot,
+    pub evidence: Evidence,
+    pub policy: ContentDigest,
+    pub checked_at: Timestamp,
+    pub before: u64,
+    pub after: u64,
+    pub verdict: Verdict,
+    pub receipt: ContentDigest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub processor: Option<ContentDigest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reservation: Option<model::Reservation>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::personal_uia_persona) struct State {
+    pub(in crate::personal_uia_persona) generation: u64,
+    pub(super) paused: bool,
+    pub(super) policies: Vec<Policy>,
+    pub(super) pins: BTreeSet<PreferenceField>,
+    pub(super) checks: Vec<Check>,
+    #[serde(default)]
+    pub(super) pending: Vec<ingest::Queued>,
+    #[serde(default)]
+    pub(super) incomplete: BTreeSet<Slot>,
+    // Each historical revision records only references. Forgetting a field
+    // removes its values from every restorable revision while retaining
+    // non-replayable receipts, per-source sequence floors and the owner seed.
+    records: BTreeMap<ContentDigest, ScopedPreference>,
+    versions: BTreeMap<u64, Vec<ContentDigest>>,
+}
+
+impl State {
+    pub(in crate::personal_uia_persona) fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+
+    pub(in crate::personal_uia_persona) fn at(&self, revision: u64) -> Vec<ScopedPreference> {
+        self.versions
+            .get(&revision)
+            .into_iter()
+            .flatten()
+            .filter_map(|source| self.records.get(source).copied())
+            .collect()
+    }
+
+    pub(in crate::personal_uia_persona) fn record_version(
+        &mut self,
+        revision: u64,
+        records: &[ScopedPreference],
+    ) -> Result<(), HostError> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        if self.versions.contains_key(&revision)
+            || records
+                .iter()
+                .any(|row| self.records.get(&row.source) != Some(row))
+        {
+            return Err(HostError::Revoked);
+        }
+        self.versions
+            .insert(revision, records.iter().map(|row| row.source).collect());
+        Ok(())
+    }
+
+    pub(in crate::personal_uia_persona) fn validate(&self, revision: u64) -> Result<(), HostError> {
+        let mut policies = BTreeSet::new();
+        let mut observations = BTreeSet::new();
+        if self.checks.len() > MAX_OBSERVATIONS
+            || self.pending.len() > ingest::MAX_PENDING
+            || self.pending.iter().any(|entry| {
+                entry.source.validate().is_err()
+                    || entry.event.slot.work()
+                    || entry.revision > revision
+                    || !self.policies.iter().any(|policy| {
+                        policy.slot == entry.event.slot && policy.code == entry.policy
+                    })
+            })
+            || self.policies.iter().any(|policy| {
+                !policies.insert(policy.slot)
+                    || !policy.slot.valid()
+                    || policy.remaining > MAX_BUDGET
+                    || policy.allow_model != policy.processor.is_some()
+                    || policy.allow_model && !policy.slot.work()
+                    || policy.mode == Mode::Automatic && policy.slot.work()
+            })
+        {
+            return Err(HostError::Revoked);
+        }
+        for check in &self.checks {
+            if !observations.insert(check.id)
+                || !check.slot.valid()
+                || check.after > revision
+                || check.slot.work() != matches!(check.evidence, Evidence::VerifiedWork { .. })
+                || check.after
+                    != check
+                        .before
+                        .checked_add(u64::from(check.verdict == Verdict::Applied))
+                        .ok_or(HostError::Revoked)?
+            {
+                return Err(HostError::Revoked);
+            }
+            if let Some(record) = self.records.get(&check.id) {
+                if check.verdict != Verdict::Applied
+                    || record.source != check.id
+                    || record.scope != check.slot.scope
+                    || record.value.field() != check.slot.field
+                    || record.explicit == check.slot.work()
+                {
+                    return Err(HostError::Revoked);
+                }
+            }
+        }
+        if self.records.keys().any(|id| !observations.contains(id)) {
+            return Err(HostError::Revoked);
+        }
+        for (index, sources) in &self.versions {
+            let mut keys = BTreeSet::new();
+            if *index == 0
+                || *index > revision
+                || sources.iter().any(|id| {
+                    self.records
+                        .get(id)
+                        .is_none_or(|record| !keys.insert((record.scope, record.value.field())))
+                })
+            {
+                return Err(HostError::Revoked);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn status(&self, snapshot: &Snapshot) -> Value {
+        let controls = PreferenceField::ALL.map(|field| {
+            json!({
+                "field":field, "subject":field.subject(), "pinned":self.pins.contains(&field),
+                "owner_override":snapshot.fields.owner().owns(field),
+            })
+        });
+        json!({
+            "generation":self.generation, "paused":self.paused, "fields":controls,
+            "policies":self.policies, "active":snapshot.fields.preferences(),
+            "observations":self.checks.len(), "last":self.checks.last(),
+            "pending":self.pending.iter().map(|row| row.event).collect::<Vec<_>>(),
+            "incomplete":self.incomplete,
+        })
+    }
+
+    /// A manual override or rollback supersedes the former learning
+    /// authorization for the affected fields. It cannot revive a policy.
+    pub(in crate::personal_uia_persona) fn owner_edit(
+        &mut self,
+        before: &PersonalPersonaOverrides,
+        after: &PersonalPersonaOverrides,
+    ) {
+        for field in PreferenceField::ALL {
+            let previous = before
+                .preferences()
+                .iter()
+                .filter(|row| row.value.field() == field);
+            let current = after
+                .preferences()
+                .iter()
+                .filter(|row| row.value.field() == field);
+            if previous.ne(current) || before.owner().owns(field) != after.owner().owns(field) {
+                self.policies.retain(|grant| grant.slot.field != field);
+                self.pending.retain(|entry| entry.event.slot.field != field);
+            }
+        }
+    }
+
+    pub(super) fn forget(&mut self, snapshot: &Snapshot, slot: Slot) -> PersonalPersonaOverrides {
+        self.pending.retain(|entry| entry.event.slot != slot);
+        self.incomplete.remove(&slot);
+        self.policies.retain(|policy| policy.slot != slot);
+        self.records.retain(|_, row| !slot.matches(row));
+        self.versions.retain(|_, sources| {
+            sources.retain(|source| self.records.contains_key(source));
+            !sources.is_empty()
+        });
+        snapshot
+            .fields
+            .clone()
+            .with_preferences(self.at(snapshot.revision))
+    }
+
+    pub(super) fn policy(
+        &self,
+        slot: Slot,
+        binding: ContentDigest,
+        now: Timestamp,
+    ) -> Result<Policy, HostError> {
+        if self.paused || self.pins.contains(&slot.field) {
+            return Err(HostError::Revoked);
+        }
+        let policy = self
+            .policies
+            .iter()
+            .find(|row| row.slot == slot)
+            .copied()
+            .ok_or(HostError::Revoked)?;
+        policy.check(binding, now)?;
+        Ok(policy)
+    }
+
+    /// The cursor is a floor per source stream, not a cursor over unrelated
+    /// transcripts. Work checkpoints have independent event IDs.
+    pub(super) fn preflight(
+        &self,
+        event: Observation,
+        policy: Policy,
+        now: Timestamp,
+    ) -> Result<Option<&Check>, HostError> {
+        if let Some(known) = self.checks.iter().find(|row| row.id == event.id) {
+            if event.slot != known.slot
+                || event.witness != known.witness
+                || event.evidence != known.evidence
+            {
+                return Err(HostError::Revoked);
+            }
+            return Ok(Some(known));
+        }
+        if let Evidence::OwnerMessage { sequence, .. } = event.evidence
+            && self.pending.iter().any(|entry| entry.event.slot == event.slot && matches!(
+                entry.event.evidence, Evidence::OwnerMessage { sequence:older, .. } if older < sequence
+            ))
+        {
+            return Err(HostError::Busy("Prüfe zuerst den früheren offenen Gesprächsbeleg.".into()));
+        }
+        if self.checks.len() >= MAX_OBSERVATIONS {
+            return Err(HostError::Storage(
+                "Lernjournal voll. Es wurde kein Ereignis übersprungen.".into(),
+            ));
+        }
+        if policy.remaining == 0 {
+            return Err(HostError::Denied(
+                "Lernbudget für dieses Feld ist ausgeschöpft.".into(),
+            ));
+        }
+        if let Some(last) = self
+            .checks
+            .iter()
+            .rev()
+            .find(|check| check.slot == event.slot)
+        {
+            if let (
+                Evidence::OwnerMessage {
+                    sequence: previous, ..
+                },
+                Evidence::OwnerMessage { sequence, .. },
+            ) = (last.evidence, event.evidence)
+                && sequence <= previous
+            {
+                return Err(HostError::Revoked);
+            }
+            let due = last
+                .checked_at
+                .checked_add(SignedDuration::from_secs(i64::from(
+                    policy.interval_seconds,
+                )))
+                .map_err(|_| HostError::Revoked)?;
+            if now < due {
+                return Err(HostError::Busy(
+                    "Nächste Reflexion ist noch nicht fällig.".into(),
+                ));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Consume budget only on a durable, authenticated check. A model
+    /// reservation is consumed even when the outcome becomes unknown.
+    pub(super) fn record(
+        &mut self,
+        before: &Snapshot,
+        event: Observation,
+        policy: Policy,
+        check: Check,
+        finishing: bool,
+    ) -> Result<PersonalPersonaOverrides, HostError> {
+        let slot = event.slot;
+        let mut next = before.fields.clone();
+        if check.verdict == Verdict::Applied {
+            let value = event.value.ok_or(HostError::Revoked)?;
+            if value.field() != slot.field || before.fields.owner().owns(slot.field) {
+                return Err(HostError::Revoked);
+            }
+            let record = ScopedPreference {
+                source: event.id,
+                scope: slot.scope,
+                value,
+                explicit: !slot.work(),
+            };
+            let mut records: Vec<_> = next
+                .preferences()
+                .iter()
+                .filter(|row| !slot.matches(row))
+                .copied()
+                .collect();
+            records.push(record);
+            if self.records.insert(event.id, record).is_some() {
+                return Err(HostError::Revoked);
+            }
+            next = next.with_preferences(records);
+        }
+        if finishing {
+            let pending = self
+                .checks
+                .iter_mut()
+                .find(|row| row.id == event.id && row.verdict == Verdict::Reserved)
+                .ok_or(HostError::Revoked)?;
+            if pending.receipt != check.receipt || pending.policy != check.policy {
+                return Err(HostError::Revoked);
+            }
+            *pending = check;
+        } else {
+            let grant = self
+                .policies
+                .iter_mut()
+                .find(|row| **row == policy)
+                .ok_or(HostError::Revoked)?;
+            grant.remaining = grant.remaining.checked_sub(1).ok_or(HostError::Revoked)?;
+            self.pending.retain(|row| row.event.id != event.id);
+            self.checks.push(check);
+        }
+        Ok(next)
+    }
+}

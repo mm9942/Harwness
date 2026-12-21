@@ -2,15 +2,16 @@
 
 use std::sync::Arc;
 
-use harw_types::NodeId;
+use harw_types::{ContentDigest, NodeId};
 
 use super::{OperatorCommandError, remote};
 
 const VERSION: &str = "command1";
+const MANAGED_VERSION: &str = "command2";
 const MAX_TARGET_NODE_BYTES: usize = 128;
 const MAX_CALLER_NODE_BYTES: usize = 64;
 const MAX_TOKEN_BYTES: usize =
-    VERSION.len() + 6 + MAX_TARGET_NODE_BYTES + MAX_CALLER_NODE_BYTES + 3 * 64 + 32;
+    MANAGED_VERSION.len() + 7 + MAX_TARGET_NODE_BYTES + MAX_CALLER_NODE_BYTES + 4 * 64 + 32;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ReceiptSource {
@@ -18,6 +19,7 @@ pub(crate) struct ReceiptSource {
     target_key: [u8; 32],
     caller_node: NodeId,
     caller_key: [u8; 32],
+    enrollment: Option<ContentDigest>,
 }
 
 impl ReceiptSource {
@@ -35,7 +37,15 @@ impl ReceiptSource {
             target_key,
             caller_node: parse_node(caller_node, MAX_CALLER_NODE_BYTES)?,
             caller_key,
+            enrollment: None,
         })
+    }
+
+    /// Commits to the authority, policy, identity and genesis route, never
+    /// the moving locator generation or ephemeral command socket.
+    pub(super) fn with_enrollment(mut self, enrollment: ContentDigest) -> Self {
+        self.enrollment = Some(enrollment);
+        self
     }
 }
 
@@ -52,12 +62,15 @@ impl OperatorCommandReceipt {
         Self { wire, source }
     }
 
-    /// Serialize the receipt together with its original node, server pin, and caller credential.
+    /// Serialize the receipt with the original node, pins and managed enrollment, if any.
     /// Keep this value when a submission or cancellation reply is lost.
     #[must_use]
     pub fn token(&self) -> String {
+        let version = self.source.enrollment.map_or_else(
+            || VERSION.to_owned(), |digest| format!("{MANAGED_VERSION}:{digest}"),
+        );
         format!(
-            "{VERSION}:{}:{}:{}:{}:{}",
+            "{version}:{}:{}:{}:{}:{}",
             self.source.target_node,
             hex::encode(self.source.target_key),
             self.source.caller_node,
@@ -67,23 +80,35 @@ impl OperatorCommandReceipt {
     }
 
     /// Restore a source-bound receipt saved by `OperatorCommandReceipt::token`.
-    /// A later operation requires the same logical node and both original keys.
+    /// Managed references require the original signed enrollment. A legacy
+    /// unscoped reference cannot be elevated to a managed reference.
     pub fn parse(token: &str) -> Result<Self, OperatorCommandError> {
         use OperatorCommandError::Invalid;
 
         if token.len() > MAX_TOKEN_BYTES {
             return Err(Invalid);
         }
-        let mut fields = token.splitn(6, ':');
-        if fields.next() != Some(VERSION) {
-            return Err(Invalid);
-        }
+        let (version, rest) = token.split_once(':').ok_or(Invalid)?;
+        let (enrollment, rest) = match version {
+            VERSION => (None, rest),
+            MANAGED_VERSION => {
+                let (encoded, rest) = rest.split_once(':').ok_or(Invalid)?;
+                let digest: ContentDigest = encoded.parse().map_err(|_| Invalid)?;
+                if encoded != digest.to_string() || encoded.bytes().all(|b| b == b'0') {
+                    return Err(Invalid);
+                }
+                (Some(digest), rest)
+            }
+            _ => return Err(Invalid),
+        };
+        let mut fields = rest.splitn(5, ':');
         let target = fields.next().ok_or(Invalid)?;
         let target_key = fingerprint(fields.next().ok_or(Invalid)?)?;
         let caller = fields.next().ok_or(Invalid)?;
         let caller_key = fingerprint(fields.next().ok_or(Invalid)?)?;
         let wire = remote::Receipt::parse(fields.next().ok_or(Invalid)?).map_err(|_| Invalid)?;
-        let source = ReceiptSource::new(target, target_key, caller, caller_key)?;
+        let mut source = ReceiptSource::new(target, target_key, caller, caller_key)?;
+        source.enrollment = enrollment;
         Ok(Self::new(wire, Arc::new(source)))
     }
 

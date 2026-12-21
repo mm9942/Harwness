@@ -21,6 +21,9 @@ private const val MaxHistorySectionBytes = 16 * 1024
 internal class PersonalUiaHistoryRow(first: MobilePersonalUiaMessage, hasOlder: Boolean) {
     var lastTap: Long? = null
     val role = first.role
+    val recordedAt = first.recordedAt
+    val linkedAlert = first.linkedAlert && role == MobilePersonalUiaMessageRole.ASSISTANT
+    val assistantInitiated = first.assistantInitiated && role == MobilePersonalUiaMessageRole.ASSISTANT
     val text = first.text
     private val firstNotice = personalUiaHistoryNotice(first, hasOlder)
     var expired by mutableStateOf(false)
@@ -34,7 +37,8 @@ internal class PersonalUiaHistoryRow(first: MobilePersonalUiaMessage, hasOlder: 
     class Section(val message: MobilePersonalUiaMessage, val number: Int)
 
     fun finish(next: MobilePersonalUiaMessage?) {
-        if (next == null || next.role != role || next.text.isEmpty() || next.text.length > MaxHistorySectionBytes ||
+        if (next == null || next.role != role || next.recordedAt != recordedAt ||
+            next.assistantInitiated != assistantInitiated || next.text.isEmpty() || next.text.length > MaxHistorySectionBytes ||
             next.text.encodeToByteArray().size > MaxHistorySectionBytes ||
             (next.continuation != null && (!next.hasNextPart() || next.continuation == section.message.continuation))
         ) {
@@ -47,7 +51,7 @@ internal class PersonalUiaHistoryRow(first: MobilePersonalUiaMessage, hasOlder: 
     fun expire() {
         val last = section.message
         if (!last.hasNextPart()) return
-        section = Section(MobilePersonalUiaMessage(role, last.text, last.truncated, null), section.number)
+        section = Section(last.copy(continuation = null), section.number)
         expired = true
     }
 }
@@ -83,9 +87,16 @@ internal class PersonalUiaHistoryView(
         }
         val user = rows[rows.lastIndex - 1]
         if (user.role != MobilePersonalUiaMessageRole.USER || user.section.message.truncated ||
-            rows.last().role != MobilePersonalUiaMessageRole.ASSISTANT
+            rows.last().role != MobilePersonalUiaMessageRole.ASSISTANT || rows.last().assistantInitiated
         ) return null
         return user.text.takeIf(verify)
+    }
+
+    /** A manual page switch may also suspend a live, unused composer. */
+    fun draftForReload(currentSlot: Any?): PersonalUiaRetainedDraft? {
+        val prior = permit ?: return null
+        if (!selected(currentSlot) || prior.used || prior.draft.isEmpty()) return null
+        return PersonalUiaRetainedDraft(slot, prior.draft)
     }
 
     fun retainedDraft(currentSlot: Any?): PersonalUiaRetainedDraft? {

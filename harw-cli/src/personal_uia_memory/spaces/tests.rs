@@ -1,0 +1,651 @@
+//! Exercise the real CLI parser, sealed filesystem, independent grant checks
+//! and restart path. The fixture supplies only the already verified operator.
+
+use std::{error::Error, fs, os::unix::fs::PermissionsExt as _};
+
+use clap::Parser;
+
+use super::super::{MemoryAction, storage::policy_fixture};
+use super::*;
+use crate::{
+    cli::{Cli, Command, UiaAction},
+    personal_uia_provision::open_private,
+};
+
+type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+pub(super) struct Fixture {
+    _root: tempfile::TempDir,
+    instance: File,
+    catalog: PersonalUiaRecord,
+    member: VerifiedUserMembership,
+    send: PersonalUiaGrantState,
+    mode: Mode,
+}
+
+impl Fixture {
+    pub(super) fn new(mode: Mode) -> TestResult<Self> {
+        let root = tempfile::tempdir()?;
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700))?;
+        let instance = open_private(root.path())?;
+        let (catalog, member, send, _) = policy_fixture()?;
+        Ok(Self {
+            _root: root,
+            instance,
+            catalog,
+            member,
+            send,
+            mode,
+        })
+    }
+
+    pub(super) fn namespace(&self) -> Result<Namespace, HostError> {
+        Namespace::new(&self.catalog, &self.member, self.mode)
+    }
+
+    pub(super) fn context(&self, discloses: bool) -> Context<'_> {
+        Context {
+            home: self._root.path(),
+            instance: &self.instance,
+            catalog: &self.catalog,
+            member: &self.member,
+            identity: Identity::from_member(&self.member),
+            send: discloses.then_some(&self.send),
+            processor: discloses.then_some("fixture-route"),
+            source_epoch: (self.mode == Mode::Hosted).then_some(NonZeroU64::MIN),
+            now: Timestamp::now(),
+        }
+    }
+
+    fn call(&self, args: &SpaceArgs, body: Option<&str>) -> Result<Value, HostError> {
+        let context = self.context(args.action.discloses());
+        execute(
+            &context,
+            &self.namespace()?,
+            args,
+            body,
+            digest(&self.catalog)?,
+            || Ok(()),
+        )
+    }
+
+    pub(super) fn change(&self, id: &str, action: Action, body: Option<&str>) -> TestResult<Value> {
+        let mut args = SpaceArgs {
+            mode: self.mode,
+            action,
+            mutation_id: Some(id.into()),
+            confirm: None,
+        };
+        let preview = self.call(&args, body)?;
+        assert_eq!(preview["state"], "preview");
+        args.confirm = Some(
+            preview["confirmation"]
+                .as_str()
+                .ok_or("missing token")?
+                .to_owned(),
+        );
+        let committed = self.call(&args, body)?;
+        assert_eq!(committed["state"], "applied");
+        assert_eq!(committed["receipt"], preview["receipt"]);
+        Ok(committed)
+    }
+
+    pub(super) fn state(&self) -> Result<State, HostError> {
+        store::Store::open(&self.instance, &self.namespace()?, false)?.read()
+    }
+
+    pub(super) fn create(&self, name: &str) -> TestResult {
+        self.change(
+            &format!("create-{name}"),
+            Action::Create {
+                space: name.to_owned(),
+                shared: name == "shared",
+            },
+            None,
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn select(&self, read: &[&str], write: &str, revision: u64) -> TestResult {
+        self.change(
+            &format!("profile-{revision}"),
+            Action::Select {
+                read: read.iter().map(|name| (*name).to_owned()).collect(),
+                write: Some(write.to_owned()),
+                expected_revision: revision,
+            },
+            None,
+        )?;
+        Ok(())
+    }
+
+    fn grant(&self, scope: GrantScope) -> Action {
+        let right = scope.right;
+        Action::Grant {
+            scope,
+            expires_at: self.send.expires_at.to_string(),
+            allow_canonical_readership: matches!(right, Right::Inference | Right::Outreach),
+            allow_background: right == Right::Outreach,
+        }
+    }
+
+    pub(super) fn allow(&self, id: &str, right: Right, space: &str) -> TestResult {
+        self.change(id, self.grant(scope(right, space)), None)?;
+        Ok(())
+    }
+
+    pub(super) fn prepare(&self, action: Action, body: Option<&str>) -> Result<Value, HostError> {
+        self.call(
+            &SpaceArgs {
+                mode: self.mode,
+                action,
+                mutation_id: Some("review".into()),
+                confirm: None,
+            },
+            body,
+        )
+    }
+
+    fn authorize(
+        &self,
+        selectors: &str,
+        right: Right,
+        processor: &str,
+    ) -> Result<ContentDigest, HostError> {
+        let selected = RecordSelector::selection(selectors).ok_or_else(unavailable)?;
+        let dest = recall::Destination {
+            right,
+            processor,
+            send_revision: self.send.revision,
+            send_expiry: self.send.expires_at,
+        };
+        self.state()?
+            .authorize_all(&self.context(true), &dest, &selected)
+            .map(|p| p.0)
+    }
+}
+
+pub(super) fn selector(space: &str) -> Selector {
+    Selector {
+        space: space.to_owned(),
+        fact: "label".into(),
+    }
+}
+
+pub(super) fn write(space: &str, current: u64, derived: Option<&str>) -> Action {
+    Action::Write {
+        selector: selector(space),
+        expected_revision: current,
+        derived_from: derived.map(str::to_owned),
+    }
+}
+
+pub(super) fn scope(right: Right, space: &str) -> GrantScope {
+    GrantScope {
+        right,
+        space: space.into(),
+        fact: (right != Right::Write).then(|| "label".into()),
+        destination: (right == Right::Derive).then(|| "c".into()),
+    }
+}
+
+#[test]
+fn cli_space_selection_keeps_global_session_mode_separate() -> TestResult {
+    let parse = |tail: &[&str]| {
+        let base = ["harw", "uia", "memory", "--device", "device-a", "spaces"];
+        Cli::try_parse_from([base.as_slice(), tail].concat())
+    };
+    let cli = parse(&[
+        "select",
+        "--read",
+        "a,b",
+        "--write",
+        "c",
+        "--expected-revision",
+        "0",
+        "--memory-mode",
+        "private",
+        "--mutation-id",
+        "select-1",
+    ])?;
+    let Some(Command::Uia {
+        action: UiaAction::Memory(args),
+    }) = cli.command
+    else {
+        return Err("wrong command".into());
+    };
+    let MemoryAction::Spaces(spaces) = args.action else {
+        return Err("wrong memory action".into());
+    };
+    assert!(matches!(spaces.mode, Mode::Private));
+    assert!(matches!(spaces.action, Action::Select { read, write, .. }
+        if read == ["a", "b"] && write.as_deref() == Some("c")));
+    assert!(parse(&["write", "--space", "a", "--fact", "f"]).is_err());
+    assert!(
+        parse(&[
+            "availability",
+            "--space",
+            "a",
+            "--online",
+            "false",
+            "--mutation-id",
+            "m"
+        ])
+        .is_ok()
+    );
+    Ok(())
+}
+
+#[test]
+fn local_offline_write_cas_ack_recovery_key_loss_and_rollback() -> TestResult {
+    let fixture = Fixture::new(Mode::Local)?;
+    let create = || Action::Create {
+        space: "a".into(),
+        shared: false,
+    };
+    fixture.prepare(create(), None)?;
+    assert_eq!(fs::read_dir(fixture._root.path())?.count(), 0);
+    fixture.create("a")?;
+    fixture.select(&["a"], "a", 0)?;
+    fixture.allow("local-write", Right::Write, "a")?;
+    let text = "durable local test marker\n";
+    let args = || SpaceArgs {
+        mode: Mode::Local,
+        mutation_id: Some("offline-ack".into()),
+        confirm: None,
+        action: write("a", 0, None),
+    };
+    let mut request = args();
+    let preview = fixture.call(&request, Some(text))?;
+    assert!(!preview.to_string().contains("durable local"));
+    request.confirm = Some(
+        preview["confirmation"]
+            .as_str()
+            .ok_or("missing token")?
+            .to_owned(),
+    );
+    assert!(fixture.call(&request, Some("different")).is_err());
+    let committed = fixture.call(&request, Some(text))?;
+    assert_eq!(committed["record_revision"], 1);
+    let replayed = fixture.call(&request, Some(text))?;
+    assert_eq!(replayed["state"], "replayed");
+    assert_eq!(replayed["receipt"], committed["receipt"]);
+    assert!(fixture.call(&request, Some("other")).is_err());
+    assert!(
+        fixture
+            .prepare(write("a", 0, None), Some("conflict"))
+            .is_err()
+    );
+    assert!(fixture.prepare(Action::Read(selector("a")), None).is_err());
+    fixture.allow("local-read", Right::Read, "a")?;
+    assert_eq!(
+        fixture.prepare(Action::Read(selector("a")), None)?["text"],
+        text
+    );
+    assert!(
+        fixture
+            .prepare(fixture.grant(scope(Right::Inference, "a")), None)
+            .is_err()
+    );
+
+    let namespace = fixture.namespace()?;
+    let path = fixture
+        ._root
+        .path()
+        .join(format!("memory-spaces-{}", namespace.id))
+        .join("state.v1");
+    let previous = fs::read(&path)?;
+    assert!(
+        !previous
+            .windows(text.len())
+            .any(|window| window == text.as_bytes())
+    );
+    let locked = store::Store::open(&fixture.instance, &namespace, false)?;
+    assert!(store::Store::open(&fixture.instance, &namespace, true).is_err());
+    drop(locked);
+    fixture.change(
+        "forget",
+        Action::Forget {
+            selector: selector("a"),
+            expected_revision: 1,
+        },
+        None,
+    )?;
+    let state = fixture.state()?;
+    let tombstone = &state.spaces["a"].records["label"];
+    assert_eq!(tombstone.revision.get(), 2);
+    assert!(tombstone.value.is_none());
+    assert_eq!(fixture.call(&request, Some(text))?["state"], "replayed");
+    assert!(fixture.prepare(Action::Read(selector("a")), None).is_err());
+    let after = fs::read(&path)?;
+    fs::write(&path, &previous)?;
+    assert!(fixture.state().is_err());
+    fs::write(&path, after)?;
+    assert!(fixture.state().is_ok());
+    fs::remove_file(
+        fixture
+            ._root
+            .path()
+            .join(format!(".uia-key-{}/kek", namespace.purpose())),
+    )?;
+    assert!(fixture.state().is_err());
+    Ok(())
+}
+
+#[test]
+fn mixed_evidence_requires_every_source_and_only_the_selected_destination() -> TestResult {
+    let mut fixture = Fixture::new(Mode::Hosted)?;
+    for space in ["a", "shared", "c"] {
+        fixture.create(space)?;
+        fixture.allow(&format!("allow-{space}"), Right::Write, space)?;
+    }
+    for (revision, space) in ["a", "shared"].into_iter().enumerate() {
+        fixture.select(&["a", "shared"], space, revision as u64)?;
+        fixture.change(
+            &format!("seed-{space}"),
+            write(space, 0, None),
+            Some("reviewed body\n"),
+        )?;
+        fixture.allow(&format!("read-{space}"), Right::Read, space)?;
+    }
+    fixture.select(&["a", "shared"], "c", 2)?;
+    let reads = "a:label,shared:label";
+    let infer = Right::Inference;
+    let route = "fixture-route";
+    assert!(fixture.authorize(reads, infer, route).is_err());
+    fixture.allow("processor-a", infer, "a")?;
+    assert!(fixture.authorize(reads, infer, route).is_err());
+    fixture.allow("processor-b", infer, "shared")?;
+    let proof = fixture.authorize(reads, infer, route)?;
+    assert!(fixture.authorize(reads, infer, "other-processor").is_err());
+    assert!(fixture.authorize(reads, Right::Outreach, route).is_err());
+    fixture.allow("outreach-a", Right::Outreach, "a")?;
+    assert!(fixture.authorize("a:label", Right::Outreach, route).is_ok());
+    fixture.member.key_fingerprint = [9; 32];
+    assert!(fixture.authorize(reads, infer, route).is_err());
+    fixture.member.key_fingerprint = [2; 32];
+    assert!(fixture.authorize(reads, infer, route)? == proof);
+
+    assert!(
+        fixture
+            .prepare(write("a", 1, None), Some("wrong destination"))
+            .is_err()
+    );
+    fixture.allow("derive-a", Right::Derive, "a")?;
+    assert!(
+        fixture
+            .prepare(write("c", 0, Some(reads)), Some("mixed"))
+            .is_err()
+    );
+    fixture.allow("derive-b", Right::Derive, "shared")?;
+    fixture.change(
+        "suspend-c",
+        Action::Availability {
+            space: "c".into(),
+            online: false,
+        },
+        None,
+    )?;
+    assert!(
+        fixture
+            .prepare(write("c", 0, Some(reads)), Some("mixed"))
+            .is_err()
+    );
+    assert!(fixture.state()?.spaces["c"].records.is_empty());
+    fixture.change(
+        "resume-c",
+        Action::Availability {
+            space: "c".into(),
+            online: true,
+        },
+        None,
+    )?;
+    fixture.change("derive-c", write("c", 0, Some(reads)), Some("mixed\n"))?;
+    fixture.allow("read-c", Right::Read, "c")?;
+    assert!(fixture.prepare(Action::Read(selector("c")), None).is_err());
+    fixture.select(&["a", "shared", "c"], "c", 3)?;
+    fixture.allow("processor-c", infer, "c")?;
+    assert!(fixture.authorize("c:label", infer, route).is_ok());
+    assert!(
+        fixture
+            .prepare(fixture.grant(scope(Right::Outreach, "c")), None)
+            .is_err()
+    );
+    let inspection = fixture.prepare(Action::Inspect(selector("c")), None)?;
+    assert_eq!(inspection["origins"].as_array().ok_or("origins")?.len(), 2);
+    fixture.change("revoke-b", Action::Revoke(scope(infer, "shared")), None)?;
+    assert!(fixture.authorize("c:label", infer, route).is_err());
+    assert!(fixture.authorize(reads, infer, route).is_err());
+    assert!(fixture.authorize("a:label", infer, route).is_ok());
+    fixture.change(
+        "forget-b",
+        Action::Forget {
+            selector: selector("shared"),
+            expected_revision: 1,
+        },
+        None,
+    )?;
+    let state = fixture.state()?;
+    assert!(state.spaces["c"].records["label"].value.is_none());
+    assert!(state.spaces["a"].records["label"].value.is_some());
+    assert!(state.spaces["shared"].records["label"].value.is_none());
+    Ok(())
+}
+
+#[test]
+fn private_namespace_has_no_hosted_fallback_or_provider_right() -> TestResult {
+    let mut fixture = Fixture::new(Mode::Private)?;
+    fixture.create("a")?;
+    fixture.select(&["a"], "a", 0)?;
+    fixture.allow("allow-a", Right::Write, "a")?;
+    fixture.change("write-a", write("a", 0, None), Some("canary\n"))?;
+    fixture.allow("read-a", Right::Read, "a")?;
+    assert_eq!(
+        fixture.prepare(Action::Read(selector("a")), None)?["text"],
+        "canary\n"
+    );
+    assert!(
+        fixture
+            .prepare(fixture.grant(scope(Right::Outreach, "a")), None)
+            .is_err()
+    );
+    assert!(
+        fixture
+            .prepare(fixture.grant(scope(Right::Inference, "a")), None)
+            .is_err()
+    );
+    fixture.mode = Mode::Hosted;
+    assert!(fixture.state()?.spaces.is_empty());
+    assert!(
+        fixture
+            .authorize("a:label", Right::Inference, "fixture-route")
+            .is_err()
+    );
+    fixture.mode = Mode::Private;
+    fixture.member.issued_revision += 1;
+    assert!(fixture.state()?.spaces.is_empty());
+    Ok(())
+}
+
+#[test]
+fn project_mount_rechecks_trust_and_live_version_and_keeps_source_unmodified() -> TestResult {
+    use harw_memory::{Fact, FactScope, FactStore, FactType};
+    let fixture = Fixture::new(Mode::Hosted)?;
+    let home = fixture._root.path();
+    let repo = home.join("fixture-repository");
+    let memories = repo.join(".harw").join("memories");
+    let source = FactStore::open(&memories, FactScope::Project)?;
+    let now = time::OffsetDateTime::now_utc();
+    let mut fact = Fact {
+        name: "label".into(),
+        description: "project fixture".into(),
+        fact_type: FactType::Fact,
+        scope: FactScope::Project,
+        created: now,
+        updated: now,
+        confidence: 1.0,
+        sources: Vec::new(),
+        tags: Vec::new(),
+        body: "Synthetic cobalt beacon.".into(),
+    };
+    source.write(&fact)?;
+    let project = harw_home::project_key(&repo);
+    let mount = |version: &str| -> TestResult<Action> {
+        let cli = Cli::try_parse_from([
+            "harw",
+            "uia",
+            "memory",
+            "--device",
+            "device-a",
+            "spaces",
+            "mount",
+            "--project-key",
+            &project,
+            "--space",
+            "repo",
+            "--fact",
+            "label",
+            "--expected-revision",
+            version,
+        ])?;
+        let Some(Command::Uia {
+            action: UiaAction::Memory(args),
+        }) = cli.command
+        else {
+            return Err("wrong command".into());
+        };
+        let MemoryAction::Spaces(spaces) = args.action else {
+            return Err("wrong memory operation".into());
+        };
+        Ok(spaces.action)
+    };
+    assert!(fixture.prepare(mount("0")?, None).is_err());
+    harw_home::trust_project(home, &repo)?;
+    let mut review = SpaceArgs {
+        mode: Mode::Hosted,
+        mutation_id: Some("mount-one".into()),
+        confirm: None,
+        action: mount("0")?,
+    };
+    let preview = fixture.call(&review, None)?;
+    assert!(!preview.to_string().contains("cobalt"));
+    review.confirm = Some(
+        preview["confirmation"]
+            .as_str()
+            .ok_or("no mount token")?
+            .to_owned(),
+    );
+    fact.body = "Changed cobalt beacon.".into();
+    source.write(&fact)?;
+    assert!(fixture.call(&review, None).is_err());
+    fixture.change("mount-two", mount("0")?, None)?;
+    fixture.create("notes")?;
+    fixture.select(&["repo", "notes"], "notes", 0)?;
+    assert!(
+        fixture
+            .prepare(fixture.grant(scope(Right::Write, "repo")), None)
+            .is_err()
+    );
+    let matches = |words| fixture.prepare(Action::Search { limit: 3 }, Some(words));
+    assert_eq!(matches("cobalt")?["matches"], json!([]));
+    fixture.allow("project-read", Right::Read, "repo")?;
+    assert_eq!(matches("cobalt")?["matches"][0]["source"]["space"], "repo");
+    assert_eq!(matches("cobalt")?["matches"][0]["mount"]["kind"], "project");
+    assert!(
+        fixture
+            .authorize("repo:label", Right::Inference, "fixture-route")
+            .is_err()
+    );
+    fixture.allow("project-inference", Right::Inference, "repo")?;
+    assert!(
+        fixture
+            .authorize("repo:label", Right::Inference, "fixture-route")
+            .is_ok()
+    );
+    harw_home::untrust_project(home, &repo)?;
+    assert!(
+        fixture
+            .prepare(Action::Read(selector("repo")), None)
+            .is_err()
+    );
+    assert_eq!(matches("cobalt")?["coverage"], "partial");
+    assert_eq!(matches("cobalt")?["matches"], json!([]));
+    harw_home::trust_project(home, &repo)?;
+    fact.body = "Second source revision.".into();
+    source.write(&fact)?;
+    assert!(
+        fixture
+            .prepare(Action::Read(selector("repo")), None)
+            .is_err()
+    );
+    fixture.change("refresh-one", mount("1")?, None)?;
+    assert!(
+        fixture
+            .prepare(Action::Read(selector("repo")), None)
+            .is_err()
+    );
+    fixture.allow("project-read-again", Right::Read, "repo")?;
+    assert!(
+        fixture.prepare(Action::Read(selector("repo")), None)?["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("Second source"))
+    );
+    fixture.change(
+        "forget-reference",
+        Action::Forget {
+            selector: selector("repo"),
+            expected_revision: 2,
+        },
+        None,
+    )?;
+    assert!(source.read("label")?.is_some());
+    Ok(())
+}
+
+#[test]
+fn private_spaces_never_activate_profile_facts_and_denied_hits_cannot_displace_authorized_ones()
+-> TestResult {
+    let owner = Fixture::new(Mode::Private)?;
+    let cli = Cli::try_parse_from([
+        "harw",
+        "uia",
+        "memory",
+        "--device",
+        "device-a",
+        "spaces",
+        "mount",
+        "--profile-source",
+        "--space",
+        "profile",
+        "--fact",
+        "label",
+        "--expected-revision",
+        "0",
+    ])?;
+    let Some(Command::Uia {
+        action: UiaAction::Memory(memory),
+    }) = cli.command
+    else {
+        return Err("wrong command".into());
+    };
+    let MemoryAction::Spaces(args) = memory.action else {
+        return Err("wrong action".into());
+    };
+    assert!(owner.prepare(args.action, None).is_err());
+    for name in ["a", "b"] {
+        owner.create(name)?;
+    }
+    owner.select(&["a", "b"], "a", 0)?;
+    owner.allow("write-a", Right::Write, "a")?;
+    owner.change("a-fact", write("a", 0, None), Some("Beacon cobalt navy\n"))?;
+    owner.select(&["a", "b"], "b", 1)?;
+    owner.allow("write-b", Right::Write, "b")?;
+    owner.change("b-fact", write("b", 0, None), Some("Beacon\n"))?;
+    owner.allow("read-b", Right::Read, "b")?;
+    let found = owner.prepare(Action::Search { limit: 1 }, Some("beacon cobalt navy"))?;
+    assert_eq!(found["matches"][0]["source"]["space"], "b");
+    assert_eq!(found["matches"][0]["matched_terms"], 1);
+    assert_eq!(found["more"], false);
+    assert!(!found.to_string().contains("navy"));
+    Ok(())
+}

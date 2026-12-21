@@ -157,6 +157,20 @@ impl LiveRing {
         )
     }
 
+    /// Project only a closed progress stage. Never clone or release the
+    /// underlying payload, child identity, tool name, arguments or result.
+    pub(crate) fn diagnostic_progress(&self) -> Option<harw_protocol::endpoint::DiagnosticStage> {
+        use harw_protocol::endpoint::DiagnosticStage;
+        match &self.slots.back()?.frame {
+            SessionFrame::Turn(TurnEvent::AssistantDelta { .. }) => Some(DiagnosticStage::AnswerProgress),
+            SessionFrame::Turn(TurnEvent::ReasoningDelta { .. }) => Some(DiagnosticStage::ReasoningProgress),
+            SessionFrame::Turn(TurnEvent::TurnCompleted { .. }) => Some(DiagnosticStage::TurnCompleted),
+            SessionFrame::Turn(TurnEvent::TurnAborted { .. }) => Some(DiagnosticStage::TurnAborted),
+            SessionFrame::Turn(TurnEvent::TurnFailed { .. }) => Some(DiagnosticStage::TurnFailed),
+            _ => None,
+        }
+    }
+
     /// Whether this turn published a terminal event ahead of driver settlement.
     pub(crate) fn is_finished(&self) -> bool {
         self.terminal_index.is_some()

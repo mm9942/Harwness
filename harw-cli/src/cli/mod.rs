@@ -177,6 +177,9 @@ pub enum Command {
     },
     /// Hängt sich an eine laufende Host-Sitzung an (lokaler Socket oder Own-Cloud-Host).
     Attach(AttachArgs),
+    /// Zeigt freigegebene Diagnoseereignisse von Android und Server über den eingerichteten Onion-Host.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    Diagnose(crate::diagnose::Args),
     /// Verwaltet Terminals auf einem gepinnten Onion-Knoten.
     #[cfg(all(unix, feature = "onion-terminal-client"))]
     Terminal(TerminalArgs),
@@ -592,6 +595,12 @@ pub enum Command {
 pub enum SetupAction {
     /// Gibt den redigierten Einrichtungsstand als JSON aus.
     Status,
+    /// Zeigt den geplanten Ablauf und die dafür erforderlichen Freigaben.
+    Plan(crate::setup_cmd::PlanArgs),
+    /// Setzt die bestätigte Einrichtung am letzten belegten Schritt fort.
+    Resume(crate::setup_cmd::ResumeArgs),
+    /// Prüft den gespeicherten Stand gegen die lokalen Nachweise.
+    Verify(crate::setup_cmd::VerifyArgs),
 }
 
 /// Aktionen des `harw tailscale`-Subcommands.

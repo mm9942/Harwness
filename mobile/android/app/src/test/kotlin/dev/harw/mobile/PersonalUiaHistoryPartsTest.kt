@@ -27,6 +27,20 @@ class PersonalUiaHistoryPartsTest {
     ) = PersonalUiaHistoryView(MobilePersonalUiaHistoryPage(messages.toList(), true), interactive, permit, slot)
 
     @Test
+    fun partsRetainOriginalRecordedTimeAndLegacyRowsHaveNoSyntheticTime() {
+        val recorded = "2026-03-20T14:12:34.123456789Z"
+        val first = message("first", "next").copy(recordedAt = recorded)
+        val row = view(first).rows.single()
+        row.finish(message("last", null).copy(recordedAt = recorded))
+        assertEquals(recorded, row.recordedAt)
+        assertEquals(recorded, row.section.message.recordedAt)
+        val mismatch = view(first).rows.single()
+        mismatch.finish(message("different", null))
+        assertTrue(mismatch.failed)
+        assertNull(view(message("legacy", null)).rows.single().recordedAt)
+    }
+
+    @Test
     fun reopeningAfterExportRequiresTheLastPairOnTheSameFreshWritablePage() {
         val question = message("read this", null, user)
         val reply = message("answer", "next-part")
@@ -42,6 +56,32 @@ class PersonalUiaHistoryPartsTest {
             .verifiedCycleRequest(slot) { error("incomplete original") })
         fresh.invalidate()
         assertNull(page.verifiedCycleRequest(slot) { error("retired") })
+    }
+
+    @Test
+    fun aProactiveMessageIsNeverPairedAsAUserWorkRequest() {
+        val question = message("read this", null, user)
+        val opening = message("opening", "next").copy(assistantInitiated = true)
+        val page = view(question, opening, interactive = true, permit = PersonalUiaComposerPermit())
+        assertTrue(page.rows.last().assistantInitiated)
+        assertNull(page.verifiedCycleRequest(slot) { throw AssertionError("wrong origin") })
+        page.rows.last().finish(message("another origin", null))
+        assertTrue(page.rows.last().failed)
+    }
+
+    @Test
+    fun manualPageChangesRetainOnlyUnsentTextInTheSameSlot() {
+        val proof = PersonalUiaComposerPermit().apply { draft = "unsent" }
+        val page = view(message("reply", null), interactive = true, permit = proof)
+        assertNull(page.draftForReload(Any()))
+        val saved = requireNotNull(page.draftForReload(slot))
+        val fresh = PersonalUiaComposerPermit()
+        saved.restore(Any(), fresh)
+        assertEquals("", fresh.draft)
+        saved.restore(slot, fresh)
+        assertEquals("unsent", fresh.draft)
+        assertTrue(proof.consume())
+        assertNull(page.draftForReload(slot))
     }
 
     @Test

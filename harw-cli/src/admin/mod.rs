@@ -13,7 +13,9 @@
 
 mod account;
 mod audit;
-mod enroll;
+#[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+pub(crate) mod child_info_journal;
+pub(crate) mod enroll;
 pub(crate) mod membership;
 mod totp;
 mod web;
@@ -48,18 +50,56 @@ pub(crate) fn run(g: &GlobalArgs, action: AdminAction) -> Result<(), String> {
         AdminAction::Status => status(&home, &config),
         AdminAction::Serve => web::serve(&home, &config),
         AdminAction::Membership { action } => membership::run(&home, action),
+        #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+        AdminAction::ChildInfoJournal { options } => options.run(),
         AdminAction::OnionRotate { yes } => onion_rotate(&home, &config, yes),
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        AdminAction::OnionRollover { options } => options.run().map_err(str::to_owned),
+        AdminAction::OnionClientIdentity { agent_tools, operation } => {
+            #[cfg(all(unix, feature = "onion"))]
+            {
+                use crate::cli::ClientOnionIdentityOperation as Action;
+                use crate::onion_identity::client::{Operation, Service, prepare};
+                let action = match operation {
+                    Action::Provision if agent_tools => {
+                        return Err("Provisionierung ist nur für den Client-Dienst verfügbar.".into());
+                    }
+                    Action::Provision => Operation::Provision,
+                    Action::Backup => Operation::Backup,
+                    Action::Restore => Operation::Restore,
+                    Action::Migrate => Operation::Migrate,
+                };
+                let remote = crate::session_serve_remote::remote_state_dir(&home)?;
+                if agent_tools {
+                    #[cfg(feature = "onion-agent-tools")]
+                    return crate::session_serve_remote::agent_tools::legacy_identity(&remote, &config, action);
+                    #[cfg(not(feature = "onion-agent-tools"))]
+                    return Err("Diese Sicherung benötigt die R18-Agent-Tools.".into());
+                }
+                #[cfg(target_os = "linux")]
+                let _fence = crate::onion_identity::publication_fence::ClientPublicationFence::legacy(&remote)?;
+                let dir = client_onion_dir(&home, &config)?;
+                let authority = client_authority(&config)?;
+                let pin = prepare(&home, &dir, &authority, Service::Client, action)?;
+                println!("Client-Onion-Identität geprüft. Generation {}", pin.generation.get());
+                Ok(())
+            }
+            #[cfg(not(all(unix, feature = "onion")))]
+            {
+                let _ = (agent_tools, operation);
+                Err("Die Client-Onion-Identität benötigt einen Build mit Onion-Unterstützung.".into())
+            }
+        }
+        #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+        AdminAction::OnionInternalRecipient { config: file, operation } => {
+            crate::onion_rollover::internal::recipient::run(&config, &file, operation)
+        }
         AdminAction::OnionInternalIdentity { config: file, operation } => {
             #[cfg(all(unix, feature = "onion"))]
             {
-                use crate::cli::InternalOnionIdentityOperation as Operation;
-                use crate::onion_internal::IdentityOperation;
-                let operation = match operation {
-                    Operation::Provision => IdentityOperation::Provision,
-                    Operation::Backup => IdentityOperation::Backup,
-                    Operation::Restore => IdentityOperation::Restore,
-                };
-                crate::onion_internal::identity(&file, &client_onion_dir(&home, &config)?, operation)
+                crate::onion_internal::identity(
+                    &home, &config, &file, &client_onion_dir(&home, &config)?, operation,
+                )
             }
             #[cfg(not(all(unix, feature = "onion")))]
             {
@@ -79,6 +119,16 @@ fn client_onion_dir(home: &Path, config: &ResolvedConfig) -> Result<PathBuf, Str
     ))
 }
 
+#[cfg(all(unix, feature = "onion"))]
+fn client_authority(config: &ResolvedConfig) -> Result<crate::onion_identity::sealed::Authority, String> {
+    let node = config.harness.session_listener.node_id.as_deref()
+        .and_then(|raw| harw_types::NodeId::try_from_str(raw).ok())
+        .ok_or("Ungültige Node-ID für die Client-Onion-Identität.")?;
+    crate::onion_identity::sealed::Authority::resolve(
+        config, crate::session_listener::NODE_IDENTITY_NAMESPACE, &node,
+    )
+}
+
 fn onion_rotate(home: &Path, config: &ResolvedConfig, yes: bool) -> Result<(), String> {
     let onion_dir = client_onion_dir(home, config)?;
     if !yes {
@@ -86,14 +136,19 @@ fn onion_rotate(home: &Path, config: &ResolvedConfig, yes: bool) -> Result<(), S
         println!("Zum Ausführen: harw admin onion-rotate --yes   (Onion-Ordner: {})", onion_dir.display());
         return Ok(());
     }
-    #[cfg(target_os = "linux")]
-    let _fence = crate::onion_identity::publication_fence::ClientPublicationFence::legacy(
-        &crate::session_serve_remote::remote_state_dir(home)?,
-    )?;
-    let retired = crate::onion_identity::rotate(&onion_dir)?;
-    println!("Onion-Identität zurückgesetzt. Alter Schlüssel: {}", retired.display());
-    println!("Starte das Gateway neu (systemctl --user restart harw-gateway.service); die neue Adresse steht danach in {}/locator.", onion_dir.display());
-    Ok(())
+    #[cfg(all(unix, feature = "onion"))]
+    {
+        #[cfg(target_os = "linux")]
+        let _fence = crate::onion_identity::publication_fence::ClientPublicationFence::legacy(
+            &crate::session_serve_remote::remote_state_dir(home)?,
+        )?;
+        let retired = crate::onion_identity::client::retire(home, &onion_dir, &client_authority(config)?)?;
+        println!("Onion-Identität stillgelegt. Verschlüsselte Sicherung unter {}", retired.display());
+        println!("Starte das Gateway neu. Die neue Adresse steht danach in {}/locator.", onion_dir.display());
+        Ok(())
+    }
+    #[cfg(not(all(unix, feature = "onion")))]
+    Err("Die Rotation benötigt einen Build mit Onion-Unterstützung.".into())
 }
 
 fn load_config(home: &Path) -> Result<ResolvedConfig, String> {

@@ -1,0 +1,516 @@
+//! Durable, versioned authority for one owner, instance and privacy mode.
+//! The catalog and memberships are verified by the caller on every operation.
+//! Names are never used as filesystem components or bearer capabilities.
+
+use std::collections::BTreeMap;
+
+use harw_memory::routing::federation::MAX_SELECTION;
+use harw_secrets::SecretRecord;
+use harw_types::NodeId;
+
+use super::*;
+
+pub(super) const MAX_RECEIPTS: usize = 2048;
+pub(super) const MAX_SPACES: usize = 32;
+pub(super) const MAX_RECORDS: usize = 256;
+pub(super) const MAX_GRANTS: usize = 1024;
+
+pub(super) fn unavailable() -> HostError {
+    HostError::Denied("Speicher, Berechtigung oder Revision nicht verfügbar.".into())
+}
+
+pub(super) fn digest(value: &impl Serialize) -> Result<ContentDigest, HostError> {
+    let encoded = Zeroizing::new(
+        serde_json::to_vec(value).map_err(|_| HostError::Storage(STORAGE_ERROR.into()))?,
+    );
+    Ok(ContentDigest::of(&encoded))
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Identity {
+    device: DeviceId,
+    node: NodeId,
+    key: [u8; 32],
+    membership: u64,
+}
+
+impl Identity {
+    pub(super) fn from_member(member: &VerifiedUserMembership) -> Self {
+        Self {
+            device: member.device.clone(),
+            node: member.node.clone(),
+            key: member.key_fingerprint,
+            membership: member.issued_revision,
+        }
+    }
+
+    pub(super) fn slot(&self) -> Result<String, HostError> {
+        Ok(digest(&("uia-space-profile/v1", self))?.to_string())
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Namespace {
+    pub mode: Mode,
+    pub id: ContentDigest,
+}
+
+impl Namespace {
+    pub(super) fn new(
+        catalog: &PersonalUiaRecord,
+        member: &VerifiedUserMembership,
+        mode: Mode,
+    ) -> Result<Self, HostError> {
+        let scope = &catalog.instance.scope;
+        if scope.user_id != member.user_id || scope.tenant != member.tenant {
+            return Err(unavailable());
+        }
+        let device = (mode != Mode::Hosted).then(|| Identity::from_member(member));
+        let id = digest(&(
+            "uia-space-namespace/v1",
+            &catalog.instance,
+            &catalog.coordinator_node,
+            catalog.coordinator_key,
+            &catalog.canonical_session,
+            mode,
+            device,
+        ))?;
+        Ok(Self { mode, id })
+    }
+
+    pub(super) fn purpose(&self) -> String {
+        match self.mode {
+            Mode::Hosted => "memory-hosted".into(),
+            Mode::Local => format!("memory-local-{}", self.id),
+            Mode::Private => format!("memory-private-{}", self.id),
+        }
+    }
+
+    pub(super) fn record_scope(
+        &self,
+        selector: &RecordSelector,
+        revision: NonZeroU64,
+    ) -> Result<ContentDigest, HostError> {
+        digest(&("uia-space-record/v1", self, selector, revision))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct State {
+    version: u8,
+    pub namespace: Namespace,
+    pub revision: u64,
+    pub previous: Option<ContentDigest>,
+    pub spaces: BTreeMap<String, Space>,
+    pub grants: BTreeMap<String, Grant>,
+    pub profiles: BTreeMap<String, Profile>,
+    pub receipts: BTreeMap<String, Receipt>,
+    #[serde(default)]
+    pub remote: remote::Federation,
+    #[serde(default)]
+    pub turns: BTreeMap<String, inference::Turn>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Receipt {
+    pub request: ContentDigest,
+    pub confirmation: String,
+    pub revision: NonZeroU64,
+    pub record_revision: Option<NonZeroU64>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Space {
+    #[serde(default)]
+    pub external: Option<mounts::Root>,
+    pub shared: bool,
+    pub online: bool,
+    pub records: BTreeMap<String, Record>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Profile {
+    pub revision: NonZeroU64,
+    pub read: Vec<String>,
+    pub write: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Record {
+    pub revision: NonZeroU64,
+    pub updated: Timestamp,
+    pub value: Option<ValueRecord>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ValueRecord {
+    pub digest: ContentDigest,
+    pub sealed: SecretRecord,
+    pub origins: Vec<Origin>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Origin {
+    pub selector: RecordSelector,
+    pub revision: NonZeroU64,
+    pub digest: ContentDigest,
+    pub author: Identity,
+    pub read: NonZeroU64,
+    pub transfer: NonZeroU64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Grant {
+    pub identity: Identity,
+    pub scope: GrantScope,
+    pub revision: NonZeroU64,
+    pub expires_at: Timestamp,
+    pub record_revision: Option<NonZeroU64>,
+    pub read_revision: Option<NonZeroU64>,
+    pub disclosure: Option<MemoryRecord>,
+}
+
+impl GrantScope {
+    pub(super) fn record(right: Right, selector: &RecordSelector) -> Self {
+        Self {
+            right,
+            space: selector.space.clone(),
+            fact: Some(selector.fact.clone()),
+            destination: None,
+        }
+    }
+
+    pub(super) fn key(&self, identity: &Identity) -> Result<String, HostError> {
+        if !valid_fact_name(&self.space)
+            || (self.right == Right::Write) != self.fact.is_none()
+            || self
+                .fact
+                .as_deref()
+                .is_some_and(|fact| !valid_fact_name(fact))
+            || (self.right == Right::Derive) != self.destination.is_some()
+            || self
+                .destination
+                .as_deref()
+                .is_some_and(|d| d == self.space || !valid_fact_name(d))
+        {
+            return Err(unavailable());
+        }
+        Ok(digest(&("uia-space-grant/v1", identity, self))?.to_string())
+    }
+}
+
+impl Space {
+    pub(super) fn visible(&self, context: &Context<'_>) -> bool {
+        self.external
+            .as_ref()
+            .is_none_or(|root| root.owned_by(context))
+    }
+}
+
+impl State {
+    pub(super) fn new(namespace: &Namespace) -> Self {
+        Self {
+            version: 1,
+            namespace: namespace.clone(),
+            revision: 0,
+            previous: None,
+            spaces: BTreeMap::new(),
+            grants: BTreeMap::new(),
+            profiles: BTreeMap::new(),
+            receipts: BTreeMap::new(),
+            remote: remote::Federation::default(),
+            turns: BTreeMap::new(),
+        }
+    }
+
+    // Retain a receipt slot for each currently revocable grant and live
+    // value. Filling the normal quota must never lock out cleanup.
+    pub(super) fn cleanup_slots(&self) -> usize {
+        self.turns.len()
+            + self.remote.slots()
+            + self.grants.len()
+            + self
+                .spaces
+                .values()
+                .flat_map(|s| s.records.values())
+                .filter(|row| row.value.is_some())
+                .count()
+    }
+
+    pub(super) fn has_room(&self, count: usize, cleaning: bool) -> bool {
+        let reserved = if cleaning {
+            0
+        } else {
+            self.cleanup_slots() + 1
+        };
+        self.receipts.len() + count + reserved <= MAX_RECEIPTS
+    }
+
+    pub(super) fn valid(&self, namespace: &Namespace) -> bool {
+        self.version == 1
+            && self.namespace == *namespace
+            && self.revision > 0
+            && self.revision == self.receipts.len() as u64
+            && self.receipts.len() <= MAX_RECEIPTS
+            && self.remote.valid(namespace.mode, self.revision)
+            && self.turns.len() <= inference::MAX_TURNS
+            && (namespace.mode != Mode::Hosted || self.turns.is_empty())
+            && self
+                .turns
+                .iter()
+                .all(|(key, turn)| turn.valid(key, self.revision))
+            && self.grants.len() <= MAX_GRANTS
+            && self.spaces.len() <= MAX_SPACES
+            && self
+                .spaces
+                .values()
+                .map(|space| space.records.len())
+                .sum::<usize>()
+                <= MAX_RECORDS
+            && self.spaces.iter().all(|(name, space)| {
+                valid_fact_name(name)
+                    && (!space.shared || namespace.mode == Mode::Hosted)
+                    && (space.external.is_none()
+                        || (!space.shared && namespace.mode != Mode::Private))
+                    && space.records.iter().all(|(name, record)| {
+                        valid_fact_name(name)
+                            && record.value.as_ref().is_none_or(|value| {
+                                value.origins.len() <= MAX_SELECTION
+                                    && value.origins.iter().all(|p| p.selector.valid())
+                            })
+                    })
+            })
+            && self.profiles.values().all(|p| {
+                p.read.len() <= MAX_SELECTION
+                    && p.read.iter().all(|s| self.spaces.contains_key(s))
+                    && p.write.as_ref().is_none_or(|s| self.spaces.contains_key(s))
+            })
+            && self.grants.iter().all(|(key, grant)| {
+                grant
+                    .scope
+                    .key(&grant.identity)
+                    .is_ok_and(|expected| key == &expected)
+                    && grant.revision.get() <= self.revision
+            })
+    }
+
+    pub(super) fn profile(&self, identity: &Identity) -> Result<&Profile, HostError> {
+        self.profiles.get(&identity.slot()?).ok_or_else(unavailable)
+    }
+
+    pub(super) fn online(&self, name: &str) -> Result<&Space, HostError> {
+        self.spaces
+            .get(name)
+            .filter(|s| s.online)
+            .ok_or_else(unavailable)
+    }
+
+    pub(super) fn live_record(
+        &self,
+        selector: &RecordSelector,
+    ) -> Result<(&Record, &ValueRecord), HostError> {
+        let record = self
+            .online(&selector.space)?
+            .records
+            .get(&selector.fact)
+            .ok_or_else(unavailable)?;
+        Ok((record, record.value.as_ref().ok_or_else(unavailable)?))
+    }
+
+    pub(super) fn grant(
+        &self,
+        identity: &Identity,
+        scope: &GrantScope,
+        now: Timestamp,
+    ) -> Result<&Grant, HostError> {
+        let space = self.online(&scope.space)?;
+        let grant = self
+            .grants
+            .get(&scope.key(identity)?)
+            .filter(|grant| {
+                &grant.identity == identity && &grant.scope == scope && now < grant.expires_at
+            })
+            .ok_or_else(unavailable)?;
+        if let Some(name) = &scope.fact {
+            let record = space
+                .records
+                .get(name)
+                .filter(|r| r.value.is_some())
+                .ok_or_else(unavailable)?;
+            if grant.record_revision != Some(record.revision) {
+                return Err(unavailable());
+            }
+        }
+        Ok(grant)
+    }
+
+    /// Check every prerequisite without opening any record body. A grant on
+    /// a derived record cannot widen access to its source devices or stores.
+    pub(super) fn read_right(
+        &self,
+        context: &Context<'_>,
+        selector: &RecordSelector,
+    ) -> Result<(&Record, &ValueRecord, &Grant, Timestamp), HostError> {
+        let profile = self.profile(&context.identity)?;
+        if !profile.read.contains(&selector.space) {
+            return Err(unavailable());
+        }
+        let read = self.grant(
+            &context.identity,
+            &GrantScope::record(Right::Read, selector),
+            context.now,
+        )?;
+        let (record, value) = self.live_record(selector)?;
+        let mut deadline = read.expires_at;
+        for origin in &value.origins {
+            if origin.author != context.identity || !profile.read.contains(&origin.selector.space) {
+                return Err(unavailable());
+            }
+            deadline = deadline.min(self.origin_deadline(origin, &selector.space, context.now)?);
+        }
+        Ok((record, value, read, deadline))
+    }
+
+    pub(super) fn origin_deadline(
+        &self,
+        origin: &Origin,
+        destination: &str,
+        now: Timestamp,
+    ) -> Result<Timestamp, HostError> {
+        let (source, value) = self.live_record(&origin.selector)?;
+        let read = self.grant(
+            &origin.author,
+            &GrantScope::record(Right::Read, &origin.selector),
+            now,
+        )?;
+        let mut derive = GrantScope::record(Right::Derive, &origin.selector);
+        derive.destination = Some(destination.to_owned());
+        let transfer = self.grant(&origin.author, &derive, now)?;
+        if source.revision != origin.revision
+            || value.digest != origin.digest
+            || !value.origins.is_empty()
+            || read.revision != origin.read
+            || transfer.revision != origin.transfer
+            || transfer.read_revision != Some(read.revision)
+        {
+            return Err(unavailable());
+        }
+        Ok(read.expires_at.min(transfer.expires_at))
+    }
+
+    /// Invoked only after admission. The envelope is independently bound to
+    /// the namespace, record selector and version before returning any bytes.
+    pub(super) fn open_body(
+        &self,
+        context: &Context<'_>,
+        selector: &RecordSelector,
+    ) -> Result<Zeroizing<String>, HostError> {
+        let (record, value) = self.live_record(selector)?;
+        let scope = self.namespace.record_scope(selector, record.revision)?;
+        let encrypted = serde_json::to_vec(&value.sealed).map_err(|_| unavailable())?;
+        let bytes = super::super::custody::open(
+            context.instance,
+            &self.namespace.purpose(),
+            scope.as_bytes(),
+            &encrypted,
+        )?;
+        if let Some(root) = &self.online(&selector.space)?.external {
+            return root.current_body(context, &selector.fact, &bytes, value.digest);
+        }
+        let text = std::str::from_utf8(&bytes).map_err(|_| unavailable())?;
+        if ContentDigest::of(&bytes) != value.digest
+            || text.len() > super::super::MAX_STDIN_BYTES + 1
+            || !super::super::valid_fact_body(text)
+        {
+            return Err(unavailable());
+        }
+        Ok(Zeroizing::new(text.to_owned()))
+    }
+
+    pub(super) fn read_command(
+        &self,
+        context: &Context<'_>,
+        action: &Action,
+    ) -> Result<Value, HostError> {
+        match action {
+            Action::Status => {
+                let profile = self.profiles.get(&context.identity.slot()?);
+                let spaces: Vec<Value> = self
+                    .spaces
+                    .iter()
+                    .filter(|(_, space)| space.visible(context))
+                    .map(|(name, space)| {
+                        json!({
+                            "space": name, "shared": space.shared, "online": space.online,
+                            "source":space.external.as_ref().map(mounts::Root::label),
+                            "read_only":space.external.is_some()
+                        })
+                    })
+                    .collect();
+                Ok(json!({
+                    "mode": self.namespace.mode, "spaces": spaces, "profile": profile,
+                    "profile_revision": profile.map_or(0, |p| p.revision.get()),
+                    "revision": self.revision, "offline_cache": false, "automatic_sync": false,
+                    "gateway_recall": self.namespace.mode == Mode::Hosted,
+                    "remote": self.remote.status(context),
+                    "custody": "local_hpke_v3", "device": context.member.device.as_str(),
+                }))
+            }
+            Action::Inspect(selector) => {
+                let selected = selector.checked()?;
+                let space = self
+                    .spaces
+                    .get(&selected.space)
+                    .filter(|space| space.visible(context))
+                    .ok_or_else(unavailable)?;
+                let record = space.records.get(&selected.fact).ok_or_else(unavailable)?;
+                let grants: Vec<Value> = self.grants.values().filter(|g| g.identity == context.identity
+                    && g.scope.space == selected.space
+                    && g.scope.fact.as_ref().is_none_or(|fact| fact == &selected.fact))
+                    .map(|g| json!({"right":g.scope.right, "revision":g.revision, "expires_at":g.expires_at,
+                        "destination":g.scope.destination, "expired":context.now >= g.expires_at})).collect();
+                let origins = record.value.as_ref().map(|v| {
+                    v.origins
+                        .iter()
+                        .map(|p| {
+                            json!({
+                                "source": p.selector, "revision": p.revision,
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                });
+                Ok(json!({
+                    "mode": self.namespace.mode, "selector": selected, "online": space.online,
+                    "revision": record.revision, "updated": record.updated, "forgotten": record.value.is_none(),
+                    "origins": origins, "grants": grants,
+                    "source":space.external.as_ref().map(mounts::Root::label),
+                }))
+            }
+            Action::History { thread } => self.history(thread),
+            Action::ShowTurn { turn } => self.show_turn(context, turn),
+            Action::Read(selector) => {
+                let selected = selector.checked()?;
+                let (record, _, _, deadline) = self.read_right(context, &selected)?;
+                let text = self.open_body(context, &selected)?;
+                if Timestamp::now() >= deadline {
+                    return Err(unavailable());
+                }
+                Ok(
+                    json!({"selector": selected, "revision": record.revision, "updated": record.updated,
+                    "mode": self.namespace.mode, "text": text.as_str()}),
+                )
+            }
+            _ => Err(unavailable()),
+        }
+    }
+}

@@ -184,6 +184,7 @@ async fn restart_preserves_work_and_checkpoint_but_profile_return_fences_old_rep
     let root = tempfile::tempdir()?;
     let mut record = create_record(root.path())?;
     record.profile_policy = Some(PersonalUiaProfilePolicy {
+        device_choices: None,
         owner_device: DeviceId::try_from_str("uia-client")?,
         membership_revision: 3,
         destinations: [(

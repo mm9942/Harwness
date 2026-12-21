@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_alert_channel">Messages de l’assistant personnel</string>
+    <string name="uia_alert_title">Nouveau message</string>
+    <string name="uia_alert_text">Déverrouillez Harw pour vérifier le message.</string>
+    <string name="uia_alert_stop">Arrêter les alertes pour cette connexion</string>
+    <string name="uia_alert_disabled">Les notifications Android sont désactivées. Les messages non lus restent disponibles ici.</string>
+    <string name="uia_alert_android">Notifications Android</string>
+    <string name="uia_alert_enable">Me prévenir des nouveaux messages</string>
+    <string name="uia_alert_confirm">Vérifier sur Onion les nouveaux messages de %1$s sur %2$s environ une fois par minute, même en arrière-plan. Les alertes masquent les noms et le texte. Les vérifications cessent à la déconnexion ou au changement d’assistant. Ouvrir une alerte ne marque pas le message comme lu.</string>
+    <string name="uia_alert_stale">Cette alerte n’est plus disponible. Consultez la conversation actuelle.</string>
+    <string name="uia_alert_linked">Message de votre notification</string>
+</resources>

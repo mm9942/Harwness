@@ -1,4 +1,19 @@
-//! Redacted bootstrap evidence from local platform, filesystem and profile checks.
+//! Local, deterministic bootstrap. No assistant, backend or migration is
+//! started on this path. Only an explicit operator resume can admit work.
+
+mod bootstrap;
+mod flow;
+mod journal;
+mod local;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod maintenance;
+mod personal;
+mod probe;
+mod selection;
+
+pub use flow::{PlanArgs, ResumeArgs, VerifyArgs};
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(crate) use maintenance::scheduled_health;
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -9,6 +24,23 @@ use harw_install::doctor::{
 use serde::Serialize;
 
 use crate::output::{OutputFormat, Printer};
+
+pub(crate) fn run(
+    home_override: Option<PathBuf>,
+    action: crate::cli::SetupAction,
+) -> Result<(), String> {
+    if matches!(action, crate::cli::SetupAction::Status) {
+        return status(home_override);
+    }
+    let home = crate::home::resolve_home(home_override)
+        .map_err(|_| "Lokales Home nicht verfügbar. Pfad mit --home angeben.")?;
+    let result = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| "Lokale Laufzeit nicht verfügbar.")?
+        .block_on(flow::run(&home, action))?;
+    Printer::new(OutputFormat::Json).value("", result)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -64,17 +96,21 @@ pub(crate) fn status(home_override: Option<PathBuf>) -> Result<(), String> {
 fn inspect(home: Option<&Path>) -> Report {
     let platform = match SystemCheck.run() {
         CheckOutcome::Ok(_) => Check::new("platform", Status::Pass, "supported_operating_system"),
-        CheckOutcome::Warn(_) | CheckOutcome::Fail(_) => {
-            Check::new("platform", Status::Unsupported, "unsupported_operating_system")
-        }
+        CheckOutcome::Warn(_) | CheckOutcome::Fail(_) => Check::new(
+            "platform",
+            Status::Unsupported,
+            "unsupported_operating_system",
+        ),
     };
     let service_manager = match ServiceManagerCheck.run() {
         CheckOutcome::Ok(_) => {
             Check::new("service_manager", Status::Pass, "platform_adapter_selected")
         }
-        CheckOutcome::Warn(_) | CheckOutcome::Fail(_) => {
-            Check::new("service_manager", Status::Unsupported, "no_platform_adapter")
-        }
+        CheckOutcome::Warn(_) | CheckOutcome::Fail(_) => Check::new(
+            "service_manager",
+            Status::Unsupported,
+            "no_platform_adapter",
+        ),
     };
     let mut checks = vec![platform, service_manager];
     let home = match home {
@@ -82,11 +118,15 @@ fn inspect(home: Option<&Path>) -> Report {
             checks.push(Check::new("home", Status::Pass, "directory_exists"));
             let permissions = if cfg!(unix) {
                 match HomePermsCheck::new(home).run() {
-                    CheckOutcome::Ok(_) => Check::new("home_permissions", Status::Pass, "mode_0700"),
-                    CheckOutcome::Warn(_) | CheckOutcome::Fail(_) => {
-                        Check::new("home_permissions", Status::Warn, "mode_unverified_or_not_0700")
-                            .action("review_home_permissions")
+                    CheckOutcome::Ok(_) => {
+                        Check::new("home_permissions", Status::Pass, "mode_0700")
                     }
+                    CheckOutcome::Warn(_) | CheckOutcome::Fail(_) => Check::new(
+                        "home_permissions",
+                        Status::Warn,
+                        "mode_unverified_or_not_0700",
+                    )
+                    .action("review_home_permissions"),
                 }
             } else {
                 Check::new(
@@ -111,7 +151,8 @@ fn inspect(home: Option<&Path>) -> Report {
             None
         }
         None => {
-            checks.push(Check::new("home", Status::Unknown, "home_unresolved").action("select_home"));
+            checks
+                .push(Check::new("home", Status::Unknown, "home_unresolved").action("select_home"));
             None
         }
     };
@@ -125,21 +166,35 @@ fn inspect(home: Option<&Path>) -> Report {
                 inspect_local_config(home, &profile, &mut checks);
             }
             _ => {
-                checks.push(Check::new("profile", Status::Unknown, "profile_directory_unavailable")
-                    .action("select_or_initialize_profile"));
-                checks.push(Check::new("configuration", Status::Unknown, "profile_unavailable"));
+                checks.push(
+                    Check::new("profile", Status::Unknown, "profile_directory_unavailable")
+                        .action("select_or_initialize_profile"),
+                );
+                checks.push(Check::new(
+                    "configuration",
+                    Status::Unknown,
+                    "profile_unavailable",
+                ));
             }
         }
     } else {
         checks.push(Check::new("profile", Status::Unknown, "home_unavailable"));
-        checks.push(Check::new("configuration", Status::Unknown, "home_unavailable"));
+        checks.push(Check::new(
+            "configuration",
+            Status::Unknown,
+            "home_unavailable",
+        ));
     }
     checks.push(Check::new(
         "provider_authentication",
         Status::Unknown,
         "no_live_probe",
     ));
-    checks.push(Check::new("gateway_health", Status::Unknown, "no_live_probe"));
+    checks.push(Check::new(
+        "gateway_health",
+        Status::Unknown,
+        "no_live_probe",
+    ));
     Report {
         version: 1,
         target: "local_home_and_active_profile",
@@ -156,36 +211,64 @@ fn inspect_local_config(home: &Path, profile: &Path, checks: &mut Vec<Check>) {
         Ok(config)
     });
     let Ok(config) = result else {
-        checks.push(Check::new("configuration", Status::Fail, "resolution_or_validation_failed")
-            .action("review_local_configuration"));
+        checks.push(
+            Check::new(
+                "configuration",
+                Status::Fail,
+                "resolution_or_validation_failed",
+            )
+            .action("review_local_configuration"),
+        );
         return;
     };
-    checks.push(Check::new("configuration", Status::Pass, "local_layers_validated"));
+    checks.push(Check::new(
+        "configuration",
+        Status::Pass,
+        "local_layers_validated",
+    ));
 
     if crate::onboarding::workspace_setup_seen(&config) {
-        checks.push(Check::new("onboarding", Status::Pass, "workspace_setup_seen"));
+        checks.push(Check::new(
+            "onboarding",
+            Status::Pass,
+            "workspace_setup_seen",
+        ));
     } else {
-        checks.push(Check::new("onboarding", Status::Warn, "first_run_setup_available")
-            .action("harw_onboard"));
+        checks.push(
+            Check::new("onboarding", Status::Warn, "first_run_setup_available")
+                .action("harw_onboard"),
+        );
     }
     let selected = match config.harness.default_provider.as_deref() {
         None => Check::new("provider_selection", Status::Unknown, "no_explicit_default")
             .action("harw_onboard"),
         Some(name) => match config.providers.get(name) {
-            None => Check::new("provider_selection", Status::Warn, "default_provider_unresolved")
-                .action("review_local_configuration"),
-            Some(provider) if !provider.enabled => {
-                Check::new("provider_selection", Status::Warn, "default_provider_disabled")
-                    .action("harw_onboard")
-            }
-            Some(_) => Check::new("provider_selection", Status::Pass, "enabled_default_in_configuration"),
+            None => Check::new(
+                "provider_selection",
+                Status::Warn,
+                "default_provider_unresolved",
+            )
+            .action("review_local_configuration"),
+            Some(provider) if !provider.enabled => Check::new(
+                "provider_selection",
+                Status::Warn,
+                "default_provider_disabled",
+            )
+            .action("harw_onboard"),
+            Some(_) => Check::new(
+                "provider_selection",
+                Status::Pass,
+                "enabled_default_in_configuration",
+            ),
         },
     };
     checks.push(selected);
     checks.push(match config.harness.default_model.as_deref() {
-        Some(model) if !model.trim().is_empty() => {
-            Check::new("model_selection", Status::Pass, "explicit_default_in_configuration")
-        }
+        Some(model) if !model.trim().is_empty() => Check::new(
+            "model_selection",
+            Status::Pass,
+            "explicit_default_in_configuration",
+        ),
         _ => Check::new("model_selection", Status::Unknown, "no_explicit_default")
             .action("harw_onboard"),
     });
@@ -224,9 +307,12 @@ mod tests {
         let invalid = "invalid = [\"private-config-value\"\n";
         std::fs::write(&config_path, invalid).map_err(ctx("write invalid test config"))?;
         let report = inspect(Some(home));
-        assert!(report.checks.iter().any(|check| {
-            check.id == "configuration" && check.status == Status::Fail
-        }));
+        assert!(
+            report
+                .checks
+                .iter()
+                .any(|check| { check.id == "configuration" && check.status == Status::Fail })
+        );
         let rendered = serde_json::to_string(&report).map_err(ctx("setup JSON"))?;
         assert!(!rendered.contains("private-config-value"));
         assert_eq!(

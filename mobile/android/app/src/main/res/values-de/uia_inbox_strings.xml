@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_inbox_unread">Ungelesen · %1$s</string>
+    <string name="uia_inbox_unconfirmed">Lesestatus unbestätigt. Aktualisiere zur Prüfung.</string>
+    <string name="uia_inbox_denied">Dieses Gerät darf den Lesestatus nicht abrufen.</string>
+    <string name="uia_inbox_unsupported">Dieser Host unterstützt keinen Lesestatus.</string>
+    <string name="uia_inbox_unknown">Lesestatus nicht verfügbar oder veraltet.</string>
+    <string name="uia_inbox_refresh">Lesestatus aktualisieren</string>
+    <string name="uia_inbox_loading">Lesestatus wird geprüft…</string>
+    <string name="uia_inbox_mark">Als gelesen markieren</string>
+    <string name="uia_inbox_confirm">Nachrichten für %1$s auf %2$s bis zum letzten Eintrag dieser Seite als gelesen markieren? Das umfasst ältere und teilweise angezeigte Nachrichten.</string>
+</resources>

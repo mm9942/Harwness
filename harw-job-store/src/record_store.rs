@@ -72,7 +72,7 @@ pub struct Page<R> {
     pub next_cursor: Option<String>,
 }
 
-/// A held exclusive record lock. Dropping it also releases the lock (the
+/// A held record lock. Dropping it also releases the lock (the
 /// file handle closes); [`RecordLock::release`] reports unlock errors.
 #[derive(Debug)]
 pub struct RecordLock {
@@ -166,6 +166,64 @@ impl<R> RecordStore<R> {
         let id = validate_id(id)?;
         self.ensure_layout()?;
         self.lock_valid(id)
+    }
+
+    /// Share a compatibility barrier with cooperating processes while
+    /// excluding legacy consumers that take an exclusive lock on it.
+    /// Never use a shared lock to mutate a job record.
+    ///
+    /// # Errors
+    /// Invalid IDs, exclusive contention or lock file I/O.
+    pub fn lock_shared(&self, id: &str) -> StoreResult<RecordLock> {
+        let id = validate_id(id)?;
+        self.ensure_layout()?;
+        let locks = self.root.open_dir(LOCKS_DIR)?;
+        let file = fsops::open_lock_file(&locks, &lock_name(id))?;
+        match FileExt::try_lock_shared(&file) {
+            Ok(()) => Ok(RecordLock { file }),
+            Err(fs4::TryLockError::WouldBlock) => Err(StoreError::Contended { id: id.to_owned() }),
+            Err(fs4::TryLockError::Error(error)) => Err(StoreError::Io(error)),
+        }
+    }
+
+    /// Read a bounded root-level control document without following links.
+    /// Control files, unlike job records, are never quarantined or reset.
+    ///
+    /// # Errors
+    /// Invalid names, non-regular or oversized entries and read failures.
+    pub fn read_control(&self, name: &str, limit: u64) -> StoreResult<Option<Vec<u8>>> {
+        use std::io::Read as _;
+        let path = record_name(validate_id(name)?);
+        let meta = match self.root.symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid control document");
+        if !meta.is_file() || meta.len() > limit {
+            return Err(invalid().into());
+        }
+        let file = self.root.open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(invalid().into());
+        }
+        let mut bytes = Vec::new();
+        file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > limit {
+            return Err(invalid().into());
+        }
+        Ok(Some(bytes))
+    }
+
+    /// Publish one root-level control document under the caller's lock.
+    /// Uses the same private atomic replacement and sync as a sidecar.
+    ///
+    /// # Errors
+    /// Invalid names, symlink substitution or write and sync failures.
+    pub fn write_control(&self, name: &str, bytes: &[u8]) -> StoreResult<()> {
+        let id = validate_id(name)?;
+        fsops::replace_atomic(&self.root, &record_name(id), id, bytes, "control document")?;
+        Ok(())
     }
 
     fn lock_valid(&self, id: &str) -> StoreResult<RecordLock> {

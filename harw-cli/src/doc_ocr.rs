@@ -123,6 +123,20 @@ pub fn install_doc_ocr(
         return;
     };
 
+    // A provider name alone is not consent for a PDF upload. The model
+    // endpoint must be explicit, public HTTPS before any credential lookup.
+    if harw_provider_http::url_guard::check_remote_url_syntax(&provider.base_url).is_err()
+        || !provider_host(&provider.base_url).is_some_and(|host| {
+            config
+                .network
+                .allow_hosts
+                .iter()
+                .any(|allowed| host.eq_ignore_ascii_case(allowed.trim()))
+        })
+    {
+        tracing::debug!("doc.read_pdf: OCR destination not admitted");
+        return;
+    }
     let api_key = match harw_provider_http::resolve_provider_credential(
         provider,
         &config.env_layer,
@@ -137,10 +151,9 @@ pub fn install_doc_ocr(
             );
             return;
         }
-        Err(error) => {
+        Err(_) => {
             tracing::warn!(
                 provider = provider_id,
-                error = %error,
                 "doc.read_pdf: Mistral-Credential konnte nicht aufgelöst werden, nutzt lokale Extraktion"
             );
             return;
@@ -167,10 +180,9 @@ pub fn install_doc_ocr(
                 "doc.read_pdf: Mistral-OCR-Client bereits installiert, zweiter Aufruf ignoriert"
             );
         }
-        Err(error) => {
+        Err(_) => {
             tracing::warn!(
                 provider = provider_id,
-                error = %error,
                 "doc.read_pdf: Mistral-OCR-Client konnte nicht installiert werden, nutzt lokale Extraktion"
             );
         }

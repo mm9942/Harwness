@@ -122,6 +122,8 @@ pub(crate) struct GrantPermissions {
     pub(crate) observe_activity: bool,
     pub(crate) delegate_tasks: bool,
     pub(crate) read_persona_revision: bool,
+    pub(crate) configure: bool,
+    pub(crate) manage_lifecycle: bool,
 }
 
 impl GrantPermissions {
@@ -131,6 +133,15 @@ impl GrantPermissions {
         let mut capabilities = self.base_capabilities()?.to_vec();
         if self.read_persona_revision {
             capabilities.push(AssistantCapability::ReadPersonaRevision);
+        }
+        if self.configure {
+            if !self.read_conversation || !self.send_messages {
+                return Err("--configure erfordert --read-conversation und --send-messages.".into());
+            }
+            capabilities.push(AssistantCapability::Configure);
+        }
+        if self.manage_lifecycle {
+            capabilities.push(AssistantCapability::ManageLifecycle);
         }
         Ok(capabilities)
     }
@@ -288,7 +299,13 @@ fn run(
         .enable_all()
         .build()
         .map_err(|_| "Lokale Laufzeit konnte nicht gestartet werden.")?;
-    let target = runtime.block_on(Target::open(&home, &device, instance))?;
+    // Tombstones retain their grants for audit and owner revocation. A
+    // pending transfer cannot be used to mint or refresh any authority.
+    let target = if matches!(action, Action::Revoke) {
+        runtime.block_on(Target::open_for_lifecycle(&home, &device, instance))?
+    } else {
+        runtime.block_on(Target::open(&home, &device, instance))?
+    };
     let current = target
         .store
         .administrative_state(&device)
@@ -336,6 +353,7 @@ fn run(
 }
 
 pub(crate) struct Target {
+    custody_home: Option<PathBuf>,
     profile_name: String,
     remote_dir: PathBuf,
     remote: File,
@@ -357,6 +375,49 @@ impl Target {
         device: &DeviceId,
         requested: Option<&str>,
     ) -> Result<Self, String> {
+        Self::open_reviewed(home, device, requested, |_, _| Ok(())).await
+    }
+
+    /// Validate the exact resolved listener and AuthHub destination just
+    /// before the public-key lookup. The check cannot supply a replacement.
+    pub(crate) async fn open_reviewed(
+        home: &Path,
+        device: &DeviceId,
+        requested: Option<&str>,
+        check: impl FnOnce(&str, &harw_config::ResolvedConfig) -> Result<(), String>,
+    ) -> Result<Self, String> {
+        let mut target = Self::open_checked(home, device, requested, check).await?;
+        if !crate::personal_uia_lifecycle::hosted_here(home, target.record()) {
+            return Err("Diese Personal UIA ist an diesem Gateway nicht mehr aktiv.".into());
+        }
+        if let Some(minimum) = target.record.lifecycle.minimum_epoch {
+            let records = harw_session_host::record::RecordStore::new(&target.remote_dir.join("host"));
+            if records.durable_epoch().map_err(|error| error.to_string())? < minimum {
+                return Err("Die gespeicherte Host-Epoche liegt vor der Übernahme dieser UIA.".into());
+            }
+        }
+        if target.record.lifecycle.host.is_some() {
+            target.custody_home = Some(home.to_path_buf());
+        }
+        Ok(target)
+    }
+
+    /// Lifecycle administration and grant revocation may open a slot that
+    /// is no longer actively hosted on this machine.
+    pub(crate) async fn open_for_lifecycle(
+        home: &Path,
+        device: &DeviceId,
+        requested: Option<&str>,
+    ) -> Result<Self, String> {
+        Self::open_checked(home, device, requested, |_, _| Ok(())).await
+    }
+
+    async fn open_checked(
+        home: &Path,
+        device: &DeviceId,
+        requested: Option<&str>,
+        check: impl FnOnce(&str, &harw_config::ResolvedConfig) -> Result<(), String>,
+    ) -> Result<Self, String> {
         let profile_name = harw_home::active_profile_name(home);
         let profile = harw_home::profile_dir(home, &profile_name)
             .map_err(|_| "Aktives Profil nicht verfügbar.")?;
@@ -366,6 +427,7 @@ impl Target {
         let member = registry.owner_provisioning_membership(device)?;
         let host_config = harw_config::discover_config(&[home.to_path_buf(), profile])
             .map_err(|_| "Lokale Harwness-Konfiguration nicht lesbar.")?;
+        check(&profile_name, &host_config)?;
         let (node, fingerprint) = local_coordinator(&host_config).await?;
         let owner = AssistantScope {
             issuer: node.clone(),
@@ -414,6 +476,7 @@ impl Target {
         )
         .map_err(|_| STORAGE_ERROR)?;
         let target = Self {
+            custody_home: None,
             profile_name,
             remote_dir,
             remote,
@@ -533,6 +596,8 @@ impl Target {
     /// Sample the exact device's current send grant while the caller holds
     /// the enrollment and membership policy from an ordered Target callback.
     pub(crate) fn current_send_grant(&self) -> Result<PersonalUiaGrantState, HostError> {
+        self.require_current_custody()?;
+        self.record.require_active()?;
         self.store
             .administrative_state(&self.member.device)?
             .filter(|grant| {
@@ -583,6 +648,10 @@ impl Target {
         &self,
         epoch: NonZeroU64,
     ) -> Result<(AssistantInstanceRef, PersonalUiaGrantStore), HostError> {
+        self.require_current_custody()?;
+        if !self.record.lifecycle.visible_at(epoch) {
+            return Err(HostError::Revoked);
+        }
         let instance = AssistantInstanceRef {
             key: self.record.instance.clone(),
             coordinator: CoordinatorRef {
@@ -644,6 +713,7 @@ impl Target {
         capability: AssistantCapability,
         effect: impl FnOnce() -> Result<T, HostError>,
     ) -> Result<T, HostError> {
+        self.record.require_active()?;
         let (instance, store) = self.store_at_epoch(epoch)?;
         let mut effect = Some(effect);
         let mut output = None;
@@ -654,11 +724,29 @@ impl Target {
             expires_at,
             capability,
             &mut || {
+                self.require_current_custody()?;
                 output = Some(effect.take().ok_or(HostError::Revoked)?()?);
                 Ok(())
             },
         )?;
         output.ok_or(HostError::Revoked)
+    }
+
+    /// Keep a previously selected activity grant stable through one short
+    /// effect. Do not silently substitute a newer grant on the same device.
+    pub(crate) fn with_exact_activity_grant<T>(
+        &self,
+        epoch: NonZeroU64,
+        grant: &PersonalUiaGrantState,
+        effect: impl FnOnce() -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        self.with_current_effect_grant(
+            epoch,
+            grant.revision,
+            grant.expires_at,
+            AssistantCapability::ObserveActivity,
+            effect,
+        )
     }
 
     /// Read a bounded set of known jobs under the live activity grant.
@@ -710,6 +798,18 @@ impl Target {
 
     // Called with the remote device policy locked for both preview and commit.
     fn check_owner_policy(&self, action: Action<'_>) -> Result<(), HostError> {
+        let lifecycle_only = action.capabilities() == [
+            AssistantCapability::Discover, AssistantCapability::ManageLifecycle,
+        ];
+        if !matches!(action, Action::Revoke) && !lifecycle_only {
+            self.record.require_active()?;
+        }
+        if action.capabilities().contains(&AssistantCapability::ManageLifecycle) {
+            if !self.explicit_instance || !matches!(action, Action::Grant { .. }) {
+                return Err(HostError::Revoked);
+            }
+            require_delegate_owner(&self.remote_dir, &self.member)?;
+        }
         if matches!(action, Action::OwnerChatUntilRevoked) {
             if !self.explicit_instance {
                 return Err(HostError::Revoked);
@@ -725,6 +825,12 @@ impl Target {
             }
             require_delegate_owner(&self.remote_dir, &self.member)?;
         }
+        if action.capabilities().contains(&AssistantCapability::Configure) {
+            if !self.explicit_instance || !self.record.is_active() {
+                return Err(HostError::Revoked);
+            }
+            require_delegate_owner(&self.remote_dir, &self.member)?;
+        }
         Ok(())
     }
 
@@ -733,7 +839,7 @@ impl Target {
         action: Action<'_>,
         current: Option<&PersonalUiaGrantState>,
     ) -> Result<String, String> {
-        if matches!(action, Action::OwnerChatUntilRevoked) || action.delegation_scope().is_some() {
+        if !matches!(action, Action::Revoke) {
             self.with_current_catalog(|_, _| self.check_owner_policy(action))
                 .map_err(|error| error.to_string())?;
         }
@@ -761,7 +867,19 @@ impl Target {
         review_token(&exact, action, &self.record).map(|token| token.to_string())
     }
 
+    // A long-lived maintenance target may outlive local receiver custody.
+    // Always check the configured host again before an authorized effect.
+    fn require_current_custody(&self) -> Result<(), HostError> {
+        if let Some(home) = &self.custody_home
+            && !crate::personal_uia_lifecycle::hosted_here(home, &self.record)
+        {
+            return Err(HostError::Revoked);
+        }
+        Ok(())
+    }
+
     fn verify_layout(&self) -> Result<PersonalUiaCatalog, HostError> {
+        self.require_current_custody()?;
         let key = &self.record.instance;
         let configured = load_profile(&self.remote)?;
         let requested = self.explicit_instance.then_some(&key.instance_id);
@@ -807,9 +925,9 @@ impl Target {
                 action.check_lifetime(Timestamp::now())?;
                 self.check_owner_policy(action)?;
                 if !action.requires_catalog_review() {
-                    return self
-                        .store
-                        .grant(&self.member, expected, expires_at, capabilities);
+                    return catalog.with_exact_records(&[&self.record], || {
+                        self.store.grant(&self.member, expected, expires_at, capabilities)
+                    });
                 }
                 crate::personal_uia_cycle::require_local_writer(self)?;
                 let records =
@@ -819,6 +937,16 @@ impl Target {
                 records
                     .with_stable_epoch(epoch.get(), || {
                         catalog.with_exact_records(&[&self.record], || {
+                            if capabilities.contains(&AssistantCapability::ManageLifecycle) {
+                                return store.try_publish_lifecycle_grant(
+                                    &self.member, expected, expires_at, capabilities, &self.record,
+                                );
+                            }
+                            if capabilities.contains(&AssistantCapability::Configure) {
+                                return store.try_publish_settings_grant(
+                                    &self.member, expected, expires_at, capabilities, &self.record,
+                                );
+                            }
                             store.try_publish_coordinator_grant(
                                 &self.member,
                                 expected,
@@ -844,7 +972,7 @@ impl Target {
 
 /// The caller holds the remote policy guard. Membership and the pinned
 /// peer key are checked independently by the registry and grant store.
-fn active_device(
+pub(crate) fn active_device(
     remote: &Path,
     member: &VerifiedUserMembership,
 ) -> Result<harw_node_listener::DeviceRecord, HostError> {
@@ -990,6 +1118,8 @@ pub(crate) fn capability_labels(capabilities: &[AssistantCapability]) -> String 
         (SendMessage, "Nachrichtenversand"),
         (ObserveActivity, "Lesen des Auftragsstatus"),
         (AssistantCapability::DelegateTasks, DELEGATION_SCOPE),
+        (AssistantCapability::ManageLifecycle, "Diese Instanz pausieren und fortsetzen"),
+        (AssistantCapability::Configure, "Explizit bestätigte Modelle und Denkstufen anzeigen und wählen"),
         (
             AssistantCapability::ReadPersonaRevision,
             "Abruf des Anzeigenamens und der Persona-Revisionsnummer",
@@ -1040,8 +1170,13 @@ impl Report<'_> {
                     route.model.as_str().escape_default(),
                 ),
             );
+            let menu = if self.capabilities.contains(&AssistantCapability::Configure) {
+                format!("\nModellauswahl für dieses Gerät: {}", crate::personal_uia_model::device_choices_text(record.profile_policy.as_ref()))
+            } else {
+                String::new()
+            };
             format!(
-                "\nKonfigurationsrevision: {}\nAktuelle Modellroute: {model}",
+                "\nKonfigurationsrevision: {}\nAktuelle Modellroute: {model}{menu}",
                 record.config_revision,
             )
         });
@@ -1119,6 +1254,8 @@ mod tests {
 
         let node = NodeId::try_from_str("fixture-node").map_err(ctx("fixture node"))?;
         Ok(PersonalUiaRecord {
+            created_at: None,
+            lifecycle: Default::default(),
             profile_policy: None,
             instance: AssistantInstanceKey {
                 instance_id: AssistantInstanceId::parse("fixture-personal-uia")

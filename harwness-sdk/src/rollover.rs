@@ -43,12 +43,57 @@ impl NodeContext {
         checkpoints: Arc<dyn CheckpointOwner>,
         mode: PinMount,
     ) -> Result<ManagedRolloverTarget> {
-        let enrollment = RolloverEnrollment::from_trusted_profile(
+        self.managed_rollover_at(
+            profile, scope, authority, LocatorGeneration::FIRST, journal, checkpoints, mode,
+        ).await
+    }
+
+    /// Mount a separately reviewed recipient that first joined at this exact
+    /// committed generation. Existing device pins are never re-rooted.
+    ///
+    /// # Errors
+    /// Refuses invalid enrollment, stale pins or a conflicting existing store.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn managed_rollover_at(
+        &self,
+        profile: &ConnectionProfile,
+        scope: RolloverScope,
+        authority: LocatorAuthority,
+        genesis: LocatorGeneration,
+        journal: &Path,
+        checkpoints: Arc<dyn CheckpointOwner>,
+        mode: PinMount,
+    ) -> Result<ManagedRolloverTarget> {
+        self.managed_rollover_at_floor(
+            profile,scope,authority,genesis,genesis,journal,checkpoints,mode,
+        ).await
+    }
+
+    /// Enroll the active route and its independently approved reservation
+    /// high-water after an Abort. Existing devices retain their original root.
+    ///
+    /// # Errors
+    /// Refuses a stale or incompatible role, checkpoint or pin journal.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn managed_rollover_at_floor(
+        &self,
+        profile: &ConnectionProfile,
+        scope: RolloverScope,
+        authority: LocatorAuthority,
+        genesis: LocatorGeneration,
+        genesis_high_water: LocatorGeneration,
+        journal: &Path,
+        checkpoints: Arc<dyn CheckpointOwner>,
+        mode: PinMount,
+    ) -> Result<ManagedRolloverTarget> {
+        let enrollment = RolloverEnrollment::from_trusted_profile_at_floor(
             scope,
             &profile.0,
             self.rollover_identity(),
             authority,
-            harw_session_remote::rollover::LocatorGeneration::FIRST,
+            genesis,
+            genesis_high_water,
+            genesis,
         )
         .map_err(SdkError::from_rollover)?;
         let connector = self.onion_connector().await?;

@@ -185,6 +185,19 @@ struct RevisionWitness {
 pub(super) struct ContextRevisions(Vec<RevisionWitness>);
 
 impl ContextRevisions {
+    /// Ordered, fixed-size revision witnesses. No provider labels, fragment
+    /// content, user query or history text participate in diagnostics.
+    pub(super) fn inspector_revision(&self) -> Option<ContentDigest> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let mut revisions = Vec::with_capacity(self.0.len().saturating_mul(32));
+        for witness in &self.0 {
+            revisions.extend_from_slice(witness.revision.as_bytes());
+        }
+        Some(ContentDigest::of(&revisions))
+    }
+
     pub(super) fn into_attempt(
         self,
         session: &AgentSession,

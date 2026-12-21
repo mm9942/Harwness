@@ -199,6 +199,7 @@ fn followed_selection_accepts_another_model_only_at_an_approved_current_destinat
     let mut config = harw_config::discover_config(&[root.path().to_path_buf()])?;
     let pin = profile_destination(&config, DEFAULT_PROVIDER)?;
     let mut policy = PersonalUiaProfilePolicy {
+        device_choices: None,
         owner_device: DeviceId::try_from_str(ORIGIN)?,
         membership_revision: 1,
         destinations: [(DEFAULT_PROVIDER.to_owned(), pin)].into(),

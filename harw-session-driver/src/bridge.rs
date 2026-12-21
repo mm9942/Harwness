@@ -1140,6 +1140,19 @@ impl HarwCoreRuntime {
         })
     }
 
+    /// The caller holds the matching owner, attempt and channel grants.
+    /// Route only to a currently admitted direct parent in this runtime.
+    pub fn begin_attempt_question(
+        &self,
+        session: &SessionId,
+        child: &SessionId,
+        parent: &SessionId,
+        text: &str,
+    ) -> Option<harw_core::child_comms::AttemptQuestion> {
+        self.spawners.lock().ok()?.get(session)?
+            .begin_attempt_question(session, child, parent, text)
+    }
+
     pub fn sealed_child_info_digest(
         &self,
         session: &SessionId,

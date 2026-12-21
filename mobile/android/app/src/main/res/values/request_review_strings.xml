@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="review_request">Review request</string>
+    <string name="review_risk">Risk · %1$s</string>
+    <string name="review_low">Low</string>
+    <string name="review_medium">Medium</string>
+    <string name="review_high">High</string>
+    <string name="review_critical">Critical</string>
+    <string name="review_allow_once">Allow once</string>
+    <string name="review_approve">Approve</string>
+    <string name="review_reject">Decline</string>
+    <string name="review_expired">Expired</string>
+    <string name="review_expires">Expires in %1$s</string>
+    <string name="review_confirming">Confirming…</string>
+    <string name="review_confirm">Confirm decision</string>
+    <string name="review_close">Close</string>
+    <string name="review_gone">This approval is no longer available.</string>
+    <string name="review_done">This approval was already decided.</string>
+    <string name="review_timeout">This approval expired.</string>
+    <string name="review_refused">The server refused this decision.</string>
+    <string name="review_auth_title">Confirm Harw approval decision</string>
+    <string name="review_auth_cancelled">Device authentication was canceled.</string>
+    <string name="review_auth_start">Android could not start device authentication.</string>
+    <string name="review_auth_setup">Set up biometrics or a secure screen lock to decide approvals.</string>
+    <string name="review_auth_lock">Set up a secure screen lock to decide approvals.</string>
+    <string name="review_auth_error">Device authentication · %1$s</string>
+    <string name="dod_live_warden">Warden marker present · %1$s. This alone does not establish who froze the target.</string>
+</resources>

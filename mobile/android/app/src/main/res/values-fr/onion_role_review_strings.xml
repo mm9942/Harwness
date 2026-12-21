@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="onion_review_title">Vérifier la clé de rotation Onion</string>
+    <string name="onion_review_details">Vérifiez l’empreinte et la génération initiale par un canal indépendant auprès du gestionnaire du serveur. Ce profil utilisera alors uniquement des connexions Onion.</string>
+    <string name="onion_review_server">Serveur %1$s\nService %2$s\nDéploiement %3$s\nLocataire %4$s</string>
+    <string name="onion_review_client">Appareil %1$s\nRévision d’inscription %2$s\nRévision des règles %3$s\nGénération initiale %4$s</string>
+    <string name="onion_review_authority">Clé %1$s, version %2$s</string>
+    <string name="onion_review_accept">Confirmer la clé</string>
+    <string name="onion_review_high_water">Génération maximale réservée %1$s</string>
+</resources>

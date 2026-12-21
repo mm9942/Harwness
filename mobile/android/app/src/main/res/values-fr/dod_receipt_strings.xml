@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_receipt_unavailable">Le justificatif initial n’a pas pu être vérifié. La réponse reste non confirmée et ne sera pas renvoyée.</string>
+</resources>

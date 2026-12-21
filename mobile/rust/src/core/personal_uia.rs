@@ -57,6 +57,35 @@ mod discovery;
 mod history;
 #[cfg(feature = "onion")]
 mod persona_revision;
+mod settings;
+mod management;
+mod setup;
+mod workbench;
+pub use workbench::{
+    MobilePersonalUiaNote, MobilePersonalUiaSchedule, MobilePersonalUiaScheduleKind,
+    MobilePersonalUiaScheduleStatus, MobilePersonalUiaWorkbench, MobilePersonalUiaWorkbenchCommand,
+    MobilePersonalUiaWorkbenchResult, MobilePersonalUiaWorkbenchReview,
+};
+pub use setup::{MobilePersonalUiaSetup, MobilePersonalUiaSetupHealth};
+mod inbox;
+pub use inbox::{MobilePersonalUiaAlert, MobilePersonalUiaInbox, MobilePersonalUiaInboxReview};
+pub use management::{
+    MobilePersonalUiaCapability, MobilePersonalUiaLifecycle, MobilePersonalUiaLifecycleReview,
+    MobilePersonalUiaPermissions,
+};
+pub use settings::{
+    MobilePersonalUiaModelChoice, MobilePersonalUiaSettings, MobilePersonalUiaSettingsReview,
+    MobilePersonalUiaSettingsStatus,
+};
+
+/// Conservative server-side remaining lifetime. Kotlin measures elapsed
+/// time from before the call, including dial, delivery and local suspension.
+#[cfg(feature = "onion")]
+fn valid_interval(checked: jiff::Timestamp, expires: jiff::Timestamp) -> u64 {
+    u64::try_from(expires.as_millisecond().saturating_sub(checked.as_millisecond()))
+        .unwrap_or_default()
+        .saturating_sub(1)
+}
 
 #[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct MobilePersonalUiaPresentation {
@@ -77,6 +106,15 @@ pub struct MobilePersonalUiaMessage {
     pub truncated: bool,
     /// Single-use local handle for this message on the current page and visit.
     pub continuation: Option<String>,
+    /// Display only. Never infer a user turn or a work grant from this marker.
+    #[uniffi(default = false)]
+    pub assistant_initiated: bool,
+    /// Set only for the exact reverified target of an Android notification.
+    #[uniffi(default = false)]
+    pub linked_alert: bool,
+    /// Original commit instant from the authenticated history, if supported.
+    #[uniffi(default = None)]
+    pub recorded_at: Option<String>,
 }
 
 #[derive(uniffi::Record)]
@@ -347,6 +385,8 @@ pub struct MobilePersonalUiaVisit {
     history: Arc<Mutex<Option<history::HistoryLane>>>,
     #[cfg(feature = "onion")]
     cycle: Arc<Mutex<cycle::Slot>>,
+    #[cfg(feature = "onion")]
+    inbox_page: Mutex<Option<Arc<harw_types::ItemId>>>,
 }
 
 // A cursor or a one-use proof can outlive the operation that obtained it.
@@ -364,15 +404,27 @@ impl<T> PersonalUiaCarrier<T> {
         current: impl FnOnce() -> bool,
         dial: impl Future<Output = Result<T, E>>,
     ) -> Result<Self, MobileError> {
-        // Match the listener's two Assistant channels per device. The two
+        Self::open_classified(shared, current, dial, |_| unavailable()).await
+    }
+
+    async fn open_classified<E, Failure>(
+        shared: &Shared,
+        current: impl FnOnce() -> bool,
+        dial: impl Future<Output = Result<T, E>>,
+        classify: impl FnOnce(E) -> Failure,
+    ) -> Result<Self, Failure>
+    where
+        Failure: From<MobileError>,
+    {
+        // Match the listener's two Assistant channels per device. The
         // operation lanes bound waiters, and run_on owns the original deadline
         // and cancellation. Do not start a dial before capacity is available.
         let slots = shared.personal_uia_carriers.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)));
         let slot = Arc::clone(slots).acquire_owned().await.map_err(|_| unavailable())?;
         if !current() {
-            return Err(MobileError::Disconnected);
+            return Err(MobileError::Disconnected.into());
         }
-        let connection = dial.await.map_err(|_| unavailable())?;
+        let connection = dial.await.map_err(classify)?;
         Ok(Self { connection, _slot: slot })
     }
 }
@@ -757,6 +809,7 @@ impl MobileCore {
             recovery_scope,
             history: Arc::default(),
             cycle: Arc::default(),
+            inbox_page: Mutex::default(),
         }))
     }
 
@@ -984,6 +1037,7 @@ impl MobilePersonalUiaVisit {
             if !self.reader.current() {
                 return Err(MobileError::Disconnected);
             }
+            self.invalidate_inbox_page();
             // Do not change the message between preview validation and dispatch.
             let _slot = PersonalUiaLane::Conversation.acquire(&self.reader.shared)?;
             let mut history = self.history.lock().map_err(|_| unavailable())?;
@@ -1026,6 +1080,7 @@ impl MobilePersonalUiaVisit {
         #[cfg(feature = "onion")]
         {
             self.reader.stop.cancel();
+            self.invalidate_inbox_page();
             if let Ok(mut cycle) = self.cycle.lock() {
                 cycle.retire();
             }
@@ -1044,7 +1099,7 @@ impl Drop for MobilePersonalUiaVisit {
 
 #[cfg(feature = "onion")]
 #[derive(Clone, Copy)]
-enum PersonalUiaLane { Conversation, Activity }
+enum PersonalUiaLane { Conversation, Activity, Alert }
 
 #[cfg(feature = "onion")]
 impl PersonalUiaLane {
@@ -1052,6 +1107,7 @@ impl PersonalUiaLane {
         let slot = match self {
             Self::Conversation => &shared.personal_uia_reader,
             Self::Activity => &shared.personal_uia_activity,
+            Self::Alert => &shared.personal_uia_alert,
         };
         Arc::clone(slot.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(1))))
             .try_acquire_owned()
@@ -1059,6 +1115,7 @@ impl PersonalUiaLane {
                 detail: match self {
                     Self::Conversation => "A personal UIA conversation operation is already running",
                     Self::Activity => "A personal UIA activity read is already running",
+                    Self::Alert => "A personal UIA alert check is already running",
                 }.into(),
             })
     }
@@ -1515,6 +1572,8 @@ mod tests {
     fn busy_activity_and_conversation_limit_only_their_own_operations() -> Result<(), MobileError> {
         let shared = Shared::default();
         let activity = PersonalUiaLane::Activity.acquire(&shared)?;
+        let _alert = PersonalUiaLane::Alert.acquire(&shared)?;
+        assert!(matches!(PersonalUiaLane::Alert.acquire(&shared), Err(MobileError::Busy { .. })));
         assert!(matches!(PersonalUiaLane::Activity.acquire(&shared), Err(MobileError::Busy { .. })));
         let chat = PersonalUiaLane::Conversation.acquire(&shared)?;
         assert!(matches!(PersonalUiaLane::Conversation.acquire(&shared), Err(MobileError::Busy { .. })));

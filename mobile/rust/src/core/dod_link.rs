@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use harw_protocol::session_wire::HelloAck;
+use harw_protocol::channel::ClientChannel;
 use harw_session_remote::{ConnectFailureKind, RemotePort};
 
 use super::route::DodChannelLease;
@@ -24,6 +25,7 @@ pub(super) struct DodLink {
     profile: ValidatedProfile,
     dedicated_only: bool,
     connection: Mutex<DodConnection>,
+    decision: Mutex<DodConnection>,
 }
 
 #[derive(Default)]
@@ -52,6 +54,7 @@ impl DodLink {
             profile: profile.clone(),
             dedicated_only,
             connection: Mutex::new(DodConnection::default()),
+            decision: Mutex::new(DodConnection::default()),
         })
     }
 
@@ -63,6 +66,7 @@ impl DodLink {
 impl Drop for DodLink {
     fn drop(&mut self) {
         retire(&mut self.connection.get_mut().port);
+        retire(&mut self.decision.get_mut().port);
     }
 }
 
@@ -81,7 +85,9 @@ pub(super) const DOD_FEATURES: &[&str] = &[
     features::DOD_VERDICTS_V1,
     features::DOD_FEED_V1,
     features::DOD_INBOX_V1,
+    features::DOD_ASSIGNED_V1,
     features::DOD_ANSWER_V1,
+    features::DOD_ANSWER_RECEIPT_V1,
     features::DOD_INBOX_PAGES_V1,
 ];
 
@@ -136,10 +142,13 @@ impl MobileCore {
         let local = self.local.clone();
         let mut options = ConnectOptions::new(&self.enrollment.label);
         options.requested_caps = Some(ClientCaps::OBSERVE);
-        options.features = DOD_FEATURES.iter().map(|name| (*name).to_owned()).collect();
+        let action = matches!(feature, features::DOD_ANSWER_V1 | features::DOD_ANSWER_RECEIPT_V1);
+        let offered = if action { ClientChannel::DodAction.domain_features() } else { DOD_FEATURES };
+        options.features = offered.iter().map(|name| (*name).to_owned()).collect();
         self.run(async move {
             let dod = link.dod.as_ref().ok_or(MobileError::Disconnected)?;
-            let mut connection = dod.connection.try_lock().map_err(|_| MobileError::Busy {
+            let slot = if action { &dod.decision } else { &dod.connection };
+            let mut connection = slot.try_lock().map_err(|_| MobileError::Busy {
                 detail: "DoD request already in progress".into(),
             })?;
             if let Some(port) = connection.port.as_ref() {
@@ -156,7 +165,7 @@ impl MobileCore {
                     biased;
                     () = link.stop.cancelled() => return Err(MobileError::Disconnected),
                     result = tokio::time::timeout(DIAL_DEADLINE, shared.dialer.connect_dod_session(
-                        &dod.profile, &local, options, dod.generation(), &link.stop, &mut connection.lease,
+                        &dod.profile, &local, options, dod.generation(), &link.stop, &mut connection.lease, action,
                     )) => result,
                 }
                 .map_err(|_| unavailable())?;

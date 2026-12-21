@@ -39,6 +39,16 @@ pub trait UserMembershipResolver: Send + Sync {
         Ok(None)
     }
 
+    /// Exclude membership changes through one nonblocking diagnostic write.
+    /// The caller holds its independent human pin and enrollment policy lock.
+    fn with_endpoint_members(
+        &self,
+        _members: &[VerifiedUserMembership],
+        _write: &mut dyn FnMut() -> Result<(), harw_protocol::PortError>,
+    ) -> Result<(), harw_protocol::PortError> {
+        Err(harw_protocol::PortError::Revoked)
+    }
+
     /// Recheck an exact previously authenticated pending binding, without
     /// treating it as a connection credential or finding a member by label.
     fn binding_is_current(&self, _binding: &VerifiedUserMembership) -> Result<bool, HostError> {

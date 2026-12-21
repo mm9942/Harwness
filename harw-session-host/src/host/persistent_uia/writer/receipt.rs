@@ -722,6 +722,8 @@ mod tests {
         let first = NonZeroU64::MIN;
         let session = SessionId::new();
         let binding = PersonalUiaRecord {
+            created_at: None,
+            lifecycle: Default::default(),
             profile_policy: None,
             instance,
             coordinator_node: coordinator,

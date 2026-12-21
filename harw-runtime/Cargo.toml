@@ -14,16 +14,26 @@ browser = ["harw-registry-defaults/browser"]
 cloud-workload-placement = ["dep:harw-placement-model", "dep:blake3"]
 cloud-compile-owner = ["cloud-workload-placement", "dep:harw-job-store", "harw-job-runtime/bwrap", "dep:sha2"]
 # Embedded transport availability. Runtime enablement and admission are separate.
-eop-client = ["dep:harw-session-remote", "harw-session-remote/onion"]
-eop-agent-outbound = ["dep:harw-session-remote", "harw-session-remote/onion"]
-eop-agent-peer = ["eop-agent-outbound", "dep:harw-onion", "harw-onion/service"]
-eop-client-gateway = ["eop-client", "dep:harw-onion", "harw-onion/service"]
+eop-client = ["dep:harw-session-remote", "harw-session-remote/onion", "dep:aws-lc-rs", "dep:blake3"]
+eop-agent-outbound = [
+    "dep:blake3", "dep:zeroize",
+    "dep:harw-session-remote", "harw-session-remote/onion", "harw-session-remote/endpoint-credentials",
+    "dep:harw-node-transport", "dep:harw-onion", "harw-onion/client", "dep:harw-job-store", "dep:aws-lc-rs",
+]
+eop-agent-peer = [
+    "eop-agent-outbound", "harw-onion/service", "dep:harw-node-listener",
+    "harw-node-listener/onion-internal-probe",
+]
+eop-client-gateway = ["eop-client", "dep:harw-onion", "harw-onion/service", "dep:harw-job-store", "dep:aws-lc-rs"]
 eop-dual-plane = ["eop-agent-peer", "eop-client-gateway"]
 eop-local-broker = ["dep:harw-node-transport", "harw-node-transport/workload-ipc", "harw-tool-container-run/eop-worker", "tokio/net"]
 
 
 [dependencies]
+aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"], optional = true }
 blake3 = { workspace = true, optional = true }
+harw-node-listener = { path = "../harw-node-listener", optional = true }
+zeroize = { version = "=1.9.0", optional = true }
 harw-node-transport = { path = "../harw-node-transport", optional = true }
 harw-onion = { path = "../harw-onion", optional = true }
 harw-session-remote = { path = "../harw-session-remote", optional = true }

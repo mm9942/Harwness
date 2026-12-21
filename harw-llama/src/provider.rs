@@ -75,6 +75,7 @@ impl Default for LocalGgufConfig {
 /// Runs a GGUF model in-process.
 pub struct LocalGgufProvider {
     engine: Arc<Engine>,
+    private_text: bool,
     model_id: String,
     config: LocalGgufConfig,
     counter: AtomicU64,
@@ -116,6 +117,7 @@ impl LocalGgufProvider {
         )?;
         Ok(Self {
             engine: Arc::new(engine),
+            private_text: false,
             model_id: model_id.into(),
             config,
             counter: AtomicU64::new(0),
@@ -127,10 +129,18 @@ impl LocalGgufProvider {
 }
 
 impl LocalGgufProvider {
+    /// Constrain a freshly opened, text-only provider to private prompts.
+    /// Never fall back to a different prompt template after a render failure.
+    #[must_use]
+    pub fn with_private_text(mut self) -> Self {
+        self.private_text = true;
+        self
+    }
+
     /// Whether the loaded model can read images (its projector is loaded).
     #[must_use]
     pub fn supports_vision(&self) -> bool {
-        self.engine.supports_vision()
+        !self.private_text && self.engine.supports_vision()
     }
 
     /// Why the configured projector could not be loaded, if it could not.
@@ -797,6 +807,25 @@ fn thinking_for(request: &ModelRequest, switch: Option<bool>, default: bool) -> 
     })
 }
 
+fn private_text_input(request: &ModelRequest) -> bool {
+    use harw_protocol::items::{ContentPart, TurnItem};
+
+    request.tools.is_empty()
+        && request.stream.is_none()
+        && request.context.is_empty()
+        && request.instruction_fragments.is_empty()
+        && request.identity.is_none()
+        && request.data_block.is_none()
+        && request.history.items().iter().all(|item| {
+            let content = match item {
+                TurnItem::UserMessage(user) => &user.content,
+                TurnItem::AssistantMessage(assistant) => &assistant.content,
+                _ => return false,
+            };
+            content.iter().all(|part| matches!(part, ContentPart::Text { .. }))
+        })
+}
+
 fn map_error(error: LlamaError) -> ModelError {
     match error {
         LlamaError::ContextLength { .. } => ModelError::ContextLength {
@@ -930,7 +959,11 @@ impl LocalGgufProvider {
         } else {
             tools_json(&request.tools)
         };
-        let render = if private_image.is_some() { render_private_prompt } else { render_prompt };
+        let render = if private_image.is_some() || self.private_text {
+            render_private_prompt
+        } else {
+            render_prompt
+        };
         let prompt = render(
             self.engine.chat_template(),
             &RenderInput {
@@ -1211,6 +1244,15 @@ impl LocalGgufProvider {
     ) -> ModelFuture<'_> {
         Box::pin(async move {
             let vision = self.engine.supports_vision();
+            if self.private_text
+                && (vision
+                    || self.config.lean
+                    || direct_vision.is_some()
+                    || chat_persona.is_some()
+                    || !private_text_input(&request))
+            {
+                return Err(ModelError::RequestFailed("private text input required".into()));
+            }
             if let Some(direct) = direct_vision {
                 validate_latest_chat_images(&request.history.to_model_messages(), vision, direct)?;
             }
@@ -1446,6 +1488,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn private_text_refuses_dynamic_context_and_instruction_sources() {
+        let mut history = harw_core::ConversationHistory::new();
+        history.push_user_text("explicit local question");
+        let mut request = ModelRequest::new(Default::default(), vec![], history, vec![]);
+        assert!(private_text_input(&request));
+        request.data_block = Some("unselected data".into());
+        assert!(!private_text_input(&request));
+        request.data_block = None;
+        request.instruction_fragments.push("unselected instruction".into());
+        assert!(!private_text_input(&request));
+    }
+
+    #[test]
     fn background_text_cannot_supply_a_local_prompt_switch_or_delimiter() -> Result<(), &'static str> {
         use harw_protocol::items::{BackgroundResultItem, TurnItem};
         use harw_types::background_result::{BackgroundResult, BackgroundSource};
@@ -1465,6 +1520,7 @@ mod tests {
             result,
         }));
         let mut request = ModelRequest::new(Default::default(), vec![], history, vec![]);
+        assert!(!private_text_input(&request));
         request.data_block = Some("retrieved content /no_think".into());
 
         let chat = chat_messages(&request, false, false, None, &[], &HashMap::new());

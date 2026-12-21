@@ -7,16 +7,17 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::{SinkExt as _, StreamExt as _};
 use harw_node_transport::{owner_process_channel_binding_of, peer_of};
+use harw_protocol::dod::ApplicationEvent;
 use harw_protocol::terminal::{
     MAX_TERMINAL_BINARY_BYTES, MAX_TERMINAL_CONTROL_BYTES, TERMINAL_WS_PATH, TerminalBlock,
     TerminalClientControl as Client, TerminalErrorCode as Refusal, TerminalServerControl as Server,
-    TerminalVersion,
+    TerminalState, TerminalVersion,
 };
-use harw_session_host::ConnectionId;
+use harw_session_host::{ApplicationAudit, ConnectionId};
 use harw_session_ws::upgrade;
 use harw_terminal::{
-    TerminalAccess, TerminalAttachment, TerminalIdentity, TerminalOutput, TerminalService,
-    TerminalOutputWatch, TerminalResizeOutcome, TerminalSocketPermit,
+    TerminalAccess, TerminalAttachment, TerminalIdentity, TerminalOutput, TerminalOutputWatch,
+    TerminalResizeOutcome, TerminalService, TerminalSocketPermit,
 };
 use harw_types::{AuthStrength, PermissionTier, PrincipalKind, TrustZone};
 use http::{Request, Response, StatusCode};
@@ -123,6 +124,7 @@ impl TerminalRoute {
             return status(StatusCode::FORBIDDEN, "");
         };
         let host = Arc::clone(&handler.host);
+        let audit = host.application_audit(Some(&tenant));
         let access_host = Arc::clone(&host);
         let mapper = Arc::clone(&handler.mapper);
         let revoked = closed.clone();
@@ -203,8 +205,9 @@ impl TerminalRoute {
                         tokio::select! {
                             biased;
                             () = carrier.current_retired() => {},
-                            () = run(socket, access, closed, slot, version) => {},
+                            () = run(socket, access, closed, slot, version, &audit) => {},
                         }
+                        audit.record(ApplicationEvent::TerminalChannelEnded);
                     },
                 ))
             })
@@ -286,8 +289,12 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin>(
     mut closed: watch::Receiver<bool>,
     admission: SocketAdmission,
     version: TerminalVersion,
+    audit: &ApplicationAudit,
 ) {
-    let SocketAdmission { mut permit, available } = admission;
+    let SocketAdmission {
+        mut permit,
+        available,
+    } = admission;
     if !available() {
         return;
     }
@@ -425,10 +432,24 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin>(
                             else {
                                 return;
                             };
+                            observe_terminal(audit, &result, false);
                             result
                         }
                         Ok(control) => {
-                            dispatch(access.clone(), &mut attached, control, version).await
+                            let lifecycle = matches!(
+                                &control,
+                                Client::Open { .. }
+                                    | Client::Close { .. }
+                                    | Client::Attach { .. }
+                                    | Client::Detach
+                            );
+                            let close = matches!(&control, Client::Close { .. });
+                            let result =
+                                dispatch(access.clone(), &mut attached, control, version).await;
+                            if lifecycle {
+                                observe_terminal(audit, &result, close);
+                            }
+                            result
                         }
                         Err(_) => Err(Refusal::Invalid),
                     },
@@ -490,6 +511,17 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin>(
                         writer.drain = true;
                     }
                     Ok(TerminalOutput::State(session)) => {
+                        match session.state {
+                            TerminalState::Exited => audit.record(ApplicationEvent::TerminalExited),
+                            TerminalState::Revoked => {
+                                audit.record(ApplicationEvent::TerminalRevoked)
+                            }
+                            TerminalState::Lost => audit.record(ApplicationEvent::TerminalLost),
+                            TerminalState::Detached => {
+                                audit.record(ApplicationEvent::TerminalDetached)
+                            }
+                            TerminalState::Attached | TerminalState::Closing => {}
+                        }
                         if !send_control(&mut socket, Server::Status { session }).await {
                             return;
                         }
@@ -503,6 +535,24 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin>(
             }
         }
     }
+}
+
+fn observe_terminal(audit: &ApplicationAudit, response: &Result<Server, Refusal>, close: bool) {
+    if let Some(event) = terminal_event(response, close) {
+        audit.record(event);
+    }
+}
+
+fn terminal_event(response: &Result<Server, Refusal>, close: bool) -> Option<ApplicationEvent> {
+    Some(match response {
+        Ok(Server::Opened { .. }) => ApplicationEvent::TerminalOpened,
+        Ok(Server::Attached { .. }) => ApplicationEvent::TerminalAttached,
+        Ok(Server::Detached { .. }) => ApplicationEvent::TerminalDetached,
+        Ok(Server::Status { .. }) if close => ApplicationEvent::TerminalCloseAccepted,
+        Ok(Server::Status { .. }) => ApplicationEvent::TerminalOpenReplayed,
+        Err(_) => ApplicationEvent::TerminalControlRefused,
+        _ => return None,
+    })
 }
 
 async fn open_while_current<S: AsyncRead + AsyncWrite + Unpin>(
@@ -577,7 +627,10 @@ async fn dispatch(
             match blocking(move || terminal.resize_with_outcome(size)).await? {
                 TerminalResizeOutcome::Applied(size) => Ok(Server::Resized { size }),
                 TerminalResizeOutcome::Unchanged(unchanged) if version == TerminalVersion::V2 => {
-                    Ok(Server::ResizeRefused { requested: size, unchanged })
+                    Ok(Server::ResizeRefused {
+                        requested: size,
+                        unchanged,
+                    })
                 }
                 TerminalResizeOutcome::Unchanged(_) => Err(Refusal::Unavailable),
             }
@@ -628,6 +681,56 @@ async fn send<S: AsyncRead + AsyncWrite + Unpin>(
 mod tests {
     use super::*;
     use std::future::ready;
+
+    #[test]
+    fn lifecycle_observations_distinguish_retries_and_omit_io() {
+        use harw_protocol::terminal::{TerminalHandle, TerminalSize, TerminalSnapshot};
+        let session = TerminalSnapshot {
+            handle: TerminalHandle {
+                id: "ab".repeat(16),
+                epoch: 7,
+            },
+            profile: "private-profile".into(),
+            open_request_id: "cd".repeat(16),
+            state: TerminalState::Attached,
+            size: TerminalSize { rows: 24, cols: 80 },
+            input_offset: 37,
+            output_start: 16,
+            output_end: 55,
+            exit_code: None,
+            signal: None,
+        };
+        assert_eq!(
+            terminal_event(
+                &Ok(Server::Opened {
+                    session: session.clone()
+                }),
+                false
+            ),
+            Some(ApplicationEvent::TerminalOpened),
+        );
+        let status = Ok(Server::Status { session });
+        assert_eq!(
+            terminal_event(&status, false),
+            Some(ApplicationEvent::TerminalOpenReplayed)
+        );
+        assert_eq!(
+            terminal_event(&status, true),
+            Some(ApplicationEvent::TerminalCloseAccepted)
+        );
+        assert_eq!(
+            terminal_event(&Err(Refusal::Stale), true),
+            Some(ApplicationEvent::TerminalControlRefused)
+        );
+        assert_eq!(
+            terminal_event(&Ok(Server::InputConsumed { offset: 37 }), false),
+            None
+        );
+        assert_eq!(
+            terminal_event(&Ok(Server::OutputGap { from: 1, to: 8 }), false),
+            None
+        );
+    }
 
     #[tokio::test]
     async fn terminal_turn_prefers_the_other_direction_only_if_it_is_ready() {

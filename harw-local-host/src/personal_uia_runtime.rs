@@ -56,6 +56,10 @@ pub fn build_personal_uia_composer(
         definition: record.definition.clone(),
         config_revision: record.config_revision,
     };
+    // Only an explicitly approved menu may set an effort on this isolated
+    // root. It does not update the ordinary profile or any worker settings.
+    let mut spec = spec;
+    spec.reasoning_effort = record.device_effort();
     let builder = RuntimeAssembly::builder(spec)
         .personal_compose(binding.clone(), route.provider.clone(), route.model.clone())
         .model(model)
@@ -221,6 +225,8 @@ mod tests {
             model: ModelId::from("fixture-model"),
         };
         let record = PersonalUiaRecord {
+            created_at: None,
+            lifecycle: Default::default(),
             profile_policy: None,
             instance: instance.key.clone(),
             coordinator_node: instance.coordinator.node.clone(),

@@ -19,6 +19,9 @@ use tokio::{sync::watch, task::JoinHandle};
 
 use super::{store::checkpoint, *};
 
+#[cfg(target_os = "linux")]
+pub(crate) mod recipient;
+
 pub(crate) const CONFIG_ENV: &str = "HARW_AGENT_INTERNAL_ROLLOVER_CONFIG";
 const CONFIG_LIMIT: u64 = 128 * 1024;
 const PUBLICATION_BUDGET: Duration = Duration::from_secs(600);
@@ -59,6 +62,7 @@ struct Config {
     offer_lifetime_ms: u64,
     #[serde(default)]
     commit: Option<CommitConfig>,
+    operator: Option<operator::Plan>,
 }
 
 struct PinnedSettings {
@@ -160,6 +164,8 @@ pub(crate) struct AgentProbeTrial {
     candidate: Option<OnionServerConfig>,
     offer_lifetime_ms: u64,
     commit: Option<CommitConfig>,
+    operator: Option<Arc<operator::Operator>>,
+    candidate_limits: AcceptLimits,
 }
 
 impl AgentProbeTrial {
@@ -207,6 +213,10 @@ impl AgentProbeTrial {
             return Err("Agent Onion rollover policy differs from the installed peer registry");
         }
         let (config, settings) = read_config(path)?;
+        if let Some(plan) = &config.operator {
+            plan.separate_from([&spec.config.state_dir, &spec.config.cache_dir, &config.exchange_directory]
+                .into_iter().chain(config.active.iter().flat_map(|p| [&p.state, &p.cache])))?;
+        }
         let scope = config.scope;
         if config.version != VERSION
             || scope.plane != RolloverPlane::Internal
@@ -217,6 +227,7 @@ impl AgentProbeTrial {
             || !policy.matches_scope(&scope, peer_registry)
             || !intake.admits_peer_pin(&policy.recipient, scope.recipient_fingerprint)
             || !(1..=MAX_OFFER_LIFETIME_MS).contains(&config.offer_lifetime_ms)
+            || (config.operator.is_some() && (config.candidate.is_some() || config.commit.is_some()))
             || config.commit.is_some_and(|commit| {
                 config.candidate.is_none()
                     || commit.candidate_generation == NonZeroU64::MIN
@@ -266,12 +277,16 @@ impl AgentProbeTrial {
             journal.reconcile()?;
         }
         let view = journal.current()?;
-        let (active, proposal) = select_storage(
-            &view.active,
-            config.active,
-            config.candidate,
-        )?;
-        let active = active.map(PublicationStorage::open).transpose()?;
+        let operator = config.operator.map(|plan| operator::Operator::open(plan, &journal)).transpose()?;
+        let recovered = operator.as_ref()
+            .map(|op| op.recovered(&view.active, spec.config.limits))
+            .transpose()?.flatten();
+        let (active, proposal) = if let Some(recovered) = recovered {
+            (Some(recovered), None)
+        } else {
+            let (active, proposal) = select_storage(&view.active, config.active, config.candidate)?;
+            (active.map(PublicationStorage::open).transpose()?, proposal)
+        };
         let active_locator = locator(&view.active)?;
         let candidate = match proposal.map(|storage| {
             let candidate = storage.open()?;
@@ -298,6 +313,8 @@ impl AgentProbeTrial {
             candidate,
             offer_lifetime_ms: config.offer_lifetime_ms,
             commit: config.commit,
+            operator,
+            candidate_limits: spec.config.limits,
         };
         if retained_active.is_some() || config.commit.is_some() || view.active_handover().is_some()
         {
@@ -307,13 +324,14 @@ impl AgentProbeTrial {
     }
 
     pub(crate) fn set_limits(&mut self, limits: AcceptLimits) {
+        self.candidate_limits = limits;
         if let Some(candidate) = &mut self.candidate {
             candidate.limits = limits;
         }
     }
 
     pub(crate) fn has_candidate(&self) -> bool {
-        self.candidate.is_some()
+        self.candidate.is_some() || self.operator.as_ref().is_some_and(|op| op.has_candidate())
     }
 
     pub(crate) fn primary_spec(&self, genesis: &OnionServiceSpec) -> Result<OnionServiceSpec> {
@@ -440,9 +458,11 @@ impl AgentProbeTrial {
                 let ready = tokio::select! {
                     biased;
                     _ = stop.wait_for(|requested| *requested) => false,
+                    _ = operator::interrupted(self.operator.as_deref(), false) => false,
                     ready = startup.wait() => ready,
                 };
                 if !ready {
+                    if let Some(op) = &self.operator { let _ = op.finish(&self.journal, true); }
                     primary.stop_and_join().await;
                     return;
                 }
@@ -455,9 +475,11 @@ impl AgentProbeTrial {
                 self.archive_decision(state);
             }
             self.archive_history(&initial.completed);
+            let operator = self.operator.clone();
             let result = tokio::select! {
                 biased;
                 _ = stop.wait_for(|requested| *requested) => Ok(()),
+                _ = operator::interrupted(operator.as_deref(), true) => Err("local operator cancelled rollover"),
                 result = self.probe(
                     &manager, &predecessor_intake, &guard, &mut primary, &mut recovered_owner, &mut candidate,
                     &mut candidate_owner, &mut candidate_active,
@@ -473,16 +495,18 @@ impl AgentProbeTrial {
                 drop(candidate_owner.take());
                 stop_candidate(&mut candidate).await;
             }
-            if self
-                .journal
-                .current()
-                .is_ok_and(|view| candidate_active || view.active == initial.active)
-            {
+            let withdrawal = operator::interrupted(operator.as_deref(), false);
+            tokio::pin!(withdrawal);
+            let usable = operator.as_ref().is_none_or(|op| {
+                op.finish(&self.journal, *stop.borrow()).is_ok() && op.emergency() == Ok(false)
+            });
+            if usable && self.journal.current().is_ok_and(|view| candidate_active || view.active == initial.active) {
                 if let Some(owner) = candidate_owner.as_mut().or(recovered_owner.as_mut()) {
                     loop {
                         tokio::select! {
                             biased;
                             _ = stop.wait_for(|requested| *requested) => break,
+                            _ = &mut withdrawal => break,
                             request = owner.next_confirmation() => {
                                 let Some(request) = request else { break };
                                 self.retain_confirmation(request);
@@ -490,8 +514,14 @@ impl AgentProbeTrial {
                         }
                     }
                 } else {
-                    let _ = stop.wait_for(|requested| *requested).await;
+                    tokio::select! {
+                        _ = stop.wait_for(|requested| *requested) => {},
+                        _ = &mut withdrawal => {},
+                    }
                 }
+            }
+            if let Some(op) = &operator && op.emergency() == Ok(true) {
+                let _ = op.finish(&self.journal, true);
             }
             drop(candidate_owner);
             stop_candidate(&mut candidate).await;
@@ -523,12 +553,22 @@ impl AgentProbeTrial {
             // A restart lost the old process proof. The reservation is consumed.
             return Ok(());
         }
-        let Some(candidate_config) = self.candidate.clone() else {
+        let operator = self.operator.clone();
+        if let Some(op) = &operator {
+            if !op.has_candidate() {
+                if let Some(state) = view.completed.last() { self.exchange(state.clone())?; }
+                return Ok(());
+            }
+        } else if self.candidate.is_none() {
             return match view.completed.last() {
                 Some(state) => self.exchange(state.clone()),
                 None => Ok(()),
             };
-        };
+        }
+        let (primary, offer, reservation, turn) = loop {
+        if let Some(op) = &operator {
+            self.drive_confirmations(op.wait_until_ready(), primary_control, candidate_owner).await??;
+        }
         let turn = self
             .drive_confirmations(manager.wait_candidate_turn(), primary_control, candidate_owner)
             .await?
@@ -551,19 +591,20 @@ impl AgentProbeTrial {
         {
             return Err("Agent Onion commit approval differs from the next generation");
         }
-        let target = candidate_config
-            .expected_locator
-            .as_ref()
-            .ok_or("missing Agent candidate locator")?;
-        let offer =
-            self.journal
-                .reserve(view.revision, &primary, target, self.offer_lifetime_ms)?;
-        let spec = OnionServiceSpec {
-            id: primary.service_id().clone(),
-            plane: OnionPlane::Internal,
-            locator_generation: LocatorGeneration::new(offer.offer.candidate.generation)
-                .map_err(|_| "invalid Agent candidate generation")?,
-            config: candidate_config,
+        let view = self.journal.current()?;
+        if let Some(op) = &operator {
+            let Some(reservation) = op.provision(manager, turn, &primary, &view, self.candidate_limits)? else { continue; };
+            let target = reservation.spec().config.expected_locator.as_ref()
+                .ok_or("prepared Internal publisher lacks its exact locator")?;
+            let offer = self.journal.reserve(view.revision, &primary, target, op.lifetime_ms())?;
+            op.record(operator::Phase::Publishing, &self.journal.current()?)?;
+            break (primary, offer, Some(reservation), None);
+        } else {
+            let target = self.candidate.as_ref().and_then(|cfg| cfg.expected_locator.as_ref())
+                .ok_or("missing Agent candidate locator")?;
+            let offer = self.journal.reserve(view.revision, &primary, target, self.offer_lifetime_ms)?;
+            break (primary, offer, None, Some(turn));
+        }
         };
         let (owner, route) = intake
             .authorize_rollover_candidate(
@@ -579,26 +620,35 @@ impl AgentProbeTrial {
         *candidate_owner = Some(owner);
         let candidate_intake = intake.clone();
         let candidate_guard = (*guard).clone();
-        let publisher = manager
-            .start_candidate_with_turn(
-                turn,
-                &primary,
-                high_water,
-                spec,
-                |_| {},
-                move |stream| {
-                    let (intake, route, guard) = (
-                        candidate_intake.clone(),
-                        route.clone(),
-                        candidate_guard.clone(),
-                    );
-                    async move {
-                        let _guard = guard;
-                        let _ = intake.serve_rollover_candidate(stream, route).await;
-                    }
-                },
-            )
-            .map_err(|_| "Agent Onion candidate cannot reserve the shared publisher slot")?;
+        let reachability = reachability::Reachability::new()?;
+        let flight = reachability.clone();
+        let handler = move |stream| {
+            let (intake, route, guard, flight) = (
+                candidate_intake.clone(), route.clone(), candidate_guard.clone(), flight.clone(),
+            );
+            async move {
+                let _guard = guard;
+                if let Some(stream) = flight.admit(stream).await {
+                    let _ = intake.serve_rollover_candidate(stream, route).await;
+                }
+            }
+        };
+        let publisher = match reservation {
+            Some(prepared) => prepared.start(|_| {}, handler),
+            None => {
+                let spec = OnionServiceSpec {
+                    id: primary.service_id().clone(),
+                    plane: OnionPlane::Internal,
+                    locator_generation: LocatorGeneration::new(offer.offer.candidate.generation)
+                        .map_err(|_| "invalid Agent candidate generation")?,
+                    config: self.candidate.clone().ok_or("candidate storage unavailable")?,
+                };
+                manager.start_candidate_with_turn(
+                    turn.ok_or("missing candidate slot")?, &primary, high_water,
+                    spec, |_| {}, handler,
+                )
+            }
+        }.map_err(|_| "Agent Onion candidate cannot reserve the shared publisher slot")?;
         *candidate = Some(publisher);
         let publisher = candidate
             .as_ref()
@@ -616,6 +666,40 @@ impl AgentProbeTrial {
         let publication = self.drive_confirmations(
             wait_publication, primary_control, candidate_owner,
         ).await??;
+        if !matches_publication(self.journal.scope(), &offer.offer.candidate, &publication) {
+            return Err("Internal publisher does not match signed candidate");
+        }
+        if let Some(op) = &operator {
+            op.record(operator::Phase::Proving, &self.journal.current()?)?;
+        }
+        let directory = self.journal.directory().duplicate()?;
+        let verification = async {
+            tokio::select! {
+                biased;
+                () = primary.retired() => Err("Agent predecessor retired during verification"),
+                result = reachability.verify(&directory, &publication, remaining()?) => result,
+            }
+        };
+        self.drive_confirmations(verification, primary_control, candidate_owner).await??;
+        if !reachability.is_verified() || !offer.offer.is_live(now_ms()?) {
+            return Err("Agent publication proof is stale");
+        }
+        let consent = if let Some(op) = &operator {
+            let review = async {
+                tokio::select! {
+                    biased;
+                    () = primary.retired() => Err("Agent predecessor retired before offer"),
+                    () = publication.retired() => Err("Agent candidate retired before offer"),
+                    result = op.offer(&offer) => result,
+                }
+            };
+            Some(self.drive_confirmations(review, primary_control, candidate_owner).await??)
+        } else { None };
+        if !reachability.is_verified() || !offer.offer.is_live(now_ms()?)
+            || !publication.is_live() || !primary.is_live()
+        {
+            return Err("Agent publication proof is stale");
+        }
         let mut revision = self.journal.current()?.revision;
         self.exchange(HandoverState {
             offer: offer.clone(),
@@ -626,13 +710,16 @@ impl AgentProbeTrial {
                 committed: 0,
             },
         })?;
+        drop(consent);
         let expires = tokio::time::sleep(remaining()?);
         tokio::pin!(expires);
         let owner = candidate_owner
             .as_mut()
             .ok_or("Agent Onion probe owner is unavailable")?;
         let mut accept_primary_confirmations = primary_control.is_some();
+        let mut staged = None;
         let decision = loop {
+            let mut reply = None;
             tokio::select! {
                 () = primary.retired() => return Err("Agent Onion predecessor retired"),
                 () = publication.retired() => return Err("Agent Onion candidate retired"),
@@ -645,36 +732,28 @@ impl AgentProbeTrial {
                         accept_primary_confirmations = false;
                     }
                 }
+                () = tokio::time::sleep(operator::TICK), if staged.is_some() && operator.is_some() => {}
                 request = owner.next_stage() => {
                     let Some(request) = request else {
                         return Err("Agent Onion staging receiver closed");
                     };
-                    let recorded = self.journal.resolve_internal_stage(revision, &publication, &request);
-                    match recorded {
-                        Ok(retained) => {
-                            let changed = retained != revision;
+                    match self.journal.resolve_internal_stage(revision, &publication, &request) {
+                        Ok(retained) if retained != revision => {
                             revision = retained;
-                            let decision = self.commit.filter(|config| {
-                                changed && config.candidate_generation.get() == offer.offer.candidate.generation
-                            }).map(|config| {
-                                self.journal.commit_internal(
-                                    revision, &primary, &publication, &request, config.drain_ms,
-                                    || intake.retire_publication(),
-                                )
-                            }).transpose();
-                            request.finish(true);
-                            if let Some(decision) = decision? {
-                                break decision;
+                            staged = request.observation();
+                            // Keep the live request until an already authorized
+                            // commit has rechecked its exact channel witness.
+                            reply = Some(request);
+                            if let Some(op) = &operator {
+                                op.record(operator::Phase::Staged, &self.journal.current()?)?;
                             }
-                            if changed {
-                                tracing::info!("independent Agent Onion stage receipt retained");
-                                self.exchange(HandoverState {
-                                    offer: offer.clone(),
-                                    decision: None,
-                                    progress: HandoverProgress { required: 1, staged: 1, committed: 0 },
-                                })?;
-                            }
+                            self.exchange(HandoverState {
+                                offer: offer.clone(),
+                                decision: None,
+                                progress: HandoverProgress { required: 1, staged: 1, committed: 0 },
+                            })?;
                         }
+                        Ok(_) => request.finish(true),
                         Err(error) => {
                             request.finish(false);
                             tracing::warn!(error, "Agent Onion stage receipt could not be retained");
@@ -682,6 +761,30 @@ impl AgentProbeTrial {
                     }
                 }
             }
+            let Some(observation) = staged.as_ref() else { continue; };
+            let (drain_ms, review) = match &operator {
+                Some(op) => {
+                    let Some(approval) = op.commit_gate()? else {
+                        if let Some(request) = reply { request.finish(true); }
+                        continue;
+                    };
+                    (op.drain_ms(), Some(approval))
+                }
+                None => {
+                    let Some(commit) = self.commit else {
+                        if let Some(request) = reply { request.finish(true); }
+                        continue;
+                    };
+                    (commit.drain_ms, None)
+                }
+            };
+            let decision = self.journal.commit_internal(
+                revision, &primary, &publication, observation, drain_ms, || intake.retire_publication(),
+            )?;
+            if let Some(request) = reply { request.finish(true); }
+            reachability.committed(&publication)?;
+            if let Some(review) = review { review.committed(&self.journal.current()?)?; }
+            break decision;
         };
         let committed = self.journal.current()?;
         self.retain_publication(&committed)?;
@@ -704,6 +807,11 @@ impl AgentProbeTrial {
             drain_until_ms.saturating_sub(now_ms()?),
         ));
         self.drive_confirmations(drain, primary_control, candidate_owner).await?;
+        if let Some(op) = &operator {
+            while !op.may_retire(&self.journal.current()?)? {
+                self.drive_confirmations(tokio::time::sleep(operator::TICK), primary_control, candidate_owner).await?;
+            }
+        }
         if let Some(old) = primary_owner.as_mut() {
             let result = self.drive_confirmations(
                 old.stop_and_confirm(), primary_control, candidate_owner,
@@ -717,7 +825,11 @@ impl AgentProbeTrial {
             primary_control,
             candidate_owner,
         )
-        .await?
+        .await??;
+        if let Some(op) = &operator {
+            op.record(operator::Phase::Retired, &self.journal.current()?)?;
+        }
+        Ok(())
     }
 
     async fn drive_confirmations<T>(
@@ -779,6 +891,7 @@ impl AgentProbeTrial {
             }
         };
         let result = self.journal.current().and_then(|view| {
+            if let Some(op) = &self.operator { op.update(&view)?; }
             if view.pending.is_none()
                 && let Some(state) = view.completed.last()
                 && state.offer.offer.commitment().ok() == Some(ack.offer_digest)

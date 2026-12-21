@@ -4,7 +4,7 @@
 //! `select!` loop over:
 //! 1. shutdown (drain),
 //! 2. inbound messages (requests → spawned dispatch tasks),
-//! 3. finished dispatches (responses; always ahead of frames),
+//! 3. finished dispatches (rotating fairly with input, frames and pings),
 //! 4. attachment frames (fair: every attachment holds at most
 //!    [`WsLimits::attachment_buffer`] frames in the shared outbound channel,
 //!    so a delta flood on one session cannot starve another session or an
@@ -26,12 +26,14 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
+mod arbitration;
+mod domain;
+mod frames;
+use arbitration::{Arbitration, Ready};
+use futures_util::SinkExt;
 use harw_protocol::methods::{METHOD_TOOL_CALL, METHOD_TOOL_CANCEL, METHOD_TOOL_LIST};
 use harw_protocol::session_wire::{HelloAck, error_codes};
-use harw_protocol::{
-    ClientCaps, FrameEnvelope, FrameSource, RequestEnvelope, SessionFrame, SessionPort, ToolPort,
-};
+use harw_protocol::{ClientCaps, RequestEnvelope, SessionPort, ToolPort};
 use harw_types::SessionId;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
@@ -40,10 +42,7 @@ use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::codec::{
-    CloseReason, Inbound, decode, encode_frame, encode_response, error_response,
-    project_background_result,
-};
+use crate::codec::{CloseReason, Inbound, decode, encode_response, error_response};
 use crate::dispatch::{Dispatched, Ports, dispatch_ports_with_background_results, is_hello};
 use crate::limits::WsLimits;
 use crate::response_guard::PrivateResponseGuard;
@@ -67,7 +66,9 @@ pub enum ConnectionEnd {
 struct Outbound {
     session: SessionId,
     epoch: u64,
-    envelope: FrameEnvelope,
+    message: Result<Message, CloseReason>,
+    terminal: Option<CloseReason>,
+    _bytes: Option<OwnedSemaphorePermit>,
     _slot: OwnedSemaphorePermit,
 }
 
@@ -80,6 +81,8 @@ struct Attachment {
 struct Finished {
     request_id: String,
     dispatched: Dispatched,
+    // Retain the admission through queueing and the final socket write.
+    _slot: OwnedSemaphorePermit,
 }
 
 /// Drive one upgraded WebSocket connection against `port` until it ends.
@@ -201,6 +204,12 @@ pub trait ConnectionAdmission: Send + Sync + 'static {
     fn method_allowed(&self, _method: &str) -> bool {
         true
     }
+
+    /// Dedicated visits supply the channel authenticated during this upgrade.
+    /// No client-supplied field may select the visit or change its bounds.
+    fn isolated_domain(&self) -> Option<harw_protocol::channel::ClientChannel> {
+        None
+    }
 }
 
 /// Drive a connection with the admitted transport's method policy.
@@ -296,7 +305,8 @@ where
     });
     let in_flight = Arc::new(Semaphore::new(limits.max_in_flight.max(1)));
     let (done_tx, mut done_rx) = mpsc::channel::<Finished>(limits.response_buffer.max(1));
-    let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<Outbound>();
+    let (frames, mut frame_rx) = frames::FrameQueue::new(&limits);
+    let mut pending_attachments = HashSet::new();
 
     let mut attachments: HashMap<SessionId, Attachment> = HashMap::new();
     let mut in_flight_ids: HashSet<String> = HashSet::new();
@@ -304,6 +314,8 @@ where
     let mut next_epoch: u64 = 0;
     let mut hello_done = false;
     let mut hello_pending: Option<PendingHello> = None;
+    let domain = admission.as_ref().and_then(|authority| authority.isolated_domain());
+    let mut negotiated = None;
     let mut granted = ClientCaps::NONE;
     let mut cloud_files = false;
     let mut background_results = false;
@@ -314,9 +326,10 @@ where
     ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
     ping.reset();
 
+    let mut arbitration = Arbitration::default();
     let end = loop {
         let idle_deadline = last_inbound + limits.idle_timeout;
-        tokio::select! {
+        let ready = tokio::select! {
             biased;
 
             reason = shutdown.as_mut() => break close(&mut ws, reason, &denial_tx).await,
@@ -329,7 +342,10 @@ where
                 break close(&mut ws, CloseReason::IdleTimeout, &denial_tx).await;
             }
 
-            inbound = ws.next() => {
+            event = arbitration.next(&mut ws, &mut done_rx, &mut frame_rx, &mut ping) => event,
+        };
+        match ready {
+            Ready::Inbound(inbound) => {
                 let Some(inbound) = inbound else { break ConnectionEnd::PeerClosed };
                 let message = match inbound {
                     Ok(message) => message,
@@ -344,7 +360,15 @@ where
                         {
                             break close(&mut ws, reason, &denial_tx).await;
                         }
+                        if domain.is_some() && !domain::valid_id(&request.id) {
+                            break close(&mut ws, CloseReason::ProtocolError, &denial_tx).await;
+                        }
                         if !method_allowed(&request.method)
+                            || domain.is_some_and(|channel| {
+                                !channel.session_method_allowed(&request.method)
+                                    || (hello_done && !negotiated.as_ref().is_some_and(|ack|
+                                        channel.negotiated_domain_method(&request.method, ack)))
+                            })
                             || admission.as_ref().is_some_and(|scope| !scope.method_allowed(&request.method))
                         {
                             let error = error_response(request.id, error_codes::METHOD_NOT_FOUND, "method not admitted on this channel");
@@ -364,6 +388,8 @@ where
                             continue;
                         }
                         let pull_id = is_file_pull.then(|| request.id.clone());
+                        let attach_id = (request.method == harw_protocol::methods::METHOD_SESSION_ATTACH)
+                            .then(|| request.id.clone());
                         let outcome = admit_request(
                             request,
                             &ports,
@@ -376,9 +402,12 @@ where
                             &mut in_flight_ids,
                             &mut hello_pending,
                             hello_done,
-                            attachments.len(),
+                            attachments.len().saturating_add(pending_attachments.len()),
                             admission.as_ref(),
                         );
+                        if outcome.is_none() && let Some(id) = attach_id {
+                            pending_attachments.insert(id);
+                        }
                         if outcome.is_none() && pull_id.is_some() {
                             pending_file_pull = pull_id;
                         }
@@ -400,9 +429,10 @@ where
                 }
             }
 
-            finished = done_rx.recv() => {
+            Ready::Reply(finished) => {
                 let Some(finished) = finished else { break ConnectionEnd::Transport("dispatch channel closed".into()) };
                 in_flight_ids.remove(&finished.request_id);
+                pending_attachments.remove(&finished.request_id);
                 if pending_file_pull.as_ref() == Some(&finished.request_id) {
                     pending_file_pull = None;
                 }
@@ -412,11 +442,21 @@ where
                 {
                     hello_done = response.error.is_none();
                     if let Some(ack) = hello_ack(response) {
+                        if domain.is_some_and(|channel| {
+                            !channel.domain_hello(ack.wire_minor, ack.granted, &ack.features)
+                        }) {
+                            break close(&mut ws, CloseReason::ProtocolError, &denial_tx).await;
+                        }
                         granted = ack.granted;
                         cloud_files = ack.wire_minor >= harw_protocol::cloud_files::WIRE_MINOR
                             && ack.features.iter().any(|f| f == harw_protocol::session_wire::features::CLOUD_FILES_V1);
                         background_results = pending.background_results && ack.granted.observe
                             && ack.features.iter().any(|f| f == harw_protocol::session_wire::features::BACKGROUND_RESULTS_V1);
+                        if domain.is_some() {
+                            negotiated = Some(ack);
+                        }
+                    } else if hello_done && domain.is_some() {
+                        break close(&mut ws, CloseReason::ProtocolError, &denial_tx).await;
                     }
                 }
                 let result = match finished.dispatched {
@@ -441,7 +481,7 @@ where
                                 session_id.clone(),
                                 Attachment {
                                     epoch: next_epoch,
-                                    pump: spawn_pump(session_id, next_epoch, source, frame_tx.clone(), limits.attachment_buffer),
+                                    pump: frames.spawn(session_id, next_epoch, source, background_results),
                                 },
                             ) {
                                 old.pump.abort();
@@ -461,28 +501,26 @@ where
                 }
             }
 
-            frame = frame_rx.recv() => {
-                let Some(mut outbound) = frame else { continue };
+            Ready::Frame(frame) => {
+                let Some(outbound) = frame else { continue };
                 let current = attachments.get(&outbound.session).map(|attachment| attachment.epoch);
                 if current != Some(outbound.epoch) {
                     // Frame of a detached or replaced attachment.
                     continue;
                 }
-                let terminal = match &outbound.envelope.frame {
-                    SessionFrame::Revoked => Some(CloseReason::Revoked),
-                    SessionFrame::HostDraining { .. } => Some(CloseReason::Draining),
-                    _ => None,
+                let message = match outbound.message {
+                    Ok(message) => message,
+                    Err(reason) => break close(&mut ws, reason, &denial_tx).await,
                 };
-                project_background_result(&mut outbound.envelope, background_results);
-                if let Err(end) = send(&mut ws, encode_frame(&outbound.envelope), WRITE_TIMEOUT, admission.as_deref(), &denial_tx, shutdown.as_mut()).await {
+                if let Err(end) = send(&mut ws, Ok(message), WRITE_TIMEOUT, admission.as_deref(), &denial_tx, shutdown.as_mut()).await {
                     break end;
                 }
-                if let Some(reason) = terminal {
+                if let Some(reason) = outbound.terminal {
                     break close(&mut ws, reason, &denial_tx).await;
                 }
             }
 
-            _ = ping.tick() => {
+            Ready::Ping => {
                 if let Err(end) = send(&mut ws, Ok(Message::Ping(Default::default())), WRITE_TIMEOUT, admission.as_deref(), &denial_tx, shutdown.as_mut()).await {
                     break end;
                 }
@@ -601,6 +639,11 @@ fn admit_request(
     let done_tx = done_tx.clone();
     let denial_tx = denial_tx.clone();
     let admission = admission.cloned();
+    let budget = admission.as_ref()
+        .and_then(|authority| authority.isolated_domain())
+        .and_then(|channel| channel.domain_limits())
+        .map(|(bytes, _)| bytes.min(limits.max_message_bytes));
+    let deadline = Instant::now() + domain::RPC_LIFETIME;
     tokio::spawn(async move {
         if admit_carrier(&denial_tx, || {
             admission
@@ -613,10 +656,26 @@ fn admit_request(
         }
         // After the operation enters its domain owner, it keeps that owner's
         // lifecycle. Transport retirement neither replays it nor fabricates an outcome.
-        let dispatched =
-            dispatch_ports_with_background_results(&ports, granted, background_results, request)
-                .await;
-        let Ok(delivery) = done_tx.reserve().await else {
+        let execute = async {
+            let dispatched = dispatch_ports_with_background_results(&ports, granted, background_results, request).await;
+            let delivery = done_tx.reserve_owned().await.ok()?;
+            Some((dispatched, delivery))
+        };
+        let completed = if budget.is_some() {
+            tokio::select! {
+                biased;
+                () = sleep_until(deadline) => {
+                    // Closing leaves the outcome unknown. A control operation
+                    // already committed by its owner must never be replayed.
+                    retire_carrier(&denial_tx, CloseReason::IdleTimeout);
+                    return;
+                }
+                result = execute => result,
+            }
+        } else {
+            execute.await
+        };
+        let Some((dispatched, delivery)) = completed else {
             return;
         };
         if admit_carrier(&denial_tx, || {
@@ -628,12 +687,16 @@ fn admit_request(
         {
             return;
         }
+        if budget.is_some_and(|bytes| !domain::fits(&dispatched, bytes)) {
+            retire_carrier(&denial_tx, CloseReason::MessageTooBig);
+            return;
+        }
         // Detach of an unknown session still answers; the writer ignores it.
-        delivery.send(Finished {
+        let _ = delivery.send(Finished {
             request_id: id,
             dispatched,
+            _slot: permit,
         });
-        drop(permit);
     });
     None
 }
@@ -678,40 +741,6 @@ fn admit_carrier(
         Some(reason) => Err(reason),
         None => Ok(()),
     }
-}
-
-/// Forward frames of one attachment into the shared outbound channel. Each
-/// frame first takes one of `buffer` slots, so this attachment never holds
-/// more than `buffer` frames ahead of the writer.
-fn spawn_pump(
-    session: SessionId,
-    epoch: u64,
-    mut source: Box<dyn FrameSource>,
-    frame_tx: mpsc::UnboundedSender<Outbound>,
-    buffer: usize,
-) -> JoinHandle<()> {
-    let slots = Arc::new(Semaphore::new(buffer.max(1)));
-    tokio::spawn(async move {
-        loop {
-            let Ok(slot) = Arc::clone(&slots).acquire_owned().await else {
-                break;
-            };
-            match source.next().await {
-                Ok(Some(envelope)) => {
-                    let outbound = Outbound {
-                        session: session.clone(),
-                        epoch,
-                        envelope,
-                        _slot: slot,
-                    };
-                    if frame_tx.send(outbound).is_err() {
-                        break;
-                    }
-                }
-                Ok(None) | Err(_) => break,
-            }
-        }
-    })
 }
 
 async fn send<S, F>(

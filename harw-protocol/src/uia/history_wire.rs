@@ -65,6 +65,42 @@ pub struct AssistantHistoryPage {
     pub submit_proof: Option<AssistantSubmitProof>,
 }
 
+/// The transcript's original capture time, with its stored precision.
+pub type AssistantHistoryRecordedAt = jiff::Timestamp;
+
+/// Returned only after negotiating assistant.history.recorded_at.v1. Keep the
+/// original history record and page shapes unchanged for strict older peers.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantObservedHistoryPage {
+    pub page: AssistantHistoryPage,
+    pub observations: Vec<AssistantRecordedItem>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantRecordedItem {
+    pub id: ItemId,
+    pub recorded_at: AssistantHistoryRecordedAt,
+}
+
+impl AssistantObservedHistoryPage {
+    /// Transcript order is authoritative even when a host's clock moves back.
+    pub fn validate(&self) -> Result<(), UiaProtocolError> {
+        self.page.validate()?;
+        if self.observations.len() != self.page.messages.len()
+            || self
+                .observations
+                .iter()
+                .zip(&self.page.messages)
+                .any(|(record, message)| record.id != message.id)
+        {
+            return Err(UiaProtocolError::Page);
+        }
+        Ok(())
+    }
+}
+
 impl AssistantHistoryPage {
     pub fn validate(&self) -> Result<(), UiaProtocolError> {
         self.instance.validate()?;

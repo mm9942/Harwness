@@ -21,15 +21,21 @@ use super::{
 pub(crate) mod discovery;
 #[cfg(feature = "onion-dod-client")]
 mod dod;
+#[cfg(feature = "onion-dod-client")]
+pub(crate) use dod::AssignmentVisit;
 #[cfg(all(unix, feature = "onion-files-client"))]
 mod files;
 #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
 mod fleet;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(crate) mod personal;
 mod receipts;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 mod rollover;
 #[cfg(all(test, target_os = "linux", feature = "onion"))]
 pub(crate) use rollover::FixtureCheckpoint;
+#[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+pub(crate) use rollover::FileCheckpointOwner;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 pub(super) use rollover::present as rollover_present;
 
@@ -195,6 +201,8 @@ impl PinnedSource {
         target: Target,
         pins: &str,
     ) -> Result<Self, String> {
+        #[cfg(all(target_os = "linux", any(feature = "eop-client", feature = "eop-client-gateway", feature = "eop-dual-plane")))]
+        crate::embedded_uia::profiled::client_target(&target, &enrollment.local.identity, pins)?;
         let Target::Node {
             alias,
             endpoint,
@@ -553,6 +561,10 @@ impl HostedConnector for PinnedSource {
     }
 
     fn verify(&self) -> Result<(), PortError> {
+        #[cfg(all(target_os = "linux", any(feature = "eop-client", feature = "eop-client-gateway", feature = "eop-dual-plane")))]
+        if !crate::embedded_uia::profiled::current() {
+            return Err(PortError::Revoked);
+        }
         let record = alias_store()
             .ok()
             .and_then(|store| store.get(&self.alias).ok().flatten())

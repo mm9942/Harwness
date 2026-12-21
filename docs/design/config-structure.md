@@ -135,6 +135,12 @@ host_lease_ttl_secs = 28800          # duration of a host work phase in seconds 
 ```
 
 Notes:
+- Remote OCR additionally requires an enabled OCR provider whose exact
+  public HTTPS host appears in `[network].allow_hosts`, along with current
+  network permission and host scope for the tool. A remote extraction sends
+  the PDF and may send its filename. An uploaded file may persist if a later
+  operation or the best-effort deletion fails. Use `remote_ocr = "off"`
+  for local extraction.
 - `[logging]`, `[tui]`, `[session]`, `[policy]`, `[tools.doc]`, `[skills]` are all optional tables;
   every field inside them has a hard-coded default so a bare `config.toml`
   with only `default_provider`/`default_model` remains valid (backward
@@ -401,20 +407,50 @@ skills, ordered by priority and name and capped at 1.5 KiB.
 does not launch a server. Runtime launch is permitted only after catalog,
 sandbox, and policy selection against a frozen per-run snapshot.
 
-`transport = "streamable_http"` is the default deployment choice for Harwness:
-it centralizes MCP upgrades, survives worker restarts, and fits shared Telegram
-and job-oriented workflows. Remote endpoints must use HTTPS (plain HTTP is
-loopback-only) and require the effective `NetworkAccess` permission. `stdio`
-is reserved for explicitly local worker integrations and additionally requires
-`ExecuteProcess`; it is started only through the Bubblewrap backend.
+An interactive TUI or one-shot root can attach enabled servers. A remote
+`streamable_http` server requires public HTTPS, `NetworkAccess` and an exact
+host entry in both the trusted profile and the effective sandbox. In the
+profile's `config.toml` include the host in the existing network table.
+
+```toml
+[network]
+allow_hosts = ["mcp.example.com"]
+```
+
+`research_web = "open"` alone grants no MCP access. Remote MCP uses a
+validated set of public addresses, the configured HTTPS hostname, direct
+connections and no redirects. A selected server sees the tool arguments.
+Successful results can enter model context and transcripts. Use a dedicated
+credential per destination. Interactive MCP accepts an explicit environment
+reference or an absolute private `file:` or `file-json:` reference below
+`<harw-home>/secrets/`. A failed lookup omits that server. The separate
+operator diagnostic `harw mcp check cloudflare` targets the fixed Cloudflare
+MCP URL directly and requires a configured credential.
+
+The local `stdio` transport requires `ExecuteProcess` and `ReadWorkspace`.
+It accepts a command and arguments without a URL or auth reference. Runtime
+launch uses the read-only Bubblewrap plan, a cleared environment, private
+network namespace and suppressed child stderr. Keep the workspace separate
+from the Harwness home directory. Install the executable in a path visible
+inside that plan. The child can read the exposed workspace, including any
+secrets you put there. Review commands, arguments and reachable local sockets
+before enabling the server. Missing isolation disables that integration.
 
 The standalone Harwness MCP listener, once enabled by the runtime composition,
 binds the validated loopback `mcp_listener.listen_addr` (default
-`127.0.0.1:1337`) with the fixed `/mcp` Streamable HTTP endpoint. Local channel
-and job-worker integrations therefore use `http://127.0.0.1:1337/mcp` by
-default; this is an endpoint identity, not a substitute for the separate HTTPS
-requirement for remote MCPs. A remote binding is rejected by configuration: it
-must terminate TLS and authenticate before forwarding into this local listener.
+`127.0.0.1:1337`) with the fixed `/mcp` Streamable HTTP endpoint. With only
+`--config-dir <root>` as the selected storage root, place file credentials
+under `<root>/secrets/`. A remote binding is rejected.
+
+Interactive loopback use requires an exact host entry and
+`[network].allow_private = true`. Review the other hosts covered by that
+profile-wide setting. Development endpoints can use HTTP or HTTPS on
+loopback without a bearer. To send a local bearer, configure the exact
+enabled listener URL, for example `http://127.0.0.1:1337/mcp`, and the same
+credential reference as one of its principals. This trusts the local host
+and the process controlling that socket. See the [provider and MCP data
+flows](../planning/pr180-persistent-uia/provider-mcp-egress.json) for other
+processing boundaries.
 
 ```toml
 # .harw/mcps/workflow.toml

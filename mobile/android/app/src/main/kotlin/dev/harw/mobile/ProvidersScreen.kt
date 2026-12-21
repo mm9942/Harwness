@@ -449,7 +449,7 @@ internal fun ProvidersScreen(
                 ) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(friendlyProviderError(validationText(v)))
-                        XaiVpnHint(v.outcome, route.baseUrl)
+                        XaiVpnHint(v.outcome, route)
                         Text(
                             if (validation.persisted) "Gespeicherte Route" else "Nicht gespeichert",
                             style = MaterialTheme.typography.labelMedium,

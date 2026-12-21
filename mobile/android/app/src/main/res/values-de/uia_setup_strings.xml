@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_setup">Einrichtung</string>
+    <string name="uia_setup_checked">Zugriff geprüft am %1$s</string>
+    <string name="uia_setup_empty">Keine Einrichtung geteilt.</string>
+    <string name="uia_setup_handoff">Übergabe am %1$s</string>
+    <string name="uia_setup_no_health">Keine Prüfergebnisse geteilt.</string>
+    <string name="uia_setup_snapshot">Lokale Momentaufnahme · %1$s</string>
+    <string name="uia_setup_config">Lokale Konfiguration gültig</string>
+    <string name="uia_setup_auth">Zugangsdaten-Datei privat</string>
+    <string name="uia_setup_storage">Lokaler Speicher bereit</string>
+    <string name="uia_setup_model">Modell lokal verfügbar</string>
+    <string name="uia_setup_assistant">Assistenz installiert</string>
+    <string name="uia_setup_yes">%1$s · ja</string>
+    <string name="uia_setup_no">%1$s · nein</string>
+    <string name="uia_setup_boundary">Die Prüfungen gelten für die lokale Einrichtung zum angegebenen Zeitpunkt. Die Verbindung zu Anbieter und Gateway wird getrennt geprüft.</string>
+</resources>

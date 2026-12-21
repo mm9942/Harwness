@@ -590,19 +590,24 @@ fn approved_record(
 
 fn require_exact_pin(text: &str, pending: &Pending) -> Result<bool, String> {
     let expected = hex_of(&pending.public_key);
-    let mut matching = text.lines().filter_map(|line| {
-        let line = line.trim();
-        if line.starts_with('#') {
-            return None;
-        }
-        let (node, key) = line.split_once('|')?;
-        (node.trim() == pending.node_id).then(|| key.trim())
-    });
-    match (matching.next(), matching.next()) {
-        (None, None) => Ok(false),
-        (Some(key), None) if key.eq_ignore_ascii_case(&expected) => Ok(true),
-        _ => Err("Die Node-ID hat eine widersprüchliche oder mehrdeutige Schlüsselbindung.".to_owned()),
+    let invalid = || "Die Peer-Datei hat eine ungültige oder mehrdeutige Schlüsselbindung.".to_owned();
+    if text.len() > MAX_APPROVAL_STORE_BYTES || crate::session_listener::parse_peers(text).1 != 0 {
+        return Err(invalid());
     }
+    let mut nodes = HashSet::new();
+    let mut keys = HashSet::new();
+    let mut found = false;
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')) {
+        let (node, key) = line.split_once('|').ok_or_else(invalid)?;
+        let (node, key) = (node.trim(), key.trim().to_ascii_lowercase());
+        if (node == pending.node_id) != (key == expected)
+            || !nodes.insert(node) || !keys.insert(key)
+        {
+            return Err(invalid());
+        }
+        found |= node == pending.node_id;
+    }
+    Ok(found)
 }
 
 fn approval_registry_records(registry: &DeviceRegistry) -> Result<Vec<DeviceRecord>, String> {
@@ -700,6 +705,9 @@ pub(crate) fn apply_approval(remote_dir: &Path, tenant: &str, pending: &Pending)
                 text.push('\n');
             }
             text.push_str(&format!("{}|{}\n", pending.node_id, hex_of(&pending.public_key)));
+            if !require_exact_pin(&text, pending)? {
+                return Err("Der neue Peer-Pin wurde nicht eindeutig gebunden.".to_owned());
+            }
             write_private_atomic(&peers_path, text.as_bytes())?;
         }
     }
@@ -723,6 +731,8 @@ pub(crate) fn apply_approval(remote_dir: &Path, tenant: &str, pending: &Pending)
 }
 
 mod client_route;
+#[cfg(test)]
+mod multiple_devices;
 
 /// Öffentliche Serverseite des Profils (nur öffentliche Werte).
 #[derive(Clone)]

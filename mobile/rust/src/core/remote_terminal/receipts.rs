@@ -25,6 +25,10 @@ pub(super) struct Scope {
     pub(super) server_pin: String,
     pub(super) caller: String,
     pub(super) caller_pin: String,
+    /// Absent only for static peers. A legacy record never becomes valid
+    /// under a managed enrollment just because both key pins still match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) enrollment: Option<harw_types::ContentDigest>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -195,6 +199,7 @@ mod tests {
             server_pin: "original".into(),
             caller: "phone".into(),
             caller_pin: "phone-pin".into(),
+            enrollment: None,
         };
         let store = Receipts::new(dir.path().into(), scope.clone()).unwrap();
         let receipt = MobileTerminalReceipt {
@@ -220,6 +225,10 @@ mod tests {
         assert_eq!(invoked.get(), 1);
         for scope in [
             Scope {
+                enrollment: Some(harw_types::ContentDigest::of(b"new-enrollment")),
+                ..scope.clone()
+            },
+            Scope {
                 server_pin: "changed".into(),
                 ..scope.clone()
             },
@@ -239,6 +248,32 @@ mod tests {
     }
 
     #[test]
+    fn terminal_open_recovery_requires_the_original_enrollment_even_with_unchanged_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = Scope {
+            server: "server".into(),
+            server_pin: "original".into(),
+            caller: "phone".into(),
+            caller_pin: "phone-pin".into(),
+            enrollment: Some(harw_types::ContentDigest::of(b"original")),
+        };
+        let receipt = MobileTerminalReceipt {
+            request_id: "03".repeat(16),
+            node_id: "server".into(),
+            profile: "ops".into(),
+            account: "nonroot".into(),
+            rows: 24,
+            cols: 80,
+        };
+        let open = |scope| Receipts::new(dir.path().into(), scope).unwrap();
+        open(original.clone()).save(&receipt).unwrap();
+        assert_eq!(open(original.clone()).list().unwrap(), vec![receipt]);
+        for enrollment in [None, Some(harw_types::ContentDigest::of(b"replacement"))] {
+            assert!(open(Scope { enrollment, ..original.clone() }).list().unwrap().is_empty());
+        }
+    }
+
+    #[test]
     fn remote_terminal_receipt_listing_keeps_valid_rows_beside_corruption() {
         let dir = tempfile::tempdir().unwrap();
         let store = Receipts::new(
@@ -248,6 +283,7 @@ mod tests {
                 server_pin: "original".into(),
                 caller: "phone".into(),
                 caller_pin: "phone-pin".into(),
+                enrollment: None,
             },
         )
         .unwrap();

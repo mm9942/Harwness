@@ -11,7 +11,7 @@ use crate::{
 };
 
 pub use harw_session_remote::{
-    AssistantConversationPage, AssistantConversationPageWithParts, AssistantSubmissionError, AssistantSubmitOutcome,
+    AssistantConversationObservation, AssistantConversationPage, AssistantConversationPageWithParts, AssistantSubmissionError, AssistantSubmitOutcome,
     MAX_ASSISTANT_SUBMIT_TEXT_BYTES,
 };
 
@@ -58,8 +58,21 @@ impl<'selection> AssistantConversation<'selection> {
         before: Option<&AssistantHistoryCursor>,
         limit: NonZeroU16,
     ) -> crate::Result<AssistantConversationPageWithParts> {
+        self.observed_page(before, limit).await.map(|row| row.page)
+    }
+
+    /// The same bounded read with exact stored record times when negotiated.
+    /// Keep a message's original record time when appending text fragments.
+    ///
+    /// # Errors
+    /// Rejects stale selections, foreign cursors and refused or revoked reads.
+    pub async fn observed_page(
+        &mut self,
+        before: Option<&AssistantHistoryCursor>,
+        limit: NonZeroU16,
+    ) -> crate::Result<AssistantConversationObservation> {
         self.channel
-            .history_with_parts(
+            .history_with_observations(
                 &self.selection.instance,
                 self.selection.config_revision,
                 before,
@@ -123,6 +136,23 @@ impl<'selection> AssistantConversation<'selection> {
             text,
         )?;
         AssistantSubmitIntent::new(intent, self.receipts)
+    }
+
+    /// Obtain the lookup-only identity before attempting the send. Encrypt
+    /// these bytes in platform-local storage before dispatch. Never transmit
+    /// them to another client, include them in logs or treat them as consent.
+    ///
+    /// # Errors
+    /// Fails for a retired visit or an intent prepared on a different proof.
+    pub fn encode_submit_checkpoint(
+        &self,
+        intent: &AssistantSubmitIntent,
+    ) -> crate::Result<Vec<u8>> {
+        self.channel.encode_submit_checkpoint(
+            &self.selection.instance,
+            self.selection.config_revision,
+            &intent.inner,
+        ).map_err(|error| SdkError::RemoteCall(RemoteCallErrorKind::from_port(error)))
     }
 
     /// Attempt this exact prepared request once.

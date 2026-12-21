@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="review_request">Examiner la demande</string>
+    <string name="review_risk">Risque · %1$s</string>
+    <string name="review_low">Faible</string>
+    <string name="review_medium">Moyen</string>
+    <string name="review_high">Élevé</string>
+    <string name="review_critical">Critique</string>
+    <string name="review_allow_once">Autoriser une fois</string>
+    <string name="review_approve">Approuver</string>
+    <string name="review_reject">Refuser</string>
+    <string name="review_expired">Expirée</string>
+    <string name="review_expires">Expire dans %1$s</string>
+    <string name="review_confirming">Confirmation…</string>
+    <string name="review_confirm">Confirmer la décision</string>
+    <string name="review_close">Fermer</string>
+    <string name="review_gone">Cette autorisation n’est plus disponible.</string>
+    <string name="review_done">Une décision a déjà été prise.</string>
+    <string name="review_timeout">Cette autorisation a expiré.</string>
+    <string name="review_refused">Le serveur a refusé cette décision.</string>
+    <string name="review_auth_title">Confirmer la décision pour Harw</string>
+    <string name="review_auth_cancelled">Authentification de l’appareil annulée.</string>
+    <string name="review_auth_start">Android n’a pas pu lancer l’authentification de l’appareil.</string>
+    <string name="review_auth_setup">Configurez la biométrie ou un verrouillage sécurisé pour confirmer les autorisations.</string>
+    <string name="review_auth_lock">Configurez un verrouillage sécurisé pour confirmer les autorisations.</string>
+    <string name="review_auth_error">Authentification de l’appareil · %1$s</string>
+    <string name="dod_live_warden">Marqueur Warden présent · %1$s. Cela ne permet pas à lui seul d’établir qui a gelé la cible.</string>
+</resources>

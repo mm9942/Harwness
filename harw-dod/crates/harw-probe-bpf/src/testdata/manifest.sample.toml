@@ -1,5 +1,5 @@
 schema_version = 1
-wire_abi_version = 1
+wire_abi_version = 2
 bpf_target = "bpfel"
 host_arch = "x86_64"
 clang_version = "fixture clang version 18.1.3"

@@ -94,7 +94,7 @@ internal data class SessionAlertDirectory(
 
 internal fun sessionAlertDirectory(state: WorkspaceState): SessionAlertDirectory? {
     val generation = state.generation ?: return null
-    if (!state.online || !state.sessionsLoaded || state.sessionSummariesGeneration != generation ||
+    if (!state.online || state.stopping || !state.sessionsLoaded || state.sessionSummariesGeneration != generation ||
         state.setupPending || state.forgetRequired || state.forgetting
     ) return null
     val scope = sessionHomeScope(state) ?: return null
@@ -102,16 +102,13 @@ internal fun sessionAlertDirectory(state: WorkspaceState): SessionAlertDirectory
 }
 
 internal data class SessionAlertTarget(val id: SessionHomeId, val kind: SessionAlertKind) {
-    // PendingIntent identity ignores extras. A scoped digest in its data URI separates
-    // equal session IDs across backends, accounts, and alert kinds without exposing them.
+    // Use a stable, opaque notification tag for replacing and withdrawing an
+    // alert. The separate one-use navigation token rotates on every revision.
     fun notificationTag(): String {
         val identity = "harw-session-alert-v1\n${id.scope.backend.name}\n${id.scope.profileId}\n${id.sessionId}\n${kind.name}"
         val digest = MessageDigest.getInstance("SHA-256").digest(identity.encodeToByteArray())
         return "session-alert:" + Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
     }
-
-    fun intentData(): Uri =
-        Uri.Builder().scheme("harw-alert").authority("session").appendPath(notificationTag()).build()
 }
 
 private const val ScopedAlertNotificationId = 1000
@@ -137,11 +134,15 @@ internal class HarwConnectionService : Service() {
     override fun onCreate() {
         super.onCreate()
         notifications = checkNotNull(getSystemService(NotificationManager::class.java))
+        installPersonalUiaChannel(harwDisplayContext(), notifications)
+        cancelPersonalUiaAlert(notifications)
+        // A killed process leaves notifications behind but no route authority.
+        activeSessionTags().forEach { notifications.cancel(it, ScopedAlertNotificationId) }
         notifications.createNotificationChannel(
-            NotificationChannel(ChannelId, getString(R.string.connection_channel), NotificationManager.IMPORTANCE_LOW),
+            NotificationChannel(ChannelId, harwDisplayContext().getString(R.string.connection_channel), NotificationManager.IMPORTANCE_LOW),
         )
         notifications.createNotificationChannel(
-            NotificationChannel(AlertChannelId, getString(R.string.notification_channel_sessions), NotificationManager.IMPORTANCE_HIGH),
+            NotificationChannel(AlertChannelId, harwDisplayContext().getString(R.string.notification_channel_sessions), NotificationManager.IMPORTANCE_HIGH),
         )
     }
 
@@ -290,14 +291,14 @@ internal class HarwConnectionService : Service() {
     }
 
     private fun observedConnectionText(observed: Observed): String? {
-        if (observed.forgetting) return getString(R.string.notification_forgetting)
-        if (observed.stopping) return getString(R.string.notification_disconnecting)
+        if (observed.forgetting) return harwDisplayContext().getString(R.string.notification_forgetting)
+        if (observed.stopping) return harwDisplayContext().getString(R.string.notification_disconnecting)
         return when (observed.phase) {
-            ConnectionPhase.CONNECTING -> getString(R.string.notification_connecting)
-            ConnectionPhase.CONNECTED -> getString(R.string.notification_connected)
+            ConnectionPhase.CONNECTING -> harwDisplayContext().getString(R.string.notification_connecting)
+            ConnectionPhase.CONNECTED -> harwDisplayContext().getString(R.string.notification_connected)
             ConnectionPhase.RECONNECTING -> reconnectAttemptArg(observed.attempt)
-                ?.let { getString(R.string.notification_reconnecting_attempt, it) }
-                ?: getString(R.string.notification_reconnecting)
+                ?.let { harwDisplayContext().getString(R.string.notification_reconnecting_attempt, it) }
+                ?: harwDisplayContext().getString(R.string.notification_reconnecting)
             else -> null
         }
     }
@@ -330,6 +331,16 @@ internal class HarwConnectionService : Service() {
                 launch { observeAlerts(localConnection, localAlertTracker) }
                 launch {
                     try {
+                        observePersonalUiaAlerts(this@HarwConnectionService, connection, notifications)
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        connection.personalUiaAlerts.stop()
+                        cancelPersonalUiaAlert(notifications)
+                    }
+                }
+                launch {
+                    try {
                         observeDodAlerts(this@HarwConnectionService, connection, notifications)
                     } catch (error: Exception) {
                         if (error is kotlinx.coroutines.CancellationException) throw error
@@ -340,63 +351,81 @@ internal class HarwConnectionService : Service() {
         }
     }
 
+    private fun activeSessionTags(): Set<String> = runCatching {
+        notifications.activeNotifications.mapNotNull { item ->
+            item.tag?.takeIf { item.id == ScopedAlertNotificationId && it.startsWith("session-alert:") }
+        }.toSet()
+    }.getOrDefault(emptySet())
+
     private suspend fun observeAlerts(source: HarwConnection, tracker: SessionAlertTracker) {
         var previous: SessionAlertDirectory? = null
-        val posted = mutableSetOf<SessionAlertTarget>()
+        val posted = mutableMapOf<SessionAlertTarget, SessionAlertVisit>()
         fun cancelAlert(target: SessionAlertTarget) {
+            sessionAlertLinks.withdraw(target)
             notifications.cancel(target.notificationTag(), ScopedAlertNotificationId)
             posted.remove(target)
         }
         try {
             source.state.map(::sessionAlertDirectory).distinctUntilChanged().collect { directory ->
                 if (directory?.scope != previous?.scope || directory?.generation != previous?.generation) {
-                    posted.toList().forEach(::cancelAlert)
+                    posted.keys.toList().forEach(::cancelAlert)
                     tracker.reset()
                 }
                 previous = directory
                 directory ?: return@collect
                 val (alerts, cleared) = tracker.update(directory.sessions)
-                val present = directory.sessions.mapTo(hashSetOf()) { it.sessionId }
-                posted.filter { it.id.sessionId !in present }.forEach(::cancelAlert)
+                val stale = posted.filterValues { !it.current(directory) }
+                val visible by lazy { activeSessionTags() }
+                for ((target, old) in stale) {
+                    // The same pending session may acquire a new revision. Renew
+                    // only a still-visible notification without re-alerting or
+                    // reviving a dismissed or already consumed destination.
+                    val replacement = old.replacement(directory)
+                    if (replacement != null && target.notificationTag() in visible &&
+                        sessionAlertLinks.owns(target, old) && notifications.areNotificationsEnabled() &&
+                        replacement.current(sessionAlertDirectory(source.state.value)) &&
+                        runCatching { postAlert(replacement) }.isSuccess
+                    ) {
+                        posted[target] = replacement
+                    } else cancelAlert(target)
+                }
                 for (id in cleared) {
                     cancelAlert(SessionAlertTarget(SessionHomeId(directory.scope, id), SessionAlertKind.Approval))
                 }
                 if (notifications.areNotificationsEnabled()) {
                     alerts.forEach { alert ->
                         val target = SessionAlertTarget(SessionHomeId(directory.scope, alert.sessionId), alert.kind)
-                        if (directory.authorizes(target.id)) {
-                            postAlert(target)
-                            posted += target
+                        val visit = directory.visit(target)
+                        if (visit != null && visit.current(sessionAlertDirectory(source.state.value))) {
+                            if (runCatching { postAlert(visit) }.isSuccess) posted[target] = visit
+                            else sessionAlertLinks.withdraw(target)
                         }
                     }
                 }
             }
         } finally {
-            posted.toList().forEach(::cancelAlert)
+            posted.keys.toList().forEach(::cancelAlert)
             tracker.reset()
         }
     }
 
     // Kein Titel und kein Projektname: die Meldung erscheint auch auf dem gesperrten Bildschirm.
-    private fun postAlert(alert: SessionAlertTarget) {
+    private fun postAlert(visit: SessionAlertVisit) {
+        val alert = visit.target
         val open = PendingIntent.getActivity(
             this,
             ScopedAlertNotificationId,
             Intent(this, MainActivity::class.java)
                 .setAction(OpenSessionAlertAction)
-                .setData(alert.intentData())
-                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                .putExtra(ExtraOpenSession, alert.id.sessionId)
-                .putExtra(ExtraAlertBackend, alert.id.scope.backend.name)
-                .putExtra(ExtraAlertProfile, alert.id.scope.profileId)
-                .putExtra(ExtraAlertKind, alert.kind.name),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+                .setData(Uri.parse(sessionAlertLinks.issue(alert, visit)))
+                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_ONE_SHOT,
         )
         val approval = alert.kind == SessionAlertKind.Approval
         val notification = NotificationCompat.Builder(this, AlertChannelId)
             .setSmallIcon(R.drawable.ic_harw_notification)
-            .setContentTitle(getString(if (approval) R.string.notification_approval_title else R.string.notification_turn_done_title))
-            .setContentText(getString(if (approval) R.string.notification_approval_text else R.string.notification_turn_done_text))
+            .setContentTitle(harwDisplayContext().getString(if (approval) R.string.notification_approval_title else R.string.notification_turn_done_title))
+            .setContentText(harwDisplayContext().getString(if (approval) R.string.notification_approval_text else R.string.notification_turn_done_text))
             .setContentIntent(open)
             .setAutoCancel(true)
             .setOnlyAlertOnce(true)
@@ -408,7 +437,7 @@ internal class HarwConnectionService : Service() {
     }
 
     private fun notification(text: Int): Notification =
-        notification(getString(text), stopAction = true, batteryAction = false)
+        notification(harwDisplayContext().getString(text), stopAction = true, batteryAction = false)
 
     private fun notification(text: String, stopAction: Boolean, batteryAction: Boolean): Notification {
         val open = PendingIntent.getActivity(
@@ -421,21 +450,21 @@ internal class HarwConnectionService : Service() {
         )
         val builder = NotificationCompat.Builder(this, ChannelId)
             .setSmallIcon(R.drawable.ic_harw_notification)
-            .setContentTitle(getString(R.string.notification_title))
+            .setContentTitle(harwDisplayContext().getString(R.string.notification_title))
             .setContentText(text)
             .setContentIntent(open)
             .setOnlyAlertOnce(true)
             .setOngoing(true)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
         if (stopAction) {
-            builder.addAction(0, getString(R.string.notification_stop), stop)
+            builder.addAction(0, harwDisplayContext().getString(R.string.notification_stop), stop)
         }
         if (batteryAction) {
             val battery = PendingIntent.getActivity(
                 this, 3, Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
                 PendingIntent.FLAG_IMMUTABLE,
             )
-            builder.addAction(0, getString(R.string.notification_battery), battery)
+            builder.addAction(0, harwDisplayContext().getString(R.string.notification_battery), battery)
         }
         return builder.build()
     }
@@ -447,9 +476,6 @@ internal class HarwConnectionService : Service() {
 
         const val OpenSessionAlertAction = "dev.harw.mobile.OPEN_SESSION_ALERT"
         const val ExtraOpenSession = "dev.harw.mobile.OPEN_SESSION"
-        const val ExtraAlertBackend = "dev.harw.mobile.ALERT_BACKEND"
-        const val ExtraAlertProfile = "dev.harw.mobile.ALERT_PROFILE"
-        const val ExtraAlertKind = "dev.harw.mobile.ALERT_KIND"
         private const val ConnectAction = "dev.harw.mobile.CONNECT"
         private const val ConnectSelectedAction = "dev.harw.mobile.CONNECT_SELECTED"
         private const val ExtraProfileId = "dev.harw.mobile.SESSION_PROFILE_ID"

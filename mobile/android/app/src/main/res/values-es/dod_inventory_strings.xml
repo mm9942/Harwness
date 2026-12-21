@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_inventory_count">Informes de sensores previstos · %1$d de %2$d presentes</string>
+    <string name="dod_inventory_missing">Informe ausente · %1$s</string>
+    <string name="session_query_upgrade">El servicio Onion de listas de sesiones no está disponible. Comprueba la conexión y si el servidor admite consultas de sesión aisladas.</string>
+</resources>

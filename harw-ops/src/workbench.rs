@@ -53,6 +53,9 @@
 
 use std::path::{Path, PathBuf};
 
+/// Approved assistant reminders and bounded read-only source checks.
+pub mod agenda;
+
 use harw_knowledge::workbench::{
     self, HypothesisStatus, PinState, Retention, Workbench, WorkbenchScope,
 };

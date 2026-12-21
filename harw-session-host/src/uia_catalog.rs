@@ -22,6 +22,16 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::HostError;
 
+mod inbox;
+pub(crate) use inbox::ReadPosition;
+mod avatar;
+pub use avatar::{PersonalAvatar, MAX_AVATAR_INPUT_BYTES};
+mod lifecycle;
+pub use lifecycle::{PersonalUiaLifecycle, PersonalUiaState, LifecycleChange};
+
+mod settings;
+pub use settings::PersonalUiaDeviceChoices;
+
 const VERSION: u8 = 1;
 const MAX_RECORD_BYTES: usize = 16 * 1024;
 const LOCK_NAME: &str = ".catalog.lock";
@@ -43,6 +53,13 @@ pub struct PersonalUiaRecord {
     /// stays authoritative until the coordinator commits a new revision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_policy: Option<PersonalUiaProfilePolicy>,
+    /// Host clock at initial publication. Legacy records without that
+    /// observation keep an unknown creation time across all revisions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<jiff::Timestamp>,
+    /// Old active records keep their exact bytes in all receipt commitments.
+    #[serde(default, skip_serializing_if = "PersonalUiaLifecycle::is_legacy")]
+    pub lifecycle: PersonalUiaLifecycle,
 }
 
 /// The profile may select models at these confirmed processing destinations.
@@ -50,6 +67,10 @@ pub struct PersonalUiaRecord {
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PersonalUiaProfilePolicy {
+    /// When present, only exact locally reviewed choices may replace the
+    /// active index. The gateway profile no longer selects arbitrary models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_choices: Option<PersonalUiaDeviceChoices>,
     pub owner_device: harw_types::DeviceId,
     pub membership_revision: u64,
     pub destinations: std::collections::BTreeMap<String, ContentDigest>,
@@ -57,7 +78,8 @@ pub struct PersonalUiaProfilePolicy {
 
 impl PersonalUiaProfilePolicy {
     fn validates(&self, route: &PersonalUiaModelRoute) -> bool {
-        self.membership_revision != 0
+        self.device_choices.as_ref().is_none_or(|menu| menu.validates(self, route))
+            && self.membership_revision != 0
             && (1..=8).contains(&self.destinations.len())
             && self.destinations.contains_key(route.provider.as_str())
             && self.destinations.keys().all(|provider| {
@@ -130,6 +152,7 @@ impl SessionOwner {
 pub struct PersonalUiaCatalog {
     directory: File,
     profile_route_guard: std::sync::OnceLock<Box<ProfileRouteGuard>>,
+    custody_guard: std::sync::OnceLock<Box<ProfileRouteGuard>>,
 }
 
 type ProfileRouteGuard = dyn Fn(&PersonalUiaRecord) -> bool + Send + Sync;
@@ -157,6 +180,7 @@ impl PersonalUiaCatalog {
         Ok(Self {
             directory,
             profile_route_guard: std::sync::OnceLock::new(),
+            custody_guard: std::sync::OnceLock::new(),
         })
     }
 
@@ -186,6 +210,19 @@ impl PersonalUiaCatalog {
             .map_err(|_| HostError::Revoked)
     }
 
+    /// Require possession of the host-local receiver secret on each read
+    /// of an imported binding, including history, delivery and submission.
+    /// Never authorize custody from caller-provided presentation data.
+    ///
+    /// # Errors
+    /// The guard is immutable over a mounted catalog's lifetime.
+    pub fn install_custody_guard(
+        &self,
+        guard: impl Fn(&PersonalUiaRecord) -> bool + Send + Sync + 'static,
+    ) -> Result<(), HostError> {
+        self.custody_guard.set(Box::new(guard)).map_err(|_| HostError::Revoked)
+    }
+
     /// Read one exact instance in its authenticated owner scope.
     ///
     /// # Errors
@@ -210,6 +247,9 @@ impl PersonalUiaCatalog {
         Ok(self.read(&instance.key)?.filter(|record| {
             record.coordinator_node == instance.coordinator.node
                 && record.coordinator_key == instance.coordinator.key_fingerprint
+                && record.lifecycle.visible_at(instance.coordinator.epoch)
+                && (record.lifecycle.host.is_none()
+                    || self.custody_guard.get().is_some_and(|guard| guard(record)))
         }))
     }
 
@@ -236,7 +276,7 @@ impl PersonalUiaCatalog {
         action: impl FnOnce() -> Result<T, HostError>,
     ) -> Result<T, HostError> {
         if expected.is_empty()
-            || expected.len() > usize::from(harw_protocol::uia::MAX_DISCOVERY_LIMIT)
+            || expected.len() > harw_protocol::uia::MAX_PROFILE_ASSISTANTS
         {
             return Err(HostError::Revoked);
         }
@@ -265,7 +305,8 @@ impl PersonalUiaCatalog {
 
     /// The caller holds this catalog's read lock over the exact record.
     pub(crate) fn current_turn_route(&self, current: &PersonalUiaRecord) -> bool {
-        current.model_route.is_some()
+        current.is_active()
+            && current.model_route.is_some()
             && (current.profile_policy.is_none()
                 || self
                     .profile_route_guard
@@ -355,6 +396,14 @@ impl PersonalUiaCatalog {
 
         let _lock = self.lock(exact.is_some())?;
         let current = self.read_entry(&record.instance, Path::new(&name))?;
+        // A definition edit or an approved profile change can never resume
+        // a paused assistant or change the custody of a released instance.
+        if !record.is_active()
+            || current.as_ref().map(|old| &old.lifecycle)
+                .map_or_else(|| !record.lifecycle.is_legacy(), |old| old != &record.lifecycle)
+        {
+            return Err(HostError::Revoked);
+        }
         if exact.is_some_and(|snapshot| current.as_ref() != Some(snapshot)) {
             return Err(HostError::Revoked);
         }
@@ -373,12 +422,13 @@ impl PersonalUiaCatalog {
             ));
         }
         if current.as_ref().is_some_and(|old| {
-            old.coordinator_node != record.coordinator_node
+            old.created_at != record.created_at
+                || old.coordinator_node != record.coordinator_node
                 || old.coordinator_key != record.coordinator_key
                 || old.canonical_session != record.canonical_session
         }) {
             return Err(HostError::Denied(
-                "personal UIA coordinator and session are fixed".into(),
+                "personal UIA creation time, coordinator and session are fixed".into(),
             ));
         }
         if current.as_ref().is_some_and(|old| {
@@ -451,6 +501,12 @@ impl PersonalUiaCatalog {
         };
         coordinator.validate().map_err(|_| ())?;
         record.definition.validate().map_err(|_| ())?;
+        record.lifecycle.validate()?;
+        if record.profile_policy.as_ref().and_then(|p| p.device_choices.as_ref())
+            .is_some_and(|menu| menu.approved_revision > record.config_revision)
+        {
+            return Err(());
+        }
         if record.model_route.as_ref().is_some_and(|route| !route.is_valid()) {
             return Err(());
         }
@@ -558,17 +614,11 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn catalog_fences_revision_scope_and_canonical_session()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let directory = tempfile::Builder::new()
-            .permissions(Permissions::from_mode(0o700))
-            .tempdir()?;
-        let writer = PersonalUiaCatalog::open(directory.path())?;
-        let other_writer = PersonalUiaCatalog::open(directory.path())?;
+    pub(super) fn test_record() -> Result<PersonalUiaRecord, Box<dyn std::error::Error>> {
         let first = NonZeroU64::MIN;
-        let second = first.checked_add(1).ok_or("revision overflow")?;
-        let mut record = PersonalUiaRecord {
+        Ok(PersonalUiaRecord {
+            created_at: None,
+            lifecycle: Default::default(),
             profile_policy: None,
             instance: AssistantInstanceKey {
                 scope: AssistantScope {
@@ -589,7 +639,20 @@ mod tests {
             },
             config_revision: first,
             model_route: None,
-        };
+        })
+    }
+
+    #[test]
+    fn catalog_fences_revision_scope_and_canonical_session()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::Builder::new()
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir()?;
+        let writer = PersonalUiaCatalog::open(directory.path())?;
+        let other_writer = PersonalUiaCatalog::open(directory.path())?;
+        let first = NonZeroU64::MIN;
+        let second = first.checked_add(1).ok_or("revision overflow")?;
+        let mut record = test_record()?;
 
         // Old records must retain their exact serialization for existing
         // receipts and launch-authority digests.
@@ -598,8 +661,10 @@ mod tests {
                 .get("profile_policy")
                 .is_none()
         );
+        assert!(serde_json::to_value(&record)?.get("created_at").is_none());
         let mut opted_in = record.clone();
         let policy = PersonalUiaProfilePolicy {
+            device_choices: None,
             owner_device: harw_types::DeviceId::try_from_str("device")?,
             membership_revision: 1,
             destinations: [("approved".to_owned(), ContentDigest::of(b"target"))].into(),
@@ -624,6 +689,9 @@ mod tests {
         catalog.compare_and_set(None, &opted_in)?;
         let mut next = opted_in.clone();
         next.config_revision = second;
+        next.created_at = Some(jiff::Timestamp::now());
+        assert!(catalog.compare_and_set(Some(first), &next).is_err());
+        next.created_at = None;
         next.model_route.as_mut().ok_or("missing route")?.model = ModelId::try_from_str("next")?;
         let reader = catalog.try_read_lock()?;
         assert!(matches!(

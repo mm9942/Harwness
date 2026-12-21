@@ -299,16 +299,43 @@ pub fn run(args: &AttachArgs, home_override: Option<PathBuf>) -> Result<(), Stri
 }
 
 /// Runs the existing client entry for the embedded Client process profile.
+#[cfg(all(target_os = "linux", any(feature = "eop-client", feature = "eop-client-gateway", feature = "eop-dual-plane")))]
 pub(crate) fn run_embedded_client(
     args: &AttachArgs,
-    home_override: Option<PathBuf>,
+    home: PathBuf,
 ) -> Result<(), String> {
     if args.host.is_none() {
         return Err("embedded client requires an explicitly configured Onion host alias".to_owned());
     }
     let target = resolve_target(args)?;
     require_onion_client_target(&target)?;
-    run_target(args, home_override, target)
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2).enable_all().build()
+        .map_err(|error| error.to_string())?;
+    runtime.block_on(async move {
+        let visit = async move {
+            let source = Arc::new(hosted::PinnedSource::load(home, target).await?);
+            if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+                return harw_tui::hosted::run_hosted_attach(
+                    source, args.session.clone(), harw_tui::TuiClientSources::default(),
+                ).await.map_err(|error| error.to_string());
+            }
+            let options = ConnectOptions::new("harw attach").with_background_results();
+            let port: Arc<dyn SessionPort> = Arc::new(
+                source.connect_port(options).await.map_err(|error| error.to_string())?,
+            );
+            let session = match &args.session {
+                Some(query) => Some(resolve_session(port.as_ref(), query).await.map_err(|error| error.to_string())?),
+                None => None,
+            };
+            run_attach(port, session).await.map_err(|error| error.to_string())
+        };
+        tokio::select! {
+            biased;
+            () = crate::embedded_uia::profiled::withdrawn() => Err("embedded client grant withdrawn".into()),
+            result = visit => result,
+        }
+    })
 }
 
 fn require_onion_client_target(target: &Target) -> Result<(), String> {

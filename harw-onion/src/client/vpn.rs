@@ -126,6 +126,15 @@ impl ProtectedOnionClient {
         .map(|io| crate::DialedOnionStream { io, locator: target.clone() })
     }
 
+    /// Preserve the protected network owner, selected locator and isolation
+    /// group through the authenticated application handshake.
+    pub async fn dial_hub_sealed(
+        &self, target: &OnionLocator, scope: IsolationScope, timeout: Duration,
+    ) -> Result<crate::DialedIsolatedOnionStream, OnionError> {
+        self.dial_hub_isolated(target, scope, timeout).await
+            .map(|io| crate::DialedIsolatedOnionStream { io, locator: target.clone(), scope })
+    }
+
     /// Dial the exact DoD locator in the protected Tor context.
     pub async fn dial_hub_dod(
         &self,

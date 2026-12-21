@@ -245,6 +245,8 @@ async fn prepare(
         member,
         display_name,
         record: PersonalUiaRecord {
+            created_at: None,
+            lifecycle: Default::default(),
             profile_policy: None,
             instance,
             coordinator_node: node,
@@ -403,12 +405,21 @@ impl ProvisionPlan {
         let _grants = private_child(&instance_state, "grants")?;
         let _transcripts = private_child(&instance_state, "transcripts")?;
         match catalog.read(&self.record.instance)? {
-            Some(existing) if existing == self.record => {}
-            Some(_) => return Err(HostError::Revoked),
+            Some(existing) => {
+                // Publication is idempotent even after an interrupted directory
+                // sync. Never derive a creation instant from a retry or a preview.
+                let mut expected = self.record.clone();
+                expected.created_at = existing.created_at;
+                if existing != expected {
+                    return Err(HostError::Revoked);
+                }
+            }
             None if already_published => return Err(HostError::Revoked),
             None => {
                 self.require_fresh_session()?;
-                catalog.compare_and_set(None, &self.record)?;
+                let mut record = self.record.clone();
+                record.created_at = Some(jiff::Timestamp::now());
+                catalog.compare_and_set(None, &record)?;
             }
         }
         // A retry can observe a prior write whose directory sync failed.
@@ -580,6 +591,8 @@ mod tests {
                 issued_revision: 1,
             },
             record: PersonalUiaRecord {
+                created_at: None,
+                lifecycle: Default::default(),
                 profile_policy: None,
                 instance: AssistantInstanceKey {
                     instance_id: ids.instance,
@@ -667,12 +680,17 @@ mod tests {
                 .map_err(ctx("read rejected fixture"))?
                 .is_none(),
         );
-        assert!(
-            catalog
-                .read(&first.record.instance)
-                .map_err(ctx("read committed fixture"))?
-                .as_ref()
-                == Some(&first.record),
+        let mut published = some_or(
+            catalog.read(&first.record.instance).map_err(ctx("read committed fixture"))?,
+            "committed fixture",
+        )?;
+        let created = some_or(published.created_at.take(), "publication time")?;
+        assert!(published == first.record);
+        first.publish().map_err(ctx("retry preserved timestamp"))?;
+        assert_eq!(
+            catalog.read(&first.record.instance).map_err(ctx("read retried fixture"))?
+                .and_then(|row| row.created_at),
+            Some(created),
         );
         let mut second = different;
         second.slot = StoreSlot::Independent;

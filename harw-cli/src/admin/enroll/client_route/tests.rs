@@ -124,6 +124,68 @@ mod managed {
         Ok((record, after))
     }
 
+    // Place the current Commit in a sealed page. Every later reservation
+    // aborts, exercising replay across the page boundary and the hot tail.
+    fn archived(
+        remote: &Path,
+        key: &PqdsaKeyPair,
+        first: &SignedOffer,
+        anchor: [u8; 32],
+        active: [u8; 32],
+        image: &Value,
+    ) -> TestResult<Value> {
+        use harw_session_remote::rollover::archive::DecisionArchive;
+        let mut lineage = active;
+        let mut transitions = vec![image["history"][0].clone()];
+        for generation in 3u8..=18 {
+            let mut address = vec![generation; 32];
+            let checksum = [b".onion checksum".as_slice(), address.as_slice(), &[3]].concat();
+            let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA3_256, &checksum);
+            address.extend_from_slice(&hash.as_ref()[..2]);
+            address.push(3);
+            let host = data_encoding::BASE32_NOPAD
+                .encode(&address)
+                .to_ascii_lowercase();
+            let stamp = u64::from(generation) * 1000;
+            let offer = RouteOffer {
+                version: VERSION,
+                scope: first.offer.scope.clone(),
+                prior: first.offer.candidate.clone(),
+                prior_record: active,
+                prior_lineage: lineage,
+                prior_high_water: u64::from(generation) - 1,
+                candidate: RouteVersion {
+                    generation: u64::from(generation),
+                    locator: format!("{host}.onion:443"),
+                },
+                rotation_id: [generation + 20; 16],
+                probe_nonce: [generation + 20; 32],
+                not_before_ms: stamp,
+                expires_at_ms: stamp + 100,
+            };
+            let decision = RouteDecision {
+                version: VERSION,
+                offer_digest: offer.commitment()?,
+                rotation_id: offer.rotation_id,
+                candidate_generation: offer.candidate.generation,
+                decided_at_ms: stamp + 120,
+                decision_epoch: u64::from(generation) - 1,
+                kind: DecisionKind::Abort,
+            };
+            lineage = decision.commitment()?;
+            transitions.push(json!({
+                "offer":SignedOffer{signature:sign(key,&offer.transcript()?)?,offer},
+                "decision":SignedDecision{signature:sign(key,&decision.transcript()?)?,decision},
+                "stage":null,
+            }));
+        }
+        let archive = DecisionArchive::seal(&fs::File::open(remote)?, anchor, &mut transitions)?;
+        assert!(!archive.is_empty());
+        Ok(json!({
+            "version":VERSION,"anchor":anchor,"archive":archive,"history":transitions,"pending":null,"staged":null,
+        }))
+    }
+
     #[test]
     fn managed_enrollment_follows_only_retained_signed_commits_across_restart() -> TestResult {
         let dir = tempfile::tempdir()?;
@@ -171,6 +233,11 @@ mod managed {
                 "journal_directory": remote,
                 "genesis": genesis,
                 "provision": true,
+                "operator": {
+                    "directory":remote.join("operator"),"generation":2,
+                    "state":remote.join("plan-state"),"cache":remote.join("plan-cache"),
+                    "nickname":"managed","offer_lifetime_ms":10000,"drain_ms":5000,
+                },
                 "publications": [
                     {"locator": CURRENT, "state": remote.join("a"), "cache": remote.join("b"), "nickname": "old"},
                     {"locator": CANDIDATE, "state": remote.join("c"), "cache": remote.join("d"), "nickname": "new"}
@@ -237,6 +304,38 @@ mod managed {
                 .deep_link("request", &remote, "other-tenant")
                 .is_err()
         );
+        let mut bad_stage = after.clone();
+        bad_stage["history"][0]["stage"]["observed_at_ms"] = json!(151);
+        write_json(&state, &bad_stage)?;
+        assert!(profile(&restarted, &remote).is_err());
+        let sealed = archived(&remote, &key, &offer, anchor, record, &after)?;
+        write_json(&state, &sealed)?;
+        assert_eq!(profile(&restarted, &remote)?["onion"], CANDIDATE);
+        let mut damaged = sealed.clone();
+        damaged["archive"]["pages"][0] = json!(vec![7; 32]);
+        write_json(&state, &damaged)?;
+        assert!(profile(&restarted, &remote).is_err());
+        write_json(&state, &after)?;
+        for marker in [
+            "controller-v1.withdrawn",
+            "required-decision-v1.pending",
+            "required-recipients-v1.json",
+        ] {
+            write_json(&remote.join(marker), &json!({}))?;
+            assert!(profile(&restarted, &remote).is_err());
+            fs::remove_file(remote.join(marker))?;
+        }
+        let path = restarted.rollover_config.as_ref().ok_or("config")?;
+        let original: Value = serde_json::from_slice(&fs::read(path)?)?;
+        let mut stale = original.clone();
+        stale["retained_checkpoint"] = json!(vec![8; 32]);
+        write_json(path, &stale)?;
+        assert!(profile(&restarted, &remote).is_err());
+        stale = original.clone();
+        stale["operator"]["generation"] = json!(99);
+        write_json(path, &stale)?;
+        assert!(profile(&restarted, &remote).is_err());
+        write_json(path, &original)?;
         let mut wrong_host = restarted.clone();
         wrong_host.public_key_hex = "03".repeat(ML_DSA_65_PUBLIC_KEY_LEN);
         assert!(profile(&wrong_host, &remote).is_err());

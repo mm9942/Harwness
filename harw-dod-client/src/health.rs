@@ -228,6 +228,10 @@ pub struct HealthReport {
     /// Sensor rows (at most [`MAX_SENSORS`]).
     #[serde(default)]
     pub sensors: Vec<SensorHealthEntry>,
+    /// Configured row identifiers, captured before polling. An older or
+    /// incomplete report cannot establish which sensors are absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_sensors: Option<Vec<String>>,
     /// The bounded reader omitted additional producer rows.
     #[serde(skip)]
     pub sensors_truncated: bool,
@@ -262,6 +266,30 @@ impl HealthReport {
             .count()
     }
 
+    /// Omitted registrations within this report. Consumers must still check
+    /// source custody and report age before displaying current absence.
+    #[must_use]
+    pub fn missing_sensors(&self) -> Option<Vec<&str>> {
+        let ids = self.expected_sensors.as_deref()?;
+        let mut seen = std::collections::BTreeSet::new();
+        if self.schema_version != SCHEMA_V1
+            || self.sensors_truncated
+            || !harw_types::dod_health::valid_sensor_inventory(ids)
+            || self
+                .sensors
+                .iter()
+                .any(|sensor| ids.binary_search(&sensor.id).is_err() || !seen.insert(&sensor.id))
+        {
+            return None;
+        }
+        Some(
+            ids.iter()
+                .filter(|id| !self.sensors.iter().any(|row| row.id == **id))
+                .map(String::as_str)
+                .collect(),
+        )
+    }
+
     fn sanitized(mut self) -> Self {
         let label = |value: Option<String>| {
             value
@@ -272,6 +300,9 @@ impl HealthReport {
         self.profile = label(self.profile);
         self.sensors_truncated |= self.sensors.len() > MAX_SENSORS;
         self.sensors.truncate(MAX_SENSORS);
+        if self.missing_sensors().is_none() {
+            self.expected_sensors = None;
+        }
         for sensor in &mut self.sensors {
             sensor.id = sanitize(&sensor.id, MAX_LABEL_BYTES, '?');
             sensor.degrade_reason = sensor
@@ -400,6 +431,37 @@ mod tests {
         "ipc": {"probes_connected": 1, "events_total": 40, "dropped_total": 2},
         "added_later": {"ignored": true}
     }"#;
+
+    #[test]
+    fn configured_inventory_is_independent_of_poll_results_and_never_partially_trusted()
+    -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("health.json");
+        let read = |expected: Vec<&str>| -> Result<HealthReport, Box<dyn std::error::Error>> {
+            fs::write(
+                &path,
+                serde_json::to_vec(&serde_json::json!({
+                    "schema_version": 1, "written_at": "2026-10-28T10:00:00Z",
+                    "expected_sensors": expected,
+                    "sensors": [{"id":"cpu-0", "health":"degraded"}],
+                }))?,
+            )?;
+            read_health(&path)?.ok_or_else(|| "report".into())
+        };
+        let mut report = read(vec!["cpu-0", "listener-0"])?;
+        assert_eq!(report.missing_sensors(), Some(vec!["listener-0"]));
+        report.sensors_truncated = true;
+        assert_eq!(report.missing_sensors(), None);
+        for invalid in [
+            vec![],
+            vec!["x"],
+            vec!["cpu-0", "cpu-0"],
+            vec!["cpu-0", "x\n"],
+        ] {
+            assert!(read(invalid)?.expected_sensors.is_none());
+        }
+        Ok(())
+    }
 
     #[test]
     fn parses_sanitizes_and_tolerates_unknown_states() -> TestResult {

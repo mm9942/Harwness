@@ -75,6 +75,7 @@ pub struct RolloverStageObservation {
     host: Arc<SessionHost>,
     revision: u64,
     policy_revision: u64,
+    roster: Option<Arc<dyn Fn()->bool+Send+Sync>>,
     withdrawn: watch::Receiver<bool>,
 }
 
@@ -85,6 +86,7 @@ impl RolloverStageObservation {
             && self.publication.same_launch(publication)
             && publication.is_live()
             && !self.host.is_draining()
+            && self.roster.as_ref().is_none_or(|check|check())
     }
 
     /// Receipt inputs for the private controller journal. A restarted or
@@ -382,7 +384,8 @@ impl ProbeService {
         if incoming != expected {
             return refusal();
         }
-        let Some(identity) = current_member(&self.handler, scope, &witness).await else {
+        let policy_revision = self.rollover.as_ref().map_or(scope.policy_revision, |gate| gate.policy_revision);
+        let Some(identity) = current_member(&self.handler, scope, &witness, policy_revision).await else {
             return refusal();
         };
         if !live() || !right_peer() {
@@ -414,7 +417,8 @@ impl ProbeService {
                 identity,
                 host: Arc::clone(&self.handler.host),
                 revision: scope.enrollment_revision,
-                policy_revision: scope.policy_revision,
+                policy_revision,
+                roster:self.rollover.as_ref().and_then(|gate|gate.roster.clone()),
                 withdrawn: self.route.withdrawn.clone(),
             });
             reservation.observed.notify_one();
@@ -433,14 +437,16 @@ async fn member_is_current(
     handler: &UpgradeHandler,
     scope: &RouteScope,
     witness: &OwnerProcessChannelBinding,
+    policy_revision: u64,
 ) -> bool {
-    current_member(handler, scope, witness).await.is_some()
+    current_member(handler, scope, witness, policy_revision).await.is_some()
 }
 
 async fn current_member(
     handler: &UpgradeHandler,
     scope: &RouteScope,
     witness: &OwnerProcessChannelBinding,
+    policy_revision: u64,
 ) -> Option<ClientIdentity> {
     let right_peer = || {
         witness.is_live()
@@ -459,7 +465,7 @@ async fn current_member(
         || identity.authenticated_key_fingerprint != Some(scope.recipient_fingerprint)
         || !handler
             .host
-            .verify_rollover_recipient(&identity, scope.enrollment_revision, scope.policy_revision)
+            .verify_rollover_recipient(&identity, scope.enrollment_revision, policy_revision)
             .await
             .ok()?
         || !right_peer()

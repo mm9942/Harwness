@@ -20,7 +20,12 @@ use harw_protocol::e2ee::{
 use harw_types::{ContentDigest, ItemId};
 use serde::{Deserialize, Serialize};
 
+mod custody;
+mod migration;
 mod retained;
+
+pub(super) use custody::Role as JournalRole;
+pub use migration::{ChildInfoJournal, ChildInfoJournalReview};
 
 const STATE: &str = "reservations-v1.json";
 const FLOOR: &str = "floor-v1.json";
@@ -375,6 +380,7 @@ impl SealedDeliveryStore {
         }
         let (files, parent) = PrivateDirectory::create(root)?;
         let _guard = files.lock()?;
+        let files = files.protected(JournalRole::Recipient, scope, true)?;
         let state = State {
             version: VERSION,
             scope,
@@ -391,7 +397,10 @@ impl SealedDeliveryStore {
     /// Reopen existing state with an independently retained floor. Missing,
     /// older and equal-but-different states are refused.
     pub fn reopen(root: &Path, minimum: SealedDeliveryCheckpoint) -> Result<Self, Error> {
-        let store = Self::new(PrivateDirectory::open(root)?, minimum);
+        let store = Self::new(
+            PrivateDirectory::open(root)?.protected(JournalRole::Recipient, minimum.scope, false)?,
+            minimum,
+        );
         store.checkpoint()?;
         Ok(store)
     }
@@ -528,6 +537,7 @@ impl SealedDeliveryLedger {
         let journal = SealedDeliveryStore::provision(&journal_path, scope)?;
         let (floor, parent) = PrivateDirectory::create(&floor_path)?;
         let _guard = floor.lock()?;
+        let floor = floor.protected(JournalRole::Receipts, scope, true)?;
         write_floor(&floor, journal.checkpoint()?)?;
         parent.sync_all().map_err(|_| Error::Uncertain)?;
         Ok(Self { journal, floor })
@@ -557,6 +567,8 @@ impl SealedDeliveryLedger {
         let (journal, floor) = initialize_unpublished_pair(
             &journal_path,
             &floor_path,
+            scope,
+            JournalRole::Recipient,
             INITIALIZING,
             GenesisRecord {
                 name: STATE,
@@ -623,6 +635,7 @@ impl SealedDeliveryLedger {
         let (journal_path, floor_path) = separate_paths(journal, floor)?;
         let floor = PrivateDirectory::open(&floor_path)?;
         let _guard = floor.lock()?;
+        let floor = floor.protected(JournalRole::Receipts, scope, false)?;
         let retained = read_floor(&floor, scope, None)?;
         let journal = SealedDeliveryStore::reopen(&journal_path, retained)?;
         journal.files.require_distinct(&floor)?;
@@ -1408,11 +1421,10 @@ pub(super) fn separate_paths(journal: &Path, floor: &Path) -> Result<(PathBuf, P
         if !path.is_absolute() {
             return Err(Error::NotAdmitted);
         }
-        let parent = path
-            .parent()
-            .ok_or(Error::Storage)?
-            .canonicalize()
-            .map_err(|_| Error::Storage)?;
+        let parent = path.parent().ok_or(Error::Storage)?;
+        if parent.canonicalize().map_err(|_| Error::Storage)? != parent {
+            return Err(Error::Storage);
+        }
         Ok(parent.join(path.file_name().ok_or(Error::Storage)?))
     }
     let journal = canonical_name(journal)?;
@@ -1461,12 +1473,19 @@ pub(super) struct GenesisRecord<'a> {
 pub(super) fn initialize_unpublished_pair(
     journal_path: &Path,
     floor_path: &Path,
+    scope: ContentDigest,
+    role: JournalRole,
     initializing: &str,
     state: GenesisRecord<'_>,
     checkpoint: GenesisRecord<'_>,
 ) -> Result<(PrivateDirectory, PrivateDirectory), Error> {
     let (floor, floor_parent) = PrivateDirectory::open_or_create_unpublished(floor_path)?;
     let _floor = floor.lock()?;
+    let floor = if role == JournalRole::Recipient {
+        floor.protected(JournalRole::Receipts, scope, true)?
+    } else {
+        floor
+    };
     let intent = floor.read_optional(initializing, checkpoint.limit)?;
     let retained = floor.read_optional(checkpoint.name, checkpoint.limit)?;
     if [&intent, &retained]
@@ -1478,7 +1497,7 @@ pub(super) fn initialize_unpublished_pair(
     }
 
     if intent.is_none() && retained.is_some() {
-        let journal = PrivateDirectory::open(journal_path)?;
+        let journal = PrivateDirectory::open(journal_path)?.protected(role, scope, false)?;
         journal.require_distinct(&floor)?;
         let _journal = journal.lock()?;
         if journal.read(state.name, state.limit)?.as_slice() != state.bytes {
@@ -1501,6 +1520,7 @@ pub(super) fn initialize_unpublished_pair(
     let (journal, journal_parent) = PrivateDirectory::open_or_create_unpublished(journal_path)?;
     journal.require_distinct(&floor)?;
     let _journal = journal.lock()?;
+    let journal = journal.protected(role, scope, true)?;
     match journal.read_optional(state.name, state.limit)? {
         Some(existing) if existing.as_slice() != state.bytes => return Err(Error::Conflict),
         Some(_) => journal.sync()?,
@@ -1526,6 +1546,7 @@ pub(super) struct PrivateDirectory {
     root: PathBuf,
     dir: File,
     writer: File,
+    custody: Option<custody::Custody>,
 }
 
 impl PrivateDirectory {
@@ -1598,10 +1619,14 @@ impl PrivateDirectory {
             root: root.into(),
             dir,
             writer,
+            custody: None,
         })
     }
 
     fn check_location(&self) -> Result<(), Error> {
+        if let Some(key) = &self.custody {
+            key.check()?;
+        }
         let named = File::from(open_dir_nofollow(&self.root).map_err(|_| Error::Storage)?);
         check_dir(&named)?;
         let found = named.metadata().map_err(|_| Error::Storage)?;
@@ -1638,6 +1663,17 @@ impl PrivateDirectory {
     }
 
     pub(super) fn read_optional(&self, name: &str, limit: u64) -> Result<Option<Vec<u8>>, Error> {
+        let Some(key) = &self.custody else {
+            // Only a commitment-only sender floor or an offline upgrade reader.
+            return self.raw_optional(name, limit);
+        };
+        self.raw_optional(name, limit.checked_add(custody::OVERHEAD).ok_or(Error::Capacity)?)?
+            .map(|wire| key.open(name, &wire, limit))
+            .transpose()
+    }
+
+    fn raw_optional(&self, name: &str, limit: u64) -> Result<Option<Vec<u8>>, Error> {
+        self.check_location()?;
         let mut file = match open_beneath(self.dir.as_fd(), Path::new(name), OpenMode::read_only())
         {
             Ok(file) => file,
@@ -1647,7 +1683,7 @@ impl PrivateDirectory {
         check_file(&file)?;
         let mut bytes = Vec::new();
         (&mut file)
-            .take(limit + 1)
+            .take(limit.saturating_add(1))
             .read_to_end(&mut bytes)
             .map_err(|_| Error::Storage)?;
         if u64::try_from(bytes.len()).map_or(true, |length| length > limit)
@@ -1660,6 +1696,7 @@ impl PrivateDirectory {
     }
 
     pub(super) fn remove(&self, name: &str) -> Result<(), Error> {
+        self.check_location()?;
         match unlink_at(self.dir.as_fd(), Path::new(name)) {
             Ok(()) => self.sync(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -1668,9 +1705,12 @@ impl PrivateDirectory {
     }
 
     pub(super) fn write(&self, name: &str, bytes: &[u8], limit: u64) -> Result<(), Error> {
+        self.check_location()?;
         if u64::try_from(bytes.len()).map_or(true, |length| length > limit) {
             return Err(Error::Capacity);
         }
+        let sealed = self.custody.as_ref().map(|key| key.seal(name, bytes)).transpose()?;
+        let bytes = sealed.as_deref().unwrap_or(bytes);
         match write_atomic_at_with_outcome(
             self.dir.as_fd(),
             OsStr::new(name),
@@ -1718,6 +1758,7 @@ mod tests {
         let floor_path = temporary.path().join("floor");
         let scope = ContentDigest::of(b"recipient genesis");
         let (floor, _) = PrivateDirectory::create(&floor_path)?;
+        let floor = floor.protected(JournalRole::Receipts, scope, true)?;
         let state = State {
             version: VERSION,
             scope,
@@ -1790,8 +1831,10 @@ mod tests {
             Some(wire.as_slice())
         );
         std::fs::write(journal.join(CHILD_INFO_STAGED), &next_wire)?;
+        assert!(ledger.staged_child_info(22).is_err());
+        ledger.journal.files.write(CHILD_INFO_STAGED, &next_wire, MAX_SEALED_CONTROL_FRAME_BYTES as u64)?;
         assert_eq!(ledger.staged_child_info(22).err(), Some(Error::Conflict));
-        std::fs::write(journal.join(CHILD_INFO_STAGED), &wire)?;
+        ledger.journal.files.write(CHILD_INFO_STAGED, &wire, MAX_SEALED_CONTROL_FRAME_BYTES as u64)?;
         assert_eq!(
             ledger.reserve_child_info(&frame_header, &wire, 22).err(),
             Some(Error::Duplicate)
@@ -1874,7 +1917,8 @@ mod tests {
         ledger.record_child_info_reference(&wire, item.clone(), digest, 21, 200)?;
         let references = std::fs::read(journal.join(CHILD_INFO_REFERENCES))?;
         let slot = journal.join(child_info_slot(0));
-        assert_eq!(std::fs::read(&slot)?, wire);
+        let stored_slot = std::fs::read(&slot)?;
+        assert_ne!(stored_slot, wire);
         let orphan = journal.join(child_info_slot(1));
         std::fs::copy(&slot, &orphan)?;
         drop(ledger);
@@ -1886,7 +1930,7 @@ mod tests {
             !orphan.exists(),
             "unreferenced ciphertext from an interrupted write"
         );
-        assert_eq!(std::fs::read(&slot)?, wire);
+        assert_eq!(std::fs::read(&slot)?, stored_slot);
         let mut batch = ledger.pending_child_info(25, None)?;
         assert_eq!(batch.len(), 1);
         let pending = batch.pop().ok_or(Error::Storage)?;
@@ -1923,7 +1967,7 @@ mod tests {
 
         // Restore only the recipient spool, leaving the independent floor in place.
         std::fs::write(journal.join(CHILD_INFO_REFERENCES), &references)?;
-        std::fs::write(&slot, &wire)?;
+        std::fs::write(&slot, &stored_slot)?;
         let mut permissions = std::fs::metadata(&slot)?.permissions();
         use std::os::unix::fs::PermissionsExt as _;
         permissions.set_mode(0o600);

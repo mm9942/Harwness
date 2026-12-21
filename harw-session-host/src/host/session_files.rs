@@ -14,12 +14,16 @@ use harw_protocol::session_wire::{
     FileUploadState, MAX_SESSION_FILE_BYTES, MAX_SUBMIT_FILES, SESSION_FILE_CHUNK_BYTES,
     SessionFileRef, SubmitParams,
 };
-use harw_types::{SessionId, TenantId};
+use harw_types::{ContentDigest, SessionId, TenantId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
 use super::{HostConnection, HostError, HostedState, Need};
+
+mod access;
+mod verified_read;
+use access::Upload;
 
 const MAX_TENANT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_TENANT_FILES: usize = 4096;
@@ -30,6 +34,8 @@ static WORKERS: Semaphore = Semaphore::const_new(4);
 #[derive(Serialize, Deserialize)]
 struct Manifest {
     session: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    binding: Option<ContentDigest>,
     file: SessionFileRef,
     ready: bool,
     submitted: bool,
@@ -199,13 +205,26 @@ fn check_quota(root: &Path, new_bytes: u64) -> Result<(), HostError> {
     Ok(())
 }
 
-fn begin(root: &Path, params: FileBeginParams) -> Result<FileUploadState, HostError> {
+fn begin_bound(
+    root: &Path,
+    params: FileBeginParams,
+    upload: &Upload,
+) -> Result<FileUploadState, HostError> {
     validate_begin(&params)?;
     private_dir(root)?;
     let guard = private_rw(&root.join("lock"))?;
     guard.lock()?;
-    let descriptor = serde_json::to_vec(&params).map_err(|e| HostError::Storage(e.to_string()))?;
-    let id = blake3::derive_key("harw session file id v1", &descriptor);
+    let descriptor = match upload.binding {
+        Some(binding) => serde_json::to_vec(&(binding, &params)),
+        None => serde_json::to_vec(&params),
+    }
+    .map_err(|e| HostError::Storage(e.to_string()))?;
+    let domain = if upload.binding.is_some() {
+        "harw session file id v2"
+    } else {
+        "harw session file id v1"
+    };
+    let id = blake3::derive_key(domain, &descriptor);
     let id = blake3::Hash::from_bytes(id).to_hex().to_string();
     let entry = match session_entry(root, &params.session_id, &id) {
         Ok(entry) => entry,
@@ -213,6 +232,7 @@ fn begin(root: &Path, params: FileBeginParams) -> Result<FileUploadState, HostEr
             check_quota(root, params.size_bytes)?;
             let entry = Manifest {
                 session: params.session_id,
+                binding: upload.binding,
                 file: SessionFileRef {
                     file_id: id.clone(),
                     name: params.name,
@@ -224,28 +244,35 @@ fn begin(root: &Path, params: FileBeginParams) -> Result<FileUploadState, HostEr
                 submitted: false,
                 excerpt: None,
             };
-            save(root, &entry)?;
+            upload.commit(|| save(root, &entry))?;
             entry
         }
         Err(error) => return Err(error),
     };
-    if !entry.submitted {
-        private_file(&root.join(format!("{id}.json")), OpenMode::read_only())?
-            .set_modified(std::time::SystemTime::now())?;
-    }
-    let path = data_path(root, &entry.file);
-    let data = if entry.ready {
-        private_file(&path, OpenMode::read_only())?
-    } else {
-        private_rw(&path)?
-    };
-    Ok(FileUploadState {
-        file_id: id,
-        offset: data.metadata()?.len(),
+    upload.check(entry.binding)?;
+    upload.commit(|| {
+        if !entry.submitted {
+            private_file(&root.join(format!("{id}.json")), OpenMode::read_only())?
+                .set_modified(std::time::SystemTime::now())?;
+        }
+        let path = data_path(root, &entry.file);
+        let data = if entry.ready {
+            private_file(&path, OpenMode::read_only())?
+        } else {
+            private_rw(&path)?
+        };
+        Ok(FileUploadState {
+            file_id: id,
+            offset: data.metadata()?.len(),
+        })
     })
 }
 
-fn chunk(root: &Path, params: FileChunkParams) -> Result<FileUploadState, HostError> {
+fn chunk_bound(
+    root: &Path,
+    params: FileChunkParams,
+    upload: &Upload,
+) -> Result<FileUploadState, HostError> {
     if params.data_b64.len() > SESSION_FILE_CHUNK_BYTES.div_ceil(3) * 4 {
         return Err(protocol("file chunk too large"));
     }
@@ -257,6 +284,7 @@ fn chunk(root: &Path, params: FileChunkParams) -> Result<FileUploadState, HostEr
     }
     let _guard = locked(root)?;
     let entry = session_entry(root, &params.session_id, &params.file_id)?;
+    upload.check(entry.binding)?;
     let path = data_path(root, &entry.file);
     let mut data = private_file(
         &path,
@@ -287,7 +315,10 @@ fn chunk(root: &Path, params: FileChunkParams) -> Result<FileUploadState, HostEr
         if entry.ready {
             return Err(protocol("completed upload is immutable"));
         }
-        data.write_all(&bytes[overlap..])?;
+        upload.commit(|| {
+            data.write_all(&bytes[overlap..])?;
+            Ok(())
+        })?;
         data.sync_data()?;
     }
     Ok(FileUploadState {
@@ -296,7 +327,11 @@ fn chunk(root: &Path, params: FileChunkParams) -> Result<FileUploadState, HostEr
     })
 }
 
-fn verify(data: &mut File, file: &SessionFileRef) -> Result<Option<String>, HostError> {
+fn verify(
+    data: &mut File,
+    file: &SessionFileRef,
+    upload: &Upload,
+) -> Result<Option<String>, HostError> {
     if data.metadata()?.len() != file.size_bytes {
         return Err(protocol("incomplete file"));
     }
@@ -331,7 +366,7 @@ fn verify(data: &mut File, file: &SessionFileRef) -> Result<Option<String>, Host
         }
     }
     if digest_hex(&hasher.finalize()) != file.sha256 {
-        data.set_len(0)?;
+        upload.commit(|| Ok(data.set_len(0)?))?;
         data.sync_data()?;
         return Err(protocol("file digest mismatch; restart the upload"));
     }
@@ -343,40 +378,51 @@ fn verify(data: &mut File, file: &SessionFileRef) -> Result<Option<String>, Host
     Ok(Some(valid.to_owned()))
 }
 
-fn finish(root: &Path, params: FileFinishParams) -> Result<SessionFileRef, HostError> {
+fn finish_bound(
+    root: &Path,
+    params: FileFinishParams,
+    upload: &Upload,
+) -> Result<SessionFileRef, HostError> {
     let _guard = locked(root)?;
     let mut entry = session_entry(root, &params.session_id, &params.file_id)?;
+    upload.check(entry.binding)?;
     if !entry.ready {
         let mut data = private_file(&data_path(root, &entry.file), OpenMode::read_write())?;
-        entry.excerpt = verify(&mut data, &entry.file)?;
+        entry.excerpt = verify(&mut data, &entry.file, upload)?;
         data.sync_all()?;
         entry.ready = true;
-        save(root, &entry)?;
+        upload.commit(|| save(root, &entry))?;
     }
     Ok(entry.file)
 }
 
-fn read(root: &Path, file: SessionFileRef, offset: u64) -> Result<FileReadResult, HostError> {
+fn read_indexed(
+    root: &Path,
+    file: SessionFileRef,
+    offset: u64,
+    cached: Option<verified_read::Index>,
+) -> Result<(FileReadResult, verified_read::Index), HostError> {
     let entry = load(root, &file.file_id)?;
     if !entry.ready || entry.file != file {
         return Err(HostError::NotFound);
     }
     let mut data = private_file(&data_path(root, &file), OpenMode::read_only())?;
-    if offset > file.size_bytes || data.metadata()?.len() != file.size_bytes {
-        return Err(protocol("invalid file offset or size"));
-    }
-    data.seek(SeekFrom::Start(offset))?;
-    let mut bytes =
-        vec![0; (file.size_bytes - offset).min(SESSION_FILE_CHUNK_BYTES as u64) as usize];
-    data.read_exact(&mut bytes)?;
-    Ok(FileReadResult {
-        file,
-        offset,
-        data_b64: STANDARD.encode(bytes),
-    })
+    let (bytes, index) = verified_read::verified_bytes(&mut data, &file, offset, cached)?;
+    Ok((
+        FileReadResult {
+            file,
+            offset,
+            data_b64: STANDARD.encode(bytes),
+        },
+        index,
+    ))
 }
 
-pub(super) fn retain_files(root: &Path, input: &super::TurnInput) -> Result<(), HostError> {
+pub(super) fn retain_files(
+    root: &Path,
+    input: &super::TurnInput,
+    binding: Option<ContentDigest>,
+) -> Result<(), HostError> {
     let lock = private_file(&root.join("lock"), OpenMode::read_write())?;
     lock.try_lock().map_err(|error| match error {
         fs::TryLockError::WouldBlock => HostError::Busy("file upload is busy".into()),
@@ -384,7 +430,7 @@ pub(super) fn retain_files(root: &Path, input: &super::TurnInput) -> Result<(), 
     })?;
     for file in &input.files {
         let mut entry = session_entry(root, &input.session_id, &file.file_id)?;
-        if !entry.ready || &entry.file != file {
+        if !entry.ready || &entry.file != file || entry.binding != binding {
             return Err(HostError::NotFound);
         }
         if !entry.submitted {
@@ -417,6 +463,7 @@ pub(super) struct CachedRead {
     generation: u32,
     head: u64,
     occurrence: std::sync::Arc<crate::replay::SessionFileOccurrence>,
+    verified: verified_read::Index,
 }
 
 impl HostConnection {
@@ -445,7 +492,7 @@ impl HostConnection {
             .join(namespace.finalize().to_hex().as_str())
     }
 
-    fn write_files_root(&self, id: &SessionId) -> Result<PathBuf, HostError> {
+    fn upload_target(&self, id: &SessionId) -> Result<(PathBuf, Upload), HostError> {
         self.files_negotiated()?;
         let slot = self.admitted_slot(id, Need::Steer)?;
         let state = slot.lock()?;
@@ -458,7 +505,10 @@ impl HostConnection {
         {
             return Err(HostError::Denied("session is not accepting uploads".into()));
         }
-        Ok(self.files_root(state.record.tenant.as_ref()))
+        Ok((
+            self.files_root(state.record.tenant.as_ref()),
+            Upload::new(self, &slot, state.record.generation)?,
+        ))
     }
 
     pub(super) async fn session_file_begin(
@@ -470,24 +520,24 @@ impl HostConnection {
         if self.needs_adoption(&params.session_id)? {
             self.adopt_inner(&params.session_id).await?;
         }
-        let root = self.write_files_root(&params.session_id)?;
-        work(move || begin(&root, params)).await
+        let (root, upload) = self.upload_target(&params.session_id)?;
+        work(move || begin_bound(&root, params, &upload)).await
     }
 
     pub(super) async fn session_file_chunk(
         &self,
         params: FileChunkParams,
     ) -> Result<FileUploadState, HostError> {
-        let root = self.write_files_root(&params.session_id)?;
-        work(move || chunk(&root, params)).await
+        let (root, upload) = self.upload_target(&params.session_id)?;
+        work(move || chunk_bound(&root, params, &upload)).await
     }
 
     pub(super) async fn session_file_finish(
         &self,
         params: FileFinishParams,
     ) -> Result<SessionFileRef, HostError> {
-        let root = self.write_files_root(&params.session_id)?;
-        work(move || finish(&root, params)).await
+        let (root, upload) = self.upload_target(&params.session_id)?;
+        work(move || finish_bound(&root, params, &upload)).await
     }
 
     pub(super) fn submitted_files(
@@ -500,15 +550,17 @@ impl HostConnection {
         if params.files.len() > MAX_SUBMIT_FILES || params.rewind_before.is_some() {
             return Err(protocol("invalid number of submitted files or edit target"));
         }
-        let root = self.write_files_root(&params.session_id)?;
+        let (root, upload) = self.upload_target(&params.session_id)?;
         let mut files = Vec::new();
         let mut context = Vec::new();
         for id in &params.files {
             let entry = session_entry(&root, &params.session_id, id)?;
+            upload.check(entry.binding)?;
             if !entry.ready {
                 return Err(protocol("submitted file is incomplete"));
             }
-            let mut info = serde_json::json!({"name":entry.file.name, "mime":entry.file.mime, "size_bytes":entry.file.size_bytes});
+            let mut info = serde_json::json!({"name":entry.file.name, "mime":entry.file.mime,
+                "size_bytes":entry.file.size_bytes, "sha256":entry.file.sha256});
             if let Some(text) = entry.excerpt {
                 info["truncated"] = (text.len() as u64 != entry.file.size_bytes).into();
                 info["utf8_text"] = text.into();
@@ -528,6 +580,15 @@ impl HostConnection {
         &self,
         params: FileReadParams,
     ) -> Result<FileReadResult, HostError> {
+        self.read_occurrence(params)
+            .await
+            .map(|(result, _, _)| result)
+    }
+
+    pub(super) async fn read_occurrence(
+        &self,
+        params: FileReadParams,
+    ) -> Result<(FileReadResult, u64, ContentDigest), HostError> {
         self.files_negotiated()?;
         let slot = self.observed_slot(&params.session_id)?;
         let (root, generation, head) = {
@@ -552,27 +613,33 @@ impl HostConnection {
                     && entry.generation == generation
                     && entry.root == root
             })
-            .map(|entry| entry.occurrence.clone());
+            .map(|entry| (entry.occurrence.clone(), entry.verified.clone()));
         let id = params.session_id.clone();
         let item = params.item_id.clone();
         let directory = root.clone();
-        let (result, occurrence) = work(move || {
-            let occurrence = match cached {
-                Some(occurrence) if occurrence.current() => occurrence,
-                _ => std::sync::Arc::new(transcripts.session_file(
-                    &id,
-                    &item,
-                    params.attachment_index,
-                    head,
-                )?),
+        let (result, occurrence, verified) = work(move || {
+            let (occurrence, verified) = match cached {
+                Some((occurrence, verified)) if occurrence.current() => {
+                    (occurrence, Some(verified))
+                }
+                _ => (
+                    std::sync::Arc::new(transcripts.session_file(
+                        &id,
+                        &item,
+                        params.attachment_index,
+                        head,
+                    )?),
+                    None,
+                ),
             };
-            let result = read(&directory, occurrence.file.clone(), params.offset)?;
+            let (result, verified) =
+                read_indexed(&directory, occurrence.file.clone(), params.offset, verified)?;
             if !occurrence.current() {
                 return Err(HostError::Busy(
                     "chat changed while reading the file".into(),
                 ));
             }
-            Ok((result, occurrence))
+            Ok((result, occurrence, verified))
         })
         .await?;
         self.granted()?;
@@ -585,6 +652,7 @@ impl HostConnection {
                 "chat changed while reading the file".into(),
             ));
         }
+        let origin = (occurrence.sequence, occurrence.origin);
         *self
             .file_read_cache
             .lock()
@@ -596,14 +664,31 @@ impl HostConnection {
             generation,
             head,
             occurrence,
+            verified,
         });
-        Ok(result)
+        Ok((result, origin.0, origin.1))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn begin(root: &Path, params: FileBeginParams) -> Result<FileUploadState, HostError> {
+        begin_bound(root, params, &Upload::standalone(None))
+    }
+
+    fn chunk(root: &Path, params: FileChunkParams) -> Result<FileUploadState, HostError> {
+        chunk_bound(root, params, &Upload::standalone(None))
+    }
+
+    fn finish(root: &Path, params: FileFinishParams) -> Result<SessionFileRef, HostError> {
+        finish_bound(root, params, &Upload::standalone(None))
+    }
+
+    fn read(root: &Path, file: SessionFileRef, offset: u64) -> Result<FileReadResult, HostError> {
+        read_indexed(root, file, offset, None).map(|(result, _)| result)
+    }
 
     fn request(name: &str, bytes: &[u8]) -> FileBeginParams {
         FileBeginParams {
@@ -613,6 +698,90 @@ mod tests {
             size_bytes: bytes.len() as u64,
             sha256: digest_hex(&Sha256::digest(bytes)),
         }
+    }
+
+    #[test]
+    fn staged_file_is_private_to_the_authorised_generation() -> Result<(), HostError> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let owner = Upload::standalone(Some(ContentDigest::of(b"device-1:session-1:7")));
+        let other = Upload::standalone(Some(ContentDigest::of(b"device-2:session-1:7")));
+        let renewed = Upload::standalone(Some(ContentDigest::of(b"device-1:session-1:8")));
+        let bytes = b"private";
+        let req = request("topic.txt", bytes);
+        let start = begin_bound(root, req.clone(), &owner)?;
+        assert_ne!(begin(root, req.clone())?.file_id, start.file_id);
+        let chunk = FileChunkParams {
+            session_id: req.session_id.clone(),
+            file_id: start.file_id.clone(),
+            offset: 0,
+            data_b64: STANDARD.encode(bytes),
+        };
+        let end = FileFinishParams {
+            session_id: req.session_id.clone(),
+            file_id: start.file_id.clone(),
+        };
+        for outsider in [&other, &renewed, &Upload::standalone(None)] {
+            assert_ne!(
+                begin_bound(root, req.clone(), outsider)?.file_id,
+                start.file_id
+            );
+            assert!(matches!(
+                chunk_bound(root, chunk.clone(), outsider),
+                Err(HostError::NotFound)
+            ));
+            assert!(matches!(
+                finish_bound(root, end.clone(), outsider),
+                Err(HostError::NotFound)
+            ));
+        }
+        chunk_bound(root, chunk, &owner)?;
+        assert_eq!(begin_bound(root, req, &owner)?.offset, bytes.len() as u64);
+        let complete = finish_bound(root, end.clone(), &owner)?;
+        assert!(matches!(
+            finish_bound(root, end, &other),
+            Err(HostError::NotFound)
+        ));
+        assert_eq!(complete.file_id, start.file_id);
+        Ok(())
+    }
+
+    #[test]
+    fn a_changed_tail_cannot_replace_verified_bytes_or_reset_the_source() -> Result<(), HostError> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let bytes = vec![3; SESSION_FILE_CHUNK_BYTES + 32];
+        let req = request("two-chunks.bin", &bytes);
+        let state = begin(root, req.clone())?;
+        for (i, section) in bytes.chunks(SESSION_FILE_CHUNK_BYTES).enumerate() {
+            chunk(
+                root,
+                FileChunkParams {
+                    session_id: req.session_id.clone(),
+                    file_id: state.file_id.clone(),
+                    offset: (i * SESSION_FILE_CHUNK_BYTES) as u64,
+                    data_b64: STANDARD.encode(section),
+                },
+            )?;
+        }
+        let file = finish(
+            root,
+            FileFinishParams {
+                session_id: req.session_id,
+                file_id: state.file_id,
+            },
+        )?;
+        let (_, cached) = read_indexed(root, file.clone(), 0, None)?;
+        let offset = SESSION_FILE_CHUNK_BYTES as u64 - 2;
+        let (part, _) = read_indexed(root, file.clone(), offset, Some(cached.clone()))?;
+        assert_eq!(part.data_b64, STANDARD.encode(&bytes[offset as usize..]));
+        let mut data = private_file(&data_path(root, &file), OpenMode::read_write())?;
+        data.seek(SeekFrom::End(-1))?;
+        data.write_all(&[4])?;
+        assert!(read_indexed(root, file.clone(), offset, Some(cached)).is_err());
+        assert!(read(root, file.clone(), 0).is_err());
+        assert_eq!(data.metadata()?.len(), file.size_bytes);
+        Ok(())
     }
 
     #[test]

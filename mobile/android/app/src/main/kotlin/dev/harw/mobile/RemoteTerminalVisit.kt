@@ -31,6 +31,7 @@ import uniffi.harw_mobile_ffi.MobileTerminalResizeReceipt
 import uniffi.harw_mobile_ffi.MobileTerminalScreenUpdate
 import uniffi.harw_mobile_ffi.MobileTerminalSource
 import uniffi.harw_mobile_ffi.MobileTerminalStatus
+import uniffi.harw_mobile_ffi.MobileTerminalStreamIssue
 import uniffi.harw_mobile_ffi.MobileTerminalRow
 import uniffi.harw_mobile_ffi.MobileTerminalWindow
 import uniffi.harw_mobile_ffi.ServerProfile
@@ -110,7 +111,7 @@ internal class RemoteTerminalVisit(
         private set
     var inputReady by mutableStateOf(false)
         private set
-    var notice by mutableStateOf<String?>(null)
+    var notice by mutableStateOf<Int?>(null)
         private set
     var busy by mutableStateOf(false)
         private set
@@ -245,16 +246,16 @@ internal class RemoteTerminalVisit(
             internal set
         var screen by mutableStateOf<Screen?>(null)
             internal set
-        var notice by mutableStateOf<String?>(null)
+        var notice by mutableStateOf<Int?>(null)
             internal set
-        internal var inputRejectionNotice by mutableStateOf<String?>(null)
+        internal var inputRejectionNotice by mutableStateOf<Int?>(null)
         internal var inputRejectionExpiry: Job? = null
         internal var observedPartialInput: MobileTerminalPartialInput? = null
         internal var partialInput by mutableStateOf<MobileTerminalPartialInput?>(null)
         internal var partialInputExpiry: Job? = null
         internal var previousPartialInput by mutableStateOf<MobileTerminalPartialInput?>(null)
-        val displayedNotice: String? get() = notice ?: inputRejectionNotice ?: rejectedResize?.let {
-            "The PTY kept its previous size. Change the zoom or terminal size to try again."
+        val displayedNotice: Int? get() = notice ?: inputRejectionNotice ?: rejectedResize?.let {
+            R.string.shell_retained
         }
         internal var observer: Job? = null
     }
@@ -275,7 +276,7 @@ internal class RemoteTerminalVisit(
                     }
                 } catch (error: Exception) {
                     if (error is CancellationException) throw error
-                    if (authorized()) notice = "The pinned sources could not be read."
+                    if (authorized()) notice = R.string.shell_read_error
                 }
             }
         }
@@ -401,7 +402,7 @@ internal class RemoteTerminalVisit(
         if (waitMillis == null) {
             cancelResume()
             resumeIssue = lastIssue
-            if (lastIssue == null) notice = "The terminal is still attached or unreachable. Refresh the original source to reconnect."
+            if (lastIssue == null) notice = R.string.shell_reconnect
             return
         }
         resumeRetries++
@@ -846,7 +847,7 @@ internal class RemoteTerminalVisit(
 
     private data class DecodedFrame(
         val status: MobileTerminalStatus,
-        val notice: String?,
+        val notice: Int?,
         val partialInput: MobileTerminalPartialInput?,
         val resizeReceipt: MobileTerminalResizeReceipt?,
         val screen: Screen?,
@@ -863,7 +864,7 @@ internal class RemoteTerminalVisit(
                 ?.let { Screen.applyUpdate(it, previousScreen) }
         } else null
         return DecodedFrame(
-            status, frame.streamNotice(), frame.partialInput(), frame.resizeReceipt(), screen,
+            status, frame.streamIssue()?.label(), frame.partialInput(), frame.resizeReceipt(), screen,
         )
     }
 
@@ -953,7 +954,7 @@ internal class RemoteTerminalVisit(
         try {
             if (!permits(ticket)) return false
             val accepted = ticket.window.window?.sendTerminalInput(ticket.lease, ticket.epoch, bytes) == true
-            if (!accepted) reportInputRejection(ticket, "Input could not be queued. Try again when the terminal is ready.")
+            if (!accepted) reportInputRejection(ticket, R.string.shell_input_queue)
             return accepted
         } finally {
             bytes.fill(0)
@@ -963,7 +964,7 @@ internal class RemoteTerminalVisit(
     fun sendCursorKey(ticket: RemoteTerminalInputGate.Ticket<Tab>, key: MobileTerminalCursorKey): Boolean {
         if (!permits(ticket)) return false
         val accepted = ticket.window.window?.sendTerminalCursorKey(ticket.lease, ticket.epoch, key) == true
-        if (!accepted) reportInputRejection(ticket, "Input was discarded. Wait until the terminal is ready.")
+        if (!accepted) reportInputRejection(ticket, R.string.shell_input_discarded)
         return accepted
     }
 
@@ -971,13 +972,13 @@ internal class RemoteTerminalVisit(
         if (text.isEmpty() || !permits(ticket)) return false
         val bytes = remoteTerminalInput(text)
         if (bytes == null) {
-            reportInputRejection(ticket, "Paste exceeds the terminal input limit.")
+            reportInputRejection(ticket, R.string.shell_paste_limit)
             return false
         }
         try {
             val accepted = ticket.window.window?.pasteTerminalInput(ticket.lease, ticket.epoch, bytes) == true
             if (!accepted) {
-                reportInputRejection(ticket, "Paste was discarded. Check the terminal input limit and connection.")
+                reportInputRejection(ticket, R.string.shell_paste_refused)
             }
             return accepted
         } finally {
@@ -985,7 +986,7 @@ internal class RemoteTerminalVisit(
         }
     }
 
-    private fun reportInputRejection(ticket: RemoteTerminalInputGate.Ticket<Tab>, message: String) {
+    private fun reportInputRejection(ticket: RemoteTerminalInputGate.Ticket<Tab>, message: Int) {
         if (!permits(ticket)) return
         val tab = ticket.window
         // Native frames report other events and can arrive before this warning is drawn.
@@ -1000,7 +1001,7 @@ internal class RemoteTerminalVisit(
         }
     }
 
-    fun reportImeCompositionRejected(ticket: RemoteTerminalInputGate.Ticket<Tab>, message: String) {
+    fun reportImeCompositionRejected(ticket: RemoteTerminalInputGate.Ticket<Tab>, message: Int) {
         reportInputRejection(ticket, message)
     }
 
@@ -1035,7 +1036,7 @@ internal class RemoteTerminalVisit(
         }
         if (finished != true && current()) {
             tab.rejectedResize = resize
-            reportInputRejection(ticket, "Resize is busy. Change the terminal size again to retry.")
+            reportInputRejection(ticket, R.string.shell_resize_busy)
         }
     }
 
@@ -1082,7 +1083,7 @@ internal class RemoteTerminalVisit(
     fun detach(tab: Tab) {
         if (!visible() || active !== tab || !live(tab.source)) return
         if (tab.window?.detachTerminal() == true) blur()
-        else tab.notice = "Detach is busy. Wait before requesting it again."
+        else tab.notice = R.string.shell_detach_busy
     }
 
     fun disconnect(tab: Tab) {
@@ -1151,7 +1152,7 @@ internal class RemoteTerminalVisit(
             selected = null
             receipts = emptyList()
             busy = false
-            notice = "The terminal source changed. Select the original source to recover saved receipts."
+            notice = R.string.shell_source_changed
         }
         source.native.retire()
         source.lease.close()
@@ -1216,16 +1217,25 @@ private fun Exception.isTerminalResumeRetryable(): Boolean =
         this is MobileTerminalException.Unavailable ||
         this is MobileTerminalException.Unknown
 
-private fun terminalIssue(error: Exception): String = when (error) {
-    is MobileTerminalException.OnionRequired -> "A current pinned Onion connection is required."
-    is MobileTerminalException.IdentityChanged -> "The pinned node or enrolled identity changed."
-    is MobileTerminalException.SourceChanged -> "The selected source changed."
-    is MobileTerminalException.GrantRequired -> "This source requires a separate terminal grant."
-    is MobileTerminalException.ProfileChanged -> "The terminal profile changed. Refresh and review it."
-    is MobileTerminalException.Invalid -> "The terminal request is invalid."
-    is MobileTerminalException.Stale -> "The generation changed. Refresh before choosing a terminal."
-    is MobileTerminalException.Busy -> "The terminal service is busy."
-    is MobileTerminalException.Storage -> "The terminal receipt could not be saved or read."
-    is MobileTerminalException.Unknown -> "The outcome is unknown. Refresh the original source and check the receipt."
-    else -> "The terminal service is unavailable."
+internal fun MobileTerminalStreamIssue.label() = when (this) {
+    MobileTerminalStreamIssue.DENIED -> R.string.shell_stream_denied
+    MobileTerminalStreamIssue.INPUT_UNCONFIRMED -> R.string.shell_input_unconfirmed
+    MobileTerminalStreamIssue.ENDED -> R.string.shell_stream_ended
+    MobileTerminalStreamIssue.INPUT_REFUSED -> R.string.shell_input_refused
+    MobileTerminalStreamIssue.PASTE_LIMIT -> R.string.shell_paste_limit
+    MobileTerminalStreamIssue.PASTE_TERMINATOR -> R.string.shell_paste_terminator
+}
+
+private fun terminalIssue(error: Exception): Int = when (error) {
+    is MobileTerminalException.OnionRequired -> R.string.shell_onion_required
+    is MobileTerminalException.IdentityChanged -> R.string.shell_identity_changed
+    is MobileTerminalException.SourceChanged -> R.string.shell_selection_changed
+    is MobileTerminalException.GrantRequired -> R.string.shell_grant_required
+    is MobileTerminalException.ProfileChanged -> R.string.shell_profile_changed
+    is MobileTerminalException.Invalid -> R.string.shell_invalid
+    is MobileTerminalException.Stale -> R.string.shell_stale
+    is MobileTerminalException.Busy -> R.string.shell_busy
+    is MobileTerminalException.Storage -> R.string.shell_storage
+    is MobileTerminalException.Unknown -> R.string.shell_outcome_unknown
+    else -> R.string.shell_unavailable
 }

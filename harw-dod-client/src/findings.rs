@@ -341,6 +341,16 @@ pub struct FindingLine {
     /// [`first_seen`](Self::first_seen).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cgroup_kid: Option<u64>,
+    /// Boot in which Sentinel resolved every triggering probe event to
+    /// this exact kernel cgroup. Older and ambiguous records have no binding.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope_boot: Option<String>,
+    /// Digest of the operator's resolved observation configuration, when supplied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_digest: Option<harw_types::ContentDigest>,
+    /// Learned state before evaluating a new listener. Never a grant.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub listener_history_digest: Option<harw_types::ContentDigest>,
     /// `true` when a scope existed but was withheld because it could not be
     /// rendered safely: set by the v3 writer, and by this reader whenever it
     /// drops a non-empty `scope` it does not accept (any version).
@@ -379,6 +389,66 @@ impl DispatchOrigin {
 }
 
 impl FindingLine {
+    /// Once the producer supplies kernel attribution or the current schema,
+    /// losing part of its identity must never restore legacy path matching.
+    #[must_use]
+    pub fn requires_scope_identity(&self) -> bool {
+        self.scope_obfuscated
+            || self.schema_version.is_some_and(|version| version >= 4)
+            || self.cgroup_kid.is_some()
+            || self.scope_boot.is_some()
+    }
+
+    /// Equality key for a verified, boot-scoped kernel cgroup observation.
+    /// A caller must separately establish the source's authenticity.
+    #[must_use]
+    pub fn scope_identity(&self) -> Option<harw_types::ContentDigest> {
+        if self.schema_version != Some(4)
+            || self.dispatch.is_none()
+            || self.scope_obfuscated
+            || self.record_digest.is_none()
+            || self.first_seen? > self.observed_at
+        {
+            return None;
+        }
+        harw_types::dod_audit::observed_cgroup(
+            self.scope_boot.as_deref()?,
+            self.scope.as_deref()?,
+            self.cgroup_kid?,
+        )
+    }
+
+    /// Exact occurrence-scoped process identity from a versioned probe.
+    /// The caller still has to verify export custody. This value confers
+    /// no control over a live PID and is unsuitable for signalling.
+    #[must_use]
+    pub fn process_identity(&self) -> Option<harw_types::ContentDigest> {
+        self.scope_identity()?;
+        let boot = self.scope_boot.as_deref()?;
+        let kid = self.cgroup_kid.filter(|kid| *kid > 0)?;
+        let card = self.evidence_card.as_ref()?;
+        if self.dispatch.as_ref()?.uid? != card.uid? {
+            return None;
+        }
+        let process = card.process.as_ref()?;
+        let start = process.start_boottime_ns.filter(|value| *value > 0)?;
+        if process.pid == 0 || !is_uuid_v4(boot) {
+            return None;
+        }
+        let identity = serde_json::to_vec(&(
+            "harw:dod:observed-process:v1",
+            &self.host,
+            boot,
+            self.scope.as_deref()?,
+            kid,
+            card.uid?,
+            process.pid,
+            start,
+        ))
+        .ok()?;
+        Some(harw_types::ContentDigest::of(&identity))
+    }
+
     /// `true` for `high` and `critical` findings.
     #[must_use]
     pub fn is_high_or_critical(&self) -> bool {
@@ -426,6 +496,12 @@ struct RawFindingLine {
     hardness: Option<String>,
     #[serde(default)]
     cgroup_kid: Option<u64>,
+    #[serde(default)]
+    scope_boot: Option<serde_json::Value>,
+    #[serde(default)]
+    config_digest: Option<serde_json::Value>,
+    #[serde(default)]
+    listener_history_digest: Option<serde_json::Value>,
     #[serde(default)]
     scope_obfuscated: bool,
     #[serde(default)]
@@ -523,7 +599,7 @@ impl TryFrom<RawFindingLine> for FindingLine {
         let scope_obfuscated = raw.scope_obfuscated || (scope_given && scope.is_none());
         // Observation content: a card that is too large or malformed is
         // dropped, the finding itself is kept.
-        let evidence_card = raw
+        let mut evidence_card = raw
             .evidence_card
             .and_then(|value| EvidenceCard::from_export_value(value, lenient));
         // Malformed or future attribution leaves the finding visible but
@@ -535,7 +611,38 @@ impl TryFrom<RawFindingLine> for FindingLine {
         } else {
             None
         };
+        let scope_boot = raw
+            .scope_boot
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .filter(|boot| {
+                is_uuid_v4(boot)
+                    && dispatch.is_some()
+                    && !scope_obfuscated
+                    && scope.is_some()
+                    && raw.cgroup_kid.is_some_and(|id| id > 0)
+                    && record_digest.is_some()
+                    && instance.is_some()
+                    && raw.seq.is_some()
+            });
+        if scope_boot.is_none()
+            && let Some(process) = evidence_card
+                .as_mut()
+                .and_then(|card| card.process.as_mut())
+        {
+            process.start_boottime_ns = None;
+        }
+        let revision = |value: Option<serde_json::Value>| -> Option<harw_types::ContentDigest> {
+            if !matches!(raw.schema_version, Some(3 | 4)) {
+                return None;
+            }
+            serde_json::from_value(value?).ok()
+        };
+        let config_digest = revision(raw.config_digest);
+        let listener_history_digest =
+            revision(raw.listener_history_digest).filter(|_| raw.rule_id == "listener-new");
         Ok(Self {
+            config_digest,
+            listener_history_digest,
             schema_version: raw.schema_version,
             finding_id,
             host,
@@ -553,6 +660,7 @@ impl TryFrom<RawFindingLine> for FindingLine {
             kind,
             hardness,
             cgroup_kid: raw.cgroup_kid,
+            scope_boot,
             scope_obfuscated,
             evidence_card,
             dispatch,
@@ -1946,6 +2054,62 @@ mod tests {
                     .is_none()
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn process_identity_requires_boot_scope_and_leader_start() -> TestResult {
+        let line = with(
+            with(
+                with(v3_value(), "schema_version", json!(4)),
+                "scope_boot",
+                json!(INSTANCE),
+            ),
+            "dispatch",
+            json!({"sensor":"probe-bpf-0","uid":1000,"loopback":false}),
+        );
+        let started = |start| {
+            with(
+                line.clone(),
+                "evidence_card",
+                json!({"uid":1000, "process":{"pid":4711, "comm":"curl", "start_boottime_ns":start}}),
+            )
+        };
+        let parse = |value: Value| parse_finding_line(&value.to_string()).ok_or("v4");
+        let identity = parse(started(17))?.process_identity().ok_or("process")?;
+        let scope = parse(started(17))?.scope_identity().ok_or("scope")?;
+        assert_ne!(
+            parse(with(started(17), "cgroup_kid", json!(4243)))?.scope_identity(),
+            Some(scope)
+        );
+        assert_ne!(
+            parse(with(started(17), "scope_boot", json!(FINDING)))?.scope_identity(),
+            Some(scope)
+        );
+        assert_eq!(
+            parse(with(
+                started(17),
+                "dispatch",
+                json!({"sensor":"probe-bpf-0","uid":1001,"loopback":false})
+            ))?
+            .process_identity(),
+            None
+        );
+        assert_ne!(parse(started(19))?.process_identity(), Some(identity));
+        assert_eq!(parse(started(0))?.process_identity(), None);
+        assert_eq!(
+            parse(without(started(17), "cgroup_kid"))?.process_identity(),
+            None
+        );
+        let legacy = parse(without(started(17), "scope_boot"))?;
+        assert_eq!(legacy.process_identity(), None);
+        assert_eq!(
+            legacy
+                .evidence_card
+                .and_then(|card| card.process)
+                .and_then(|process| process.start_boottime_ns),
+            None
+        );
         Ok(())
     }
 

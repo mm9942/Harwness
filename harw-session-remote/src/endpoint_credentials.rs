@@ -12,6 +12,11 @@ use harw_protocol::e2ee::credential::{
 };
 use harw_types::{ContentDigest, NodeId};
 
+#[cfg(all(unix, feature = "onion"))]
+mod attempt;
+#[cfg(all(unix, feature = "onion"))]
+pub use attempt::AttemptEndpoints;
+
 #[cfg(unix)]
 mod child_info;
 #[cfg(unix)]
@@ -43,7 +48,8 @@ pub use child_info_receipt::{
 };
 #[cfg(unix)]
 pub use replay::{
-    ChildInfoEvidence, ChildInfoRejection, ChildInfoTranscriptReference, PendingChildInfo,
+    ChildInfoEvidence, ChildInfoJournal, ChildInfoJournalReview, ChildInfoRejection,
+    ChildInfoTranscriptReference, PendingChildInfo,
     SealedDeliveryCheckpoint, SealedDeliveryError, SealedDeliveryLedger, SealedDeliveryStore,
 };
 #[cfg(unix)]
@@ -264,6 +270,9 @@ fn enrollment_matches(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(unix, feature = "onion"))]
+    mod direct_proofs;
+
     use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
     use harw_protocol::e2ee::{
         SEALED_CONTROL_SIGNATURE_BYTES, credential::RECIPIENT_PUBLIC_KEY_BYTES,
@@ -544,6 +553,16 @@ mod tests {
         );
         outbox.stage(&destination, &signer, &info, [0x90; 16], 120, 160)?;
         let pending = outbox.ready_frame()?;
+        let delivery = SealedChildInfo::delivery_id_for(&child, &parent, [0x88; 16])
+            .map_err(|_| "domain delivery")?;
+        let wrong_delivery = SealedChildInfo::delivery_id_for(&child, &parent, [0x89; 16])
+            .map_err(|_| "other operation")?;
+        assert_eq!(outbox.ready_message_for(&delivery, None)?, [0x90; 16]);
+        assert!(outbox.ready_message_for(&wrong_delivery, Some([0x90; 16])).is_err());
+        let recovered = SealedChildInfoOutbox::reopen(&outbox_dir, &outbox_floor, scope)?;
+        assert_eq!(recovered.ready_message_for(&delivery, None)?, [0x90; 16]);
+        assert_eq!(recovered.ready_frame()?, pending);
+        drop(recovered);
         assert_eq!(outbox.ready_message_id()?, [0x90; 16]);
         assert_eq!(
             harw_protocol::e2ee::SealedControlFrame::decode(&pending)
@@ -563,6 +582,7 @@ mod tests {
             .acknowledge_if(super::PostAcknowledgement::InboxAccepted, || true)?;
         assert_eq!(outbox.status()?, SealedChildInfoOutboxStatus::Empty);
         outbox.stage(&destination, &signer, &info, [0x91; 16], 121, 160)?;
+        assert_eq!(outbox.ready_message_for(&delivery, None)?, [0x91; 16]);
         let next = outbox.ready_frame()?;
         let next_frame =
             harw_protocol::e2ee::SealedControlFrame::decode(&next).map_err(|_| "outbox frame")?;
@@ -584,6 +604,7 @@ mod tests {
         );
         assert!(reopened.ready_frame().is_err());
         assert_eq!(reopened.ready_message_id(), Err(SealedDeliveryError::Uncertain));
+        assert_eq!(reopened.ready_message_for(&delivery, None), Err(SealedDeliveryError::Uncertain));
         assert!(reopened.discard_expired_unsent(161).is_err());
         let recipient_signer = SealedMessageSigner::from_seed(NonZeroU32::MIN, &[0x23; 32])?;
         let next_authenticated = authenticate_child_info(&next, &destination, 122)?;

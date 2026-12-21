@@ -1,4 +1,4 @@
-/* DoD BPF ring-buffer ABI v1.
+/* DoD BPF ring-buffer ABI v2, retaining the v1 prefix and payloads.
  *
  * This file is the C half of `harw-dod-bpf/src/abi.rs`.  It has no implicit
  * layout: every fixed-width field is packed and every offset is asserted at
@@ -13,7 +13,7 @@
 #include "harw_dod_bpf_helpers.h"
 
 #if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
-#error "DoD wire ABI v1 is built only for bpfel"
+#error "DoD wire ABI is built only for bpfel"
 #endif
 
 #define HWD_WIRE_MAGIC_0 'H'
@@ -22,6 +22,8 @@
 #define HWD_WIRE_MAGIC_3 'D'
 #define HWD_WIRE_VERSION_V1 1
 #define HWD_WIRE_HEADER_LEN_V1 56
+#define HWD_WIRE_VERSION_V2 2
+#define HWD_WIRE_HEADER_LEN_V2 64
 
 #define HWD_EVENT_EXEC 1
 #define HWD_EVENT_PROCESS_EXIT 2
@@ -59,6 +61,17 @@ _Static_assert(
 _Static_assert(__builtin_offsetof(struct hwd_wire_header_v1, tgid_le) == 28, "wire tgid offset");
 _Static_assert(__builtin_offsetof(struct hwd_wire_header_v1, cgroup_id_le) == 44, "wire cgroup offset");
 _Static_assert(__builtin_offsetof(struct hwd_wire_header_v1, payload_len_le) == 52, "wire payload length offset");
+
+/* Preserve the entire original header, including the reserved bytes. The
+ * kernel boot timestamp identifies the thread group, independent of which
+ * thread initiated a connect. A failed field read remains explicitly zero. */
+struct hwd_wire_header_v2 {
+    struct hwd_wire_header_v1 prefix;
+    __u64 leader_start_boottime_ns_le;
+} __attribute__((packed));
+_Static_assert(sizeof(struct hwd_wire_header_v2) == HWD_WIRE_HEADER_LEN_V2, "wire v2 header size");
+_Static_assert(__builtin_offsetof(struct hwd_wire_header_v2, leader_start_boottime_ns_le) == 56,
+               "wire v2 process start offset");
 
 struct hwd_exec_payload_v1 {
     __u8 comm[16];
@@ -154,10 +167,26 @@ static __always_inline __u32 hwd_parent_tgid(void)
     return ppid;
 }
 
-static __always_inline void hwd_fill_header(struct hwd_wire_header_v1 *header,
+static __always_inline __u64 hwd_leader_start_boottime(__u32 tgid)
+{
+    struct task_struct *task = bpf_get_current_task_btf();
+    struct task_struct *leader = 0;
+    __u32 observed = 0;
+    __u64 started = 0;
+
+    if (!tgid || !task ||
+        bpf_probe_read_kernel(&leader, sizeof(leader), &task->group_leader) != 0 || !leader ||
+        bpf_probe_read_kernel(&observed, sizeof(observed), &leader->tgid) != 0 || observed != tgid ||
+        bpf_probe_read_kernel(&started, sizeof(started), &leader->start_boottime) != 0)
+        return 0;
+    return started;
+}
+
+static __always_inline void hwd_fill_header(struct hwd_wire_header_v2 *record,
                                              __u8 event_type, __u8 flags,
                                              __u16 payload_len, __u64 sequence)
 {
+    struct hwd_wire_header_v1 *header = &record->prefix;
     __u64 pid_tgid = bpf_get_current_pid_tgid();
     __u64 uid_gid = bpf_get_current_uid_gid();
 
@@ -165,10 +194,10 @@ static __always_inline void hwd_fill_header(struct hwd_wire_header_v1 *header,
     header->magic[1] = HWD_WIRE_MAGIC_1;
     header->magic[2] = HWD_WIRE_MAGIC_2;
     header->magic[3] = HWD_WIRE_MAGIC_3;
-    header->version_le = HWD_WIRE_VERSION_V1;
+    header->version_le = HWD_WIRE_VERSION_V2;
     header->event_type = event_type;
     header->flags = flags;
-    header->record_len_le = HWD_WIRE_HEADER_LEN_V1 + payload_len;
+    header->record_len_le = HWD_WIRE_HEADER_LEN_V2 + payload_len;
     header->ktime_ns_le = bpf_ktime_get_ns();
     header->sequence_le = sequence;
     header->tgid_le = pid_tgid >> 32;
@@ -178,17 +207,18 @@ static __always_inline void hwd_fill_header(struct hwd_wire_header_v1 *header,
     header->cgroup_id_le = bpf_get_current_cgroup_id();
     header->payload_len_le = payload_len;
     header->reserved_le = 0;
+    record->leader_start_boottime_ns_le = hwd_leader_start_boottime(pid_tgid >> 32);
 }
 
 static __always_inline int hwd_emit_exit(void)
 {
-    struct hwd_wire_header_v1 *header;
+    struct hwd_wire_header_v2 *header;
     __u64 sequence;
 
     if (!hwd_in_scope())
         return 0;
     sequence = hwd_next_sequence();
-    header = bpf_ringbuf_reserve(&EVENTS, HWD_WIRE_HEADER_LEN_V1, 0);
+    header = bpf_ringbuf_reserve(&EVENTS, HWD_WIRE_HEADER_LEN_V2, 0);
     if (!header) {
         hwd_note_loss(HWD_EVENT_PROCESS_EXIT);
         return 0;
@@ -198,26 +228,37 @@ static __always_inline int hwd_emit_exit(void)
     return 0;
 }
 
+/* The output helper accepts the bounded length of an initialized stack
+ * record. Reserve/submit is used only for the constant-size TCP and exit
+ * events. Never submit the extra guard bytes or unused path storage. */
+struct hwd_exec_record_v2 {
+    struct hwd_wire_header_v2 header;
+    __u8 comm[16];
+    __u16 path_len_le;
+    __u8 path[HWD_EXEC_PATH_MAX + 2];
+} __attribute__((packed));
+_Static_assert(__builtin_offsetof(struct hwd_exec_record_v2, path) ==
+               HWD_WIRE_HEADER_LEN_V2 + sizeof(struct hwd_exec_payload_v1), "exec path offset");
+_Static_assert(sizeof(struct hwd_exec_record_v2) == 340, "bounded exec record");
+
 static __always_inline int hwd_emit_exec(const void *filename)
 {
     /* Two guard bytes distinguish a complete 256-byte path (257 bytes with
      * its NUL) from a path that exceeds the v1 capture bound. */
-    __u8 path[HWD_EXEC_PATH_MAX + 2] = {};
+    struct hwd_exec_record_v2 record = {};
     long copied;
     __u16 path_len = 0;
     __u8 flags = 0;
     __u16 payload_len;
     __u64 sequence;
-    struct hwd_wire_header_v1 *header;
-    struct hwd_exec_payload_v1 *payload;
 
     /* Scope is evaluated before reading the path or reserving ring-buffer
      * memory: non-selected processes do not yield a process-data record. */
     if (!hwd_in_scope())
         return 0;
 
-    copied = bpf_probe_read_kernel_str(path, sizeof(path), filename);
-    if (copied < 0) {
+    copied = bpf_probe_read_kernel_str(record.path, sizeof(record.path), filename);
+    if (copied <= 0) {
         flags |= HWD_EXEC_PATH_UNAVAILABLE;
     } else {
         if (copied > HWD_EXEC_PATH_MAX + 1) {
@@ -230,31 +271,24 @@ static __always_inline int hwd_emit_exec(const void *filename)
 
     payload_len = sizeof(struct hwd_exec_payload_v1) + path_len;
     sequence = hwd_next_sequence();
-    header = bpf_ringbuf_reserve(&EVENTS, HWD_WIRE_HEADER_LEN_V1 + payload_len, 0);
-    if (!header) {
+    hwd_fill_header(&record.header, HWD_EVENT_EXEC, flags, payload_len, sequence);
+    (void)bpf_get_current_comm(record.comm, sizeof(record.comm));
+    record.path_len_le = path_len;
+    if (bpf_ringbuf_output(&EVENTS, &record, HWD_WIRE_HEADER_LEN_V2 + payload_len, 0) != 0)
         hwd_note_loss(HWD_EVENT_EXEC);
-        return 0;
-    }
-    hwd_fill_header(header, HWD_EVENT_EXEC, flags, payload_len, sequence);
-    payload = (struct hwd_exec_payload_v1 *)(header + 1);
-    (void)bpf_get_current_comm(payload->comm, sizeof(payload->comm));
-    payload->path_len_le = path_len;
-    if (path_len > 0)
-        hwd_memcpy(payload->path, path, path_len);
-    bpf_ringbuf_submit(header, 0);
     return 0;
 }
 
 static __always_inline int hwd_emit_tcp(__u8 family, const __u8 port_be[2], const __u8 *address)
 {
-    struct hwd_wire_header_v1 *header;
+    struct hwd_wire_header_v2 *header;
     struct hwd_tcp_payload_v1 *payload;
     __u64 sequence;
 
     if (!hwd_in_scope())
         return 0;
     sequence = hwd_next_sequence();
-    header = bpf_ringbuf_reserve(&EVENTS, HWD_WIRE_HEADER_LEN_V1 + sizeof(struct hwd_tcp_payload_v1), 0);
+    header = bpf_ringbuf_reserve(&EVENTS, HWD_WIRE_HEADER_LEN_V2 + sizeof(struct hwd_tcp_payload_v1), 0);
     if (!header) {
         hwd_note_loss(HWD_EVENT_TCP_CONNECT);
         return 0;

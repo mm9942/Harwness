@@ -55,6 +55,10 @@ struct GrantRow {
     revision: NonZeroU64,
     expires_at: Timestamp,
     capabilities: Vec<AssistantCapability>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settings_scope: Option<ContentDigest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lifecycle_scope: Option<ContentDigest>,
     revoked: bool,
 }
 
@@ -96,16 +100,28 @@ impl GrantRow {
                             .contains(&AssistantCapability::SendMessage)
                 }
                 AssistantCapability::DelegateTasks => permits_personal_cycle(&self.capabilities),
+                AssistantCapability::ManageLifecycle => {
+                    self.lifecycle_scope.is_some() && permits_lifecycle(&self.capabilities)
+                }
+                AssistantCapability::Configure => {
+                    self.settings_scope.is_some() && permits_settings(&self.capabilities)
+                }
                 AssistantCapability::ReadPersonaRevision => {
                     permits_persona_revision(&self.capabilities)
                 }
-                AssistantCapability::ReadConversation | AssistantCapability::ObserveActivity => {
+                AssistantCapability::Discover | AssistantCapability::ReadConversation | AssistantCapability::ObserveActivity => {
                     self.capabilities.contains(&capability)
                 }
                 _ => false,
             }
     }
 
+}
+
+#[derive(Default)]
+struct OwnerScopes {
+    settings: Option<ContentDigest>,
+    lifecycle: Option<ContentDigest>,
 }
 
 enum GrantRead {
@@ -244,7 +260,7 @@ impl PersonalUiaGrantStore {
         expires_at: Timestamp,
         capabilities: &[AssistantCapability],
     ) -> Result<NonZeroU64, HostError> {
-        self.publish_grant(member, expected, expires_at, capabilities, true)
+        self.publish_grant(member, expected, expires_at, capabilities, OwnerScopes::default(), true)
     }
 
     /// Publish under already-held exact coordinator and catalog authorization.
@@ -259,7 +275,61 @@ impl PersonalUiaGrantStore {
         if self.live_epoch.is_none() {
             return Err(denied());
         }
-        self.publish_grant(member, expected, expires_at, capabilities, false)
+        self.publish_grant(member, expected, expires_at, capabilities, OwnerScopes::default(), false)
+    }
+
+    /// Publish only under the existing locked owner review of this catalog,
+    /// epoch, enrolled owner device and expiring grant. Generic grant helpers
+    /// cannot grant Configure or copy it to a new policy.
+    pub fn try_publish_settings_grant(
+        &self,
+        member: &VerifiedUserMembership,
+        expected: Option<NonZeroU64>,
+        expires_at: Timestamp,
+        capabilities: &[AssistantCapability],
+        record: &crate::uia_catalog::PersonalUiaRecord,
+    ) -> Result<NonZeroU64, HostError> {
+        if self.live_epoch.is_none()
+            || record.instance != self.key
+            || record.coordinator_node != self.coordinator_node
+            || record.coordinator_key != self.coordinator_key
+            || !record.is_active()
+            || !permits_settings(capabilities)
+        {
+            return Err(denied());
+        }
+        let scopes = OwnerScopes { settings: Some(record.settings_scope()?), lifecycle: None };
+        self.publish_grant(member, expected, expires_at, capabilities, scopes, false)
+    }
+
+    /// Issue only under an exact local Owner review with the catalog,
+    /// membership, approval opt-in, epoch and device policy held. A paused
+    /// instance can receive only a discovery and lifecycle recovery grant.
+    pub fn try_publish_lifecycle_grant(
+        &self,
+        member: &VerifiedUserMembership,
+        expected: Option<NonZeroU64>,
+        expires_at: Timestamp,
+        capabilities: &[AssistantCapability],
+        record: &crate::uia_catalog::PersonalUiaRecord,
+    ) -> Result<NonZeroU64, HostError> {
+        use AssistantCapability::{Discover, ManageLifecycle};
+        let epoch = self.live_epoch.ok_or_else(denied)?;
+        if record.instance != self.key
+            || record.coordinator_node != self.coordinator_node
+            || record.coordinator_key != self.coordinator_key
+            || !record.lifecycle.visible_at(epoch)
+            || (!record.is_active() && capabilities != [Discover, ManageLifecycle])
+            || !permits_lifecycle(capabilities)
+            || expires_at.duration_since(Timestamp::now()) > jiff::SignedDuration::from_secs(86400)
+        {
+            return Err(denied());
+        }
+        let scopes = OwnerScopes {
+            lifecycle: Some(record.lifecycle_scope()?),
+            settings: permits_settings(capabilities).then(|| record.settings_scope()).transpose()?,
+        };
+        self.publish_grant(member, expected, expires_at, capabilities, scopes, false)
     }
 
     fn publish_grant(
@@ -268,10 +338,13 @@ impl PersonalUiaGrantStore {
         expected: Option<NonZeroU64>,
         expires_at: Timestamp,
         capabilities: &[AssistantCapability],
+        scopes: OwnerScopes,
         wait: bool,
     ) -> Result<NonZeroU64, HostError> {
         if !self.valid_member(member)
             || !valid_capabilities(capabilities)
+            || scopes.settings.is_some() != capabilities.contains(&AssistantCapability::Configure)
+            || scopes.lifecycle.is_some() != capabilities.contains(&AssistantCapability::ManageLifecycle)
             || (self.live_epoch.is_none() && !matches!(capabilities, [AssistantCapability::Discover]))
         {
             return Err(denied());
@@ -299,6 +372,8 @@ impl PersonalUiaGrantStore {
                 revision,
                 expires_at,
                 capabilities: capabilities.to_vec(),
+                settings_scope: scopes.settings,
+                lifecycle_scope: scopes.lifecycle,
                 revoked: false,
             })?;
             Ok(revision)
@@ -404,6 +479,8 @@ impl PersonalUiaGrantStore {
             || row.key_fingerprint == [0; 32]
             || row.membership_revision == 0
             || !valid_capabilities(&row.capabilities)
+            || row.settings_scope.is_some() != row.capabilities.contains(&AssistantCapability::Configure)
+            || row.lifecycle_scope.is_some() != row.capabilities.contains(&AssistantCapability::ManageLifecycle)
         {
             return Err(corrupt());
         }
@@ -495,6 +572,8 @@ impl AssistantGrantAuthority for PersonalUiaGrantStore {
                 revision: row.revision,
                 expires_at: row.expires_at,
                 capabilities: row.capabilities,
+                settings_scope: row.settings_scope,
+                lifecycle_scope: row.lifecycle_scope,
             }))
         }) {
             Err(HostError::Revoked) => Ok(None),
@@ -545,6 +624,29 @@ impl AssistantGrantAuthority for PersonalUiaGrantStore {
         })
     }
 
+    fn with_current_notebook_delivery(
+        &self,
+        instance: &AssistantInstanceRef,
+        member: &VerifiedUserMembership,
+        revision: NonZeroU64,
+        expires_at: Timestamp,
+        deliver: &mut dyn FnMut() -> Result<(), HostError>,
+    ) -> Result<(), HostError> {
+        if !self.matches_live_instance(instance) || !self.valid_member(member) {
+            return Err(HostError::Revoked);
+        }
+        self.with_member(member, || {
+            let _lock = self.read_lock(GrantRead::Delivery)?;
+            let row = self.current_row(member)?.ok_or(HostError::Revoked)?;
+            if !row.permits_delivery(revision, expires_at, AssistantCapability::SendMessage)
+                || !row.capabilities.contains(&AssistantCapability::Discover)
+            {
+                return Err(HostError::Revoked);
+            }
+            deliver()
+        })
+    }
+
 }
 
 fn next_revision(previous: Option<NonZeroU64>) -> Result<NonZeroU64, HostError> {
@@ -570,9 +672,19 @@ pub fn permits_personal_cycle(capabilities: &[AssistantCapability]) -> bool {
         ObserveActivity,
         DelegateTasks,
     ];
-    let optional = usize::from(capabilities.contains(&ReadPersonaRevision));
+    let optional = usize::from(capabilities.contains(&ReadPersonaRevision))
+        + usize::from(capabilities.contains(&AssistantCapability::Configure))
+        + usize::from(capabilities.contains(&AssistantCapability::ManageLifecycle));
     capabilities.len() == required.len() + optional
         && required.iter().all(|cap| capabilities.contains(cap))
+}
+
+pub(crate) fn permits_lifecycle(capabilities: &[AssistantCapability]) -> bool {
+    capabilities.contains(&AssistantCapability::ManageLifecycle) && valid_capabilities(capabilities)
+}
+
+pub(crate) fn permits_settings(capabilities: &[AssistantCapability]) -> bool {
+    capabilities.contains(&AssistantCapability::Configure) && valid_capabilities(capabilities)
 }
 
 pub(crate) fn permits_persona_revision(capabilities: &[AssistantCapability]) -> bool {
@@ -595,8 +707,13 @@ fn valid_capabilities(capabilities: &[AssistantCapability]) -> bool {
         SendMessage,
         ObserveActivity,
         ReadPersonaRevision,
+        AssistantCapability::Configure,
+        AssistantCapability::ManageLifecycle,
     ];
     !capabilities.is_empty()
+        && (!capabilities.contains(&AssistantCapability::ManageLifecycle) || capabilities.contains(&Discover))
+        && (!capabilities.contains(&AssistantCapability::Configure)
+            || [Discover, ReadConversation, SendMessage].iter().all(|cap| capabilities.contains(cap)))
         && capabilities.len() <= allowed.len()
         && (!capabilities.contains(&ReadPersonaRevision) || capabilities.contains(&Discover))
         && capabilities.iter().enumerate().all(|(index, capability)| {
@@ -680,6 +797,54 @@ mod tests {
         };
         let roster = Arc::new(Roster(Mutex::new(Some(member.clone()))));
         Ok((directory, instance, member, roster))
+    }
+
+    #[test]
+    fn lifecycle_requires_an_exact_owner_review_and_survives_only_its_host() -> TestResult {
+        use AssistantCapability::{Configure, Discover, ManageLifecycle, ReadConversation, SendMessage};
+        use crate::uia_catalog::{LifecycleChange, PersonalUiaRecord};
+
+        let (directory, instance, member, roster) = fixture()?;
+        let epoch = instance.coordinator.epoch;
+        let store = PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster)?;
+        let record = PersonalUiaRecord {
+            instance: instance.key.clone(),
+            coordinator_node: instance.coordinator.node.clone(),
+            coordinator_key: instance.coordinator.key_fingerprint,
+            canonical_session: harw_types::SessionId::new(),
+            definition: harw_protocol::uia::DefinitionRef {
+                id: "fixture".into(), revision: NonZeroU64::MIN, digest: ContentDigest::of(b"definition"),
+            },
+            config_revision: NonZeroU64::MIN,
+            created_at: None,
+            lifecycle: Default::default(), profile_policy: None, model_route: None,
+        };
+        let pause = record.lifecycle_successor(LifecycleChange::Pause, epoch, None)?;
+        assert!(record.lifecycle_scope()? == pause.lifecycle_scope()?);
+        let mut moved = pause.clone();
+        moved.lifecycle.host = Some(ContentDigest::of(b"other host"));
+        moved.lifecycle.minimum_epoch = Some(epoch);
+        assert!(record.lifecycle_scope()? != moved.lifecycle_scope()?);
+        let permissions = [Discover, ManageLifecycle];
+        let expiry = Timestamp::now().checked_add(jiff::SignedDuration::from_secs(300))?;
+        assert!(store.grant(&member, None, expiry, &permissions).is_err());
+        assert!(store.try_publish_coordinator_grant(&member, None, expiry, &permissions).is_err());
+        assert!(store.try_publish_settings_grant(&member, None, expiry, &permissions, &record).is_err());
+        assert!(store.try_publish_lifecycle_grant(&member, None, Timestamp::MAX, &permissions, &record).is_err());
+        assert!(store.try_publish_lifecycle_grant(&member, None, expiry,
+            &[Discover, ReadConversation, SendMessage, ManageLifecycle], &pause).is_err());
+        let revision = store.try_publish_lifecycle_grant(&member, None, expiry, &permissions, &pause)?;
+        let current = store.current_grant(&instance, &member)?.ok_or("lost lifecycle grant")?;
+        assert!(current.lifecycle_scope == Some(record.lifecycle_scope()?));
+        assert!(current.settings_scope.is_none());
+        let deliver = |capability| store.with_current_delivery(
+            &instance, &member, revision, expiry, capability, &mut || Ok(()),
+        );
+        deliver(ManageLifecycle)?;
+        for other in [ReadConversation, SendMessage, Configure] { assert!(deliver(other).is_err()); }
+        store.revoke(&member.device, revision)?;
+        assert!(deliver(ManageLifecycle).is_err());
+        Ok(())
     }
 
     #[test]

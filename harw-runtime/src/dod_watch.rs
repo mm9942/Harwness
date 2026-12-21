@@ -1,5 +1,6 @@
 //! The gateway's durable, unprivileged owner of one host's DoD dispatcher.
 
+mod containment;
 mod defense_audit;
 mod progress;
 mod owner;

@@ -40,6 +40,73 @@ fn presentation() -> TestResult<AssistantPresentationSnapshot> {
 }
 
 #[test]
+fn inbox_and_permissions_are_exact_and_read_acknowledgements_need_a_review() -> TestResult {
+    use harw_types::ItemId;
+
+    let view = presentation()?;
+    let request = AssistantPermissionsRequest {
+        instance:view.instance.clone(), definition:view.definition.clone(), config_revision:view.config_revision,
+    };
+    let mut permissions = AssistantPermissionsReply {
+        instance:view.instance.clone(), definition:view.definition.clone(), config_revision:view.config_revision,
+        grant_revision:NonZeroU64::MIN, capabilities:view.capabilities.clone(),
+        checked_at: jiff::Timestamp::UNIX_EPOCH, expires_at: jiff::Timestamp::MAX,
+    };
+    assert!(permissions.validate_for(&request).is_ok());
+    permissions.expires_at = permissions.checked_at;
+    assert!(permissions.validate_for(&request).is_err());
+    permissions.expires_at = jiff::Timestamp::MAX;
+    permissions.capabilities.push(AssistantCapability::Configure);
+    assert!(permissions.validate_for(&request).is_err());
+    permissions.capabilities.push(AssistantCapability::SendMessage);
+    assert!(permissions.validate_for(&request).is_ok());
+    permissions.capabilities.push(AssistantCapability::SendMessage);
+    assert!(permissions.validate_for(&request).is_err());
+
+    let mut request = AssistantInboxRequest {
+        instance:view.instance.clone(), definition:view.definition.clone(), config_revision:view.config_revision,
+        grant_revision:None, through:Some(ItemId::from_str("latest")),
+    };
+    assert!(request.validate().is_err());
+    request.grant_revision = Some(NonZeroU64::MIN);
+    let mut reply = AssistantInboxReply {
+        instance:view.instance, definition:view.definition, config_revision:view.config_revision,
+        grant_revision:NonZeroU64::MIN, unread_count:0, latest_unread:None, initials:"M".into(),
+        avatar_png:None, through:request.through.clone(),
+        checked_at: jiff::Timestamp::UNIX_EPOCH, expires_at: jiff::Timestamp::MAX,
+    };
+    assert!(reply.validate_for(&request).is_ok());
+    reply.expires_at = reply.checked_at;
+    assert!(reply.validate_for(&request).is_err());
+    reply.expires_at = jiff::Timestamp::MAX;
+    reply.unread_count = 1;
+    assert!(reply.validate_for(&request).is_err());
+    let mut read = request.clone();
+    read.through = None;
+    read.grant_revision = None;
+    reply.through = None;
+    assert!(reply.validate_for(&read).is_err());
+    reply.latest_unread = Some(ItemId::from_str("answer"));
+    assert!(reply.validate_for(&read).is_ok());
+    reply.latest_unread = Some(ItemId::from_str("invalid\n"));
+    assert!(reply.validate_for(&read).is_err());
+    reply.latest_unread = Some(ItemId::from_str("answer"));
+    reply.unread_count = 0;
+    assert!(reply.validate_for(&read).is_err());
+    reply.latest_unread = None;
+    reply.through = request.through.clone();
+    reply.avatar_png = Some(b"https://example.org/track".to_vec());
+    assert!(reply.validate_for(&request).is_err());
+    reply.avatar_png = None;
+    reply.through = Some(ItemId::from_str("older"));
+    assert!(reply.validate_for(&request).is_err());
+    reply.through = request.through.clone();
+    reply.grant_revision = NonZeroU64::new(2).ok_or("revision")?;
+    assert!(reply.validate_for(&request).is_err());
+    Ok(())
+}
+
+#[test]
 fn discovery_request_rejects_oversized_values_and_caller_identity() -> TestResult {
     let request: DiscoveryRequest = serde_json::from_str(r#"{"cursor":"_page-token","limit":1}"#)
         .map_err(ctx("decode discovery request"))?;

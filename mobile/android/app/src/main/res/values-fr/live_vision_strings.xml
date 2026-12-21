@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="live_vision_invalid">Impossible de charger le projecteur d’images. Les images seront ignorées. %1$s</string>
+    <string name="live_vision_unavailable">Erreur inconnue</string>
+    <string name="live_vision_choose">Choisir un projecteur</string>
+    <string name="live_vision_import">Impossible d’importer le projecteur.</string>
+    <string name="live_vision_missing">Ce modèle ignore les images tant que vous n’avez pas choisi de projecteur.</string>
+    <string name="live_vision_space">Espace de stockage insuffisant.</string>
+    <string name="live_vision_running">Un téléchargement est déjà en cours.</string>
+    <string name="live_vision_refused">Android n’a pas pu lancer le téléchargement.</string>
+    <string name="live_vision_unknown">Modèle inconnu.</string>
+    <string name="live_vision_verify">Vérification du module d’images…</string>
+    <string name="live_vision_progress">Téléchargement du module d’images · %1$s %%</string>
+    <string name="live_vision_wait">En attente du Wi-Fi pour télécharger le module d’images.</string>
+    <string name="live_vision_required">Ce modèle ignore les images tant que le module d’images n’est pas chargé.</string>
+    <string name="live_vision_download">Télécharger le module d’images (%1$s)</string>
+    <string name="live_vision_attached">Projecteur associé pour la prochaine réponse.</string>
+    <string name="live_vision_removed">Projecteur retiré.</string>
+    <string name="live_vision_detach_error">Impossible de retirer le projecteur.</string>
+    <string name="live_vision_attach_error">Impossible d’associer le projecteur.</string>
+    <string name="live_vision_default_error">Impossible de télécharger le projecteur par défaut.</string>
+    <string name="live_vision_title">Prise en charge des images</string>
+</resources>

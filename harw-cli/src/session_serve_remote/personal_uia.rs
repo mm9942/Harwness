@@ -5,8 +5,12 @@ mod work_driver_activity;
 mod profile;
 mod submission;
 mod follow;
+mod events;
+mod assigned;
+pub(super) use assigned::AssignedRead;
 
 pub(super) use follow::RunningWatch;
+pub(super) use events::EventDrivers;
 pub(crate) use profile::{FLEET_FILE, StoreSlot, load_profile};
 
 use std::{
@@ -74,6 +78,8 @@ pub(super) struct MountedInstance {
 pub(super) struct MountedServices {
     pub(super) submit: Option<Arc<dyn PersonalUiaSubmitPort>>,
     pub(super) follow: Option<follow::ProfileWatch>,
+    pub(super) events: Option<events::EventMount>,
+    pub(super) assigned: Option<AssignedRead>,
     // The local fixture observes the exact services installed on this host.
     #[cfg(test)]
     pub(super) grants: Arc<dyn AssistantGrantAuthority>,
@@ -125,6 +131,10 @@ pub(super) fn mount_services(
         state.as_fd(),
         Path::new("catalog"),
     )?)?);
+    let receiver_home = home.to_path_buf();
+    catalog.install_custody_guard(move |record| {
+        crate::personal_uia_lifecycle::hosted_here(&receiver_home, record)
+    })?;
     let mut instances = Vec::new();
     let mut grants = HashMap::new();
     let mut transcripts = Vec::new();
@@ -151,6 +161,11 @@ pub(super) fn mount_services(
             || record.coordinator_key != coordinator.key_fingerprint
         {
             return Err(unavailable());
+        }
+        if !record.lifecycle.visible_at(coordinator.epoch)
+            || !crate::personal_uia_lifecycle::hosted_here(home, &record)
+        {
+            continue;
         }
         let instance_state = slot.open_root(&state, key)?;
         let directory = remote_dir.join(STORE).join(slot.relative_root(key)?);
@@ -200,6 +215,21 @@ pub(super) fn mount_services(
     if history_available && activity::install(host, &instances, &profile).is_err() {
         tracing::warn!("Personal UIA activity could not be mounted");
     }
+    if history_available
+        && crate::personal_uia_workbench::setup::install(
+            host,
+            home,
+            remote_dir,
+            &remote,
+            &profile_name,
+            instances.iter().map(|mount| {
+                (mount.instance.clone(), Arc::clone(&mount.instance_state))
+            }),
+        )
+        .is_err()
+    {
+        tracing::warn!("Personal UIA setup evidence could not be mounted");
+    }
 
     if history_available
         && work_driver_activity::install(host, &instances, &profile, membership).is_err()
@@ -217,7 +247,7 @@ pub(super) fn mount_services(
         })?;
         for mounted in instances
             .iter()
-            .filter(|entry| entry.record.profile_policy.is_none())
+            .filter(|entry| entry.record.profile_policy.is_none() && entry.record.is_active())
         {
             match submission::Submission::open(
                 home,
@@ -242,6 +272,7 @@ pub(super) fn mount_services(
             &instances,
             Arc::clone(&catalog),
             Arc::clone(&submissions),
+            &config,
         )
     } else {
         None
@@ -251,9 +282,12 @@ pub(super) fn mount_services(
         mounted.instance.clone(),
         crate::personal_uia_memory::RecallDirectory::new(mounted.directory.clone(), Arc::clone(&mounted.instance_state)),
     )).collect();
+    let events = history_available.then(|| events::EventMount::new(
+        home, remote_dir, &instances, Arc::clone(&catalog),
+    ));
     let presentation = Arc::new(
         CatalogPersonalUiaPresentation::new(
-            catalog,
+            Arc::clone(&catalog),
             definitions,
             Arc::new(move |current, current_revision| {
                 if available
@@ -274,9 +308,14 @@ pub(super) fn mount_services(
         }),
     );
     host.install_persistent_uia_presentation(presentation.clone())?;
+    let assigned = events.as_ref().map(|mount| AssignedRead::new(
+        mount.clone(), remote_dir, catalog, grants.clone(), presentation.clone(),
+    ));
     Ok(Some(MountedServices {
+        assigned,
         submit: (follow.is_some() || submissions.has_active()).then_some(submissions as _),
         follow,
+        events,
         #[cfg(test)]
         grants,
         #[cfg(test)]
@@ -290,7 +329,7 @@ impl AssistantGrantAuthority for FleetGrants {
     fn mounted_instances(&self) -> Option<Vec<AssistantInstanceRef>> {
         // Only the already opened profile slots. Never scan the store or
         // accept a client-supplied path, owner scope or coordinator.
-        (1..=8)
+        (1..=harw_protocol::uia::MAX_PROFILE_ASSISTANTS)
             .contains(&self.0.len())
             .then(|| self.0.keys().cloned().collect())
     }
@@ -333,6 +372,20 @@ impl AssistantGrantAuthority for FleetGrants {
             .get(instance)
             .ok_or(HostError::Revoked)?
             .with_current_delivery(instance, member, revision, expires_at, capability, deliver)
+    }
+
+    fn with_current_notebook_delivery(
+        &self,
+        instance: &AssistantInstanceRef,
+        member: &VerifiedUserMembership,
+        revision: NonZeroU64,
+        expires_at: Timestamp,
+        deliver: &mut dyn FnMut() -> Result<(), HostError>,
+    ) -> Result<(), HostError> {
+        self.0
+            .get(instance)
+            .ok_or(HostError::Revoked)?
+            .with_current_notebook_delivery(instance, member, revision, expires_at, deliver)
     }
 }
 

@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="live_chat_tool">Herramienta</string>
+    <string name="live_chat_tool_done">Completado</string>
+    <string name="live_chat_sync_time">Última comprobación a las %1$s</string>
+    <string name="live_chat_images_ready">Preparando imágenes · %1$d/%2$d</string>
+    <string name="live_chat_model">Modelo</string>
+    <string name="live_chat_device">En este dispositivo</string>
+    <string name="live_chat_device_model">Dispositivo/%1$s</string>
+    <string name="live_chat_vision_tag">%1$s · Imágenes</string>
+    <string name="live_chat_next_model">%1$s · A partir del próximo mensaje</string>
+    <string name="live_chat_active_model">Activo · %1$s</string>
+    <string name="live_chat_models_count">Modelos · %1$d</string>
+    <string name="live_chat_missing_local">Descarga o importa un modelo en %1$s → %2$s.</string>
+    <string name="live_chat_missing_api">No hay modelos guardados. Abre %1$s → %2$s y elige la lista de modelos del proveedor.</string>
+    <string name="live_chat_provider_failed">No se pudieron cargar los proveedores.</string>
+    <string name="live_chat_models_failed">No se pudieron cargar los modelos.</string>
+    <string name="live_chat_default_failed">No se pudo elegir el modelo predeterminado.</string>
+    <string name="live_chat_model_failed">No se pudo elegir el modelo.</string>
+    <string name="live_chat_changed">El chat o el borrador cambió. No se envió nada.</string>
+    <string name="live_chat_image_changed">La imagen en la nube ya no está disponible. No se envió nada. Vuelve a elegirla.</string>
+    <string name="live_chat_image">Imagen %1$d</string>
+</resources>

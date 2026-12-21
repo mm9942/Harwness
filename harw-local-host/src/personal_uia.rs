@@ -18,7 +18,7 @@ use harw_protocol::{Cursor, items::TurnItem, uia::AssistantCapability};
 use harw_runtime::{
     PersonalContextDisclosure, PersonalTurnAuthority, PersonalTurnCheck, PersonalTurnFuture, PersonalTurnLease,
     personal_persona::PersonalPersonaDisclosureAuthority,
-    personal_recall::PersonalRecallCommitGate,
+    personal_recall::{PersonalRecallCommitGate, PersonalRecallSelection},
     PersonalTurnMessage, PersonalUiaComposer, RuntimeError,
 };
 use harw_session_host::{
@@ -33,7 +33,7 @@ pub use harw_runtime::personal_recall::PersonalRecallInput as PersonalForeground
 /// Separate disclosure inputs supplied only by the authenticated submission handler.
 #[derive(Default)]
 pub struct PersonalForegroundDisclosure {
-    pub recall: Option<PersonalForegroundRecall>,
+    pub recall: Option<PersonalRecallSelection>,
     pub persona: Option<Arc<dyn PersonalPersonaDisclosureAuthority>>,
 }
 
@@ -131,7 +131,7 @@ pub async fn compose_personal_message_with_horizon_and_recall(
         max_history_bytes,
         cancel,
         PersonalForegroundDisclosure {
-            recall,
+            recall: recall.map(Into::into),
             persona: None,
         },
     )

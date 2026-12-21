@@ -70,7 +70,7 @@ pub const MAX_EVENT_KINDS: usize = 32;
 const CARD_FIELDS: [&str; 5] = ["event_counts", "uid", "destination", "path", "process"];
 
 // The keys a v3 `process` object may carry.
-const PROCESS_FIELDS: [&str; 2] = ["pid", "comm"];
+const PROCESS_FIELDS: [&str; 3] = ["pid", "comm", "start_boottime_ns"];
 
 /// Bounded, escaped summary of the evidence behind one finding (export v3).
 ///
@@ -102,6 +102,10 @@ pub struct EvidenceCard {
 pub struct EvidenceProcess {
     /// Process id.
     pub pid: u32,
+    /// Observed kernel boot-relative leader start. Use only with a
+    /// matching verified finding boot and cgroup identity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_boottime_ns: Option<u64>,
     /// Escaped command name, at most [`MAX_EVIDENCE_COMM_CHARS`] characters.
     pub comm: String,
 }
@@ -125,6 +129,8 @@ struct RawEvidenceCard {
 #[derive(Deserialize)]
 struct RawEvidenceProcess {
     pid: u32,
+    #[serde(default)]
+    start_boottime_ns: Option<u64>,
     comm: String,
 }
 
@@ -163,6 +169,9 @@ impl From<RawEvidenceProcess> for EvidenceProcess {
     fn from(raw: RawEvidenceProcess) -> Self {
         Self {
             pid: raw.pid,
+            start_boottime_ns: raw
+                .start_boottime_ns
+                .filter(|time| *time > 0 && raw.pid > 0),
             comm: escape_line(&raw.comm, MAX_EVIDENCE_COMM_CHARS),
         }
     }

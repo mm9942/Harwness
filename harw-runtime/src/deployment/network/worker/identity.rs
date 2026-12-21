@@ -1,0 +1,361 @@
+//! Runtime-owned endpoint keys and separately provisioned peer enrollment.
+use std::{
+    io::Read as _,
+    num::{NonZeroU32, NonZeroU64},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use harw_config::InfrastructureSection;
+use harw_infra_client::{AuthHubClient, InfrastructureAvailability, KeyRef};
+use harw_node_transport::{
+    AuthHubNodeSigner, AuthHubSign, LocalNode, NodeIdentity, SignFuture, SignerError,
+    node_key_fingerprint,
+};
+use harw_onion::{
+    OnionLocator, OnionServiceId,
+    rotation::{LocatorGeneration, LocatorVersion},
+};
+use harw_protocol::{
+    e2ee::{
+        SealedControlPlane,
+        child_info::{SEALED_CHILD_INFO_CHANNEL, SEALED_CHILD_INFO_OPERATION},
+        context::{ControlFence, SealedControlContext},
+        credential::{EndpointRole, MESSAGE_PUBLIC_KEY_BYTES},
+    },
+    internal_probe::runtime::Policy,
+};
+use harw_session_remote::{
+    endpoint_credentials::{
+        EndpointEnrollment, EndpointIssuerPin, EndpointScope, EndpointUse, SealedMessageSigner,
+        VerifiedEndpointCredential,
+    },
+    internal_probe::InternalProbeTarget,
+};
+use harw_types::{ContentDigest, NodeId, SessionId};
+use serde::Deserialize;
+use zeroize::Zeroizing;
+
+use super::super::{Deployment, Entry, Pin, directory, now_ms};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Settings {
+    pub policy: Policy,
+    pub provider: harw_config::ProviderToml,
+    pub model: harw_config::ModelToml,
+    pub directory: PathBuf,
+    pub peer: Option<Peer>,
+    pub outbound: Destination,
+    pub issuer: String,
+    pub issuer_version: NonZeroU32,
+    pub deployment: String,
+    pub tenant: String,
+    pub workspace: String,
+    pub runtime_instance: String,
+    pub infrastructure: InfrastructureSection,
+    pub grant_revision: NonZeroU64,
+    pub policy_revision: NonZeroU64,
+    pub valid_until_ms: NonZeroU64,
+    pub context_id: ContentDigest,
+    pub sender: Endpoint,
+    pub recipient: Endpoint,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Peer {
+    pub identity: NodeId,
+    pub key: ContentDigest,
+    pub directory: PathBuf,
+    pub publication: Destination,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Destination {
+    pub service: String,
+    pub locator: String,
+    pub generation: NonZeroU64,
+}
+
+impl Destination {
+    pub fn version(&self) -> Option<(OnionServiceId, LocatorVersion)> {
+        let service = OnionServiceId::new(self.service.clone()).ok()?;
+        let locator: OnionLocator = self.locator.parse().ok()?;
+        let generation = LocatorGeneration::new(self.generation.get()).ok()?;
+        Some((service, LocatorVersion::new(generation, locator)))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Endpoint {
+    pub node: NodeId,
+    pub transport_key: ContentDigest,
+    credential: ContentDigest,
+    signing_version: NonZeroU32,
+    recipient_version: NonZeroU32,
+    revision: NonZeroU64,
+}
+
+impl Settings {
+    fn context(&self) -> Option<ContentDigest> {
+        SealedControlContext {
+            context_id: *self.context_id.as_bytes(),
+            plane: SealedControlPlane::AgentInternal,
+            deployment: &self.deployment,
+            tenant: &self.tenant,
+            workspace: &self.workspace,
+            channel: SEALED_CHILD_INFO_CHANNEL,
+            operation: SEALED_CHILD_INFO_OPERATION,
+            sender_credential: self.sender.credential,
+            recipient_credential: self.recipient.credential,
+            sender_signing_version: self.sender.signing_version,
+            recipient_kem_version: self.recipient.recipient_version,
+            grant_revision: self.grant_revision,
+            policy_revision: self.policy_revision,
+            fence: ControlFence::Work {
+                work_id: self.policy.work_id.as_str(),
+                attempt: self.policy.attempt,
+                owner_epoch: self.policy.owner_epoch,
+            },
+        }
+        .commitment()
+        .ok()
+    }
+
+    fn scope(&self) -> EndpointScope<'_> {
+        EndpointScope {
+            deployment: &self.deployment,
+            tenant: &self.tenant,
+            plane: SealedControlPlane::AgentInternal,
+        }
+    }
+
+    pub(super) fn load(deployment: &mut Deployment) -> Option<(Self, ContentDigest)> {
+        let Entry::Worker { settings } = deployment.entry() else {
+            return None;
+        };
+        let path = deployment.pins.first()?.path.parent()?.join("worker.toml");
+        let expected = *settings;
+        let bytes = deployment.material(&path, expected).ok()?;
+        let config: Self = toml::from_str(std::str::from_utf8(&bytes).ok()?).ok()?;
+        let policy = &config.policy;
+        if !policy.worker()
+            || policy.valid_until_ms > config.valid_until_ms
+            || policy.valid_until_ms > deployment.selection.valid_until_ms
+            || config.sender.node == config.recipient.node
+            || config.sender.transport_key == config.recipient.transport_key
+            || config.sender.credential == config.recipient.credential
+            || config.peer.as_ref().is_some_and(|peer| {
+                peer.identity == config.sender.node
+                    || peer.identity == config.recipient.node
+                    || peer.key == config.sender.transport_key
+                    || peer.key == config.recipient.transport_key
+                    || peer.publication.service == config.outbound.service
+                    || peer.publication.locator == config.outbound.locator
+            })
+            || config.runtime_instance.is_empty()
+            || config.runtime_instance.len() > 256
+        {
+            return None;
+        }
+        let scope = policy.bind(config.context()?)?;
+        Some((config, scope))
+    }
+}
+
+pub(super) struct Hub(AuthHubClient);
+
+impl AuthHubSign for Hub {
+    fn sign_with_key<'a>(
+        &'a self,
+        namespace: &'a str,
+        id: &'a str,
+        message: Vec<u8>,
+    ) -> SignFuture<'a> {
+        Box::pin(async move {
+            let key = KeyRef::latest(namespace, id)
+                .map_err(|_| SignerError::new("invalid worker key"))?;
+            self.0
+                .sign(&key, &message)
+                .await
+                .map_err(|_| SignerError::new("worker signer unavailable"))
+        })
+    }
+}
+
+impl Hub {
+    pub(super) async fn identity(
+        &self,
+        node: &NodeId,
+        expected: ContentDigest,
+    ) -> Option<NodeIdentity> {
+        let namespace = AuthHubNodeSigner::service_key_namespace();
+        let key = KeyRef::latest(namespace, node.as_str()).ok()?;
+        let public_key = self.0.public_key(&key).await.ok()?.into_vec();
+        if node_key_fingerprint(&public_key)? != *expected.as_bytes() {
+            return None;
+        }
+        Some(NodeIdentity {
+            node_id: node.clone(),
+            public_key,
+            key_ref: format!("{namespace}/{}", node.as_str()),
+        })
+    }
+}
+
+pub(super) struct Credentials {
+    issuer: [u8; MESSAGE_PUBLIC_KEY_BYTES],
+    sender: Vec<u8>,
+    recipient: Vec<u8>,
+    pub signer: SealedMessageSigner,
+    pub owner_transport: Vec<u8>,
+    pub hub: Arc<Hub>,
+}
+
+impl Credentials {
+    pub(super) fn load(deployment: &mut Deployment, config: &Settings) -> Option<Self> {
+        let root = deployment.pins.first()?.path.parent()?.to_owned();
+        let mut read = |file: &str, max| {
+            let (pin, bytes) = Pin::read(&root.join(file), max)?;
+            deployment.pins.push(pin);
+            Some(bytes)
+        };
+        let issuer = read("issuer.pub", MESSAGE_PUBLIC_KEY_BYTES as u64)?
+            .try_into()
+            .ok()?;
+        let sender = read("sender.credential", 8192)?;
+        let recipient = read("recipient.credential", 8192)?;
+        let owner_transport = read("route-transport.pub", 1952)?;
+        if node_key_fingerprint(&owner_transport)? != *config.recipient.transport_key.as_bytes() {
+            return None;
+        }
+        let (pin, mut seed_file) = Pin::open(&root.join("sender-signing.seed"))?;
+        if pin.revision.2 != 32 {
+            return None;
+        }
+        let mut seed = Zeroizing::new([0u8; 32]);
+        seed_file.read_exact(&mut *seed).ok()?;
+        let signer = SealedMessageSigner::from_seed(config.sender.signing_version, &seed).ok()?;
+        deployment.pins.push(pin);
+        if let Some(token) = &config.infrastructure.token_file {
+            let (pin, _) = Pin::open(token)?;
+            deployment.pins.push(pin);
+        }
+        let hub = InfrastructureAvailability::from_config(&crate::infrastructure::client_config(
+            &config.infrastructure,
+        ))
+        .ok()?
+        .auth?;
+        let keys = Self {
+            issuer,
+            sender,
+            recipient,
+            signer,
+            owner_transport,
+            hub: Arc::new(Hub(hub)),
+        };
+        let (local, remote) = keys.resolve(config, now_ms()?)?;
+        if local.credential().signing_public_key.as_slice() != keys.signer.public_key()
+            || local.valid_until_ms() < config.policy.valid_until_ms.get()
+            || remote.valid_until_ms() < config.policy.valid_until_ms.get()
+            || !deployment.current()
+        {
+            return None;
+        }
+        Some(keys)
+    }
+
+    pub(super) fn resolve(
+        &self,
+        config: &Settings,
+        now: u64,
+    ) -> Option<(
+        VerifiedEndpointCredential<'_>,
+        VerifiedEndpointCredential<'_>,
+    )> {
+        let issuer = EndpointIssuerPin::from_public_key(
+            config.scope(),
+            &config.issuer,
+            config.issuer_version,
+            &self.issuer,
+        )
+        .ok()?;
+        let policy = &config.policy;
+        let runtime = EndpointRole::Runtime {
+            instance: config.runtime_instance.clone(),
+            work_id: policy.work_id.as_str().to_owned(),
+            attempt: policy.attempt.get(),
+            owner_epoch: policy.owner_epoch.get(),
+        };
+        let owner = EndpointRole::Owner {
+            epoch: policy.owner_epoch.get(),
+        };
+        let verify =
+            |endpoint: &Endpoint, logical: &SessionId, role: &EndpointRole, sender: bool| {
+                let wire = if sender {
+                    &self.sender
+                } else {
+                    &self.recipient
+                };
+                issuer
+                    .verify(
+                        wire,
+                        &EndpointEnrollment {
+                            scope: config.scope(),
+                            credential_digest: endpoint.credential,
+                            logical_id: logical.as_str(),
+                            node_id: &endpoint.node,
+                            transport_fingerprint: *endpoint.transport_key.as_bytes(),
+                            role,
+                            recipient_version: endpoint.recipient_version,
+                            signing_version: endpoint.signing_version,
+                            enrollment_revision: endpoint.revision.get(),
+                            policy_revision: config.policy_revision.get(),
+                            valid_until_ms: config.valid_until_ms.get(),
+                        },
+                        EndpointUse::Direct,
+                        now,
+                    )
+                    .ok()
+            };
+        Some((
+            verify(&config.sender, &policy.child, &runtime, true)?,
+            verify(&config.recipient, &policy.parent, &owner, false)?,
+        ))
+    }
+
+    pub(super) async fn transport(
+        &self,
+        config: &Settings,
+    ) -> Option<(LocalNode, InternalProbeTarget)> {
+        let id = self
+            .hub
+            .identity(&config.sender.node, config.sender.transport_key)
+            .await?;
+        let signer = AuthHubNodeSigner::for_service(self.hub.clone(), &id.node_id)
+            .and_then(|signer| signer.with_self_check(id.public_key.clone()))
+            .ok()?;
+        let local = LocalNode::new(id, Arc::new(signer));
+        let (service, locator) = config.outbound.version()?;
+        let target = InternalProbeTarget::new(
+            service,
+            locator,
+            config.recipient.node.clone(),
+            self.owner_transport.clone(),
+        )
+        .ok()?;
+        Some((local, target))
+    }
+}
+
+pub(super) fn stores(root: &Path) -> Option<[(u64, u64); 3]> {
+    let ids = [
+        directory(root)?,
+        directory(&root.join("state"))?,
+        directory(&root.join("cache"))?,
+    ];
+    (ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2]).then_some(ids)
+}

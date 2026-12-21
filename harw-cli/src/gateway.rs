@@ -137,6 +137,13 @@ use crate::home::resolve_home;
 use crate::runtime_gateway::{GatewayEntry, channel_principal, gateway_assembly};
 
 mod telegram_attachments;
+#[cfg(all(target_os = "linux", any(feature = "eop-client-gateway", feature = "eop-dual-plane")))]
+#[path = "gateway/embedded.rs"]
+mod embedded;
+#[cfg(all(target_os = "linux", any(feature = "eop-client-gateway", feature = "eop-dual-plane")))]
+pub(crate) use embedded::run as run_embedded;
+#[cfg(all(target_os = "linux", feature = "eop-dual-plane"))]
+pub(crate) use embedded::children::{attach as attach_remote_child, prepare as prepare_remote_child};
 mod telegram_callbacks;
 mod telegram_commands;
 mod telegram_session;
@@ -545,7 +552,7 @@ pub fn run(
         #[cfg(all(unix, feature = "onion"))]
         let internal_only = if remote.is_none() {
             if let Some(settings) = crate::onion_internal::Settings::load()? {
-                let service = crate::onion_internal::PreparedService::prepare(settings, config.infrastructure.as_ref(), None).await?;
+                let service = crate::onion_internal::PreparedService::prepare(&home, settings, config.infrastructure.as_ref(), None).await?;
                 let manager = harw_onion::OnionServiceManager::new(crate::onion_internal::DUAL_LIMITS, [service.spec.clone()])
                     .map_err(|error| error.to_string())?;
                 Some(service.start(&manager)?)

@@ -78,13 +78,16 @@ fn fleet_live_proof_never_authorizes_non_probe_work_before_external_grant_and_pr
     };
     let (physical_owner, network) =
         ProtectedOnionNetworkOwner::new(NonZeroU64::MIN, Arc::new(Offline));
-    let trust = Trust::new(
-        source,
-        candidate.endpoint.clone(),
-        SurrenderVerifier::new(NonZeroU32::MIN, vec![2; 2592]).unwrap(),
-        network,
-        CancellationToken::new(),
-    );
+    let make_trust = || {
+        Trust::new(
+            source.clone(),
+            candidate.endpoint.clone(),
+            SurrenderVerifier::new(NonZeroU32::MIN, vec![2; 2592]).unwrap(),
+            network.clone(),
+            CancellationToken::new(),
+        )
+    };
+    let trust = make_trust();
     let owner = Member {
         tenant: "tenant".into(),
         user: "user".into(),
@@ -133,21 +136,52 @@ fn fleet_live_proof_never_authorizes_non_probe_work_before_external_grant_and_pr
     let grant = RoleGrant {
         role: Role::HubCandidate,
         host: owner.clone(),
-        endpoint: candidate.endpoint,
+        endpoint: candidate.endpoint.clone(),
         worker_epoch: None,
     };
     view.grant = CandidateGrant::Current(grant.clone());
+    view.original.revision = 2;
+    view.status.membership_revision = 2;
+    view.status.coordinator = CoordinatorStatus::Active(view.original.clone());
     view.status.candidates.push(Membership {
         grant,
         issued: 2,
         revoked: None,
         retirement: None,
     });
-    trust.install(Instant::now(), view)?;
+    trust.install(Instant::now(), view.clone())?;
     assert!(!trust.role_is_current());
-    trust.prepared();
+    assert!(trust.prepared_at(1).is_err());
+    assert!(!trust.role_is_current());
+    trust.prepared_at(2)?;
     assert!(trust.role_is_current());
     assert!(trust.owner_is_current(&owner));
+
+    for replacement in [false, true] {
+        let session = make_trust();
+        session.install(Instant::now(), view.clone())?;
+        session.prepared_at(2)?;
+        assert!(session.role_is_current());
+        let mut next = view.clone();
+        next.original.revision = 4;
+        next.status.membership_revision = 4;
+        next.status.coordinator = CoordinatorStatus::Active(next.original.clone());
+        if replacement {
+            next.status
+                .candidates
+                .first_mut()
+                .ok_or(Error::Denied)?
+                .issued = 4;
+        } else {
+            next.status.candidates.clear();
+            next.grant = CandidateGrant::AwaitingExternalGrant;
+        }
+        assert!(session.install(Instant::now(), next).is_err());
+        assert!(!session.network_current() && !session.role_is_current());
+        assert!(session.install(Instant::now(), view.clone()).is_err());
+        assert!(!session.owner_is_current(&owner));
+    }
+
     physical_owner.retire();
     assert!(!trust.role_is_current());
     assert!(!trust.owner_is_current(&owner));

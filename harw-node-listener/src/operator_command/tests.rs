@@ -17,6 +17,37 @@ const PROFILE: &str = "fleet-printf";
 const TEXT: &str = "harw-fleet-fixture";
 const REQUEST: &str = "0000000000000000000000000000c101";
 
+#[test]
+fn receipt_replay_and_unknown_outcome_do_not_report_new_admission() {
+    let replay = Ok(OperatorCommandSubmission {
+        status: harw_protocol::operator_command::CommandStatus {
+            receipt: Receipt {
+                request_id: REQUEST.into(),
+                digest: [1; 32],
+            },
+            profile: PROFILE.into(),
+            cwd: "/private".into(),
+            state: CommandState::OutcomeUnknown,
+            exit_code: None,
+            signal: None,
+            stdout_bytes: 0,
+            stderr_bytes: 0,
+            stdout_truncated: false,
+            stderr_truncated: false,
+        },
+        run: None,
+    });
+    assert_eq!(command_event(&replay), ApplicationEvent::CommandReceiptOnly);
+    assert_eq!(
+        command_event(&Err(Refusal::Denied)),
+        ApplicationEvent::CommandRefused
+    );
+    assert_eq!(
+        command_event(&Err(Refusal::Unavailable)),
+        ApplicationEvent::CommandUnavailable,
+    );
+}
+
 struct FixtureGate(Arc<AtomicUsize>);
 struct FixtureTicket(ProcessOffer, ProcessCurrent, Arc<AtomicUsize>);
 struct FixturePermit(ProcessCurrent);
@@ -25,11 +56,21 @@ impl ProcessEffect for FixturePermit {
     fn current(&self) -> bool {
         (self.0)()
     }
+    fn release_checks(&self) -> harw_protocol::fleet_process::ProcessRelease {
+        harw_protocol::fleet_process::ProcessRelease {
+            preflight: Arc::new(|| true),
+            local: Arc::new(|| true),
+            deadline: std::time::Instant::now() + Duration::from_secs(60),
+        }
+    }
 }
 
 impl PreparedProcess for FixtureTicket {
     fn offer(&self) -> &ProcessOffer {
         &self.0
+    }
+    fn current(&self) -> bool {
+        (self.1)()
     }
     fn admit(&self) -> ProcessFuture<'_, ProcessAdmission> {
         Box::pin(async move {
@@ -191,6 +232,7 @@ async fn fleet_commit_executes_the_actual_fixed_c1_owner() -> TestResult {
             Arc::new(|| true),
             Some(scope),
             false,
+            ApplicationAudit::default(),
         ));
         let offer = prepare(&mut client, &exact).await?;
         let receipt = offer.placement.receipt;

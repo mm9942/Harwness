@@ -10,6 +10,66 @@ pub const MAX_LABEL_BYTES: usize = 256;
 pub const MAX_SUMMARY_BYTES: usize = 1024;
 pub const WIRE_MINOR: u32 = 5;
 
+/// Host-local service evidence. These records are never kernel observations,
+/// findings, candidate actions, or proof of a command's execution.
+pub const MAX_APPLICATION_EVENTS: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApplicationEvent {
+    DeviceAdmitted,
+    DeviceRefused,
+    DeviceRevoked,
+    DevicePolicyInvalidated,
+    TerminalOpened,
+    TerminalOpenReplayed,
+    TerminalAttached,
+    TerminalDetached,
+    TerminalCloseAccepted,
+    TerminalExited,
+    TerminalRevoked,
+    TerminalLost,
+    TerminalControlRefused,
+    TerminalChannelEnded,
+    CommandAdmitted,
+    CommandRefused,
+    CommandReceiptOnly,
+    CommandUnavailable,
+    ToolAdmitted,
+    ToolRefused,
+    ToolResultWithheld,
+    SandboxRefused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplicationObservation {
+    pub sequence: u64,
+    pub observed_unix: i64,
+    pub event: ApplicationEvent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplicationWindow {
+    pub host_epoch: u64,
+    /// Saturating total of evictions and observations lost before enqueue.
+    pub dropped: u64,
+    pub rows: Vec<ApplicationObservation>,
+}
+
+impl ApplicationWindow {
+    fn valid(&self, as_of_unix: i64) -> bool {
+        self.host_epoch > 0
+            && self.rows.len() <= MAX_APPLICATION_EVENTS
+            && self.rows.first().is_none_or(|first| first.sequence <= self.dropped.saturating_add(1))
+            && self.rows.iter().all(|row| row.sequence > 0
+                && row.observed_unix > 0 && row.observed_unix <= as_of_unix)
+            && self.rows.windows(2).all(|pair| matches!(pair, [left, right]
+                if left.sequence.checked_add(1) == Some(right.sequence)))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExportSource {
@@ -51,6 +111,10 @@ pub enum WardenState {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SnapshotRequest {
+    /// A negotiated, read-only overview contains only granted assignments
+    /// and matching typed coordinates. No ordinary findings or answer rights.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub assignments_only: bool,
     /// Read the bounded model verdict page on demand, not on every poll.
     #[serde(default, skip_serializing_if = "is_false")]
     pub include_verdicts: bool,
@@ -120,6 +184,9 @@ pub struct FeedPage {
 
 impl SnapshotRequest {
     pub fn validate(&self) -> Result<(), crate::PortError> {
+        if self.assignments_only && *self != Self::assigned() {
+            return Err(crate::PortError::Protocol("invalid DoD assignment query".into()));
+        }
         if self.verdict_before.as_ref().is_some_and(|cursor| !self.include_verdicts || !cursor.valid()) {
             return Err(crate::PortError::Protocol("invalid DoD verdict cursor".into()));
         }
@@ -708,6 +775,62 @@ pub enum FindingBasis {
     Unknown,
 }
 
+/// Live cgroup observation and optional recent rule readback. The target
+/// digest commits to the source boot, absolute scope and kernel id. This
+/// gives no assurance about IPC, files, inherited handles or traffic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveContainment {
+    pub target_digest: String,
+    pub observed_unix: i64,
+    pub freeze_requested: Option<bool>,
+    pub kernel_frozen: Option<bool>,
+    /// Marker presence only. Neither its presence nor absence settles
+    /// ownership of the freeze bit or the result of a release request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warden_marker_present: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warden_hold_checked_unix: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warden_thaw_at_unix: Option<i64>,
+    pub network_observed_unix: Option<i64>,
+    pub network_generation: Option<u32>,
+    pub network_ingress: Option<bool>,
+    pub network_egress: Option<bool>,
+}
+
+/// Maximum interval between a live observation and the host snapshot.
+pub const MAX_CONTAINMENT_AGE_SECS: u64 = 30;
+
+impl LiveContainment {
+    fn valid(&self, finding: &FindingRow, as_of: i64) -> bool {
+        let current = |time| (finding.observed_unix..=as_of).contains(&time)
+            && time >= 0
+            && as_of.abs_diff(time) <= MAX_CONTAINMENT_AGE_SECS;
+        let has_rule = self.network_ingress.is_some() || self.network_egress.is_some();
+        digest_hex(&self.target_digest)
+            && !finding.scope_obfuscated
+            && finding.record_digest.is_some()
+            && finding.instance.is_some()
+            && finding.sensor.is_some()
+            && uuid_v4(&finding.id)
+            && current(self.observed_unix)
+            && match (self.warden_hold_checked_unix, self.warden_thaw_at_unix) {
+                (Some(checked), Some(deadline)) =>
+                    self.warden_marker_present == Some(true)
+                        && self.freeze_requested == Some(true)
+                        && current(checked) && checked <= self.observed_unix
+                        && as_of.abs_diff(checked) <= harw_types::dod_audit::MAX_TIMED_HOLD_AGE_SECS
+                        && deadline > as_of,
+                (None, None) => true,
+                _ => false,
+            }
+            && self.network_generation.is_some() == has_rule
+            && self.network_observed_unix.is_some() == has_rule
+            && self.network_observed_unix.is_none_or(|time| current(time) && time <= self.observed_unix)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FindingRow {
     pub id: String,
@@ -726,10 +849,18 @@ pub struct FindingRow {
     pub sensor: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub containment: Option<LiveContainment>,
 }
+
+mod assigned;
+pub use assigned::{AssignedIncident, AssignmentAdvice, MAX_ASSIGNED_INCIDENTS};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
+    /// Current incident guidance. Never grants answer or enforcement authority.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assignments: Vec<AssignedIncident>,
     pub as_of_unix: i64,
     pub source: ExportSource,
     pub installed: bool,
@@ -742,6 +873,10 @@ pub struct Snapshot {
     pub health_written_unix: Option<i64>,
     pub health_stale: Option<bool>,
     pub sensors: Vec<SensorRow>,
+    /// Expected Sentinel rows from the configured roster before polling.
+    /// Unavailable on stale, incomplete and unverified exports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_sensors: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub sensors_truncated: bool,
     pub probes: Option<ProbeCounters>,
@@ -750,6 +885,14 @@ pub struct Snapshot {
     pub findings_state: ReadState,
     /// False for truncated/rotated tails or a bounded recent page.
     pub findings_complete: bool,
+    /// Exact retained rows when the verified, stable export was fully read.
+    /// This can exceed the recent page. Truncation leaves the count unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub findings_retained_total: Option<u64>,
+    /// Separate, volatile application observations from the local Unix host.
+    /// Absence means unavailable. Remote snapshots never include this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub application: Option<ApplicationWindow>,
     /// Historical Escalator outcomes from the independent verified export.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub defense_audit: Option<harw_types::dod_audit::DefenseAudit>,
@@ -806,7 +949,9 @@ impl Snapshot {
 
     /// Check bounds and state consistency at both ends of the wire.
     pub fn validate(&self) -> Result<(), crate::PortError> {
-        if (self.defense_audit_unreadable && self.defense_audit.is_some())
+        if !assigned::valid(self)
+            || (self.defense_audit_unreadable && self.defense_audit.is_some())
+            || self.application.as_ref().is_some_and(|window| !window.valid(self.as_of_unix))
             || self.defense_audit.as_ref().is_some_and(|audit| !audit.validate_at(self.as_of_unix))
             || self
             .owner_status
@@ -866,6 +1011,18 @@ impl Snapshot {
     }
 
     fn valid_health(&self) -> bool {
+        if let Some(ids) = &self.expected_sensors
+            && (self.source != ExportSource::System
+                || self.health_schema_version != Some(SCHEMA_V1)
+                || self.health_stale != Some(false)
+                || !self.health_written_unix.is_some_and(|at| at > 0 && at <= self.as_of_unix
+                    && self.as_of_unix.abs_diff(at) <= harw_types::dod_health::MAX_HEALTH_AGE_SECS)
+                || self.sensors_truncated
+                || !harw_types::dod_health::valid_sensor_inventory(ids)
+                || self.sensors.iter().any(|row| ids.binary_search(&row.id).is_err()))
+        {
+            return false;
+        }
         let version_matches_state = match self.health_schema_version {
             None => true,
             Some(0) => false,
@@ -901,6 +1058,13 @@ impl Snapshot {
     fn valid_findings(&self) -> bool {
         let readable = self.findings_state == ReadState::Readable;
         let verified = self.source == ExportSource::System;
+        if self.findings_retained_total.is_some_and(|total| {
+            !verified || !readable
+                || total.min(MAX_FINDINGS as u64) != self.findings.len() as u64
+                || self.findings_complete != (total <= MAX_FINDINGS as u64)
+        }) {
+            return false;
+        }
         if !readable && (!self.findings.is_empty() || self.findings_complete) {
             return false;
         }
@@ -916,10 +1080,19 @@ impl Snapshot {
         if (self.feed_head.is_some() || self.feed.is_some()) && (!verified || !readable) {
             return false;
         }
+        let valid_observation = |row: &FindingRow| {
+            row.containment.as_ref().is_none_or(|sample| {
+                verified
+                    && self.health_schema_version == Some(SCHEMA_V1)
+                    && self.health_stale == Some(false)
+                    && self.health_written_unix.is_some_and(|at| at <= self.as_of_unix)
+                    && sample.valid(row, self.as_of_unix)
+            })
+        };
         self.feed_head.as_ref().is_none_or(FeedCursor::valid)
-            && self.feed.as_ref().is_none_or(FeedPage::valid)
+            && self.feed.as_ref().is_none_or(|page| page.valid() && page.rows.iter().all(valid_observation))
             && self.findings.len() <= MAX_FINDINGS
-            && self.findings.iter().all(|row| row.valid()
+            && self.findings.iter().all(|row| row.valid() && valid_observation(row)
                 && (verified || (row.basis.is_none() && row.sensor.is_none() && row.record_digest.is_none())))
     }
 }
@@ -1027,6 +1200,8 @@ impl VerdictPage {
 mod tests {
     use super::*;
 
+    mod assignments;
+
     fn empty() -> Snapshot {
         Snapshot {
             as_of_unix: 1,
@@ -1035,14 +1210,18 @@ mod tests {
             warden: WardenState::Unknown,
             health: ReadState::Missing,
             health_schema_version: None,
+            assignments: Vec::new(),
             health_written_unix: None,
             health_stale: None,
             sensors: Vec::new(),
+            expected_sensors: None,
             sensors_truncated: false,
             probes: None,
             coverage: None,
             findings_state: ReadState::Missing,
             findings_complete: false,
+            findings_retained_total: None,
+            application: None,
             defense_audit: None,
             defense_audit_unreadable: false,
             verified_empty: false,
@@ -1053,6 +1232,103 @@ mod tests {
             feed: None,
             inbox: None,
         }
+    }
+
+    #[test]
+    fn inventory_requires_a_current_verified_complete_header() -> Result<(), crate::PortError> {
+        let mut snapshot = empty();
+        snapshot.expected_sensors = Some(vec!["cpu-0".to_owned()]);
+        assert!(snapshot.validate().is_err());
+        snapshot.health = ReadState::Readable;
+        snapshot.health_schema_version = Some(SCHEMA_V1);
+        snapshot.health_written_unix = Some(1);
+        snapshot.health_stale = Some(false);
+        assert!(snapshot.validate().is_err());
+        snapshot.source = ExportSource::System;
+        snapshot.validate()?;
+        let captured = snapshot.as_of_unix;
+        snapshot.as_of_unix = 122;
+        assert!(snapshot.validate().is_err());
+        snapshot.as_of_unix = captured;
+        snapshot.health_stale = Some(true);
+        assert!(snapshot.validate().is_err());
+        snapshot.health_stale = Some(false);
+        snapshot.sensors_truncated = true;
+        assert!(snapshot.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn application_rows_are_closed_ordered_bounded_and_independent() -> Result<(), crate::PortError> {
+        let row = |sequence| ApplicationObservation {
+            sequence, observed_unix: 1, event: ApplicationEvent::TerminalOpened,
+        };
+        let mut snapshot = empty();
+        snapshot.application = Some(ApplicationWindow {
+            host_epoch: 9, dropped: 1, rows: vec![row(2), row(3)],
+        });
+        snapshot.validate()?;
+        for rows in [
+            vec![row(0)], vec![row(3)], vec![row(2), row(2)], vec![row(1), row(3)],
+            vec![ApplicationObservation { observed_unix: 2, ..row(1) }],
+            (1..=65).map(row).collect(),
+        ] {
+            snapshot.application = Some(ApplicationWindow { host_epoch: 9, dropped: 1, rows });
+            assert!(snapshot.validate().is_err());
+        }
+        assert!(serde_json::from_str::<ApplicationObservation>(
+            r#"{"sequence":1,"observed_unix":1,"event":"terminal_opened","argv":[]}"#,
+        ).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn live_projection_keeps_dimensions_independent_and_rejects_stale_or_unverified_data()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut snapshot = empty();
+        snapshot.source = ExportSource::System;
+        snapshot.health = ReadState::Readable;
+        snapshot.health_schema_version = Some(SCHEMA_V1);
+        snapshot.health_written_unix = Some(49);
+        snapshot.health_stale = Some(false);
+        snapshot.findings_state = ReadState::Readable;
+        snapshot.as_of_unix = 50;
+        snapshot.findings_complete = true;
+        snapshot.findings_retained_total = Some(1);
+        let sample = LiveContainment {
+            target_digest: "cd".repeat(32), observed_unix: 49,
+            freeze_requested: Some(true), kernel_frozen: Some(false),
+            warden_marker_present: None, network_observed_unix: Some(20),
+            warden_hold_checked_unix: None, warden_thaw_at_unix: None,
+            network_generation: Some(4), network_ingress: Some(true), network_egress: None,
+        };
+        snapshot.findings.push(FindingRow {
+            id:"919e0f2a-e61c-4330-b937-2ff06d707dce".into(),
+            instance:Some("0b4dac99-8300-42da-bb65-c44740a638d4".into()),
+            sequence:Some(1), sensor:Some("exec".into()), rule:"exec".into(),
+            severity:"high".into(), summary:"evidence".into(), observed_unix:1,
+            scope_obfuscated:false, basis:Some(FindingBasis::Observed),
+            record_digest:Some("ab".repeat(32)), containment:Some(sample),
+        });
+        snapshot.validate()?;
+        assert_eq!(serde_json::from_slice::<Snapshot>(&serde_json::to_vec(&snapshot)?)?, snapshot);
+        for mutation in 0..8 {
+            let mut changed = snapshot.clone();
+            let row = changed.findings.first_mut().ok_or("missing finding")?;
+            let live = row.containment.as_mut().ok_or("missing observation")?;
+            match mutation {
+                0 => changed.source = ExportSource::Unverified,
+                1 => changed.health_stale = Some(true),
+                2 => changed.findings_retained_total = Some(2),
+                3 => row.scope_obfuscated = true,
+                4 => live.observed_unix = 51,
+                5 => live.network_observed_unix = Some(19),
+                6 => live.network_generation = None,
+                _ => live.target_digest = String::new(),
+            }
+            assert!(changed.validate().is_err());
+        }
+        Ok(())
     }
 
     #[test]
@@ -1229,7 +1505,7 @@ mod tests {
         let row = |position: FeedCursor| FindingRow {
             id: "finding".into(), rule: "rule".into(), severity: "low".into(), observed_unix: 1,
             summary: "evidence".into(), instance: Some(position.instance), sequence: Some(position.sequence),
-            scope_obfuscated: false, basis: None, sensor: None, record_digest: None,
+            scope_obfuscated: false, basis: None, sensor: None, record_digest: None, containment: None,
         };
         let request = FeedRequest { after: Some(pos(4)) };
         let mut snapshot = empty();

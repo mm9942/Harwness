@@ -10,7 +10,7 @@ use harw_onion::rotation::LocatorGeneration;
 use harw_protocol::onion_rollover::{
     COMMITTED_PATH, CandidateChallenge, CandidateResponse, CommittedAck, DecisionKind, Digest,
     INTERNAL_STAGE_QUERY, INTERNAL_STAGED_QUERY, MAX_ROLLOVER_MESSAGE, ML_DSA_87_SIGNATURE_BYTES,
-    PROBE_PATH, RolloverPlane, RouteScope, RouteVersion, SignedDecision, SignedOffer, VERSION,
+    PROBE_PATH, STATE_PATH, RolloverPlane, RouteScope, RouteVersion, SignedDecision, SignedOffer, VERSION,
 };
 use http_body_util::Limited;
 use tokio::sync::{mpsc, oneshot};
@@ -55,6 +55,7 @@ enum Activation {
     Committed {
         publication: Option<OnionPublication>,
         acknowledgement: Box<CommittedAck>,
+        signed: Box<SignedDecision>,
     },
 }
 
@@ -123,7 +124,41 @@ pub struct InternalStageRequest {
     reply: oneshot::Sender<bool>,
 }
 
+/// A durable receipt can be reviewed after its response has been sent.
+/// The weak channel witness cannot outlive or revive that authenticated link.
+pub struct InternalStageObservation {
+    route: InternalCandidateRoute,
+    channel: OwnerProcessChannelBinding,
+    publication: OnionPublication,
+    probe: CandidateResponse,
+    observed_at_ms: u64,
+}
+
+impl InternalStageObservation {
+    pub fn receipt(&self, offer: Digest, publication: &OnionPublication) -> Option<(Digest, Digest, Option<u64>)> {
+        if !publication.same_launch(&self.publication)
+            || offer != self.probe.challenge.offer_digest
+            || !self.route.admits(publication, &self.channel)
+            || !self.route.current(publication)
+        {
+            return None;
+        }
+        Some((self.probe.challenge.challenge, self.probe.challenge.staged_checkpoint, Some(self.observed_at_ms)))
+    }
+}
+
 impl InternalStageRequest {
+    pub fn observation(&self) -> Option<InternalStageObservation> {
+        let observed_at_ms = self.observed_at_ms?;
+        self.receipt(self.probe.challenge.offer_digest, &self.publication)?;
+        Some(InternalStageObservation {
+            route: self.route.clone(),
+            channel: self.channel.clone(),
+            publication: self.publication.clone(),
+            probe: self.probe.clone(),
+            observed_at_ms,
+        })
+    }
     pub fn receipt(
         &self,
         offer: Digest,
@@ -299,6 +334,7 @@ impl InternalProbeIntake {
             Activation::Committed {
                 publication: None,
                 acknowledgement: Box::new(acknowledgement),
+                signed: Box::new(decision.clone()),
             }
         } else {
             Activation::Pending
@@ -422,6 +458,7 @@ impl InternalCandidateOwner {
         *mode = Activation::Committed {
             publication: Some(publication.clone()),
             acknowledgement: Box::new(acknowledgement),
+            signed: Box::new(decision.clone()),
         };
         Ok(())
     }
@@ -575,6 +612,9 @@ impl CandidateService {
 
     pub(super) async fn handle(&self, request: Request<Incoming>) -> Response<NodeBody> {
         let refuse = || box_response(status(StatusCode::FORBIDDEN, ""));
+        if request.uri().path() == STATE_PATH {
+            return self.decision(request);
+        }
         if request.uri().path() == COMMITTED_PATH {
             return self.confirm(request).await;
         }
@@ -628,6 +668,43 @@ impl CandidateService {
             http::header::CONTENT_TYPE,
             http::HeaderValue::from_static("application/json"),
         );
+        response
+    }
+
+    // The independently staged recipient can recover the exact signed
+    // Commit after losing the original delivery or the predecessor. No
+    // listing, successor discovery, acknowledgement or grant is implied.
+    fn decision(&self, request: Request<Incoming>) -> Response<NodeBody> {
+        let refuse = || box_response(status(StatusCode::FORBIDDEN, ""));
+        let missing = || box_response(status(StatusCode::NOT_FOUND, ""));
+        let Some(channel) = owner_process_channel_binding_of(&request) else {
+            return refuse();
+        };
+        if !self.route.admits(&self.publication, &channel) {
+            return refuse();
+        }
+        if request.method() != Method::GET
+            || request.uri().query().and_then(harw_protocol::onion_rollover::handover_offer_id)
+                != Some(self.route.reservation.digest)
+            || !request.body().is_end_stream()
+            || request.headers().contains_key(http::header::UPGRADE)
+            || request.headers().contains_key(http::header::CONTENT_ENCODING)
+            || !self.route.active(&self.publication)
+        {
+            return missing();
+        }
+        let Ok(mode) = self.route.reservation.activation.lock() else {
+            return refuse();
+        };
+        let Activation::Committed { signed, .. } = &*mode else { return missing(); };
+        let Ok(body) = serde_json::to_vec(signed) else { return refuse(); };
+        drop(mode);
+        if body.len() > MAX_ROLLOVER_MESSAGE || !self.route.admits(&self.publication, &channel) {
+            return refuse();
+        }
+        let mut response = Response::new(harw_node_transport::full_body(body));
+        response.headers_mut().insert(http::header::CONTENT_TYPE, http::HeaderValue::from_static("application/json"));
+        response.headers_mut().insert(http::header::CACHE_CONTROL, http::HeaderValue::from_static("no-store"));
         response
     }
 

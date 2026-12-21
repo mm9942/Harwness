@@ -4,7 +4,7 @@ use std::sync::Weak;
 
 use harw_protocol::fleet_process::{
     C1Origin, PreparedProcess, ProcessAdmission, ProcessAuthorizer, ProcessCurrent, ProcessEffect,
-    ProcessFuture, ProcessOffer, ProcessPlacement,
+    ProcessFuture, ProcessOffer, ProcessPlacement, ProcessRelease,
 };
 use harw_protocol::operator_command::{ProfileInfo, Receipt, Refusal};
 use serde::{Deserialize, Serialize};
@@ -50,6 +50,14 @@ impl PreparedProcess for Ticket {
         &self.live.offer
     }
 
+    fn current(&self) -> bool {
+        self.live.usable()
+            && self
+                .runtime
+                .upgrade()
+                .is_some_and(|runtime| runtime.trust.role_is_current())
+    }
+
     fn admit(&self) -> ProcessFuture<'_, ProcessAdmission> {
         Box::pin(async move {
             let runtime = self.runtime.upgrade().ok_or(Refusal::Unavailable)?;
@@ -63,12 +71,16 @@ impl PreparedProcess for Ticket {
 
 struct Permit {
     offer: Arc<LiveOffer>,
-    deadline: Instant,
+    checks: ProcessRelease,
 }
 
 impl ProcessEffect for Permit {
     fn current(&self) -> bool {
-        Instant::now() < self.deadline && self.offer.usable()
+        self.offer.usable() && (self.checks.local)() && Instant::now() < self.checks.deadline
+    }
+
+    fn release_checks(&self) -> ProcessRelease {
+        self.checks.clone()
     }
 }
 
@@ -120,7 +132,7 @@ impl FleetRuntime {
     /// The caller mounts this only in the actual separate C1 route, after
     /// binding the Worker identity to its active gateway and publication.
     pub fn enable_fixed_processes(self: &Arc<Self>) -> Result<Arc<dyn ProcessAuthorizer>> {
-        if self.hosted_turn_host.get().is_none() {
+        if self.hosted_turn_host.get().is_none() || !self.trust.role_is_current() {
             return Err(FleetError::Denied);
         }
         self.process_offers
@@ -144,7 +156,9 @@ impl FleetRuntime {
             .cloned()
             .ok_or(FleetError::Unavailable)?;
         let live = mount.live.clone();
-        let current: ProcessCurrent = Arc::new(move || current() && live());
+        let role = self.trust.clone();
+        let current: ProcessCurrent =
+            Arc::new(move || current() && live() && role.role_is_current());
         let actor = self
             .with_worker({
                 let current = current.clone();
@@ -256,7 +270,10 @@ impl FleetRuntime {
                 }
             }
             PROCESS_LOOKUP_PATH => {
-                let Some(worker) = self.authenticate_service(&ingress, Role::Worker, false).await else {
+                let Some(worker) = self
+                    .authenticate_service(&ingress, Role::Worker, false)
+                    .await
+                else {
                     return refusal();
                 };
                 match decode(body, CONTROL_LIMIT).await {
@@ -450,6 +467,7 @@ impl FleetRuntime {
             return Err(FleetError::Stale);
         }
         let deadline = start + Duration::from_secs(reply.valid_for_seconds);
+        let accepted_control = control.clone();
         let accepted = self
             .with_worker({
                 let offer = offer.clone();
@@ -468,7 +486,42 @@ impl FleetRuntime {
             })
             .await?;
         Ok(match accepted {
-            Admission::New => ProcessAdmission::Fresh(Box::new(Permit { offer, deadline })),
+            Admission::New => {
+                let Authority::Worker(store) = &self.authority else {
+                    return Err(FleetError::Denied);
+                };
+                let store = Arc::clone(store);
+                let hub = accepted_control.hub.endpoint.clone();
+                let actor = accepted_control.actor.clone();
+                let deadline = deadline.min(offer.deadline);
+                let worker_trust = Arc::clone(&self.trust);
+                let trust = Arc::clone(&self.trust);
+                let checks = ProcessRelease {
+                    deadline,
+                    preflight: Arc::new(move || {
+                        Instant::now() < deadline
+                            && worker_trust.role_is_current()
+                            && worker_trust.worker_epoch(&accepted_control.worker)
+                                == Some(accepted_control.worker_epoch)
+                            && store.read(|state| {
+                                Ok(state.local() == &accepted_control.worker
+                                    && state.epoch() == accepted_control.worker_epoch
+                                    && state.active_hub()? == &accepted_control.hub
+                                    && state
+                                        .accepted(&accepted_control.actor, &accepted_control.id)
+                                        == Some(&accepted_control))
+                            }) == Ok(true)
+                    }),
+                    local: Arc::new(move || {
+                        trust.role_is_current()
+                            && trust.owner_is_current(&actor)
+                            && trust.service_identity(&hub, Role::HubCandidate).is_some()
+                            && trust.role_is_current()
+                            && Instant::now() < deadline
+                    }),
+                };
+                ProcessAdmission::Fresh(Box::new(Permit { offer, checks }))
+            }
             Admission::Existing => ProcessAdmission::Existing,
         })
     }

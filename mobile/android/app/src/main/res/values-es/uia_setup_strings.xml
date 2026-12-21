@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_setup">Configuración</string>
+    <string name="uia_setup_checked">Acceso verificado el %1$s</string>
+    <string name="uia_setup_empty">No se ha compartido ninguna configuración.</string>
+    <string name="uia_setup_handoff">Entrega el %1$s</string>
+    <string name="uia_setup_no_health">No se han compartido observaciones.</string>
+    <string name="uia_setup_snapshot">Estado local · %1$s</string>
+    <string name="uia_setup_config">Configuración local válida</string>
+    <string name="uia_setup_auth">Archivo de autenticación privado</string>
+    <string name="uia_setup_storage">Almacenamiento local listo</string>
+    <string name="uia_setup_model">Modelo disponible localmente</string>
+    <string name="uia_setup_assistant">Asistente instalado</string>
+    <string name="uia_setup_yes">%1$s · sí</string>
+    <string name="uia_setup_no">%1$s · no</string>
+    <string name="uia_setup_boundary">Estas comprobaciones describen la configuración local en el momento indicado. La conexión al proveedor y a la puerta de enlace se verifica por separado.</string>
+</resources>

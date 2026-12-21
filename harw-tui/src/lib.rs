@@ -44,6 +44,7 @@ pub(crate) mod operation_feedback;
 pub(crate) mod dialog_frame;
 // PL-97 D5: Harw-DoD-Ansicht (`/dod view`) und DoD-Marke der Statuszeile.
 pub(crate) mod dod_view;
+pub mod endpoint;
 mod error;
 pub(crate) mod events;
 pub(crate) mod explorer_panel;

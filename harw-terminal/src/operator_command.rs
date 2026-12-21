@@ -240,6 +240,7 @@ impl OperatorCommandService {
                 identity,
                 current,
                 release_gate,
+                fleet_release: None,
             },
             _permit: Arc::new(SocketPermit {
                 service: Arc::clone(self),
@@ -328,6 +329,20 @@ impl OperatorCommandAccess {
         self.authority.submit(spec, receipt, ingress_current)
     }
 
+    /// The Fleet role can only narrow an otherwise authorized C1 submission.
+    /// Keep its expiry and withdrawal checks until the actual exec release.
+    pub fn submit_on_fleet_ingress(
+        &self,
+        spec: CommandSpec,
+        receipt: Receipt,
+        ingress_current: &dyn Fn() -> bool,
+        release_checks: harw_protocol::fleet_process::ProcessRelease,
+    ) -> Result<OperatorCommandSubmission, Refusal> {
+        let mut authority = self.authority.clone();
+        authority.fleet_release = Some(release_checks);
+        authority.submit(spec, receipt, ingress_current)
+    }
+
     pub fn status(&self, receipt: &Receipt) -> Result<CommandStatus, Refusal> {
         self.authority.status(receipt)
     }
@@ -362,6 +377,7 @@ struct CommandAuthority {
     identity: TerminalIdentity,
     current: Arc<dyn Fn() -> bool + Send + Sync>,
     release_gate: Option<Arc<OwnerExecutionGate>>,
+    fleet_release: Option<harw_protocol::fleet_process::ProcessRelease>,
 }
 
 impl CommandAuthority {
@@ -834,12 +850,28 @@ impl CommandAuthority {
         send: impl FnOnce() -> io::Result<()>,
     ) -> Result<(), Refusal> {
         use harw_protocol::terminal::TerminalErrorCode as PolicyRefusal;
+        if self.fleet_release.as_ref().is_some_and(|checks| {
+            std::time::Instant::now() >= checks.deadline || !(checks.preflight)()
+        }) {
+            return Err(Refusal::Denied);
+        }
         let data = run.inner.lock().map_err(|_| Refusal::Unavailable)?;
         if data.stop.is_some() {
             return Err(Refusal::Busy);
         }
         let grants = &self.service.grants;
-        let send = || send().map_err(|_| PolicyRefusal::Unavailable);
+        let current = || {
+            self.service.check_journal().is_ok()
+                && self.fleet_release.as_ref().is_none_or(|checks| (checks.local)())
+        };
+        let send = || {
+            if self.fleet_release.as_ref().is_some_and(|checks| {
+                std::time::Instant::now() >= checks.deadline
+            }) {
+                return Err(PolicyRefusal::Denied);
+            }
+            send().map_err(|_| PolicyRefusal::Unavailable)
+        };
         let result = if releasing && self.service.requires_owner() {
             let gate = self.release_gate.as_deref().ok_or(Refusal::Denied)?;
             grants.commit_owner_at_revision(
@@ -847,7 +879,7 @@ impl CommandAuthority {
                 &profile.info.id,
                 revision,
                 gate,
-                || self.service.check_journal().is_ok(),
+                current,
                 send,
             )
         } else {
@@ -855,7 +887,7 @@ impl CommandAuthority {
                 &self.identity,
                 &profile.info.id,
                 revision,
-                || (self.current)() && self.service.check_journal().is_ok(),
+                || (self.current)() && current(),
                 send,
             )
         };

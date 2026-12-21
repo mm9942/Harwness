@@ -1,0 +1,569 @@
+//! Single-writer accounting under each local owner. This is a grant and
+//! reservation journal. The actual work and final result live in JobStore.
+use std::{
+    collections::{HashMap, HashSet},
+    fs::File,
+    num::NonZeroU64,
+    os::{fd::AsFd as _, unix::fs::MetadataExt as _},
+    path::{Path, PathBuf},
+};
+
+use harw_fsutil::{OpenMode, ensure_private_regular, open_beneath};
+use harw_job_store::{RecordLock, RecordStore};
+use harw_plan_bridge::team_contribution::{MAX_TEAM_BYTES, TeamError, TeamResult};
+use harw_protocol::{
+    internal_probe::peer_work::{Action, Command, Receipt, State, TextReview, Ticket},
+    uia::AssistantScope,
+};
+use harw_types::{ContentDigest, DeviceId};
+use serde::{Deserialize, Serialize};
+
+use super::super::{
+    EvidenceDirectory, Target, checked_bytes, open_private, open_team_directory, private_child,
+};
+use super::{
+    Side,
+    grant::{Grant, MAX_PARALLEL},
+};
+
+const ROOT: &str = "personal-uia-peer-v1";
+const CHECKPOINTS: &str = "personal-uia-peer-checkpoints-v1";
+const LOCK: &str = "reservations";
+const MAX_ENTRIES: usize = 256;
+const MAX_JOURNAL: usize = 2 * 1024 * 1024;
+// Keep capacity available for another local instance, even when a
+// coordinator attempts to reserve its maximum across several teams.
+const MAX_INSTANCE_PARALLEL: usize = MAX_PARALLEL / 2;
+
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Binding {
+    pub device: DeviceId,
+    pub membership_revision: u64,
+    pub device_key: [u8; 32],
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Entry {
+    pub grant: Grant,
+    pub side: Side,
+    pub owner: Binding,
+    pub ticket: Ticket,
+    pub authorized_epoch: NonZeroU64,
+    pub revoked: bool,
+    pub reserved: bool,
+    pub cancel_requested: bool,
+    #[serde(default)]
+    pub execution_requested: bool,
+    #[serde(default)]
+    pub awaiting_receipt: Option<Action>,
+    pub receipt: Option<Receipt>,
+}
+
+impl Entry {
+    pub fn status(&self) -> State {
+        self.receipt.as_ref().map_or(State::Unseen, |r| r.status)
+    }
+
+    pub fn charged(&self) -> u64 {
+        if !self.reserved {
+            return 0;
+        }
+        match self.status() {
+            State::CancelledBeforeAdmission | State::Cancelled { started: false, .. } => 0,
+            State::Reviewed { review, .. } => u64::from(review.bytes),
+            _ => u64::from(self.grant.request.artifact.max_bytes.get()),
+        }
+    }
+
+    fn validate(&self, owner: &AssistantScope) -> TeamResult<()> {
+        let local = &self.grant.party(self.side).instance;
+        let state = self.status();
+        if &local.key.scope != owner
+            || self.authorized_epoch < local.coordinator.epoch
+            || self.ticket != self.grant.ticket()?
+            || self.owner.membership_revision == 0
+            || self.owner.device_key == [0; 32]
+            || (self.side == Side::Recipient
+                && (self.execution_requested || self.awaiting_receipt.is_some()))
+            || (self.execution_requested && (!self.reserved || state.placement().is_none()))
+            || (self.side == Side::Origin
+                && matches!(state, State::Reviewed { .. } | State::Failed { .. })
+                && !self.execution_requested)
+            || self.awaiting_receipt.is_some_and(|action| {
+                state.terminal()
+                    || match action {
+                        Action::Inspect => true,
+                        Action::Admit => !self.reserved || self.cancel_requested,
+                        Action::Execute { placement } => {
+                            !self.execution_requested
+                                || self.cancel_requested
+                                || state.placement() != Some(placement)
+                        }
+                        Action::Cancel => !self.cancel_requested || !self.grant.allow_origin_cancel,
+                    }
+            })
+            || (!self.reserved && !matches!(state, State::Unseen | State::CancelledBeforeAdmission))
+            || self.receipt.as_ref().is_some_and(|receipt| {
+                !receipt.matches(&Command {
+                    ticket: self.ticket.clone(),
+                    operation: Action::Inspect,
+                })
+            })
+            || state.placement().is_some_and(|p| {
+                p.lease_epoch != NonZeroU64::MIN
+                    || p.lease_commitment.as_bytes() == &[0u8; 32]
+                    || p.expires_at > self.grant.expires_at
+            })
+            || matches!(
+                state,
+                State::Cancelled {
+                    placement: None,
+                    started: true
+                }
+            )
+        {
+            return Err(TeamError::InvalidLedger);
+        }
+        if let State::Reviewed { review, .. } = state {
+            let artifact = self.grant.request.artifact;
+            if review.artifact != artifact.digest
+                || review.bytes > artifact.max_bytes.get()
+                || review.lines > review.bytes
+                || review.longest_line_bytes > review.bytes
+                || review.trailing_whitespace_lines > review.lines
+                || (review.bytes == 0 && review.final_newline)
+            {
+                return Err(TeamError::InvalidLedger);
+            }
+        }
+        Ok(())
+    }
+
+    // Late or conflicting messages cannot overwrite newer evidence, change
+    // leases, or release a reservation held for an uncertain execution.
+    fn accepts(&self, next: State) -> bool {
+        let prior = self.status();
+        if prior == next {
+            return true;
+        }
+        if prior.terminal()
+            || (prior.placement().is_some() && prior.placement() != next.placement())
+        {
+            return false;
+        }
+        match prior {
+            State::Unseen => true,
+            State::Reserved => !matches!(next, State::Unseen),
+            State::Placed { .. } => true,
+            State::Uncertain { .. } => {
+                next.terminal() && !matches!(next, State::Cancelled { started: false, .. })
+            }
+            _ => false,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Ledger {
+    version: u8,
+    owner: AssistantScope,
+    entries: Vec<Entry>,
+}
+
+#[derive(Default)]
+struct Usage {
+    bytes: u64,
+    active: usize,
+}
+
+impl Usage {
+    fn add(&mut self, entry: &Entry, bytes: u64, active: usize) -> TeamResult<()> {
+        self.bytes = self
+            .bytes
+            .checked_add(entry.charged())
+            .ok_or(TeamError::Budget)?;
+        self.active += usize::from(entry.reserved && !entry.status().terminal());
+        if self.bytes > bytes || self.active > active {
+            return Err(TeamError::Budget);
+        }
+        Ok(())
+    }
+}
+
+impl Ledger {
+    fn validate(&self) -> TeamResult<()> {
+        if self.version != 1 || self.entries.len() > MAX_ENTRIES {
+            return Err(TeamError::InvalidLedger);
+        }
+        let mut keys = HashSet::new();
+        let mut teams = HashMap::new();
+        let mut instances = HashMap::new();
+        let mut total = Usage::default();
+        for entry in &self.entries {
+            entry.validate(&self.owner)?;
+            let grant = &entry.grant;
+            let request = &grant.request;
+            let (initial, usage) = teams
+                .entry(&request.team_id)
+                .or_insert((grant, Usage::default()));
+            if !keys.insert(entry.ticket.logical_key)
+                || initial.request.project != request.project
+                || initial.request.plan_id != request.plan_id
+                || initial.team_bytes != grant.team_bytes
+                || initial.team_parallel != grant.team_parallel
+            {
+                return Err(TeamError::Conflict);
+            }
+            usage.add(
+                entry,
+                grant.team_bytes.get(),
+                grant.team_parallel.get() as usize,
+            )?;
+            instances
+                .entry(&grant.party(entry.side).instance.key.instance_id)
+                .or_insert_with(Usage::default)
+                .add(entry, MAX_TEAM_BYTES, MAX_INSTANCE_PARALLEL)?;
+            total.add(entry, MAX_TEAM_BYTES, MAX_PARALLEL)?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct Journal {
+    store: RecordStore<()>,
+    _guard: RecordLock,
+    directory: File,
+    checkpoints: RecordStore<()>,
+    checkpoints_path: PathBuf,
+    checkpoints_directory: File,
+    checkpoint_key: String,
+    _checkpoint_guard: RecordLock,
+    pub root: PathBuf,
+    ledger: Ledger,
+}
+
+fn same_directory(path: &Path, pinned: &File) -> bool {
+    let Ok(a) = pinned.metadata() else {
+        return false;
+    };
+    let Ok(b) = open_private(path).and_then(|d| d.metadata()) else {
+        return false;
+    };
+    (a.dev(), a.ino()) == (b.dev(), b.ino())
+}
+
+fn directory(parent: &File, name: &str, create: bool) -> TeamResult<File> {
+    (if create {
+        private_child(parent, name)
+    } else {
+        open_team_directory(parent, name)
+    })
+    .map_err(|_| TeamError::Evidence)
+}
+
+impl Journal {
+    pub fn open(target: &Target, create: bool) -> TeamResult<Self> {
+        let remote = open_private(target.remote_dir()).map_err(|_| TeamError::Denied)?;
+        let metadata = remote.metadata().map_err(|_| TeamError::Denied)?;
+        if (metadata.dev(), metadata.ino())
+            != target.directory_identity().map_err(|_| TeamError::Denied)?
+        {
+            return Err(TeamError::Denied);
+        }
+        Self::at(
+            &remote,
+            target.remote_dir(),
+            &target.record().instance.scope,
+            create,
+        )
+    }
+
+    pub fn at(
+        remote: &File,
+        base: &Path,
+        owner: &AssistantScope,
+        create: bool,
+    ) -> TeamResult<Self> {
+        let key = ContentDigest::of(&serde_json::to_vec(&("harw.peer-work.owner/v1", owner))?)
+            .to_string();
+        let root = base.join(ROOT).join(&key);
+        let checkpoints_path = base.join(CHECKPOINTS);
+        let checkpoints_directory = directory(remote, CHECKPOINTS, create)?;
+        if !same_directory(&checkpoints_path, &checkpoints_directory) {
+            return Err(TeamError::Denied);
+        }
+        let checkpoints =
+            RecordStore::open_existing_ambient(&checkpoints_path)?.ok_or(TeamError::Denied)?;
+        let checkpoint_guard = checkpoints.lock(&key)?;
+        let checkpoint = checkpoints.read_sidecar("owner", &key)?;
+        let parent = directory(remote, ROOT, create)?;
+        let pinned = directory(&parent, &key, create)?;
+        if !same_directory(&root, &pinned) {
+            return Err(TeamError::Denied);
+        }
+        let _jobs = directory(&pinned, "jobs", create)?;
+        let store = if create {
+            RecordStore::create_ambient(&root)?
+        } else {
+            RecordStore::open_existing_ambient(&root)?.ok_or(TeamError::Denied)?
+        };
+        let guard = store.lock(LOCK)?;
+        let ledger: Ledger = match store.read_sidecar("peer", LOCK)? {
+            Some(data)
+                if data.len() <= MAX_JOURNAL
+                    && checkpoint.as_deref()
+                        == Some(ContentDigest::of(&data).as_bytes().as_slice()) =>
+            {
+                serde_json::from_slice(&data)?
+            }
+            None if create && checkpoint.is_none() => Ledger {
+                version: 1,
+                owner: owner.clone(),
+                entries: Vec::new(),
+            },
+            _ => return Err(TeamError::InvalidLedger),
+        };
+        if ledger.owner != *owner
+            || !same_directory(&root, &pinned)
+            || !same_directory(&checkpoints_path, &checkpoints_directory)
+        {
+            return Err(TeamError::Denied);
+        }
+        ledger.validate()?;
+        Ok(Self {
+            store,
+            _guard: guard,
+            directory: pinned,
+            checkpoints,
+            checkpoints_path,
+            checkpoints_directory,
+            checkpoint_key: key,
+            _checkpoint_guard: checkpoint_guard,
+            root,
+            ledger,
+        })
+    }
+
+    pub fn save(&self, current: &dyn Fn() -> bool) -> TeamResult<()> {
+        self.ledger.validate()?;
+        let data = serde_json::to_vec(&self.ledger)?;
+        if data.len() > MAX_JOURNAL {
+            return Err(TeamError::Budget);
+        }
+        let guard = || {
+            if current()
+                && same_directory(&self.root, &self.directory)
+                && same_directory(&self.checkpoints_path, &self.checkpoints_directory)
+            {
+                Ok(())
+            } else {
+                Err(TeamError::Denied)
+            }
+        };
+        // A crash between these two durable writes leaves an unusable
+        // mismatch. It never authorizes fresh spending or a new ledger.
+        self.store
+            .write_sidecar_checked("peer", LOCK, &data, guard)?;
+        self.checkpoints.write_sidecar_checked(
+            "owner",
+            &self.checkpoint_key,
+            ContentDigest::of(&data).as_bytes(),
+            guard,
+        )
+    }
+
+    pub fn index(&self, ticket: &Ticket, side: Side) -> TeamResult<usize> {
+        self.ledger
+            .entries
+            .iter()
+            .position(|row| row.ticket == *ticket && row.side == side)
+            .ok_or(TeamError::Denied)
+    }
+
+    pub fn entry(&self, index: usize) -> TeamResult<&Entry> {
+        self.ledger.entries.get(index).ok_or(TeamError::Denied)
+    }
+
+    pub fn entry_mut(&mut self, index: usize) -> TeamResult<&mut Entry> {
+        self.ledger.entries.get_mut(index).ok_or(TeamError::Denied)
+    }
+
+    pub fn authorize(
+        &mut self,
+        grant: Grant,
+        side: Side,
+        owner: Binding,
+        source: &Path,
+        current: &dyn Fn() -> bool,
+    ) -> TeamResult<usize> {
+        let ticket = grant.ticket()?;
+        if let Some(index) = self
+            .ledger
+            .entries
+            .iter()
+            .position(|row| row.ticket.logical_key == ticket.logical_key)
+        {
+            let old = self.entry(index)?;
+            if old.side != side || old.owner != owner || old.grant != grant || old.revoked {
+                return Err(TeamError::Conflict);
+            }
+            return Ok(index);
+        }
+        if self.ledger.entries.len() >= MAX_ENTRIES {
+            return Err(TeamError::Budget);
+        }
+        let index = self.ledger.entries.len();
+        self.ledger.entries.push(Entry {
+            authorized_epoch: grant.party(side).instance.coordinator.epoch,
+            grant,
+            side,
+            owner,
+            ticket,
+            revoked: false,
+            reserved: false,
+            cancel_requested: false,
+            execution_requested: false,
+            awaiting_receipt: None,
+            receipt: None,
+        });
+        self.ledger.validate()?;
+        let evidence = self.evidence(index, true)?;
+        EvidenceDirectory::new(&evidence)?.publish(
+            &self.entry(index)?.grant.request.artifact,
+            source,
+            current,
+        )?;
+        self.save(current)?;
+        Ok(index)
+    }
+
+    pub fn reserve(&mut self, index: usize, current: &dyn Fn() -> bool) -> TeamResult<()> {
+        let entry = self.entry_mut(index)?;
+        if entry.revoked || entry.cancel_requested || entry.status().terminal() {
+            return Err(TeamError::Denied);
+        }
+        if !entry.reserved {
+            entry.reserved = true;
+            self.save(current)?;
+        }
+        Ok(())
+    }
+
+    /// Reserve and record the precise unresolved mutation before dialing.
+    /// After an interrupted reply only an explicit lookup or stop may run.
+    pub fn prepare(
+        &mut self,
+        index: usize,
+        action: Action,
+        current: &dyn Fn() -> bool,
+    ) -> TeamResult<()> {
+        let row = self.entry_mut(index)?;
+        if row.side != Side::Origin || row.revoked || !current() {
+            return Err(TeamError::Denied);
+        }
+        if action == Action::Inspect {
+            return Ok(());
+        }
+        if row.status().terminal() || (row.awaiting_receipt.is_some() && action != Action::Cancel) {
+            return Err(TeamError::Conflict);
+        }
+        match action {
+            Action::Admit
+                if !row.cancel_requested
+                    && matches!(row.status(), State::Unseen | State::Reserved) =>
+            {
+                row.reserved = true;
+            }
+            Action::Execute { placement }
+                if row.reserved
+                    && !row.cancel_requested
+                    && row.status() == (State::Placed { placement })
+                    && jiff::Timestamp::now() < placement.expires_at =>
+            {
+                row.execution_requested = true;
+            }
+            Action::Cancel if row.grant.allow_origin_cancel => row.cancel_requested = true,
+            _ => return Err(TeamError::Denied),
+        }
+        row.awaiting_receipt = Some(action);
+        self.save(current)
+    }
+
+    pub fn record(
+        &mut self,
+        index: usize,
+        receipt: Receipt,
+        current: &dyn Fn() -> bool,
+    ) -> TeamResult<()> {
+        let entry = self.entry(index)?;
+        if receipt.ticket != entry.ticket || !entry.accepts(receipt.status) {
+            return Err(TeamError::Conflict);
+        }
+        if entry.side == Side::Origin {
+            if matches!(
+                receipt.status,
+                State::Reviewed { .. } | State::Failed { .. }
+            ) && !entry.execution_requested
+            {
+                return Err(TeamError::Conflict);
+            }
+            if let State::Reviewed { review, .. } = receipt.status
+                && self.review(index)? != review
+            {
+                return Err(TeamError::Evidence);
+            }
+        }
+        let settled = entry
+            .awaiting_receipt
+            .is_some_and(|action| action != Action::Cancel || receipt.status.terminal());
+        if entry.receipt.as_ref() != Some(&receipt) || settled {
+            let entry = self.entry_mut(index)?;
+            if settled {
+                entry.awaiting_receipt = None;
+            }
+            entry.receipt = Some(receipt);
+            self.save(current)?;
+        }
+        Ok(())
+    }
+
+    fn evidence(&self, index: usize, create: bool) -> TeamResult<File> {
+        let key = self.entry(index)?.ticket.operation.to_string();
+        let root = directory(&self.directory, "evidence", create)?;
+        let pinned = directory(&root, &key, create)?;
+        if !same_directory(&self.root.join("evidence").join(key), &pinned) {
+            return Err(TeamError::Denied);
+        }
+        Ok(pinned)
+    }
+
+    pub fn review(&self, index: usize) -> TeamResult<TextReview> {
+        let approved = self.entry(index)?.grant.request.artifact;
+        let directory = self.evidence(index, false)?;
+        let name = approved.digest.to_string();
+        let file = open_beneath(directory.as_fd(), Path::new(&name), OpenMode::read_only())
+            .map_err(|_| TeamError::Evidence)?;
+        ensure_private_regular(&file).map_err(|_| TeamError::Evidence)?;
+        let (bytes, read) = checked_bytes(file, &approved)?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| TeamError::Evidence)?;
+        let mut review = TextReview {
+            artifact: read.digest,
+            bytes: read.bytes,
+            lines: 0,
+            longest_line_bytes: 0,
+            trailing_whitespace_lines: 0,
+            final_newline: text.ends_with('\n'),
+        };
+        for line in text.lines() {
+            review.lines += 1;
+            review.longest_line_bytes = review
+                .longest_line_bytes
+                .max(u32::try_from(line.len()).map_err(|_| TeamError::Evidence)?);
+            review.trailing_whitespace_lines += u32::from(line.ends_with([' ', '\t']));
+        }
+        Ok(review)
+    }
+}

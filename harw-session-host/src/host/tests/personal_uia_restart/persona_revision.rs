@@ -100,7 +100,7 @@ fn install(
     Ok((provider, request, reply))
 }
 
-async fn observer(
+pub(super) async fn observer(
     host: &SessionHost,
     viewer: &VerifiedUserMembership,
     number: u32,

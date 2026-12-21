@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use harw_node_transport::AuthHubSign as _;
+use harw_protocol::uia::MAX_PROFILE_ASSISTANTS;
 use harw_tui::hosted::HostedConnector as _;
 use harwness_sdk::{
     AssistantAvailability, AssistantPresentationClient, AssistantPresentationSnapshot,
@@ -18,9 +19,9 @@ const UNAVAILABLE: &str =
     "Die persönliche UIA-Liste ist für dieses Gerät am gewählten Onion-Host nicht verfügbar.";
 const CHANGED: &str = "Profil, Gerät oder Host haben sich geändert. Rufe die UIA-Liste erneut ab.";
 const INVALID: &str = "Die persönliche UIA-Liste ist unvollständig oder widersprüchlich.";
-// The mounted host directory contains at most eight instances. Never follow
-// an unbounded chain of cursors or print a partial answer.
-const MAX_INSTANCES: u16 = 8;
+// Keep the request small for older coordinators. The profile-wide limit
+// applies across the complete chain and never truncates an answer.
+const DISCOVERY_PAGE_SIZE: u16 = 8;
 
 pub(crate) fn run(global: &GlobalArgs, alias: &str) -> Result<(), String> {
     let target = crate::attach_cmd::resolve_alias(alias)?;
@@ -69,7 +70,32 @@ fn require_onion(target: &Target) -> Result<(), String> {
     }
 }
 
-async fn verify(source: &PinnedSource) -> Result<(), String> {
+/// Pair exactly this profile, device, destination, pin and rollover role.
+/// Managed locator updates remain under the enrolled rollover authority.
+pub(crate) async fn web_source(home: &std::path::Path, alias: &str) -> Result<(Arc<PinnedSource>, String), String> {
+    scoped_source(home, alias, "harw.web.assistant.v1").await
+}
+
+pub(super) async fn scoped_source(
+    home: &std::path::Path,
+    alias: &str,
+    domain: &str,
+) -> Result<(Arc<PinnedSource>, String), String> {
+    let target = crate::attach_cmd::resolve_alias(alias)?;
+    require_onion(&target)?;
+    let source = Arc::new(PinnedSource::load(home.to_owned(), target).await?);
+    verify(&source).await?;
+    let Route::Onion(locator) = &source.route else { return Err(UNAVAILABLE.into()); };
+    let enrollment = &source.enrollment;
+    let bytes = serde_json::to_vec(&(
+        domain, &source.alias, &enrollment.profile,
+        &enrollment.caller.node, &enrollment.caller.key_fingerprint, source.node(),
+        &source.pin, locator.to_string(), source.rollover_role.as_ref().map(rollover::TargetRole::commitment),
+    )).map_err(|_| UNAVAILABLE)?;
+    Ok((source, blake3::hash(&bytes).to_hex().to_string()))
+}
+
+pub(crate) async fn verify(source: &PinnedSource) -> Result<(), String> {
     source.verify_caller().await.map_err(|_| CHANGED)?;
     source.verify().map_err(|_| CHANGED.into())
 }
@@ -102,7 +128,7 @@ impl NodeSigner for Custodian {
     }
 }
 
-async fn client(source: &Arc<PinnedSource>) -> Result<AssistantPresentationClient, String> {
+pub(crate) async fn client(source: &Arc<PinnedSource>) -> Result<AssistantPresentationClient, String> {
     let Route::Onion(locator) = &source.route else {
         return Err(UNAVAILABLE.into());
     };
@@ -157,11 +183,36 @@ struct Row {
 
 async fn collect(
     current: impl AsyncFn() -> Result<(), String>,
-    mut fetch: impl AsyncFnMut(DiscoveryRequest) -> Result<DiscoveryPage, String>,
+    fetch: impl AsyncFnMut(DiscoveryRequest) -> Result<DiscoveryPage, String>,
 ) -> Result<Vec<Row>, String> {
+    let rows = snapshots(current, fetch).await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| Row {
+            instance_id: row.instance.key.instance_id.as_str().to_owned(),
+            display_name: row.display_name,
+            availability: row.availability,
+        })
+        .collect())
+}
+
+pub(super) async fn snapshots(
+    current: impl AsyncFn() -> Result<(), String>,
+    fetch: impl AsyncFnMut(DiscoveryRequest) -> Result<DiscoveryPage, String>,
+) -> Result<Vec<AssistantPresentationSnapshot>, String> {
+    roster(current, fetch, || INVALID.to_owned()).await
+}
+
+/// Shared CLI and browser cursor walk. A caller must revalidate the local
+/// device and session on both sides of each SDK visit.
+pub(crate) async fn roster<E>(
+    current: impl AsyncFn() -> Result<(), E>,
+    mut fetch: impl AsyncFnMut(DiscoveryRequest) -> Result<DiscoveryPage, E>,
+    invalid: impl Fn() -> E,
+) -> Result<Vec<AssistantPresentationSnapshot>, E> {
     let mut request = DiscoveryRequest {
         cursor: None,
-        limit: DiscoveryLimit::try_from(MAX_INSTANCES).map_err(|_| INVALID)?,
+        limit: DiscoveryLimit::try_from(DISCOVERY_PAGE_SIZE).map_err(|_| invalid())?,
     };
     let mut seen = Vec::new();
     let mut rows: Vec<AssistantPresentationSnapshot> = Vec::new();
@@ -169,11 +220,11 @@ async fn collect(
         current().await?;
         let page = fetch(request.clone()).await?;
         current().await?;
-        page.validate_for(&request).map_err(|_| INVALID)?;
+        page.validate_for(&request).map_err(|_| invalid())?;
         if (request.cursor.is_some() && page.entries.is_empty())
-            || rows.len() + page.entries.len() > usize::from(MAX_INSTANCES)
+            || rows.len() + page.entries.len() > MAX_PROFILE_ASSISTANTS
         {
-            return Err(INVALID.into());
+            return Err(invalid());
         }
         // The SDK opens a dedicated visit per page. Bind all visits to one
         // directory and epoch before releasing any names to the terminal.
@@ -183,25 +234,18 @@ async fn collect(
                     || old.instance.coordinator != entry.instance.coordinator
                     || old.instance.key.instance_id == entry.instance.key.instance_id
             }) {
-                return Err(INVALID.into());
+                return Err(invalid());
             }
             rows.push(entry);
         }
         let Some(next) = page.next else { break };
-        if rows.len() == usize::from(MAX_INSTANCES) || seen.contains(&next) {
-            return Err(INVALID.into());
+        if rows.len() == MAX_PROFILE_ASSISTANTS || seen.contains(&next) {
+            return Err(invalid());
         }
         seen.push(next.clone());
         request.cursor = Some(next);
     }
-    Ok(rows
-        .into_iter()
-        .map(|row| Row {
-            instance_id: row.instance.key.instance_id.as_str().to_owned(),
-            display_name: row.display_name,
-            availability: row.availability,
-        })
-        .collect())
+    Ok(rows)
 }
 
 fn json_report(rows: &[Row]) -> serde_json::Value {

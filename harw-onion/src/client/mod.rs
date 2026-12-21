@@ -191,6 +191,18 @@ impl OnionClient {
             })
     }
 
+    /// Return the actual local isolation group and pinned locator alongside
+    /// the upgraded I/O lifetime, without accepting caller-provided I/O.
+    pub async fn dial_sealed_retaining_client(
+        self: &Arc<Self>, locator: &OnionLocator, scope: IsolationScope,
+        bootstrap_timeout: Duration, dial_timeout: Duration,
+    ) -> Result<crate::DialedIsolatedOnionStream, OnionError> {
+        let io = self.dial_inner(locator, scope, bootstrap_timeout, true, Some(dial_timeout)).await?;
+        Ok(crate::DialedIsolatedOnionStream {
+            io: self.retain_stream(io), locator: locator.clone(), scope,
+        })
+    }
+
     /// Dial the selected DoD route and keep this client alive across upgrades.
     pub async fn dial_dod_retaining_client(
         self: &Arc<Self>,

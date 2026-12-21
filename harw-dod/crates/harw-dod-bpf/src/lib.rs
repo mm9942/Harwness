@@ -159,7 +159,8 @@ pub mod spec;
 pub mod time;
 
 pub use abi::{
-    TaskIdentity, WIRE_HEADER_LEN_V1, WIRE_VERSION_V1, WireEvent, WireEventType, parse_wire_event,
+    TaskIdentity, WIRE_HEADER_LEN_V1, WIRE_HEADER_LEN_V2, WIRE_VERSION_V1, WIRE_VERSION_V2,
+    WireEvent, WireEventType, parse_wire_event,
 };
 pub use contract::{
     BpfObjectContract, EVENTS_MAP_NAME, EXEC_ATTACH_POINT, EXEC_PROGRAM_NAME, EXIT_ATTACH_POINT,

@@ -1,6 +1,7 @@
 //! Host integration tests against the W00 test matrix (§9): identity,
 //! tenancy, approvals, arbitration, replay, restart and revocation.
 
+mod client_domains;
 mod legacy_approvals;
 mod personal_uia_discovery;
 mod personal_uia_restart;
@@ -2292,6 +2293,36 @@ fn dod_phone_identity() -> TestResult<ClientIdentity> {
     Ok(identity)
 }
 
+#[tokio::test]
+async fn unix_application_window_is_tenant_bound_and_records_authentication_without_identifiers()
+-> TestResult {
+    use harw_protocol::dod::ApplicationEvent;
+    let fx = fixture()?;
+    let identity = dod_phone_identity()?;
+    let device = identity.device.clone().ok_or("device")?;
+    let local = Arc::new(crate::dod_read::LocalDodService::new(
+        500,
+        identity.tenant.clone(),
+        Arc::new(|_, _| Err(PortError::Denied("unused".into()))),
+        None,
+    ));
+    fx.host.bind_application_audit(&local);
+    fx.host.application_audit(None).record(ApplicationEvent::CommandAdmitted);
+    let _admitted = fx.host.connect(identity.clone())?;
+    fx.host.revoke_device(&device);
+    fx.host.revoke_device(&device);
+    assert!(matches!(fx.host.connect(identity), Err(HostError::Revoked)));
+    let snapshot = local.application.snapshot(fx.host.epoch(), i64::MAX).ok_or("window")?;
+    assert_eq!(snapshot.rows.iter().map(|row| row.event).collect::<Vec<_>>(), [
+        ApplicationEvent::DeviceAdmitted, ApplicationEvent::DeviceRevoked, ApplicationEvent::DeviceRefused,
+    ]);
+    let wire = serde_json::to_string(&snapshot)?;
+    for private in ["phone-a", "tenant-a", "node-a", "uid:500"] {
+        assert!(!wire.contains(private));
+    }
+    Ok(())
+}
+
 fn dod_routing_receipt(digest: harw_types::ContentDigest) -> harw_protocol::dod::AnswerReceipt {
     use harw_protocol::dod;
     use harw_types::FindingId;
@@ -2350,10 +2381,16 @@ async fn mounted_inbox_keeps_negotiated_scope_and_receipts_while_source_recovers
             let receipt = (request.receipt_request_id.as_ref() == Some(&receipt.request.request_id)
                 && options.actor.as_ref() == Some(&actor)).then(|| receipt.clone());
             Ok(dod::Snapshot {
+                assignments: Vec::new(),
                 as_of_unix: 2, source: dod::ExportSource::System, installed: true,
                 warden: dod::WardenState::Unknown, health: dod::ReadState::Missing,
                 health_schema_version: None, health_written_unix: None, health_stale: None, sensors: Vec::new(), sensors_truncated: false, probes: None, coverage: None,
+                expected_sensors: None,
                 findings_state: dod::ReadState::Missing, findings_complete: false, verified_empty: false,
+                findings_retained_total: None,
+                application: Some(dod::ApplicationWindow {
+                    host_epoch: 7, dropped: 0, rows: Vec::new(),
+                }),
                 defense_audit: Some(history.clone()), defense_audit_unreadable: false,
                 owner_status: Some(if current { "source current" } else { "source unavailable" }.into()),
                 findings: Vec::new(), verdicts: None, feed_head: None, feed: None,
@@ -2381,6 +2418,7 @@ async fn mounted_inbox_keeps_negotiated_scope_and_receipts_while_source_recovers
     assert!(requested.iter().all(|feature| hello.features.iter().any(|name| name == feature)));
     let query = dod::SnapshotRequest { include_inbox: true, receipt_request_id: Some(request_id.clone()), ..dod::SnapshotRequest::default() };
     let snapshot = connection.dod_snapshot(query).await?;
+    assert!(snapshot.application.is_none(), "provider cannot inject service observations");
     // A verified journal can coexist with a stale Inbox and unknown Warden service status.
     assert_eq!(
         snapshot.defense_audit_state(Duration::from_secs(30)),
@@ -2449,7 +2487,16 @@ async fn dod_receipt_lookup_rechecks_authority_and_never_resubmits_an_answer() -
     )?;
 
     for (with_answer, with_lookup) in [(false, true), (true, false), (true, true)] {
-        let mut connection = fx.host.connect(dod_phone_identity()?)?;
+        let mut connection = if with_answer {
+            fx.host.connect_client_domain(
+                dod_phone_identity()?,
+                harw_protocol::channel::ClientChannel::DodAction,
+                Arc::new(|write| write()),
+            )?
+        } else {
+            fx.host.connect(dod_phone_identity()?)?
+        };
+        connection.bind_transport_admission(Arc::new(|| true));
         let current = Arc::clone(&admitted);
         connection.dod_read_current = Some(Arc::new(move || current.load(Ordering::Acquire)));
         let mut requested = vec![features::DOD_READ_V1.into(), features::DOD_INBOX_V1.into()];
@@ -2464,7 +2511,7 @@ async fn dod_receipt_lookup_rechecks_authority_and_never_resubmits_an_answer() -
                 client_label: "dod-receipt".into(),
                 wire_minor: dod::WIRE_MINOR,
                 features: requested,
-                requested_caps: None,
+                requested_caps: Some(ClientCaps::OBSERVE),
             })
             .await?;
         assert_eq!(
@@ -2570,7 +2617,10 @@ async fn dod_decision_orders_revocation_without_discarding_committed_receipt() -
         identity.authenticated_key_fingerprint = Some([0x12; 32]);
         identity.zone = TrustZone::Remote;
         identity.strength = AuthStrength::MutualTls;
-        let mut connection = fx.host.connect(identity)?;
+        let mut connection = fx.host.connect_client_domain(
+            identity, harw_protocol::channel::ClientChannel::DodAction, Arc::new(|write| write()),
+        )?;
+        connection.bind_transport_admission(Arc::new(|| true));
         connection.dod_read_current = Some(Arc::new(|| true));
         connection.dod_policy_gate = Some(Arc::new(|write| write()));
         connection.bind_dod_carrier(Arc::new(|write| write()));
@@ -2581,7 +2631,7 @@ async fn dod_decision_orders_revocation_without_discarding_committed_receipt() -
                 features::DOD_READ_V1, features::DOD_INBOX_V1,
                 features::DOD_INBOX_PAGES_V1, features::DOD_ANSWER_V1,
             ].into_iter().map(str::to_owned).collect(),
-            requested_caps: None,
+            requested_caps: Some(ClientCaps::OBSERVE),
         }).await?;
 
         let mut answer = connection.dod_answer(receipt.request.clone());
@@ -2751,6 +2801,8 @@ async fn persistent_uia_requires_exact_current_client_and_owner_grant() -> TestR
                 instance.coordinator.epoch = NonZeroU64::MAX;
             }
             Ok(Some(AssistantDeviceGrant {
+                settings_scope: None,
+                lifecycle_scope: None,
                 instance,
                 member,
                 revision,
@@ -2995,6 +3047,8 @@ async fn persistent_uia_requires_exact_current_client_and_owner_grant() -> TestR
         model: ModelId::try_from_str("approved-model")?,
     };
     let mut record = PersonalUiaRecord {
+        created_at: None,
+        lifecycle: Default::default(),
         profile_policy: None,
         instance: admitted.instance().key.clone(),
         coordinator_node: admitted.instance().coordinator.node.clone(),

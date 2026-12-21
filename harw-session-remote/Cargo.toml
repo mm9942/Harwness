@@ -9,7 +9,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [features]
-endpoint-credentials = ["dep:aws-lc-rs", "dep:crypt_guard", "dep:zeroize"]
+endpoint-credentials = ["dep:aws-lc-rs", "dep:chacha20poly1305", "dep:crypt_guard", "dep:getrandom", "dep:zeroize"]
 onion-files = []
 onion = ["harw-session-ws/private-payload-logs", "onion-files", "harw-onion/client", "dep:aws-lc-rs"]
 onion-vpn = ["onion", "harw-onion/vpn-client"]
@@ -30,6 +30,7 @@ harw-fsutil = { path = "../harw-fsutil" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 hex = "0.4.3"
+chacha20poly1305 = { version = "0.11.0", optional = true }
 getrandom = { version = "0.4.3", optional = true }
 tokio = { version = "1", features = ["rt", "sync", "time", "net", "macros", "io-util"] }
 tokio-util = { version = "0.7", features = ["rt"] }
@@ -49,6 +50,7 @@ crypt_guard = { workspace = true, optional = true }
 zeroize = { version = "1.9.0", optional = true }
 
 [dev-dependencies]
+data-encoding = "2"
 aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 tower-service = "0.3"
 # Client tests run against the real host through the real server transport.

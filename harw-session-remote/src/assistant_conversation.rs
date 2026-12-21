@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use harw_protocol::PortError;
 use harw_protocol::channel::{
-    ASSISTANT_HISTORY_FEATURE, ASSISTANT_HISTORY_PART_FEATURE, ASSISTANT_SUBMIT_FEATURE,
+    ASSISTANT_HISTORY_FEATURE, ASSISTANT_HISTORY_OBSERVATION_FEATURE,
+    ASSISTANT_HISTORY_PART_FEATURE, ASSISTANT_SUBMIT_FEATURE,
 };
 use harw_protocol::methods::METHOD_ASSISTANT_SUBMIT;
 use harw_protocol::session_wire::ClientCaps;
@@ -48,6 +49,12 @@ pub struct AssistantConversationPage {
 pub struct AssistantConversationPageWithParts {
     pub history: AssistantHistoryPageWithParts,
     pub can_submit: bool,
+}
+
+/// Exact record times by message index. Older peers omit the entire list.
+pub struct AssistantConversationObservation {
+    pub page: AssistantConversationPageWithParts,
+    pub recorded_at: Option<Vec<harw_protocol::uia::AssistantHistoryRecordedAt>>,
 }
 
 /// One message bound to the exact currently reviewed newest-page proof.
@@ -113,6 +120,26 @@ impl AssistantConversationConnection {
         self.history.coordinator_epoch()
     }
 
+    /// Encode the request identity for protected, platform-local storage
+    /// before dispatch. The live carrier supplies its own device binding.
+    /// This grants no send authority and contains no message text.
+    pub fn encode_submit_checkpoint(
+        &self,
+        expected: &AssistantInstanceRef,
+        revision: NonZeroU64,
+        intent: &AssistantSubmitIntent,
+    ) -> Result<Vec<u8>, PortError> {
+        if !self.can_submit()
+            || !self.proof.as_ref().is_some_and(|proof| {
+                proof.matches(expected, revision) && Arc::ptr_eq(&proof.generation, &intent.proof)
+            })
+        {
+            return Err(PortError::Denied("Assistant conversation changed".into()));
+        }
+        let source = self.history.channel().receipt_recovery_scope()?;
+        intent.receipt.encode_recovery_checkpoint(expected, revision, source.binding_digest())
+    }
+
     /// Whether this live carrier has an unconsumed newest-page proof.
     #[must_use]
     pub fn can_submit(&self) -> bool {
@@ -149,6 +176,20 @@ impl AssistantConversationConnection {
         limit: NonZeroU16,
         cancellation: &ConnectCancellation,
     ) -> Result<AssistantConversationPageWithParts, PortError> {
+        self.history_with_observations(expected, config_revision, before, limit, cancellation)
+            .await
+            .map(|observed| observed.page)
+    }
+
+    /// The same one-use proof and history page, with original capture times when supported.
+    pub async fn history_with_observations(
+        &mut self,
+        expected: &AssistantInstanceRef,
+        config_revision: NonZeroU64,
+        before: Option<&AssistantHistoryCursor>,
+        limit: NonZeroU16,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantConversationObservation, PortError> {
         let started = Instant::now();
         if before.is_none() || self.proof.as_ref().is_some_and(|proof| !proof.matches(expected, config_revision)) {
             self.proof = None;
@@ -172,9 +213,12 @@ impl AssistantConversationConnection {
                 generation: Arc::new(()),
             });
         }
-        Ok(AssistantConversationPageWithParts {
-            history,
-            can_submit: self.can_submit(),
+        Ok(AssistantConversationObservation {
+            page: AssistantConversationPageWithParts {
+                history: history.page,
+                can_submit: self.can_submit(),
+            },
+            recorded_at: history.recorded_at,
         })
     }
 
@@ -326,6 +370,7 @@ pub(crate) fn connect_options() -> ConnectOptions {
         ASSISTANT_HISTORY_FEATURE.into(),
         ASSISTANT_SUBMIT_FEATURE.into(),
         ASSISTANT_HISTORY_PART_FEATURE.into(),
+        ASSISTANT_HISTORY_OBSERVATION_FEATURE.into(),
     ];
     options
 }
@@ -400,6 +445,7 @@ mod tests {
                     ASSISTANT_HISTORY_FEATURE,
                     ASSISTANT_SUBMIT_FEATURE,
                     ASSISTANT_HISTORY_PART_FEATURE,
+                    ASSISTANT_HISTORY_OBSERVATION_FEATURE,
                 ]
             );
             assert_eq!(params.requested_caps, Some(SUBMIT_CAPS));

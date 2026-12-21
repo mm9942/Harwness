@@ -1,0 +1,576 @@
+//! Explicit per-device mounts and single-destination mutations. Hosted,
+//! local and private profiles are disjoint sealed stores. Only a hosted
+//! profile is reachable from a gateway, and only by exact record selector.
+
+mod inference;
+mod local;
+mod model;
+mod mounts;
+mod mutations;
+mod recall;
+mod remote;
+#[cfg(feature = "onion-internal-probe")]
+pub(crate) use remote::MemorySource;
+mod store;
+
+#[cfg(test)]
+mod tests;
+
+use std::{fs::File, num::NonZeroU64, path::Path};
+
+use clap::{Args, Subcommand, ValueEnum};
+use harw_memory::routing::federation::RecordSelector;
+use harw_session_host::{
+    HostError, membership::VerifiedUserMembership, uia_catalog::PersonalUiaRecord,
+    uia_grants::PersonalUiaGrantState,
+};
+use harw_types::{ContentDigest, DeviceId};
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use zeroize::Zeroizing;
+
+use crate::{
+    cli::GlobalArgs,
+    personal_uia_grant::Target,
+    personal_uia_provision::{INVALID_CONFIRMATION, STORAGE_ERROR},
+};
+
+use super::{MemoryRecord, observation_processor, valid_fact_name};
+use model::{Identity, Namespace, State, digest, unavailable};
+
+pub(crate) use recall::{SpaceSelection, with_outreach_fact};
+
+#[derive(Args, Debug)]
+pub(super) struct SpaceArgs {
+    /// Lokale und private Speicher sind am Gateway nicht abrufbar.
+    #[arg(
+        long = "memory-mode",
+        value_enum,
+        default_value = "hosted",
+        global = true
+    )]
+    mode: Mode,
+    /// Stabile ID je Änderung, auch bei erneutem Abruf der Bestätigung.
+    #[arg(long, global = true)]
+    mutation_id: Option<String>,
+    /// Bestätigungscode aus der Vorschau mit unveränderten Daten.
+    #[arg(long, global = true)]
+    confirm: Option<String>,
+    #[command(subcommand)]
+    action: Action,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
+enum Mode {
+    /// Kanonische Instanz mit gesonderter Freigabe je Ziel.
+    Hosted,
+    /// Nur der lokale Betreiber auf diesem Knoten. Keine Synchronisation.
+    Local,
+    /// Abgetrennter Speicher ohne Netzzugriff, ausschließlich lokale GGUF-Inferenz.
+    Private,
+}
+
+#[derive(Debug, Subcommand, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+enum Action {
+    /// Einzelne Speicher auf getrennten, authentifizierten Internal-Diensten freigeben.
+    #[command(subcommand)]
+    Remote(remote::Command),
+    /// Aktives Profil, Speicherorte und Verfügbarkeit ohne Faktinhalte.
+    Status,
+    /// Lokale Prüfung einer einzelnen Revision und ihrer Herkunft.
+    Inspect(Selector),
+    /// Genau einen freigegebenen Fakt lokal anzeigen.
+    Read(Selector),
+    /// Lokale Frage aus stdin. Bestätige jeweils die genauen Quellen und das Modell.
+    Ask(inference::Ask),
+    /// Lokale, freigegebene Frage und Antwort erneut lesen.
+    ShowTurn {
+        #[arg(long)]
+        turn: String,
+    },
+    /// Inhalte eines lokalen Gesprächsschrittes und seiner Fortsetzungen entfernen.
+    ForgetTurn {
+        #[arg(long)]
+        turn: String,
+    },
+    /// Lokale Gesprächsliste ohne Textinhalte.
+    History {
+        #[arg(long)]
+        thread: String,
+    },
+    /// Bereits vertrauenswürdige Projekt-Schlüssel und aktive Profilquelle anzeigen.
+    Sources,
+    /// Einen vorhandenen Projekt- oder Profilfakt schreibgeschützt aktivieren.
+    Mount(mounts::Mount),
+    /// Lokale Stichwortsuche aus stdin, erst nach Lesefreigabe je Treffer.
+    Search {
+        #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u8).range(1..=8))]
+        limit: u8,
+    },
+    /// Einen isolierten, anfangs leeren Speicher anlegen.
+    Create {
+        #[arg(long)]
+        space: String,
+        /// Nur einzeln freigegebene Datensätze für ausgewählte Geräte.
+        #[arg(long)]
+        shared: bool,
+    },
+    /// Lesequellen und höchstens ein Schreibziel festlegen. Fehlt eine Angabe, bleibt sie leer.
+    Select {
+        #[arg(long, value_delimiter = ',')]
+        read: Vec<String>,
+        #[arg(long)]
+        write: Option<String>,
+        /// Aktuelle Profilrevision, beim ersten Mal 0.
+        #[arg(long)]
+        expected_revision: u64,
+    },
+    /// Eine Berechtigung erteilen. Lesen, Schreiben und Weitergabe sind getrennt.
+    Grant {
+        #[command(flatten)]
+        scope: GrantScope,
+        /// Absoluter RFC-3339-Ablauf in höchstens 24 Stunden.
+        #[arg(long)]
+        expires_at: String,
+        #[arg(long)]
+        allow_canonical_readership: bool,
+        /// Nur für eine einzeln geprüfte, unbedenkliche Kontaktaufnahme.
+        #[arg(long)]
+        allow_background: bool,
+    },
+    /// Eine bestehende Berechtigung und abhängige Verwendungen widerrufen.
+    Revoke(GrantScope),
+    /// Einziger autorisierter Zielort. UTF-8-Fakt aus stdin, kein automatisches Ausweichziel.
+    Write {
+        #[command(flatten)]
+        selector: Selector,
+        /// Aktuelle Faktrevision, beim Anlegen 0.
+        #[arg(long)]
+        expected_revision: u64,
+        /// Geprüfte Herleitung aus quelle:fakt,quelle:fakt. Benötigt eigene Transferrechte.
+        #[arg(long)]
+        derived_from: Option<String>,
+    },
+    /// Inhalt und abgeleitete Kopien entfernen, Revisionssperre behalten.
+    Forget {
+        #[command(flatten)]
+        selector: Selector,
+        #[arg(long)]
+        expected_revision: u64,
+    },
+    /// Zugriff und Änderungen für den angegebenen Speicher aussetzen oder wieder erlauben.
+    Availability {
+        #[arg(long)]
+        space: String,
+        #[arg(long, action = clap::ArgAction::Set)]
+        online: bool,
+    },
+}
+
+#[derive(Debug, Args, Serialize)]
+struct Selector {
+    #[arg(long)]
+    space: String,
+    #[arg(long)]
+    fact: String,
+}
+
+impl Selector {
+    fn checked(&self) -> Result<RecordSelector, HostError> {
+        let selector = RecordSelector {
+            space: self.space.clone(),
+            fact: self.fact.clone(),
+        };
+        selector.valid().then_some(selector).ok_or_else(unavailable)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
+enum Right {
+    Read,
+    Write,
+    Inference,
+    Outreach,
+    Derive,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Args, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GrantScope {
+    #[arg(long, value_enum)]
+    right: Right,
+    #[arg(long)]
+    space: String,
+    /// Für alle Rechte außer dem Schreibrecht erforderlich.
+    #[arg(long)]
+    fact: Option<String>,
+    /// Ausschließlich für Ableitungen in diesen exakt benannten Speicher.
+    #[arg(long)]
+    destination: Option<String>,
+}
+
+struct Context<'a> {
+    home: &'a Path,
+    instance: &'a File,
+    catalog: &'a PersonalUiaRecord,
+    member: &'a VerifiedUserMembership,
+    identity: Identity,
+    send: Option<&'a PersonalUiaGrantState>,
+    processor: Option<&'a str>,
+    source_epoch: Option<NonZeroU64>,
+    now: Timestamp,
+}
+
+impl Action {
+    fn readonly(&self) -> bool {
+        if let Self::Remote(command) = self {
+            return command.readonly();
+        }
+        matches!(
+            self,
+            Self::Status
+                | Self::Read(_)
+                | Self::Inspect(_)
+                | Self::Search { .. }
+                | Self::Sources
+                | Self::ShowTurn { .. }
+                | Self::History { .. }
+        )
+    }
+
+    fn permitted_while_paused(&self) -> bool {
+        if let Self::Remote(command) = self {
+            return command.cleanup();
+        }
+        matches!(
+            self,
+            Self::Status
+                | Self::Inspect(_)
+                | Self::Revoke(_)
+                | Self::Forget { .. }
+                | Self::ForgetTurn { .. }
+        )
+    }
+
+    fn discloses(&self) -> bool {
+        matches!(
+            self,
+            Self::Grant {
+                scope: GrantScope {
+                    right: Right::Inference | Right::Outreach,
+                    ..
+                },
+                ..
+            }
+        )
+    }
+}
+
+pub(super) fn run(
+    global: &GlobalArgs,
+    device: &str,
+    instance: Option<&str>,
+    args: &SpaceArgs,
+    read_grant: impl FnOnce() -> Result<Zeroizing<String>, String>,
+) -> Result<Value, String> {
+    if args.action.readonly() {
+        if args.mutation_id.is_some() || args.confirm.is_some() {
+            return Err("Diese Abfrage akzeptiert keine Änderungs-ID oder Bestätigung.".into());
+        }
+    } else if !args.mutation_id.as_deref().is_some_and(valid_fact_name) {
+        return Err(
+            "Gib eine stabile --mutation-id aus Kleinbuchstaben, Zahlen und Bindestrichen an."
+                .into(),
+        );
+    }
+    if args
+        .confirm
+        .as_ref()
+        .is_some_and(|v| v.len() != 64 || !v.bytes().all(|c| c.is_ascii_hexdigit()))
+    {
+        return Err(INVALID_CONFIRMATION.into());
+    }
+    if args.mode != Mode::Hosted && args.action.discloses() {
+        return Err(
+            "Lokale Speicher sind für das kanonische Gespräch und Hintergrundkontakt gesperrt."
+                .into(),
+        );
+    }
+    if args.mode == Mode::Hosted
+        && matches!(
+            args.action,
+            Action::Ask(_)
+                | Action::History { .. }
+                | Action::ShowTurn { .. }
+                | Action::ForgetTurn { .. }
+        )
+    {
+        return Err("Diese Gesprächsoperation erfordert den lokalen oder privaten Modus.".into());
+    }
+    if matches!(args.action, Action::Remote(_)) && args.mode == Mode::Private {
+        return Err("Private Speicher können keine Fernquellen verwenden.".into());
+    }
+    // Never hold membership, grant, catalog or file locks while waiting for stdin.
+    let body = if matches!(&args.action, Action::Remote(c) if c.input())
+        || matches!(
+            args.action,
+            Action::Write { .. } | Action::Ask(_) | Action::Search { .. }
+        ) {
+        Some(read_grant()?)
+    } else {
+        None
+    };
+    let home = crate::home::resolve_home(global.home.clone())?;
+    let device = DeviceId::try_from_str(device).map_err(|_| "Ungültige Geräte-ID.")?;
+    #[cfg(feature = "onion-internal-probe")]
+    let mut remote_pins = None;
+    #[cfg(feature = "onion-internal-probe")]
+    if let Action::Remote(command) = &args.action
+        && !command.cleanup()
+    {
+        let body = body.as_deref().map(String::as_str);
+        match remote::prepare(&home, &device, instance, args, command, body)? {
+            remote::Prepared::Done(report) => return Ok(report),
+            remote::Prepared::Pinned(pins) if args.mode == Mode::Hosted => remote_pins = Some(pins),
+            remote::Prepared::Pinned(pins) => {
+                return local::with_live(
+                    &home,
+                    &device,
+                    instance,
+                    args.mode,
+                    &args.action,
+                    |context, namespace, confirmation, check| {
+                        execute(context, namespace, args, body, confirmation, || {
+                            if !pins.current() {
+                                return Err(HostError::Revoked);
+                            }
+                            check()
+                        })
+                    },
+                );
+            }
+        }
+    }
+    if args.mode != Mode::Hosted {
+        return local::run(
+            &home,
+            &device,
+            instance,
+            args,
+            body.as_deref().map(String::as_str),
+        );
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| "Lokale Laufzeit konnte nicht gestartet werden.")?;
+    let target = runtime.block_on(Target::open(&home, &device, instance))?;
+    let work = |directory: &File, catalog: &PersonalUiaRecord, source_epoch| {
+        require_host(&home, catalog, &args.action)?;
+        let member = target.member();
+        let send = args
+            .action
+            .discloses()
+            .then(|| target.current_send_grant())
+            .transpose()?;
+        let apply = || {
+            let route = send
+                .as_ref()
+                .map(|_| observation_processor(&home, &target, catalog))
+                .transpose()?;
+            let context = Context {
+                home: &home,
+                instance: directory,
+                catalog,
+                member,
+                identity: Identity::from_member(member),
+                send: send.as_ref(),
+                processor: route.as_deref(),
+                source_epoch,
+                now: Timestamp::now(),
+            };
+            let namespace = Namespace::new(catalog, member, args.mode)?;
+            let confirmation_scope =
+                digest(&(target.profile_name(), target.directory_identity()?, catalog))?;
+            let recheck = || {
+                require_host(&home, catalog, &args.action)?;
+                #[cfg(feature = "onion-internal-probe")]
+                if remote_pins.as_ref().is_some_and(|pins| !pins.current()) {
+                    return Err(HostError::Revoked);
+                }
+                if let Some(expected) = &route {
+                    if &observation_processor(&home, &target, catalog)? != expected {
+                        return Err(HostError::Revoked);
+                    }
+                }
+                Ok(())
+            };
+            execute(
+                &context,
+                &namespace,
+                args,
+                body.as_deref().map(String::as_str),
+                confirmation_scope,
+                recheck,
+            )
+        };
+        match &send {
+            Some(current) => target.with_current_recall_grant(current, apply),
+            None => apply(),
+        }
+    };
+    if matches!(&args.action, Action::Remote(c) if !c.cleanup()) {
+        target.with_current_work_directory_at_live_epoch(|directory, _, catalog, epoch| {
+            work(directory, catalog, Some(epoch))
+        })
+    } else {
+        target.with_current_work_directory(|directory, catalog| work(directory, catalog, None))
+    }
+    .map_err(|error| error.to_string())
+}
+
+fn require_host(
+    home: &Path,
+    catalog: &PersonalUiaRecord,
+    action: &Action,
+) -> Result<(), HostError> {
+    if !crate::personal_uia_lifecycle::hosted_here(home, catalog)
+        || (!catalog.is_active() && !action.permitted_while_paused())
+    {
+        return Err(HostError::Revoked);
+    }
+    Ok(())
+}
+
+fn execute(
+    context: &Context<'_>,
+    namespace: &Namespace,
+    args: &SpaceArgs,
+    body: Option<&str>,
+    confirmation_scope: ContentDigest,
+    recheck: impl FnOnce() -> Result<(), HostError>,
+) -> Result<Value, HostError> {
+    let commit = args.confirm.is_some();
+    let mut store = store::Store::open(context.instance, namespace, commit)?;
+    let mut state = store.read()?;
+    if args.action.readonly() {
+        let reply = match &args.action {
+            Action::Search { limit } => {
+                state.search(context, body.ok_or_else(unavailable)?, *limit)?
+            }
+            Action::Sources => mounts::sources(context, namespace.mode)?,
+            _ => state.read_command(context, &args.action)?,
+        };
+        store.current()?;
+        recheck()?;
+        return Ok(reply);
+    }
+    let id = args
+        .mutation_id
+        .as_deref()
+        .filter(|id| valid_fact_name(id))
+        .ok_or_else(unavailable)?;
+    let key = digest(&("uia-space-mutation/v1", namespace, id))?.to_string();
+    let request = digest(&(
+        "uia-space-request/v1",
+        namespace,
+        &context.identity,
+        id,
+        &args.action,
+        body.map(|text| ContentDigest::of(text.as_bytes())),
+    ))?;
+    if let Some(receipt) = state.receipts.get(&key) {
+        if receipt.request != request
+            || args
+                .confirm
+                .as_ref()
+                .is_some_and(|token| token != &receipt.confirmation)
+        {
+            return Err(HostError::Denied(
+                "Die Änderungs-ID ist bereits anders belegt.".into(),
+            ));
+        }
+        // Return only the original receipt. Never re-release content or
+        // reconstruct an approval that may already have been withdrawn.
+        return Ok(
+            json!({"state": "replayed", "mutation_id": id, "revision": receipt.revision,
+            "record_revision": receipt.record_revision, "receipt": receipt.request }),
+        );
+    }
+    let mounted = match &args.action {
+        Action::Mount(mount) => Some(mount.probe(context, namespace.mode)?),
+        _ => None,
+    };
+    let token = digest(&(
+        "uia-space-review/v1",
+        &mounted,
+        context.source_epoch,
+        request,
+        confirmation_scope,
+        state.revision,
+        store.head(),
+        context.processor,
+        context.send.map(|s| (s.revision, s.expires_at)),
+    ))?
+    .to_string();
+    if args.confirm.as_ref().is_some_and(|value| value != &token) {
+        return Err(HostError::Denied(INVALID_CONFIRMATION.into()));
+    }
+    if !state.has_room(
+        1,
+        matches!(&args.action, Action::Remote(c) if c.cleanup())
+            || matches!(
+                args.action,
+                Action::Revoke(_) | Action::Forget { .. } | Action::ForgetTurn { .. }
+            ),
+    ) {
+        return Err(HostError::Busy(
+            "Belegspeicher voll. Bestehende Belege bleiben erhalten.".into(),
+        ));
+    }
+    let next = state
+        .revision
+        .checked_add(1)
+        .and_then(NonZeroU64::new)
+        .ok_or_else(unavailable)?;
+    let outcome = state.apply(context, &args.action, body, next, commit, mounted.as_ref())?;
+    let mut report = json!({
+        "state": if commit { "applied" } else { "preview" },
+        "instance": context.catalog.instance.instance_id.as_str(),
+        "device": context.member.device.as_str(), "mode": args.mode, "operation": args.action,
+        "mutation_id": id, "revision": next, "record_revision": outcome.record_revision,
+        "processor": context.processor, "receipt": request, "details": outcome.details,
+    });
+    if args.action.discloses() {
+        report["model"] = json!(context.catalog.model_route);
+        report["canonical_session"] = json!(context.catalog.canonical_session);
+    }
+    if !commit {
+        report["confirmation"] = json!(token);
+        return Ok(report);
+    }
+    state.revision = next.get();
+    state.previous = store.head();
+    state.receipts.insert(
+        key,
+        model::Receipt {
+            request,
+            confirmation: token,
+            revision: next,
+            record_revision: outcome.record_revision,
+        },
+    );
+    store.commit(&state, outcome.deadline, || {
+        if let (Action::Mount(mount), Some(pin)) = (&args.action, mounted)
+            && mount.probe(context, namespace.mode)? != pin
+        {
+            return Err(HostError::Revoked);
+        }
+        recheck()
+    })?;
+    Ok(report)
+}

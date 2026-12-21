@@ -1,6 +1,17 @@
 //! Pinned presentation refresh for the explicitly selected personal assistant.
 
+mod dod_reader;
+pub use dod_reader::DodReader;
+mod endpoint;
+pub use endpoint::EndpointVisit;
 mod persona_revision;
+mod inbox;
+mod permissions;
+mod setup;
+mod workbench;
+mod recovery;
+mod lifecycle;
+mod settings;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -125,6 +136,30 @@ impl AssistantPresentationClient {
         let selected = selection.presentation().ok_or_else(|| {
             SdkError::invalid("assistant", "no selected Assistant")
         })?;
+        let (channel, stop) = self.history_channel(selected).await?;
+        Ok(AssistantHistoryReader::new(channel, selected, stop))
+    }
+
+    /// Retain the same authorized read channel across short browser requests.
+    /// Each subsequent call must present the original, still live selection.
+    ///
+    /// # Errors
+    /// Requires an authenticated history visit for this coordinator epoch.
+    pub async fn open_history_visit(
+        &self,
+        selection: &PersonalUiaSelection,
+    ) -> crate::Result<crate::AssistantHistoryVisit> {
+        let selected = selection.presentation().ok_or_else(|| {
+            SdkError::invalid("assistant", "no selected Assistant")
+        })?;
+        let (channel, stop) = self.history_channel(selected).await?;
+        Ok(crate::AssistantHistoryVisit::new(channel, selection, selected, stop))
+    }
+
+    async fn history_channel(
+        &self,
+        selected: &AssistantPresentationSnapshot,
+    ) -> crate::Result<(harw_session_remote::AssistantHistoryConnection, ConnectCancellation)> {
         self.validate_target(&selected.instance)?;
         let cancellation = ConnectCancellation::new();
         let stop = cancellation.clone().drop_guard();
@@ -145,7 +180,7 @@ impl AssistantPresentationClient {
         if channel.coordinator_epoch() != selected.instance.coordinator.epoch.get() {
             return Err(SdkError::RemoteCall(RemoteCallErrorKind::AssistantCoordinatorChanged));
         }
-        Ok(AssistantHistoryReader::new(channel, selected, stop.disarm()))
+        Ok((channel, stop.disarm()))
     }
 
     /// Explicitly open a conversation that also negotiates turn submission.

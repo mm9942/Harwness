@@ -46,6 +46,8 @@
 
 pub mod admission;
 pub mod args;
+#[cfg(all(target_os = "linux", any(feature = "eop-agent-outbound", feature = "eop-agent-peer", feature = "eop-dual-plane")))]
+mod network_worker;
 #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
 mod brokered_child;
 #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
@@ -310,6 +312,17 @@ fn run(load: impl FnOnce() -> Result<(Artifact, Bundle), RunnerError>) -> ExitCo
     };
     for finding in &admitted.degraded {
         tracing::warn!(item = %finding.item, "admitted degraded: {finding}");
+    }
+
+    #[cfg(all(target_os = "linux", any(feature = "eop-agent-outbound", feature = "eop-agent-peer", feature = "eop-dual-plane")))]
+    if agent.transport().is_some_and(|manifest| {
+        use harw_runtime::deployment::TransportProfile;
+        matches!(manifest.profile, TransportProfile::AgentOutbound | TransportProfile::AgentPeer)
+    }) {
+        return match network_worker::run(agent, bundle, args) {
+            Ok(code) => code,
+            Err(error) => report_error(&error),
+        };
     }
 
     #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]

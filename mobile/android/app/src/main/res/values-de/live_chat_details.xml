@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="live_chat_tool">Werkzeug</string>
+    <string name="live_chat_tool_done">Fertig</string>
+    <string name="live_chat_sync_time">Zuletzt abgeglichen %1$s</string>
+    <string name="live_chat_images_ready">Bilder vorbereiten · %1$d/%2$d</string>
+    <string name="live_chat_model">Modell</string>
+    <string name="live_chat_device">Auf diesem Gerät</string>
+    <string name="live_chat_device_model">Gerät/%1$s</string>
+    <string name="live_chat_vision_tag">%1$s · Bilder</string>
+    <string name="live_chat_next_model">%1$s · Gilt ab der nächsten Nachricht</string>
+    <string name="live_chat_active_model">Aktiv · %1$s</string>
+    <string name="live_chat_models_count">Modelle · %1$d</string>
+    <string name="live_chat_missing_local">Lade oder importiere ein Modell unter %1$s → %2$s.</string>
+    <string name="live_chat_missing_api">Keine Modelle hinterlegt. Öffne %1$s → %2$s und wähle die Modellliste des Anbieters.</string>
+    <string name="live_chat_provider_failed">Provider konnten nicht gelesen werden.</string>
+    <string name="live_chat_models_failed">Modelle konnten nicht gelesen werden.</string>
+    <string name="live_chat_default_failed">Standardmodell konnte nicht gewählt werden.</string>
+    <string name="live_chat_model_failed">Modell konnte nicht gewählt werden.</string>
+    <string name="live_chat_changed">Chat oder Entwurf hat sich geändert. Es wurde nichts gesendet.</string>
+    <string name="live_chat_image_changed">Das Cloud-Bild ist nicht mehr verfügbar. Es wurde nichts gesendet. Wähle es erneut.</string>
+    <string name="live_chat_image">Bild %1$d</string>
+</resources>

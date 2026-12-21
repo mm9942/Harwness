@@ -723,7 +723,7 @@ impl RuleCycle {
         sink: &dyn TelemetrySink,
         now: Timestamp,
         cgroup_kids: &CgroupKids,
-        exporter: Option<&mut FindingsExporter>,
+        mut exporter: Option<&mut FindingsExporter>,
     ) -> usize {
         let since = self.since;
         self.since = buffer.mark();
@@ -764,6 +764,17 @@ impl RuleCycle {
                 // Evaluate the recovered empty baseline before learning this delta.
                 if let Some(listener) = self.listener.as_mut() {
                     listener.prepare_for_evaluation(now);
+                }
+                if let Some(exporter) = exporter.as_deref_mut() {
+                    // This is the learned state used by the rule, before
+                    // observation of this delta. Never present it as a grant.
+                    let revision = self.listener.as_ref()
+                        .filter(|listener| listener.history().is_primed() && !listener.health().is_degraded())
+                        .filter(|_| delta.events_lost == 0 && delta.evidence.events.iter()
+                            .any(|event| matches!(&event.kind, harw_dod_signals::EventKind::ListenerOpened { .. })))
+                        .and_then(|listener| listener.history().to_json().ok())
+                        .map(|bytes| harw_types::ContentDigest::of(&bytes));
+                    exporter.listener_history_revision(revision);
                 }
                 let inputs = RuleInputs {
                     listener_history: self.listener.as_ref().map(ListenerState::history),
@@ -1058,7 +1069,11 @@ fn report_findings_with_coverage(
                 dispatch: dispatch.as_ref(),
                 ..LineFields::of(finding, stamp)
             };
-            exporter.export(sink, &fields);
+            if attested {
+                exporter.export_bound(sink, &fields, true);
+            } else {
+                exporter.export(sink, &fields);
+            }
         }
         reported = reported.saturating_add(1);
     }
@@ -2346,6 +2361,7 @@ mod tests {
                     ppid: Some(1),
                     comm: Some("curl".to_owned()),
                     euid: Some(uid),
+                    start_boottime_ns: None,
                 }),
             }),
             ..egress_event("198.51.100.5", 443)
@@ -2383,6 +2399,10 @@ mod tests {
         let path = dir.path().join("findings.jsonl");
         let host = harw_types::HostId::try_from_str("host-a").map_err(ctx("host id"))?;
         let mut exporter = FindingsExporter::new(path.clone(), host);
+        const BOOT: &str = "3f2b8c1e-9d4a-4b7e-8a6f-1c2d3e4f5a6b";
+        let config = harw_types::ContentDigest::of(b"configured profile");
+        exporter.fixture_boot(BOOT);
+        exporter.bind_config(config);
         let writer = spool_writer_in(dir.path())?;
         let stats = writer.stats();
         use harw_dod_sentinel::spool::{FindingSpool, VerifiedSpoolReader};
@@ -2411,6 +2431,9 @@ mod tests {
         let mut trigger = egress_by_process(1000);
         let cgroup_path = "/sys/fs/cgroup/harw.slice/job";
         if let Some(actor) = trigger.actor.as_mut() {
+            if let Some(process) = actor.process.as_mut() {
+                process.start_boottime_ns = Some(123_456);
+            }
             actor.cgroup = Some(
                 harw_types::CgroupId::try_from_str(cgroup_path).map_err(ctx("cgroup"))?,
             );
@@ -2493,6 +2516,12 @@ mod tests {
 
         let line = only_line(&path)?;
         assert_eq!(line["schema_version"], 4);
+        let observed = harw_dod_client::findings::parse_finding_line(&line.to_string())
+            .ok_or(TestError::Missing("parsed observation"))?;
+        assert_eq!(observed.config_digest, Some(config));
+        assert_eq!(observed.scope_boot.as_deref(), Some(BOOT));
+        assert!(observed.process_identity().is_some());
+        assert_eq!(line["evidence_card"]["process"]["start_boottime_ns"], 123_456);
         assert_eq!(line["dispatch"]["uid"], 1000);
         assert_eq!(line["dispatch"]["loopback"], false);
         assert!(

@@ -2,10 +2,14 @@ use std::time::Instant;
 
 use harw_protocol::dod as wire;
 pub use harw_protocol::dod::DefenseAuditState as DodDefenseAuditState;
+pub use harw_protocol::dod::LiveContainment;
+pub use harw_protocol::dod::{AssignedIncident, AssignmentAdvice};
 use harw_types::dod_audit::DefenseAudit;
 use serde_json::{Value, json};
 
 use super::{DodError, DodSourceIdentity};
+
+mod observations;
 
 /// One triage-routing answer to an existing loopback question.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +63,8 @@ pub struct DodFinding {
     pub record_digest: Option<String>,
     /// Whether origin scope is obfuscated by the producer.
     pub scope_obfuscated: bool,
+    /// Independent execution and native rule observations at the given times.
+    pub containment: Option<LiveContainment>,
 }
 
 /// A producer-reported sensor health row.
@@ -133,10 +139,59 @@ pub struct DodVerdict {
     pub model: Option<String>,
 }
 
+/// A read-only view over at most eight independently admitted Owner visits.
+/// No source is dialed implicitly. Missing or expired assignments have no
+/// representation, including in the rule counts.
+pub struct DodAssignmentOverview<'a> {
+    visits: Vec<&'a DodSnapshot>,
+}
+
+impl<'a> DodAssignmentOverview<'a> {
+    /// Combine snapshots selected by the human operator. No endpoint,
+    /// challenge, permission or cursor is shared between these visits.
+    ///
+    /// # Errors
+    /// Returns an error on duplicate or excessive sources.
+    pub fn from_sources(visits: impl IntoIterator<Item = &'a DodSnapshot>) -> Result<Self, DodError> {
+        let mut selected = Vec::new();
+        let mut sources = std::collections::BTreeSet::new();
+        for (index, snapshot) in visits.into_iter().enumerate() {
+            if index >= 8 { return Err(DodError::Invalid); }
+            if let Some(first) = snapshot.current_assignments().next() {
+                if !sources.insert(&first.source) { return Err(DodError::Invalid); }
+                selected.push(snapshot);
+            }
+        }
+        Ok(Self { visits: selected })
+    }
+
+    /// Preserve source-qualified occurrence IDs and the exact original
+    /// question. A matching rule alone never combines two tickets.
+    pub fn incidents(&self) -> impl Iterator<Item = (&'a AssignedIncident, Option<&'a DodQuestion>)> + '_ {
+        self.visits.iter().copied().flat_map(|visit| {
+            visit.current_assignments().map(move |incident| (incident, visit.assigned_question(incident)))
+        })
+    }
+
+    /// Number of currently authorized sources reporting this same rule.
+    /// This is a correlation hint and makes no attribution.
+    #[must_use]
+    pub fn sources_for_rule(&self, rule: &str) -> usize {
+        self.visits.iter().filter(|visit| visit.current_assignments().any(|row| row.rule == rule)).count()
+    }
+}
+
 /// A bounded DoD read on the authenticated source.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct DodSnapshot {
+    /// Advisory-only, authenticated incident assignments as of this bounded read.
+    /// Use `current_assignments()` for presentation.
+    pub assignments: Vec<AssignedIncident>,
+    /// Whether this exact Owner connection negotiated the optional projection.
+    pub assignments_supported: bool,
+    pub(super) assignment_start: Instant,
+    pub(super) retirement: harw_session_remote::ConnectCancellation,
     /// Exact authenticated source and client visit of this read.
     pub source: DodSourceIdentity,
     /// Host projection time in seconds since Unix epoch.
@@ -145,6 +200,9 @@ pub struct DodSnapshot {
     pub verified_source: bool,
     /// Whether the producer is installed.
     pub installed: bool,
+    /// Host-reported Warden socket activation at capture. This does not
+    /// establish that a policy, action or kernel effect was verified.
+    pub warden_activation: String,
     /// Health export read state.
     pub health: String,
     /// Exact Sentinel producer schema, when reported by the host.
@@ -157,6 +215,9 @@ pub struct DodSnapshot {
     pub coverage: Option<DodCoverage>,
     /// Bounded sensor observations.
     pub sensors: Vec<DodSensor>,
+    /// Configured Sentinel row identifiers on current, complete, verified
+    /// health exports. Presence alone never proves sensor health.
+    pub expected_sensors: Option<Vec<String>>,
     /// Whether more sensor rows were omitted.
     pub sensors_truncated: bool,
     /// IPC probe counters when the producer included a probe summary.
@@ -165,6 +226,8 @@ pub struct DodSnapshot {
     pub findings_state: String,
     /// Whether this findings view covers the complete export.
     pub findings_complete: bool,
+    /// Exact count on full, verified export coverage, independent of page size.
+    pub findings_retained_total: Option<u64>,
     /// Availability and recency of the independently verified Escalator journal.
     pub defense_audit_state: DodDefenseAuditState,
     /// Bounded historical outcomes when the journal could be read.
@@ -184,6 +247,31 @@ pub struct DodSnapshot {
 }
 
 impl DodSnapshot {
+    /// Suppress retired visits, stale observations and expired grants even
+    /// after a client wall-clock rollback. Includes the RPC in the age bound.
+    pub fn current_assignments(&self) -> impl Iterator<Item = &AssignedIncident> {
+        self.assignments.iter().filter(|row| {
+            let age = self.assignment_start.elapsed();
+            self.assignments_supported && self.current_health_stale() == Some(false)
+                && !self.retirement.is_cancelled() && age < super::MAX_VIEW_AGE
+                && row.expires_unix > self.as_of_unix
+                && age.as_secs() < row.expires_unix.abs_diff(self.as_of_unix)
+        })
+    }
+
+    /// Resolve only the unchanged occurrence on this page and visit.
+    /// The caller still needs the separate human answer permission.
+    #[must_use]
+    pub fn assigned_question(&self, row: &AssignedIncident) -> Option<&DodQuestion> {
+        let ticket = row.ticket.as_ref()?;
+        if !self.current_assignments().any(|current| current == row) { return None; }
+        let inbox = self.inbox.as_ref().filter(|page| page.current && !page.coverage_gap)?;
+        inbox.questions.iter().find(|question| {
+            question.visit == self.source && question.row.ticket == *ticket
+                && question.row.expires_unix >= row.expires_unix
+        })
+    }
+
     pub(super) fn from_wire(
         view: wire::Snapshot,
         visit: &DodSourceIdentity,
@@ -233,10 +321,15 @@ impl DodSnapshot {
             }
         });
         Self {
+            assignments: view.assignments,
+            assignments_supported: false,
+            assignment_start: Instant::now(),
+            retirement: harw_session_remote::ConnectCancellation::new(),
             source: visit.clone(),
             as_of_unix: view.as_of_unix,
             verified_source,
             installed: view.installed,
+            warden_activation: status(view.warden),
             health: status(view.health),
             health_stale: view.health_stale,
             health_written_unix: view.health_written_unix,
@@ -263,6 +356,7 @@ impl DodSnapshot {
                 })
                 .collect(),
             sensors_truncated: view.sensors_truncated,
+            expected_sensors: view.expected_sensors,
             probes: view.probes.map(|row| DodProbeCounters {
                 connected: row
                     .reported
@@ -287,6 +381,7 @@ impl DodSnapshot {
             }),
             findings_state: status(view.findings_state),
             findings_complete: view.findings_complete,
+            findings_retained_total: view.findings_retained_total,
             defense_audit_state,
             defense_audit: view.defense_audit,
             verified_empty: view.verified_empty,
@@ -304,6 +399,7 @@ impl DodSnapshot {
                     sensor: row.sensor,
                     record_digest: row.record_digest,
                     scope_obfuscated: row.scope_obfuscated,
+                    containment: row.containment,
                 })
                 .collect(),
             verdict_state: view.verdicts.as_ref().map(|page| status(page.state)),

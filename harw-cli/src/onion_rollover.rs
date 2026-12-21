@@ -28,6 +28,9 @@ use zeroize::Zeroizing;
 
 mod runtime;
 mod recovery_export;
+mod reachability;
+pub(crate) mod recipients;
+pub(crate) mod operator;
 mod store;
 #[cfg(feature = "onion-internal-probe")]
 pub(crate) mod internal;
@@ -84,6 +87,9 @@ pub(crate) struct LocatorSigner {
     key: PqdsaKeyPair,
     verifier: ParsedPublicKey,
     public_key: Vec<u8>,
+    directory: PrivateDirectory,
+    custody: File,
+    changed_at: (i64, i64),
 }
 
 impl LocatorSigner {
@@ -138,6 +144,7 @@ impl LocatorSigner {
         {
             return Err("locator authority key changed while reading");
         }
+        let custody = key;
         let key = PqdsaKeyPair::from_pkcs8(&ML_DSA_87_SIGNING, &bytes)
             .map_err(|_| "invalid ML-DSA-87 locator authority key")?;
         if key.public_key().as_ref() != public_key.as_slice() {
@@ -150,7 +157,22 @@ impl LocatorSigner {
             key,
             verifier,
             public_key,
+            directory,
+            custody,
+            changed_at: (after.ctime(), after.ctime_nsec()),
         })
+    }
+
+    fn require_custody(&self) -> Result<()> {
+        self.directory.still_owned()?;
+        self.directory.require_file(&self.custody)?;
+        let meta = self.custody.metadata().map_err(|_| "locator authority key unavailable")?;
+        if self.changed_at != (meta.ctime(), meta.ctime_nsec())
+            || !self.directory.same_file(KEY_FILE, &self.custody)?
+        {
+            return Err("locator authority was replaced");
+        }
+        Ok(())
     }
 
     pub(crate) fn public_key(&self) -> &[u8] {
@@ -189,6 +211,7 @@ impl LocatorSigner {
     }
 
     fn sign(&self, bound_transcript: &[u8]) -> Result<Vec<u8>> {
+        self.require_custody()?;
         let mut signature = vec![0; ML_DSA_87_SIGNATURE_BYTES];
         let size = self
             .key
@@ -228,6 +251,14 @@ pub(crate) struct PrivateDirectory {
 }
 
 impl PrivateDirectory {
+    fn duplicate(&self) -> Result<Self> {
+        self.still_owned()?;
+        Ok(Self {
+            path: self.path.clone(),
+            dir: self.dir.try_clone().map_err(|_| "private directory unavailable")?,
+        })
+    }
+
     pub(crate) fn open(path: &Path) -> Result<Self> {
         if !path.is_absolute()
             || path

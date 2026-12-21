@@ -141,6 +141,7 @@ pub(super) fn snapshot(
                 .collect()
         })
         .unwrap_or_default();
+    let live = verified_current_capture.then(super::containment::Collector::open).flatten();
     let finding_row = |row: &harw_dod_client::FindingLine| {
         let position = row.instance.as_ref().zip(row.seq);
         let known = verified && !source_unstable && row.schema_version.is_some_and(|version| (3..=4).contains(&version));
@@ -160,6 +161,7 @@ pub(super) fn snapshot(
             }),
             sensor: row.dispatch.as_ref().filter(|_| known && row.schema_version == Some(4)).map(|source| source.sensor.clone()),
             record_digest: row.record_digest.clone().filter(|_| known),
+            containment: live.as_ref().and_then(|collector| collector.sample(row, now)),
         }
     };
     let findings = snapshot
@@ -272,6 +274,7 @@ pub(super) fn snapshot(
             Err(error) => (None, error.kind() != std::io::ErrorKind::NotFound),
         };
     let result = wire::Snapshot {
+        assignments: Vec::new(),
         defense_audit,
         defense_audit_unreadable,
         as_of_unix: now.unix_timestamp(),
@@ -297,6 +300,12 @@ pub(super) fn snapshot(
         health_written_unix: health.map(|r| r.written_at.unix_timestamp()),
         health_stale: health.map(|r| r.is_stale(now, harw_ops::dod::HEALTH_MAX_AGE)),
         sensors,
+        expected_sensors: health.filter(|report| {
+            verified && !source_unstable && report.written_at <= now
+                && report.written_at.unix_timestamp() > 0
+                && !report.is_stale(now, harw_ops::dod::HEALTH_MAX_AGE)
+                && report.missing_sensors().is_some()
+        }).and_then(|report| report.expected_sensors.clone()),
         sensors_truncated: health.is_some_and(|report| report.sensors_truncated),
         coverage: health.filter(|_| verified).and_then(health_coverage),
         probes: health
@@ -326,6 +335,10 @@ pub(super) fn snapshot(
             .findings
             .as_ref()
             .is_some_and(|t| !t.truncated && t.lines.len() <= wire::MAX_FINDINGS),
+        application: None,
+        findings_retained_total: snapshot.findings.as_ref()
+            .filter(|tail| verified && !source_unstable && !tail.truncated)
+            .map(|tail| tail.lines.len() as u64),
         findings,
         verdicts,
         feed_head,

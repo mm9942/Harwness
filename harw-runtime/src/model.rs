@@ -324,8 +324,44 @@ pub fn build_personal_work_model(
     resolver: Option<&dyn SecretResolver>,
     admission: PersonalWorkAdmission,
 ) -> RuntimeResult<Arc<dyn ModelProvider>> {
+    build_personal_root_work_model(home, config, provider, model, resolver, admission, Default::default())
+}
+
+pub(crate) fn build_personal_root_work_model(
+    home: &Path,
+    config: &ResolvedConfig,
+    provider: &ProviderId,
+    model: &ModelId,
+    resolver: Option<&dyn SecretResolver>,
+    admission: PersonalWorkAdmission,
+    driver: PersonalDriverTools,
+) -> RuntimeResult<Arc<dyn ModelProvider>> {
     let backend = build_persistent_uia_model(home, config, provider, model, resolver)?;
-    Ok(Arc::new(AdmittedPersonalWorkModel { backend, admission }))
+    Ok(Arc::new(AdmittedPersonalWorkModel { backend, admission, driver }))
+}
+
+/// Derived only after replacing the ordinary operations with root-bound
+/// handlers. A detached worker always starts with the empty selection.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PersonalDriverTools {
+    status: bool,
+    stop: bool,
+}
+
+impl PersonalDriverTools {
+    pub(crate) fn for_registry(registry: &harw_operations::registry::OperationRegistry) -> Self {
+        let status = registry.find_by_name("work_driver.status").is_some();
+        let stop = status && registry.find_by_name("work_driver.stop").is_some();
+        Self { status, stop }
+    }
+
+    fn allows(self, name: &str) -> bool {
+        match name {
+            "work_driver.status" => self.status,
+            "work_driver.stop" => self.stop,
+            _ => personal_work_model_tool_allowed(name),
+        }
+    }
 }
 
 /// Personal Work needs an exact origin for durable job operations. The
@@ -340,38 +376,43 @@ pub fn personal_work_model_tool_allowed(name: &str) -> bool {
             | "work_driver.status"
             | "work_driver.stop"
             | "intent_cycle.start"
+            | "intent_cycle.status"
+            | "intent_cycle.list"
+            | "intent_cycle.stop"
             | "work.result"
             | "cancel"
             | "stop"
     ) {
         return false;
     }
-    !name
-        .strip_prefix("mcp.")
-        .and_then(|qualified| qualified.rsplit_once('.'))
-        .is_some_and(|(server, tool)| {
-            !server.is_empty()
-                && matches!(
-                    tool,
-                    "harw_job_submit" | "harw_job_status" | "harw_job_cancel"
-                )
-        })
+    // Personal model approval cannot open a second processor. Apply this
+    // to both submitted schemas and unsolicited calls in model responses.
+    !name.starts_with("mcp.")
 }
 
 struct AdmittedPersonalWorkModel {
     backend: Arc<dyn ModelProvider>,
     admission: PersonalWorkAdmission,
+    driver: PersonalDriverTools,
 }
 
 impl ModelProvider for AdmittedPersonalWorkModel {
     fn respond<'a>(&'a self, mut request: ModelRequest) -> ModelFuture<'a> {
         // Keep results private until the same live authority accepts them.
         request.stream = None;
-        request.tools.retain(|tool| personal_work_model_tool_allowed(tool.name()));
+        request.tools.retain(|tool| self.driver.allows(tool.name()));
+        let offered = |name| request.tools.iter().any(|tool| tool.name() == name);
+        let offered_driver = PersonalDriverTools {
+            status: offered("work_driver.status"),
+            stop: offered("work_driver.stop"),
+        };
         for harw_tools::ToolSpec::Function(tool) in &mut request.tools {
             if tool.name.as_str() == "ps" {
                 tool.description
                     .push_str(" Personal Work allows only the process view (kind=process).");
+            }
+            if tool.name.as_str() == "doc.read_pdf" {
+                tool.description.push_str(" Personal Work requires local extraction (backend=native).");
             }
         }
         Box::pin(async move {
@@ -392,7 +433,9 @@ impl ModelProvider for AdmittedPersonalWorkModel {
             }
             if result.tool_calls.iter().any(|call| {
                 let name = call.name.as_str();
-                !personal_work_model_tool_allowed(name)
+                !offered_driver.allows(name)
+                    || (name == "doc.read_pdf"
+                        && call.arguments.get("backend").and_then(serde_json::Value::as_str) != Some("native"))
                     || (name == "ps" && !harw_ops::ps::is_process_only_model_call(&call.arguments))
             }) {
                 return Err(ModelError::RequestFailed(
@@ -475,6 +518,8 @@ pub(crate) fn installed_personal_uia_provider<'a>(
             "the selected personal UIA model is not cataloged for that provider",
         ));
     }
+    harw_provider_http::ExactRequestAdmission::effective_endpoint(installed)
+        .map_err(|_| personal_route_error("unapproved personal UIA endpoint"))?;
     Ok(installed)
 }
 
@@ -1256,6 +1301,7 @@ mod tests {
         let model = AdmittedPersonalWorkModel {
             backend: Arc::new(ReplyAfterRevocation(before)),
             admission: Arc::new(move || live.load(Ordering::Acquire)),
+            driver: Default::default(),
         };
         let request = empty_request().with_stream_sink(harw_core::StreamSink::new(|_| {}));
         assert!(matches!(
@@ -1277,12 +1323,12 @@ mod tests {
                 assert_eq!(
                     request.tools.iter().map(harw_tools::ToolSpec::name).collect::<Vec<_>>(),
                     vec![
-                        "mcp.team_queue.harw_job_submit_preview",
                         "fs.read",
                         "plan",
                         "goal",
                         "status",
                         "ps",
+                        "doc.read_pdf",
                     ],
                 );
                 Box::pin(async {
@@ -1294,7 +1340,7 @@ mod tests {
                             serde_json::json!({"job_id": foreign_work})
                         }
                         "cancel" | "work.result" => serde_json::json!({"work_id": foreign_work}),
-                        "ps" => self.ps_arguments.clone().unwrap_or_default(),
+                        "ps" | "doc.read_pdf" => self.ps_arguments.clone().unwrap_or_default(),
                         name if name.ends_with(".harw_job_status")
                             || name.ends_with(".harw_job_cancel") =>
                         {
@@ -1318,6 +1364,9 @@ mod tests {
             "work_driver.status",
             "work_driver.stop",
             "intent_cycle.start",
+            "intent_cycle.status",
+            "intent_cycle.list",
+            "intent_cycle.stop",
             "work.result",
             "cancel",
             "stop",
@@ -1326,14 +1375,16 @@ mod tests {
             "mcp.scope.nested.harw_job_submit",
             "mcp.team_queue.harw_job_status",
             "mcp.scope.nested.harw_job_cancel",
+            "mcp.team_queue.harw_job_submit_preview",
+            "mcp.external.search",
         ];
         let allowed = [
-            "mcp.team_queue.harw_job_submit_preview",
             "fs.read",
             "plan",
             "goal",
             "status",
             "ps",
+            "doc.read_pdf",
         ];
         for (name, ps_arguments, admitted) in blocked
             .into_iter()
@@ -1341,10 +1392,13 @@ mod tests {
             .chain(
                 allowed
                     .into_iter()
-                    .filter(|name| *name != "ps")
+                    .filter(|name| !matches!(*name, "ps" | "doc.read_pdf"))
                     .map(|name| (name, None, true)),
             )
             .chain([
+                ("doc.read_pdf", Some(serde_json::json!({"backend":"native"})), true),
+                ("doc.read_pdf", Some(serde_json::json!({"backend":"auto"})), false),
+                ("doc.read_pdf", Some(serde_json::json!({})), false),
                 ("ps", Some(serde_json::json!({})), false),
                 ("ps", Some(serde_json::json!({"kind":"work"})), false),
                 (
@@ -1368,6 +1422,7 @@ mod tests {
             let model = AdmittedPersonalWorkModel {
                 backend: Arc::new(ModelRequestsUnscopedJobTool { name, ps_arguments }),
                 admission: Arc::new(|| true),
+                driver: Default::default(),
             };
             let mut request = empty_request();
             request.tools = blocked.into_iter().chain(allowed)
@@ -1417,6 +1472,20 @@ mod tests {
         assert_eq!(backend.pinned_model_id().as_deref(), Some("personal-model"));
         assert_eq!(resolver.0.get(), 1);
         assert!(config.harness.default_model.is_none());
+
+        let mut rejected = config.clone();
+        let selected = rejected.providers.get_mut("local-b")
+            .ok_or(TestError::Missing("configured personal provider"))?;
+        selected.base_url = "http://10.0.0.9:8080/v1".to_owned();
+        selected.allow_insecure_lan = true;
+        assert!(installed_personal_uia_provider(&rejected, &provider, &model).is_err());
+        assert!(build_persistent_uia_model(
+            home, &rejected, &provider, &model, Some(&resolver),
+        ).is_err());
+        assert!(build_personal_work_model(
+            home, &rejected, &provider, &model, Some(&resolver), Arc::new(|| true),
+        ).is_err());
+        assert_eq!(resolver.0.get(), 1);
 
         for (provider, model) in [
             ("local-a", "personal-model"),

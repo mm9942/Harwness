@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_timed_hold">À %1$s, Warden prévoyait la levée à %2$s. La levée effective reste à vérifier.</string>
+</resources>

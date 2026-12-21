@@ -124,6 +124,7 @@ internal open class MainActivity : HarwLocaleActivity() {
     private var startupAuth by mutableStateOf<LocalUiaDevSession?>(null)
     private var startupAuthenticated by mutableStateOf(false)
     private var deferredLink: Intent? = null
+    private var personalAlert by mutableStateOf<PersonalUiaAlertVisit?>(null)
     private val startupPinListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
         window.retireRemoteTerminal()
         window.retireOperatorCommands()
@@ -157,7 +158,7 @@ internal open class MainActivity : HarwLocaleActivity() {
             cloudLibraryPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
         } catch (_: Exception) {
             cloudLibrary = cloudLibrary.pickResult(null, visit.target.takeIf(::currentCloudLibraryTarget))
-            Toast.makeText(this, "Die Galerie konnte nicht geöffnet werden.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, R.string.chat_attachment_gallery_open_failed, Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -185,6 +186,14 @@ internal open class MainActivity : HarwLocaleActivity() {
         window.jobImport.finish(uri?.takeIf { it.scheme == "content" }) { it.currentJob(cloud) }
     }
 
+    // Preserve registration order for Activity result keys from existing installs.
+    private val workspaceTargetPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        window.workspacePick.finish(cloud.state.value, WorkspaceDocument.Target, uri)
+    }
+    private val workspacePinPicker = registerForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+        window.workspacePick.finish(cloud.state.value, WorkspaceDocument.PublicPin, uri)
+    }
+
     private fun pickPrivateLibraryPhoto(
         owner: LocalUiaDevSession, vault: VaultPinScope, revision: ULong,
     ) {
@@ -196,7 +205,7 @@ internal open class MainActivity : HarwLocaleActivity() {
             libraryPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
         } catch (_: Exception) {
             libraryPick = null
-            Toast.makeText(this, "Die Galerie konnte nicht geöffnet werden.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, R.string.chat_attachment_gallery_open_failed, Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -241,6 +250,7 @@ internal open class MainActivity : HarwLocaleActivity() {
 
     override fun onPause() {
         handledVolumeKeys.clear()
+        cloud.endpointAccess.stopAll()
         cloud.clearPersonalUiaNames()
         window.pauseRemoteTerminal(terminalPresentation)
         window.retireOperatorCommands()
@@ -288,9 +298,12 @@ internal open class MainActivity : HarwLocaleActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        val dodIntent = intent?.takeIf { it.action == OpenDodAction }
+        val notification = intent?.takeIf {
+            it.action == OpenDodAction || it.action == OpenPersonalUiaAction ||
+                it.action == HarwConnectionService.OpenSessionAlertAction
+        }
         // A notification is never a source of window-model initial arguments.
-        if (dodIntent != null) setIntent(Intent(Intent.ACTION_MAIN))
+        if (notification != null) setIntent(Intent(Intent.ACTION_MAIN))
         super.onCreate(savedInstanceState)
         if (window.remoteTerminal != null) preparePrivateWindow()
         viewLocal = savedInstanceState?.getBoolean(SelectedLocalBackendKey) ?: false
@@ -356,9 +369,9 @@ internal open class MainActivity : HarwLocaleActivity() {
                 }
             }
         }
-        if (dodIntent != null) handleDodLink(dodIntent)
-        else if (startupPin != null) deferredLink = intent
-        else if (savedInstanceState == null) handleLink(intent)
+        val incoming = notification ?: intent
+        if (startupPin != null) deferredLink = incoming
+        else if (savedInstanceState == null || notification != null) handleLink(incoming)
         enableEdgeToEdge()
         themePref = readThemePref(this)
         getSharedPreferences(UI_PREFS, MODE_PRIVATE).registerOnSharedPreferenceChangeListener(themeListener)
@@ -397,7 +410,9 @@ internal open class MainActivity : HarwLocaleActivity() {
                             }
                         }
                     } else {
-                        Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+                        Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+                            EndpointDisclosureBar(cloud.endpointAccess)
+                            Box(Modifier.weight(1f).fillMaxSize()) {
                             val commands = window.operatorCommands
                             val terminal = window.remoteTerminal?.takeIf { it.isPresentedBy(terminalPresentation) }
                             // A retained terminal can only be hidden by its rebound presenter.
@@ -426,6 +441,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                                     }
                                 }
                             }
+                            }
                         }
                         if (assistantDev == null && cloudAssistant == null && cloudLibrary.visit == null && window.cloudFiles == null &&
                             window.operatorCommands == null && window.remoteTerminal == null
@@ -438,8 +454,11 @@ internal open class MainActivity : HarwLocaleActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (intent.action == OpenDodAction) {
-            handleDodLink(intent)
+        if (intent.action == OpenDodAction || intent.action == OpenPersonalUiaAction ||
+            intent.action == HarwConnectionService.OpenSessionAlertAction
+        ) {
+            if (startupPin != null && !startupAuthenticated) deferredLink = intent
+            else handleLink(intent)
             return
         }
         setIntent(intent)
@@ -481,7 +500,16 @@ internal open class MainActivity : HarwLocaleActivity() {
     // Deep-Link und Benachrichtigungs-Extra sind unvertrauene Eingabe: nur geprueft navigieren.
     private fun handleLink(intent: Intent?) {
         if (intent == null) return
+        personalAlert = null
         when (intent.action) {
+            OpenPersonalUiaAction -> {
+                val visit = personalUiaAlertLinks.consume(intent.dataString) ?: return
+                if (!visit.current(cloud)) return
+                preparePrivateWindow()
+                closeExternalSurfaces()
+                window.dodRoute = null
+                personalAlert = visit
+            }
             OpenDodAction -> handleDodLink(intent)
             HarwConnectionService.OpenSessionAlertAction -> handleSessionAlertLink(intent)
             else -> handleWorkspaceLink(intent)
@@ -489,16 +517,11 @@ internal open class MainActivity : HarwLocaleActivity() {
     }
 
     private fun handleSessionAlertLink(intent: Intent) {
-        val target = alertTargetFromIntent(intent)
-        intent.removeExtra(HarwConnectionService.ExtraOpenSession)
-        intent.removeExtra(HarwConnectionService.ExtraAlertBackend)
-        intent.removeExtra(HarwConnectionService.ExtraAlertProfile)
-        intent.removeExtra(HarwConnectionService.ExtraAlertKind)
-        intent.data = null
-        if (target == null) return
+        val visit = sessionAlertLinks.consume(intent.dataString) ?: return
+        val target = visit.target
         val local = target.id.scope.backend == SessionHomeBackend.Local
         val state = (if (local) onDevice else cloud).state.value
-        if (sessionAlertDirectory(state)?.authorizes(target.id) == true && window.selectAlertSession(target.id)) {
+        if (visit.current(sessionAlertDirectory(state)) && window.selectAlertSession(target.id)) {
             viewLocal = local
             window.dodRoute = null
             closeExternalSurfaces()
@@ -531,9 +554,9 @@ internal open class MainActivity : HarwLocaleActivity() {
     }
 
     private fun handleDodLink(intent: Intent) {
-        val token = runCatching { intent.getStringExtra(ExtraDodScope) }.getOrNull()
-        val inbox = runCatching { intent.getBooleanExtra(ExtraDodInbox, false) }.getOrDefault(false)
-        val route = notificationDodRoute(token, inbox, dodAlertScope(cloud.state.value)) ?: return
+        val route = dodAlertLinks.consume(intent.dataString) ?: return
+        if (route.scope == null || !route.current(dodAlertScope(cloud.state.value))) return
+        preparePrivateWindow()
         window.dodRoute = route
     }
 
@@ -577,6 +600,7 @@ internal open class MainActivity : HarwLocaleActivity() {
         startupAuth?.close()
         startupAuth = null
         deferredLink = null
+        personalAlert = null
         approvalAuthorization.cancel()
         dodAuthorization.cancel()
         stepUpAuthorization.cancel()
@@ -594,6 +618,7 @@ internal open class MainActivity : HarwLocaleActivity() {
     @Composable
     private fun Workspace() {
         val cloudState by cloud.state.collectAsState()
+        if (viewLocal || assistantDev != null) SideEffect { cloud.endpointAccess.stopAll() }
         val personalSelections by cloud.personalUiaSelections.collectAsState()
         var homeMenuExpanded by rememberSaveable { mutableStateOf(false) }
         val localState by onDevice.state.collectAsState()
@@ -623,8 +648,21 @@ internal open class MainActivity : HarwLocaleActivity() {
         fun openSettings(route: SettingsRoute?) {
             settingsRouteName = route?.name
         }
+        val alert = personalAlert
+        LaunchedEffect(alert) {
+            if (alert != null && personalAlert === alert) {
+                if (alert.current(cloud) && (startupPin == null || startupAuthenticated)) {
+                    openSettings(SettingsRoute.PersonalUia)
+                } else personalAlert = null
+            }
+        }
         // A file result may arrive behind the startup PIN. Return to the same
         // profile after unlocking. Opening a document never confirms its pin.
+        LaunchedEffect(window.workspacePick.selected) {
+            val file = window.workspacePick.selected ?: return@LaunchedEffect
+            if (!viewLocal && file.owner == cloud.state.value.endpointAnchor()) openSettings(SettingsRoute.Hub)
+            else window.workspacePick.clear()
+        }
         LaunchedEffect(window.statusHubFile.item) {
             if (window.statusHubFile.item != null) {
                 if (window.statusHubFile.source === cloud.state.value) openSettings(SettingsRoute.Connection)
@@ -938,6 +976,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                 localAssistant = canOpenAssistant,
                 canPrepareLocalChat = localState.canStartLocalChatHost(),
                 selectedPersonalUiaName = personalSelections.selected?.nameFor(personalUiaSource(cloudState)),
+                selectedPersonalUiaBadge = visiblePersonalUiaBadge(personalSelections.selected?.inbox),
                 viewingLocal = viewLocal,
                 cloudLibrary = availableCloudLibrary != null, cloudFiles = fileOwner(),
                 operatorCommands = PinnedOnionAnchor.of(cloudState) != null,
@@ -1025,7 +1064,7 @@ internal open class MainActivity : HarwLocaleActivity() {
             if (!cloudState.setupPending && cloudState.profile == null && !viewChosen) viewLocal = true
         }
         LaunchedEffect(alertTarget) {
-            if (alertTarget != null) {
+            if (alertTarget != null && alert == null) {
                 viewChosen = true
                 viewLocal = alertTarget.scope.backend == SessionHomeBackend.Local
                 openSettings(null)
@@ -1118,13 +1157,14 @@ internal open class MainActivity : HarwLocaleActivity() {
         if (manageState.manage.stepUp == null && closedStepUpError != null) {
             AlertDialog(
                 onDismissRequest = { manageConnection.clearStepUpError() },
-                title = { Text("Änderung bestätigen") },
+                title = { Text(stringResource(R.string.live_change_confirm)) },
                 text = { Text(closedStepUpError) },
-                confirmButton = { TextButton(onClick = { manageConnection.clearStepUpError() }) { Text("OK") } },
+                confirmButton = { TextButton(onClick = { manageConnection.clearStepUpError() }) { Text(stringResource(android.R.string.ok)) } },
             )
         }
         when {
             settingsRoute == SettingsRoute.PersonalUia -> {
+                SideEffect { preparePrivateWindow() }
                 val phone = localState.localPersonalUiaSource()
                 var review by remember(phone) { mutableStateOf<LocalUiaDraftReview?>(null) }
                 fun currentPicker() = !isFinishing && lifecycle.currentState == Lifecycle.State.RESUMED &&
@@ -1133,6 +1173,8 @@ internal open class MainActivity : HarwLocaleActivity() {
 
                 PersonalUiaScreen(
                     connection = cloud,
+                    alert = alert,
+                    consumeAlert = { if (personalAlert === it) personalAlert = null },
                     localConnection = onDevice,
                     source = personalUiaSource(cloudState),
                     onProtectHistory = ::preparePrivateWindow,
@@ -1180,6 +1222,14 @@ internal open class MainActivity : HarwLocaleActivity() {
                     onOpen = ::openSettings,
                     diagnosticsConnection = connection,
                     diagnosticsLocal = viewLocal,
+                    protectDiagnostics = ::preparePrivateWindow,
+                    workspacePick = window.workspacePick,
+                    chooseWorkspaceFile = { document ->
+                        when (document) {
+                            WorkspaceDocument.Target -> workspaceTargetPicker.launch(arrayOf("*/*"))
+                            WorkspaceDocument.PublicPin -> workspacePinPicker.launch("harw-workspace-agent-public.toml")
+                        }
+                    },
                     localDisconnected = localState.phase in setOf(ConnectionPhase.DISCONNECTED, ConnectionPhase.FAILED)
                         && !localState.stopping,
                     disconnectLocal = {
@@ -1438,7 +1488,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                             try {
                                 startActivity(Intent(Intent.ACTION_VIEW, target).addCategory(Intent.CATEGORY_BROWSABLE))
                             } catch (_: Exception) {
-                                Toast.makeText(this, "Kein Browser gefunden.", Toast.LENGTH_LONG).show()
+                                Toast.makeText(this, R.string.live_browser_missing, Toast.LENGTH_LONG).show()
                             }
                         }
                     },
@@ -1686,7 +1736,7 @@ internal open class MainActivity : HarwLocaleActivity() {
         try {
             startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://chatgpt.com/settings/usage")))
         } catch (_: Exception) {
-            Toast.makeText(this, "Android konnte die ChatGPT-Nutzungseinstellungen nicht öffnen.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, R.string.live_usage_failed, Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -1722,7 +1772,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                 owner.approvalFailure(sessionId, generation, error)
             } else if (!owner.respondToChatApproval(sessionId, generation, response, authorization)) {
                 authorization.destroy()
-                owner.approvalFailure(sessionId, generation, "Diese Freigabe ist nicht mehr verfügbar.")
+                owner.approvalFailure(sessionId, generation, getString(R.string.review_gone))
             }
         }
     }
@@ -1770,7 +1820,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                 else R.string.chat_question_send,
             )
         } else {
-            response.decision.displayName()
+            getString(response.decision.reviewLabel())
         }
 
     private fun authenticateDecision(sessionId: String, generation: Long, response: ChatApprovalResponse) {
@@ -1792,7 +1842,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                 owner.approvalFailure(sessionId, generation, error)
             } else if (!owner.respondToChatApproval(sessionId, generation, response, authorization)) {
                 authorization.destroy()
-                owner.approvalFailure(sessionId, generation, "This approval is no longer available.")
+                owner.approvalFailure(sessionId, generation, getString(R.string.review_gone))
             }
         }
     }
@@ -1848,6 +1898,7 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
     val chatNotices = ChatNoticeLedger()
     val chatFiles = ChatFileDrafts(viewModelScope)
     val chatFileRequests = ChatFileRequests(viewModelScope)
+    val workspacePick = WorkspaceDocumentPick()
     val statusHubFile = StatusHubFilePick<Uri>()
     val workExport = PersonalUiaDocumentPicker<PersonalUiaReceiptEntry, Uri>()
     val jobImport = PersonalUiaJobPicker()
@@ -2469,20 +2520,6 @@ internal fun parseAlertTarget(
     val profile = profileId?.takeIf(AlertProfilePattern::matches) ?: return null
     val kind = SessionAlertKind.entries.firstOrNull { it.name == alertKind } ?: return null
     return SessionAlertTarget(SessionHomeId(SessionHomeScope(backend, profile), id), kind)
-}
-
-private fun alertTargetFromIntent(intent: Intent): SessionAlertTarget? {
-    if (intent.action != HarwConnectionService.OpenSessionAlertAction) return null
-    return try {
-        parseAlertTarget(
-            intent.getStringExtra(HarwConnectionService.ExtraOpenSession),
-            intent.getStringExtra(HarwConnectionService.ExtraAlertBackend),
-            intent.getStringExtra(HarwConnectionService.ExtraAlertProfile),
-            intent.getStringExtra(HarwConnectionService.ExtraAlertKind),
-        )?.takeIf { intent.data == it.intentData() }
-    } catch (_: Exception) {
-        null
-    }
 }
 
 internal fun linkFromIntent(intent: Intent?): DeepLink? {

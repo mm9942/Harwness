@@ -64,6 +64,10 @@ use tokio::sync::mpsc::UnboundedSender;
 /// Artefakt (das schon einmal verifiziert wurde) sich unerwartet nicht noch
 /// einmal als Bundle lesen lässt.
 fn embedded_uia_agent() -> Option<Arc<EmbeddedAgent>> {
+    #[cfg(all(target_os = "linux", any(feature = "eop-client-gateway", feature = "eop-dual-plane")))]
+    if crate::embedded_uia::gateway_selected() {
+        return crate::embedded_uia::profiled::gateway_agent();
+    }
     let uia = crate::embedded_uia::embedded_uia()?;
     let bundle = harw_agent_artifact::Bundle::from_artifact(&uia.artifact).ok()?;
     EmbeddedAgent::from_bundle(bundle, &uia.artifact)
@@ -113,8 +117,8 @@ pub(crate) fn runtime_spec(
         // `harw-runtime/src/assembly.rs::resolve_embedded_uia`). `None` in
         // jedem gewöhnlichen (nicht personalisierten) Build.
         embedded: embedded_uia_agent(),
-        // #22 Welle 3C: `harw-cli` verdrahtet kein `ChildBackend` — jeder
-        // Kind-Lauf bleibt in-process wie bisher.
+        // A DualPlane gateway may install a private child backend after
+        // revalidating the hosted creator for the selected root.
         child_backend: None,
     }
 }

@@ -22,6 +22,9 @@ use super::*;
 use crate::dispatch::AssistantPresentationPort;
 use crate::response_guard::{PrivateResponse, PrivateResponseGuard};
 
+mod setup;
+mod workbench;
+
 fn selector() -> TestResult<AssistantPersonaRevisionRequest> {
     Ok(AssistantPersonaRevisionRequest {
         instance: AssistantInstanceRef {
@@ -78,6 +81,28 @@ impl AssistantPresentationPort for Reader {
 
     fn persona_revision_available(&self) -> bool {
         self.available.load(Ordering::Acquire)
+    }
+
+    fn setup_available(&self) -> bool {
+        self.available.load(Ordering::Acquire)
+    }
+
+    fn workbench_available(&self) -> bool {
+        self.available.load(Ordering::Acquire)
+    }
+
+    fn workbench(
+        &self,
+        request: harw_protocol::uia::AssistantWorkbenchRequest,
+    ) -> PortFuture<'_, PrivateResponse<harw_protocol::uia::AssistantWorkbenchReply>> {
+        workbench::execute(self, request)
+    }
+
+    fn setup(
+        &self,
+        request: harw_protocol::uia::AssistantSetupRequest,
+    ) -> PortFuture<'_, PrivateResponse<harw_protocol::uia::AssistantSetupReply>> {
+        setup::read(self, request)
     }
 
     fn persona_revision(

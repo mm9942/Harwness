@@ -1,0 +1,739 @@
+//! Short-lived browser control of an enrolled SDK client. A single device
+//! has one active login. The HTTP server supplies the Unix principal and
+//! browser proof. Only authenticated SDK calls decide visibility and grants.
+
+mod conversation;
+mod endpoint;
+mod evidence;
+mod notebook;
+mod pairing;
+mod work;
+
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use harw_operations::{OpOutput, operation::OpFuture};
+use harw_tui::hosted::HostedConnector as _;
+use harw_web::assistant::{
+    AssistantCommand as Command, AssistantRequest, BrowserAccess, BrowserAssistant, SESSION_SECONDS,
+};
+use harwness_sdk::{
+    AssistantAvailability, AssistantCapability as Capability, AssistantPermissionsReply,
+    AssistantPresentationClient as Client, AssistantPresentationSnapshot as Snapshot,
+    DiscoveryRequest, PersonalUiaSelection, PersonalUiaUpdate, RemoteCallErrorKind as Call,
+    RemoteConnectErrorKind as Connect, RolloverFailure, SdkError,
+};
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+
+use crate::attach_cmd::hosted::{PinnedSource, discovery};
+pub(crate) use pairing::issue;
+use pairing::recovery::Delivery;
+
+type Result<T> = std::result::Result<T, Failure>;
+
+#[derive(Clone, Copy)]
+enum Failure {
+    Login,
+    Expired,
+    Denied,
+    Changed,
+    Restart,
+    Unsupported,
+    Offline,
+    Invalid,
+    Busy,
+    Refresh,
+    Review,
+    Unknown,
+    Recovery,
+    Page,
+}
+
+impl Failure {
+    fn state(self) -> &'static str {
+        match self {
+            Self::Login => "login_required",
+            Self::Expired => "expired",
+            Self::Denied => "withdrawn",
+            Self::Changed => "changed",
+            Self::Restart => "restart",
+            Self::Unsupported => "unsupported",
+            Self::Offline => "offline",
+            Self::Invalid => "invalid",
+            Self::Busy => "busy",
+            Self::Refresh => "refresh",
+            Self::Review => "review",
+            Self::Unknown => "unknown",
+            Self::Recovery => "recovery",
+            Self::Page => "page_expired",
+        }
+    }
+
+    fn connect(kind: Connect) -> Self {
+        match kind {
+            Connect::Unavailable | Connect::Timeout | Connect::Cancelled => Self::Offline,
+            Connect::UnsupportedRoute | Connect::Protocol => Self::Unsupported,
+            _ => Self::Denied,
+        }
+    }
+}
+
+impl From<SdkError> for Failure {
+    fn from(error: SdkError) -> Self {
+        match error {
+            SdkError::RemoteConnect(e) | SdkError::Rollover(RolloverFailure::Connect(e)) => {
+                Self::connect(e.kind())
+            }
+            SdkError::Rollover(RolloverFailure::Unsupported) => Self::Unsupported,
+            SdkError::Rollover(RolloverFailure::Probe) => Self::Offline,
+            SdkError::RemoteCall(Call::Transport) => Self::Offline,
+            SdkError::RemoteCall(Call::AssistantCoordinatorChanged) => Self::Restart,
+            SdkError::RemoteCall(Call::AssistantNameChanged) => Self::Changed,
+            SdkError::RemoteCall(Call::Busy) => Self::Busy,
+            SdkError::RemoteCall(Call::Protocol) => Self::Unsupported,
+            SdkError::InvalidInput { .. } => Self::Invalid,
+            _ => Self::Denied,
+        }
+    }
+}
+
+fn token() -> Result<String> {
+    pairing::token().map_err(|_| Failure::Offline)
+}
+
+pub(crate) struct Bridge {
+    home: PathBuf,
+    session: Arc<Mutex<Option<Session>>>,
+}
+
+struct Session {
+    binding: pairing::Binding,
+    cookie: String,
+    csrf: String,
+    uid: u32,
+    gid: u32,
+    principal: String,
+    tenant: Option<harw_types::TenantId>,
+    expires: Instant,
+    source: Arc<PinnedSource>,
+    client: Client,
+    directory: Vec<(String, Snapshot)>,
+    selection: PersonalUiaSelection,
+    selected: Option<String>,
+    permissions: Option<AssistantPermissionsReply>,
+    grant_until: Option<Instant>,
+    inbox: Option<harwness_sdk::AssistantInboxReply>,
+    chat: conversation::Chat,
+    work: work::Work,
+    questions: evidence::Questions,
+    notebook: notebook::Notebook,
+    monitor: Option<endpoint::Monitor>,
+}
+
+impl Bridge {
+    pub(crate) fn new(home: PathBuf) -> Self {
+        Self {
+            home,
+            session: Arc::default(),
+        }
+    }
+
+    async fn login(&self, access: &BrowserAccess) -> Result<Session> {
+        if access.csrf != "bootstrap" {
+            return Err(Failure::Login);
+        }
+        let code = access.code.as_deref().ok_or(Failure::Login)?;
+        let binding =
+            pairing::login(&self.home, &access.origin, code).map_err(|_| Failure::Login)?;
+        let expires = Instant::now() + Duration::from_secs(SESSION_SECONDS);
+        let (source, enrollment) = discovery::web_source(&self.home, &binding.alias)
+            .await
+            .map_err(|_| Failure::Denied)?;
+        if binding.enrollment != enrollment {
+            let _ = binding.logout(&self.home);
+            return Err(Failure::Denied);
+        }
+        let client = discovery::client(&source)
+            .await
+            .map_err(|_| Failure::Offline)?;
+        let session = Session {
+            binding,
+            cookie: token()?,
+            csrf: token()?,
+            uid: access.peer.uid,
+            gid: access.peer.gid,
+            principal: access.principal.clone(),
+            tenant: access.tenant.clone(),
+            expires,
+            source,
+            client,
+            directory: Vec::new(),
+            selection: PersonalUiaSelection::default(),
+            selected: None,
+            permissions: None,
+            grant_until: None,
+            inbox: None,
+            chat: Default::default(),
+            work: Default::default(),
+            questions: Default::default(),
+            notebook: Default::default(),
+            monitor: None,
+        };
+        session.verify(&self.home).await?;
+        access.issue(&session.cookie).map_err(|_| Failure::Login)?;
+        let weak = Arc::downgrade(&self.session);
+        // Drop the SDK and any outstanding visit even if the browser closed.
+        tokio::spawn(async move {
+            tokio::time::sleep_until(expires.into()).await;
+            if let Some(state) = weak.upgrade() {
+                let mut guard = state.lock().await;
+                if guard.as_ref().is_some_and(|s| s.expires <= Instant::now()) {
+                    *guard = None;
+                }
+            }
+        });
+        Ok(session)
+    }
+
+    async fn handle(&self, access: &BrowserAccess, request: AssistantRequest) -> Result<Value> {
+        // Serialize effects on this one device. Never queue another send or
+        // replay a confirmation when its predecessor is still in flight.
+        let mut guard = if matches!(
+            request.command,
+            Command::Logout {} | Command::CloseEndpoints {}
+        ) {
+            self.session.lock().await
+        } else {
+            self.session.try_lock().map_err(|_| Failure::Busy)?
+        };
+        if matches!(request.command, Command::Login {}) {
+            if request.selection.is_some() {
+                return Err(Failure::Login);
+            }
+            let session = self.login(access).await?;
+            let reply = session.envelope(Value::Null);
+            *guard = Some(session);
+            return Ok(reply);
+        }
+        let session = guard.as_mut().ok_or(Failure::Login)?;
+        let resume = matches!(request.command, Command::Resume {});
+        if !session.matches(access, resume) {
+            return Err(Failure::Login);
+        }
+        if matches!(request.command, Command::Logout {}) {
+            let cleared = session.binding.logout(&self.home).is_ok();
+            *guard = None;
+            let _ = access.clear();
+            return Ok(json!({"state":if cleared { "signed_out" } else { "cleanup_failed" }}));
+        }
+        if session.verify(&self.home).await.is_err() {
+            *guard = None;
+            let _ = access.clear();
+            return Err(Failure::Expired);
+        }
+        if !resume && request.selection != session.selected {
+            return Err(Failure::Changed);
+        }
+        if access.code.is_some()
+            != matches!(
+                request.command,
+                Command::ApplySettings { .. }
+                    | Command::StartCycle { .. }
+                    | Command::ApplyLifecycle { .. }
+                    | Command::Endpoint {
+                        operation: harw_web::assistant::EndpointCommand::StartCapture { .. },
+                        ..
+                    }
+            )
+        {
+            return Err(Failure::Review);
+        }
+        let result = session.run(&self.home, access, request.command).await;
+        if session.verify(&self.home).await.is_err() {
+            *guard = None;
+            let _ = access.clear();
+            return Err(Failure::Expired);
+        }
+        let result = if session
+            .grant_until
+            .is_some_and(|deadline| deadline <= Instant::now())
+        {
+            Err(Failure::Denied)
+        } else {
+            result
+        };
+        match result {
+            Ok(data) => Ok(session.envelope(data)),
+            Err(Failure::Denied) => {
+                let _ = session.binding.logout(&self.home);
+                *guard = None;
+                let _ = access.clear();
+                Err(Failure::Denied)
+            }
+            Err(err) => {
+                if matches!(err, Failure::Changed) {
+                    session.clear();
+                }
+                // Omit all presentation, history and receipt contents on
+                // errors. A live cookie can explicitly retry a read.
+                Ok(
+                    json!({"state":err.state(), "csrf":session.csrf, "selection":session.selected,
+                    "pending":session.chat.pending()}),
+                )
+            }
+        }
+    }
+}
+
+impl BrowserAssistant for Bridge {
+    fn execute<'a>(&'a self, access: &'a BrowserAccess, request: AssistantRequest) -> OpFuture<'a> {
+        Box::pin(async move {
+            let data = self
+                .handle(access, request)
+                .await
+                .unwrap_or_else(|e| json!({"state":e.state()}));
+            Ok(OpOutput {
+                text: String::new(),
+                data: Some(data),
+            })
+        })
+    }
+}
+
+impl Session {
+    fn matches(&self, access: &BrowserAccess, resume: bool) -> bool {
+        access.session.as_ref() == Some(&self.cookie)
+            && access.origin == self.binding.origin
+            && access.peer.uid == self.uid
+            && access.peer.gid == self.gid
+            && access.principal == self.principal
+            && access.tenant == self.tenant
+            && if resume {
+                access.csrf == "bootstrap"
+            } else {
+                access.csrf == self.csrf
+            }
+    }
+
+    async fn verify(&self, home: &Path) -> Result<()> {
+        if discovery::verify(&self.source).await.is_err() {
+            let _ = self.binding.logout(home);
+            return Err(Failure::Expired);
+        }
+        if self.expires <= Instant::now() || !self.binding.current(home) {
+            return Err(Failure::Expired);
+        }
+        Ok(())
+    }
+
+    fn clear(&mut self) {
+        self.monitor = None;
+        self.directory.clear();
+        self.selection.clear();
+        self.selected = None;
+        self.permissions = None;
+        self.grant_until = None;
+        self.inbox = None;
+        self.chat = Default::default();
+        self.work = Default::default();
+        self.notebook = Default::default();
+        self.questions = Default::default();
+    }
+
+    async fn activate(&mut self, home: &Path) -> Result<()> {
+        self.refresh_permissions().await?;
+        if let Some(delivery) = Delivery::selected(home, self).map_err(|_| Failure::Recovery)? {
+            self.chat.restore(delivery)?;
+        }
+        Ok(())
+    }
+
+    async fn refresh_permissions(&mut self) -> Result<()> {
+        let start = Instant::now();
+        let reply = match self.client.permissions(&self.selection).await {
+            Ok(reply) => reply,
+            Err(error) => {
+                let reason = Failure::from(error);
+                // Old coordinators only provided the presentation's reduced
+                // read permissions. Never infer additional rights.
+                if matches!(reason, Failure::Unsupported) && self.permissions.is_none() {
+                    return Ok(());
+                }
+                return Err(reason);
+            }
+        };
+        let view = self.selection.presentation().ok_or(Failure::Changed)?;
+        reply.operator_routes(view).map_err(|_| Failure::Changed)?;
+        let mut until = grant_deadline(start, reply.checked_at, reply.expires_at)?;
+        if self.permissions.as_ref().is_some_and(|previous| {
+            previous.grant_revision != reply.grant_revision
+                || previous.capabilities != reply.capabilities
+                || previous.expires_at != reply.expires_at
+        }) {
+            return Err(Failure::Changed);
+        }
+        if reply.capabilities.contains(&Capability::ReadConversation) {
+            let start = Instant::now();
+            match self.client.inbox(&self.selection).await {
+                Ok(inbox)
+                    if inbox.grant_revision == reply.grant_revision
+                        && inbox.expires_at == reply.expires_at =>
+                {
+                    until = until.min(grant_deadline(start, inbox.checked_at, inbox.expires_at)?);
+                    self.inbox = Some(inbox)
+                }
+                Ok(_) => return Err(Failure::Changed),
+                Err(error) => {
+                    let reason = Failure::from(error);
+                    if !matches!(reason, Failure::Unsupported) || self.inbox.is_some() {
+                        return Err(reason);
+                    }
+                }
+            }
+        } else {
+            self.inbox = None;
+        }
+        if until <= Instant::now() {
+            return Err(Failure::Denied);
+        }
+        self.grant_until = Some(until);
+        self.permissions = Some(reply);
+        Ok(())
+    }
+
+    fn envelope(&self, data: Value) -> Value {
+        json!({
+            "state":"ok", "csrf":self.csrf,
+            "expires_in":self.expires.saturating_duration_since(Instant::now()).as_secs(),
+            "host":self.binding.alias, "selection":self.selected,
+            "view":self.selection.presentation().map(|view| {
+                let mut value = presentation(view);
+                if let Some(permissions) = &self.permissions {
+                    value["capabilities"] = json!(permissions.capabilities);
+                    value["grant_expires_at"]=json!(permissions.expires_at.to_string());
+                    value["grant_ms"]=json!(self.grant_until.map_or(0, |deadline|
+                        deadline.saturating_duration_since(Instant::now()).as_millis()));
+                }
+                if let Some(inbox) = &self.inbox {
+                    value["unread"] = json!(inbox.unread_count);
+                    value["initials"] = json!(inbox.initials);
+                    value["avatar_png"] = json!(inbox.avatar_png);
+                    value["inbox_supported"] = json!(true);
+                }
+                value
+            }),
+            "permissions_supported": self.permissions.is_some(),
+            "pending":self.chat.pending(), "restored":self.chat.restored(), "exportable":self.chat.exportable(),
+            "watching":self.work.watching(), "data":data,
+        })
+    }
+
+    async fn run(
+        &mut self,
+        home: &Path,
+        access: &BrowserAccess,
+        command: Command,
+    ) -> Result<Value> {
+        if !matches!(command, Command::Notebook { .. }) {
+            self.notebook = Default::default();
+        }
+        if !matches!(command, Command::OriginalQuestion { .. }) {
+            self.questions = Default::default();
+        }
+        match command {
+            Command::Login {} | Command::Logout {} => Err(Failure::Invalid),
+            Command::Resume {} if self.selected.is_none() => Ok(Value::Null),
+            Command::CloseEndpoints {} => {
+                self.monitor = None;
+                Ok(Value::Null)
+            }
+            Command::Endpoints {} | Command::InviteEndpoint {} | Command::Endpoint { .. } => {
+                if self.chat.pending() {
+                    return Err(Failure::Unknown);
+                }
+                self.diagnostics(home, access, command).await
+            }
+            Command::Discover {} => {
+                if self.chat.pending() {
+                    return Err(Failure::Unknown);
+                }
+                self.clear();
+                self.discover(home).await
+            }
+            Command::Select { choice } => {
+                let (_, expected) = self
+                    .directory
+                    .iter()
+                    .find(|r| r.0 == choice)
+                    .ok_or(Failure::Changed)?;
+                let view = self.client.presentation(&expected.instance).await?;
+                // Directory entries deliberately omit private detail and
+                // capabilities. Select only after an exact fresh lookup.
+                if expected.instance != view.instance
+                    || expected.definition != view.definition
+                    || expected.display_name != view.display_name
+                    || expected.config_revision != view.config_revision
+                {
+                    return Err(Failure::Changed);
+                }
+                let handle = token()?;
+                self.clear();
+                self.selection.select(view).map_err(|_| Failure::Denied)?;
+                self.selected = Some(handle);
+                if let Err(error) = self.activate(home).await {
+                    self.clear();
+                    return Err(error);
+                }
+                Ok(Value::Null)
+            }
+            Command::Reconnect {} | Command::Receipt { restart: true } => {
+                if self.selected.is_none() {
+                    return Err(Failure::Changed);
+                }
+                self.chat.reset_history();
+                self.work.withdraw_reviews();
+                if self.chat.pending() {
+                    if !matches!(command, Command::Receipt { restart: true }) {
+                        return Err(Failure::Unknown);
+                    }
+                    if self.chat.restored() {
+                        if self
+                            .client
+                            .reauthorize_same_coordinator(&mut self.selection)
+                            .await?
+                            != PersonalUiaUpdate::Applied
+                        {
+                            return Err(Failure::Changed);
+                        }
+                        self.refresh_permissions().await?;
+                    }
+                    let result = self
+                        .chat
+                        .receipt(&self.client, &mut self.selection, true)
+                        .await?;
+                    self.refresh_permissions().await?;
+                    Ok(result)
+                } else {
+                    if self
+                        .client
+                        .reauthorize_same_coordinator(&mut self.selection)
+                        .await?
+                        != PersonalUiaUpdate::Applied
+                    {
+                        return Err(Failure::Changed);
+                    }
+                    self.chat = Default::default();
+                    self.work.reconnect();
+                    if let Err(error) = self.activate(home).await {
+                        self.clear();
+                        return Err(error);
+                    }
+                    Ok(Value::Null)
+                }
+            }
+            _ => {
+                let expected = self
+                    .selection
+                    .presentation()
+                    .ok_or(Failure::Changed)?
+                    .clone();
+                if self.client.refresh_selection(&mut self.selection).await?
+                    != PersonalUiaUpdate::Applied
+                {
+                    return Err(Failure::Changed);
+                }
+                let view = self.selection.presentation().ok_or(Failure::Changed)?;
+                if !same_presentation(&expected, view) {
+                    return Err(Failure::Changed);
+                }
+                self.refresh_permissions().await?;
+                let view = self.selection.presentation().ok_or(Failure::Changed)?;
+                if matches!(command, Command::Refresh {} | Command::Resume {}) {
+                    return Ok(Value::Null);
+                }
+                if view.availability != AssistantAvailability::Available
+                    && matches!(
+                        command,
+                        Command::Send { .. }
+                            | Command::StartCycle { .. }
+                            | Command::PreviewCycle {}
+                            | Command::ApplySettings { .. }
+                    )
+                {
+                    return Err(Failure::Offline);
+                }
+                let required = match &command {
+                    Command::History { .. }
+                    | Command::HistoryPart { .. }
+                    | Command::MarkRead { .. }
+                    | Command::Receipt { .. }
+                    | Command::ExportSource {} => Capability::ReadConversation,
+                    Command::Send { .. } => Capability::SendMessage,
+                    Command::Persona {} => Capability::ReadPersonaRevision,
+                    Command::Notebook { .. }
+                    | Command::Setup {}
+                    | Command::AssignedIncidents {}
+                    | Command::OriginalQuestion { .. } => Capability::Discover,
+                    Command::Lifecycle {} | Command::ApplyLifecycle { .. } => {
+                        Capability::ManageLifecycle
+                    }
+                    Command::Settings {} | Command::ApplySettings { .. } => Capability::Configure,
+                    Command::Watch { .. } | Command::Activity {} => Capability::ObserveActivity,
+                    Command::PreviewCycle {} | Command::StartCycle { .. } => {
+                        Capability::DelegateTasks
+                    }
+                    _ => return Err(Failure::Invalid),
+                };
+                if !self
+                    .permissions
+                    .as_ref()
+                    .map_or(&view.capabilities, |p| &p.capabilities)
+                    .contains(&required)
+                {
+                    return Err(Failure::Denied);
+                }
+                self.verify(home).await?;
+                match command {
+                    Command::History { before } => {
+                        self.chat
+                            .history(&self.client, &self.selection, before)
+                            .await
+                    }
+                    Command::MarkRead { head } => {
+                        let latest = self.chat.latest(&head)?;
+                        let prior = self.inbox.as_ref().ok_or(Failure::Unsupported)?;
+                        self.inbox = Some(
+                            self.client
+                                .mark_conversation_read(&self.selection, prior, latest)
+                                .await?,
+                        );
+                        Ok(json!({"read":true}))
+                    }
+                    Command::HistoryPart { cursor } => {
+                        self.chat.part(&self.selection, cursor).await
+                    }
+                    Command::Send {
+                        text,
+                        head,
+                        recover,
+                    } => {
+                        self.work.withdraw_reviews();
+                        let delivery = if recover {
+                            Some(
+                                Delivery::selected(home, self)
+                                    .map_err(|_| Failure::Recovery)?
+                                    .ok_or(Failure::Unsupported)?,
+                            )
+                        } else {
+                            None
+                        };
+                        self.chat
+                            .send(
+                                &self.client,
+                                &self.selection,
+                                &text,
+                                &head,
+                                delivery,
+                                || {
+                                    self.source.verify().is_ok()
+                                        && self.expires > Instant::now()
+                                        && self.grant_until.is_none_or(|t| t > Instant::now())
+                                        && self.binding.current(home)
+                                },
+                            )
+                            .await
+                    }
+                    Command::Receipt { .. } => {
+                        self.chat
+                            .receipt(&self.client, &mut self.selection, false)
+                            .await
+                    }
+                    Command::Persona {} => {
+                        let reply = self.client.persona_revision(&self.selection).await?;
+                        Ok(
+                            json!({"name":reply.display_name, "revision":reply.persona_revision.to_string()}),
+                        )
+                    }
+                    Command::Notebook { operation } => self.notebook(operation, home).await,
+                    Command::Setup {} => self.setup_evidence().await,
+                    Command::AssignedIncidents {} => self.incidents(None).await,
+                    Command::OriginalQuestion { review } => self.incidents(Some(review)).await,
+                    Command::ExportSource {} => self.chat.export_source(),
+                    Command::Watch { kind, document } => {
+                        self.work.watch(&self.selection, kind, &document)?;
+                        self.work.read(&self.client, &self.selection).await
+                    }
+                    Command::Activity {} => self.work.read(&self.client, &self.selection).await,
+                    command => self.review(home, access, command).await,
+                }
+            }
+        }
+    }
+
+    async fn discover(&mut self, home: &Path) -> Result<Value> {
+        let snapshots = discovery::roster(
+            async || self.verify(home).await,
+            async |request: DiscoveryRequest| {
+                self.client.discover(&request).await.map_err(Failure::from)
+            },
+            || Failure::Denied,
+        )
+        .await?;
+        let mut rows = Vec::with_capacity(snapshots.len());
+        for view in snapshots {
+            if self
+                .tenant
+                .as_ref()
+                .is_some_and(|tenant| tenant != &view.instance.key.scope.tenant)
+            {
+                return Err(Failure::Denied);
+            }
+            rows.push((token()?, view));
+        }
+        let items: Vec<_> = rows
+            .iter()
+            .map(|(choice, view)| json!({"choice":choice, "view":presentation(view)}))
+            .collect();
+        self.directory = rows;
+        Ok(json!({"items":items}))
+    }
+}
+
+/// Use the coordinator's duration and a monotonic local clock. Starting
+/// before the round trip conservatively charges all transit to the grant.
+fn grant_deadline(
+    start: Instant,
+    checked: jiff::Timestamp,
+    expires: jiff::Timestamp,
+) -> Result<Instant> {
+    let nanos = (expires.as_nanosecond() - checked.as_nanosecond()).min(86_400_000_000_000);
+    let elapsed = Duration::from_nanos(u64::try_from(nanos).map_err(|_| Failure::Denied)?);
+    start
+        .checked_add(elapsed)
+        .filter(|until| *until > Instant::now())
+        .ok_or(Failure::Denied)
+}
+
+fn same_presentation(a: &Snapshot, b: &Snapshot) -> bool {
+    a.instance == b.instance
+        && a.config_revision == b.config_revision
+        && a.definition == b.definition
+        && a.display_name == b.display_name
+        && a.capabilities == b.capabilities
+        && a.description == b.description
+        && a.avatar == b.avatar
+}
+
+fn presentation(view: &Snapshot) -> Value {
+    json!({
+        "name":view.display_name, "instance":view.instance.key.instance_id.as_str(),
+        "revision":view.config_revision.to_string(), "description":view.description,
+        "availability":view.availability, "capabilities":view.capabilities,
+        "unread":view.unread_count,
+        "initials":harw_protocol::uia::presentation_initials(&view.display_name),
+    })
+}

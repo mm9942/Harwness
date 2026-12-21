@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="personal_uia_settings_hub">Elige una UIA en este dispositivo o en un servidor. Revisa el modelo del servidor y el esfuerzo de razonamiento.</string>
+    <string name="personal_uia_settings_title">Modelo del servidor y esfuerzo de razonamiento</string>
+    <string name="personal_uia_settings_applied">Cambio de modelo confirmado. Vuelve a abrir esta UIA para usar sus nuevos ajustes.</string>
+    <string name="personal_uia_settings_unsupported">Este coordinador no admite ajustes de modelo.</string>
+    <string name="personal_uia_settings_denied">Los ajustes del modelo requieren un permiso específico para esta UIA y este dispositivo. Revisa el permiso y la configuración.</string>
+    <string name="personal_uia_settings_revoked">Se ha revocado el acceso. Verifica de nuevo la UIA seleccionada.</string>
+    <string name="personal_uia_settings_busy">Hay otra solicitud en curso. Inténtalo cuando termine.</string>
+    <string name="personal_uia_settings_unavailable">No se pudieron verificar los ajustes del modelo. No se programó ningún cambio.</string>
+    <string name="personal_uia_settings_stale">Esta selección está desactualizada. Vuelve a abrir la UIA y revisa la configuración actual.</string>
+    <string name="personal_uia_settings_unconfirmed">Cambio sin confirmar. Vuelve a abrir la UIA y comprueba sus ajustes antes de realizar otro cambio.</string>
+    <string name="personal_uia_settings_coordinator">Coordinador · %1$s</string>
+    <string name="personal_uia_settings_loading">Verificando los ajustes del modelo…</string>
+    <string name="personal_uia_settings_revision">Revisión de configuración %1$s</string>
+    <string name="personal_uia_settings_current">Modelo actual</string>
+    <string name="personal_uia_settings_unset">No hay modelo configurado</string>
+    <string name="personal_uia_settings_review">Revisar el nuevo modelo</string>
+    <string name="personal_uia_settings_scope">Los próximos mensajes a esta UIA podrán enviarse al proveedor elegido. El cambio se aplica a todos los dispositivos autorizados. Las salas privadas conservan sus propios ajustes.</string>
+    <string name="personal_uia_settings_empty">No hay otros modelos autorizados disponibles.</string>
+    <string name="personal_uia_settings_pending">Termina tu borrador o comprueba el recibo del mensaje pendiente antes de cambiar de modelo.</string>
+    <string name="personal_uia_settings_saving">Aplicando…</string>
+    <string name="personal_uia_settings_apply">Aplicar a esta UIA</string>
+    <string name="personal_uia_settings_choice">Proveedor · %1$s\nModelo · %2$s\nEsfuerzo de razonamiento · %3$s</string>
+    <string name="personal_uia_settings_default">Predeterminado</string>
+    <string name="personal_uia_history_outreach">Conversación iniciada por la UIA</string>
+    <string name="personal_uia_unsent_recovery">El almacenamiento seguro no está disponible. No se envió nada. Vuelve a abrir la conversación para revisar tu borrador.</string>
+    <string name="personal_uia_reopen_active">Volver a abrir %1$s</string>
+</resources>

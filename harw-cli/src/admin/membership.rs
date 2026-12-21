@@ -289,6 +289,36 @@ impl Registry {
         })
     }
 
+    /// Hold the writer lock for just these named recipients. The caller also
+    /// keeps the Gateway policy lock across any publication effect. A change
+    /// elsewhere in the registry requires a new roster review.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    pub(crate) fn rollover_memberships(
+        &self, nodes: &[&str],
+    ) -> Result<(File, u64, Vec<(VerifiedUserMembership, DeviceRecord)>)> {
+        let reader = self.read_lock().map_err(|_| policy_error())?.ok_or_else(policy_error)?;
+        let state = self.load()?;
+        let mut rows = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            let mut matching = state.bindings.iter().filter(|row|
+                row.revoked_revision.is_none() && row.device.node.as_str() == *node);
+            let row = matching.next().ok_or_else(policy_error)?;
+            let (current, device) = self.current_policy(&row.device.device)?;
+            if matching.next().is_some() || current != row.device {
+                return Err(policy_error());
+            }
+            rows.push((VerifiedUserMembership {
+                user_id: row.user.clone(),
+                tenant: current.tenant,
+                device: current.device,
+                node: current.node,
+                key_fingerprint: current.fingerprint,
+                issued_revision: row.issued_revision,
+            }, device));
+        }
+        Ok((reader, state.revision, rows))
+    }
+
     /// Keep enrollment, peer pins and the exact issued membership stable
     /// through the local placement write. Never wait for a competing writer.
     #[cfg(all(target_os = "linux", feature = "owner-placement-hub"))]
@@ -460,6 +490,27 @@ impl UserMembershipResolver for Registry {
         -> std::result::Result<Option<VerifiedUserMembership>, HostError>
     {
         self.resolve_member(identity, Some(policy_revision))
+    }
+
+    fn with_endpoint_members(
+        &self,
+        members: &[VerifiedUserMembership],
+        write: &mut dyn FnMut() -> std::result::Result<(), harw_protocol::PortError>,
+    ) -> std::result::Result<(), harw_protocol::PortError> {
+        use harw_protocol::PortError;
+        let (first, rest) = members.split_first().ok_or(PortError::Revoked)?;
+        let _policy = self.current_binding_guard(first)
+            .map_err(|_| PortError::Revoked)?.ok_or(PortError::Revoked)?;
+        // The first shared lock excludes membership edits for the entire
+        // directory. Each further binding must still exactly match its row.
+        for member in rest {
+            if member.tenant != first.tenant || member.user_id != first.user_id
+                || self.current_binding_guard(member).ok().flatten().is_none()
+            {
+                return Err(PortError::Revoked);
+            }
+        }
+        write()
     }
 
     fn binding_is_current(&self, binding: &VerifiedUserMembership) -> std::result::Result<bool, HostError> {

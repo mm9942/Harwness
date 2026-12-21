@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="chat_fork_unavailable">Das Verlaufsarchiv ist nicht verfügbar.</string>
+    <string name="chat_fork_identify">Zum Bearbeiten oder erneuten Generieren muss die genaue Nachricht auf einem Host mit Verlaufsbearbeitung geladen sein.</string>
+    <string name="chat_fork_images">Bilder älterer Fassungen erfordern eine bestätigte Archivverbindung.</string>
+    <string name="chat_fork_loading">Warte, bis dieser Chat vollständig geladen ist, und versuche den Fork erneut.</string>
+    <string name="chat_fork_failed">Fork unbestätigt. %1$s</string>
+    <string name="chat_fork_read_error">Die angezeigte ältere Fassung konnte nicht vollständig geprüft werden.</string>
+    <string name="chat_fork_mismatch">Dieser Host konnte die angezeigte ältere Fassung nicht bestätigen.</string>
+    <string name="chat_fork_disconnected">Öffne nach dem Wiederverbinden denselben Fork, um das Ergebnis zu prüfen.</string>
+    <string name="chat_fork_stream">%1$s · Antwort wird empfangen</string>
+    <string name="live_change_confirm">Änderung bestätigen</string>
+    <string name="live_browser_missing">Kein Browser verfügbar.</string>
+    <string name="live_usage_failed">Android konnte die ChatGPT-Nutzungseinstellungen nicht öffnen.</string>
+</resources>

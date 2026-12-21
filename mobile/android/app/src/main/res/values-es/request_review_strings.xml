@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="review_request">Revisar solicitud</string>
+    <string name="review_risk">Riesgo · %1$s</string>
+    <string name="review_low">Bajo</string>
+    <string name="review_medium">Medio</string>
+    <string name="review_high">Alto</string>
+    <string name="review_critical">Crítico</string>
+    <string name="review_allow_once">Permitir una vez</string>
+    <string name="review_approve">Aprobar</string>
+    <string name="review_reject">Rechazar</string>
+    <string name="review_expired">Caducada</string>
+    <string name="review_expires">Caduca en %1$s</string>
+    <string name="review_confirming">Confirmando…</string>
+    <string name="review_confirm">Confirmar decisión</string>
+    <string name="review_close">Cerrar</string>
+    <string name="review_gone">Esta autorización ya no está disponible.</string>
+    <string name="review_done">Esta autorización ya se resolvió.</string>
+    <string name="review_timeout">Esta autorización ha caducado.</string>
+    <string name="review_refused">El servidor rechazó esta decisión.</string>
+    <string name="review_auth_title">Confirmar la decisión de Harw</string>
+    <string name="review_auth_cancelled">Se canceló la autenticación del dispositivo.</string>
+    <string name="review_auth_start">Android no pudo iniciar la autenticación del dispositivo.</string>
+    <string name="review_auth_setup">Configura la biometría o un bloqueo de pantalla seguro para decidir las autorizaciones.</string>
+    <string name="review_auth_lock">Configura un bloqueo de pantalla seguro para decidir las autorizaciones.</string>
+    <string name="review_auth_error">Autenticación del dispositivo · %1$s</string>
+    <string name="dod_live_warden">Marcador de Warden presente · %1$s. Esto no demuestra por sí solo quién congeló el objetivo.</string>
+</resources>

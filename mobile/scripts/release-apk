@@ -72,7 +72,10 @@ if [[ "$channel" == beta && -f "$upd_root/latest.json" ]]; then
     floor=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("versionCode",0))' "$upd_root/latest.json")
     if (( floor > pub_code )); then pub_code=$floor; fi
 fi
-[[ -f "$upd_root/$commit_marker" ]] && pub_commit=$(cat "$upd_root/$commit_marker")
+if [[ -f "$upd_root/$commit_marker" && ! -L "$upd_root/$commit_marker" ]]; then
+    pub_commit=$(cat "$upd_root/$commit_marker")
+    [[ "$pub_commit" =~ ^[0-9a-f]{40}$ ]] || pub_commit=""
+fi
 
 if [[ -z "$version" && "$cur_code" -le "$pub_code" ]]; then
     IFS=. read -r ma mi pa <<<"${cur_name%%-*}"
@@ -115,10 +118,9 @@ if [[ "$new_sha" == "$pub_sha" ]]; then echo "APK ist identisch zum Update-Kanal
 
 if [[ -z "$notes" ]]; then
     range=${pub_commit:+$pub_commit..HEAD}
-    notes=$(git -C "$repo_root" log ${range:--n 15} --no-merges --pretty='- %s' -- mobile | head -15)
+    notes=$(git -C "$repo_root" log -n 15 "${range:-HEAD}" --no-merges --pretty='- %s' -- mobile)
     notes="${notes:-Fehlerbehebungen und Verbesserungen.}"
 fi
-"$mobile_root/scripts/publish-update" "$apk" "$notes"
-install -m 644 -- "${apk%.apk}.provenance.json" "$upd_root/$channel-$code-provenance.json"
-git -C "$repo_root" rev-parse HEAD > "$upd_root/$commit_marker"
+HARW_UPD_PROVENANCE="${apk%.apk}.provenance.json" \
+    "$mobile_root/scripts/publish-update" "$apk" "$notes"
 echo "Im Update-Kanal veroeffentlicht: $version ($code)."

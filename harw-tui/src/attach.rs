@@ -403,12 +403,18 @@ fn render_approval(request: &ApprovalRequest, out: &mut dyn Write) -> Result<(),
         ApprovalKind::Patch { changes, .. } => format!("patch of {} file(s)", changes.len()),
         ApprovalKind::DynamicTool { tool_name, .. } => format!("tool {tool_name}"),
     };
-    writeln!(
-        out,
-        "? approval {} requires a decision: {what}\n  {}\n  /approve  /once  /reject",
-        request.id.as_str(),
-        crate::sanitize::sanitize_inline(&request.summary)
-    )?;
+    let id = request.id.as_str();
+    writeln!(out, "? approval {id} ({:?}) requires a decision: {}\n  {}",
+        request.risk, crate::sanitize::sanitize_inline(&what),
+        crate::sanitize::sanitize_inline(&request.summary))?;
+    for choice in &request.decisions {
+        let name = match choice {
+            ReviewDecision::Approved => "approve",
+            ReviewDecision::ApprovedOnce => "once",
+            ReviewDecision::Rejected => "reject",
+        };
+        writeln!(out, "  /{name} {id}")?;
+    }
     Ok(())
 }
 
@@ -423,7 +429,10 @@ fn render_question(
         .ok()
         .filter(|args| ask_user::validate(args).is_ok())
     else {
-        writeln!(out, "  Question unavailable. /reject {id} to skip")?;
+        writeln!(out, "  Question unavailable.")?;
+        if request.decisions.contains(&ReviewDecision::Rejected) {
+            writeln!(out, "  /reject {id} to skip")?;
+        }
         return Ok(());
     };
     for question in &args.questions {
@@ -446,9 +455,13 @@ fn render_question(
         serde_json::json!({ "question": question.question, "selected": [] })
     }).collect();
     let template = serde_json::json!({ "answers": answers });
-    writeln!(out, "  Fill in each selected list with exact labels, or add an other string for free text.")?;
-    writeln!(out, "  /answer {id} {template}")?;
-    writeln!(out, "  /reject {id} to skip")?;
+    if request.decisions.contains(&ReviewDecision::Approved) {
+        writeln!(out, "  Fill in each selected list with exact labels, or add an other string for free text.")?;
+        writeln!(out, "  /answer {id} {template}")?;
+    }
+    if request.decisions.contains(&ReviewDecision::Rejected) {
+        writeln!(out, "  /reject {id} to skip")?;
+    }
     Ok(())
 }
 
@@ -459,6 +472,13 @@ enum Flow {
     Reattach(Cursor),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ApprovalRoster {
+    Loading,
+    Ready,
+    Incomplete,
+}
+
 struct View<'a> {
     port: Arc<dyn SessionPort>,
     session: SessionId,
@@ -467,6 +487,7 @@ struct View<'a> {
     host_epoch: u64,
     can_steer: bool,
     can_approve: bool,
+    roster: ApprovalRoster,
     pending: VecDeque<ApprovalRequest>,
     notices: RecentNotices,
     counter: u64,
@@ -482,7 +503,22 @@ impl View<'_> {
         if env.session_id != self.session {
             return Ok(Flow::Continue);
         }
-        if env.cursor.is_durably_ahead_of(&self.head) {
+        let incomplete = matches!(&env.frame,
+            SessionFrame::Session(SessionEvent::SessionError { session_id, message, retryable: true })
+            if session_id == &self.session && message == harw_protocol::approvals::APPROVAL_REPLAY_INCOMPLETE_NOTICE
+        );
+        let approval_control = incomplete || matches!(env.frame,
+            SessionFrame::ApprovalRequested(_) | SessionFrame::ApprovalResolved { .. }
+        );
+        if (approval_control || matches!(env.frame, SessionFrame::Presence { .. }))
+            && env.cursor.generation != self.head.generation
+        {
+            return Ok(Flow::Continue);
+        }
+        if incomplete {
+            self.roster = ApprovalRoster::Incomplete;
+        }
+        if !approval_control && env.cursor.is_durably_ahead_of(&self.head) {
             self.head = env.cursor;
         }
         match &env.frame {
@@ -518,10 +554,22 @@ impl View<'_> {
                 )?;
             }
             SessionFrame::ApprovalRequested(request) => {
-                if !self.pending.iter().any(|pending| pending.id == request.id) {
+                if let Some(prior) = self.pending.iter_mut().find(|row| row.id == request.id) {
+                    if !matches!(
+                        (serde_json::to_value(&*prior), serde_json::to_value(request)),
+                        (Ok(previous), Ok(replay)) if previous == replay
+                    ) {
+                        // Keep a non-actionable entry until a resolution or a
+                        // new authenticated attachment replaces this view.
+                        prior.decisions.clear();
+                        writeln!(self.out, "! conflicting request with the same ID. Reopen this chat to review it.")?;
+                    }
+                } else if request.is_expired(jiff::Timestamp::now()) {
+                    writeln!(self.out, "-- approval {} expired", request.id.as_str())?;
+                } else {
                     self.pending.push_back(request.clone());
+                    render_approval(request, self.out)?;
                 }
-                render_approval(request, self.out)?;
             }
             SessionFrame::ApprovalResolved {
                 request_id,
@@ -558,6 +606,9 @@ impl View<'_> {
             }
             SessionFrame::Revoked => return Err(AttachError::Revoked),
             SessionFrame::Presence { attached } => {
+                if self.roster == ApprovalRoster::Loading {
+                    self.roster = ApprovalRoster::Ready;
+                }
                 writeln!(
                     self.out,
                     "-- presence: {}",
@@ -570,7 +621,9 @@ impl View<'_> {
             }
             _ => {}
         }
-        self.replay_cursor = self.replay_cursor.max(env.cursor);
+        if !approval_control {
+            self.replay_cursor = self.replay_cursor.max(env.cursor);
+        }
         Ok(Flow::Continue)
     }
 
@@ -657,6 +710,10 @@ impl View<'_> {
                     self.report(result)?;
                     Ok(false)
                 }
+                "approve" | "once" | "reject" if args.split_whitespace().nth(1).is_some() => {
+                    writeln!(self.out, "! usage: /{name} [ID]")?;
+                    Ok(false)
+                }
                 "approve" => self
                     .decide(arg, ReviewDecision::Approved)
                     .await
@@ -723,9 +780,18 @@ impl View<'_> {
             writeln!(self.out, "! not allowed: no approval capability")?;
             return Ok(());
         }
-        let request = match arg {
-            Some(text) => self.pending.iter().find(|request| request.id.as_str().starts_with(text)),
-            None => self.pending.front(),
+        let mut matches = self.pending.iter()
+            .filter(|request| arg.is_none_or(|text| request.id.as_str().starts_with(text)));
+        let exact = arg.and_then(|text| self.pending.iter().find(|row| row.id.as_str() == text));
+        let request = if exact.is_some() {
+            exact
+        } else {
+            let first = matches.next();
+            if matches.next().is_some() {
+                writeln!(self.out, "! multiple pending requests match. Use the full request ID.")?;
+                return Ok(());
+            }
+            first
         };
         let Some(request) = request else {
             writeln!(self.out, "! no matching pending approval")?;
@@ -776,6 +842,30 @@ impl View<'_> {
         decision: ReviewDecision,
         reason: Option<String>,
     ) -> Result<(), AttachError> {
+        match self.roster {
+            ApprovalRoster::Loading => {
+                writeln!(self.out, "! wait for this chat to finish loading its pending requests")?;
+                return Ok(());
+            }
+            ApprovalRoster::Incomplete => {
+                writeln!(self.out, "! request list incomplete. Reopen this chat before answering.")?;
+                return Ok(());
+            }
+            ApprovalRoster::Ready => {}
+        }
+        let Some(row) = self.pending.iter().find(|row| row.id == id) else {
+            writeln!(self.out, "! no matching pending approval")?;
+            return Ok(());
+        };
+        if row.is_expired(jiff::Timestamp::now()) {
+            self.pending.retain(|row| row.id != id);
+            writeln!(self.out, "-- approval expired")?;
+            return Ok(());
+        }
+        if !row.decisions.contains(&decision) {
+            writeln!(self.out, "! that decision is unavailable for this request")?;
+            return Ok(());
+        }
         match self
             .port
             .respond(ApprovalRespondParams {
@@ -796,7 +886,16 @@ impl View<'_> {
                 self.pending.retain(|request| request.id != id);
                 writeln!(self.out, "-- approval expired")?;
             }
-            Ok(RespondResult::Denied { reason }) => writeln!(self.out, "! denied: {reason}")?,
+            Ok(RespondResult::Denied { reason }) | Err(PortError::Denied(reason)) => {
+                writeln!(self.out, "! denied: {}", crate::sanitize::sanitize_inline(&reason))?;
+            }
+            Err(PortError::NotFound) => {
+                self.pending.retain(|request| request.id != id);
+                writeln!(self.out, "-- this approval is no longer available")?;
+            }
+            Err(PortError::Busy(_)) => {
+                writeln!(self.out, "! decision busy. Check this request before trying again.")?;
+            }
             Err(error) => return Err(error.into()),
         }
         Ok(())
@@ -887,6 +986,7 @@ async fn attach_loop_inner(
         host_epoch: ack.host_epoch,
         can_steer: ack.granted.steer,
         can_approve: ack.granted.approve,
+        roster: ApprovalRoster::Loading,
         pending: VecDeque::new(),
         notices: RecentNotices::new(),
         counter: 0,
@@ -960,9 +1060,20 @@ async fn pump(
                         let session = view.session.clone();
                         match reattach(&view.port, &session, from).await {
                             Ok((ack, new_frames)) => {
+                                if ack.session.session_id != view.session
+                                    || ack.host_epoch != view.host_epoch || !ack.granted.observe
+                                {
+                                    let _ = view.port.detach(view.session.clone()).await;
+                                    return Err(AttachError::Port(
+                                        "The refreshed attachment changed session or host epoch".into(),
+                                    ));
+                                }
+                                view.can_steer &= ack.granted.steer;
+                                view.can_approve &= ack.granted.approve;
                                 view.head = ack.head;
                                 view.replay_cursor = ack.replay_from;
                                 view.pending.clear();
+                                view.roster = ApprovalRoster::Loading;
                                 frames = new_frames;
                             }
                             Err(error) => {
@@ -1058,6 +1169,7 @@ async fn reconnect_managed(
     view.can_steer &= ack.granted.steer;
     view.can_approve &= ack.granted.approve;
     view.pending.clear();
+    view.roster = ApprovalRoster::Loading;
     reconnect.generation = generation;
     writeln!(view.out, "-- resumed this session on signed Onion generation {generation}")?;
     Ok(frames)
@@ -1108,6 +1220,7 @@ async fn pick_session(
 
 #[cfg(test)]
 mod tests {
+    mod decisions;
     use std::sync::Mutex;
 
     use harw_protocol::session_wire::{
@@ -1229,6 +1342,7 @@ mod tests {
         submit_error: Option<PortError>,
         submit_result: Mutex<Option<SubmitResult>>,
         responds: Mutex<Vec<ApprovalRespondParams>>,
+        respond_error: Option<PortError>,
         detached: Mutex<u32>,
     }
 
@@ -1329,7 +1443,8 @@ mod tests {
             if let Ok(mut r) = self.responds.lock() {
                 r.push(p);
             }
-            Box::pin(async { Ok(RespondResult::Resolved) })
+            let result = self.respond_error.clone().map_or(Ok(RespondResult::Resolved), Err);
+            Box::pin(async move { result })
         }
         fn set_model(&self, _: SetModelParams) -> PortFuture<'_, ()> {
             nope()
@@ -1862,6 +1977,7 @@ mod tests {
             host_epoch: 1,
             can_steer: true,
             can_approve: true,
+            roster: ApprovalRoster::Ready,
             pending: VecDeque::new(),
             notices: RecentNotices::new(),
             counter: 0,
@@ -1884,8 +2000,8 @@ mod tests {
             },
             summary: "Choose a variant".into(),
             risk: harw_types::RiskLevel::Medium,
-            requested_at: jiff::Timestamp::UNIX_EPOCH,
-            timeout_at: ApprovalRequest::default_timeout_at(jiff::Timestamp::UNIX_EPOCH),
+            requested_at: jiff::Timestamp::now(),
+            timeout_at: ApprovalRequest::default_timeout_at(jiff::Timestamp::now()),
             decisions: vec![ReviewDecision::Approved, ReviewDecision::Rejected],
         };
         let mut frame = FrameEnvelope {

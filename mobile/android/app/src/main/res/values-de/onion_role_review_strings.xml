@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="onion_review_title">Onion-Rotationsschlüssel bestätigen</string>
+    <string name="onion_review_details">Prüfe Fingerabdruck und Startgeneration über einen unabhängigen Kanal mit deinem Serverbetreiber. Nach der Bestätigung verwendet dieses Profil ausschließlich Onion-Verbindungen.</string>
+    <string name="onion_review_server">Server %1$s\nDienst %2$s\nInstallation %3$s\nMandant %4$s</string>
+    <string name="onion_review_client">Gerät %1$s\nAnmeldestand %2$s\nRegelstand %3$s\nStartgeneration %4$s</string>
+    <string name="onion_review_authority">Schlüssel %1$s, Version %2$s</string>
+    <string name="onion_review_accept">Schlüssel bestätigen</string>
+    <string name="onion_review_high_water">Höchste reservierte Generation %1$s</string>
+</resources>

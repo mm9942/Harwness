@@ -169,17 +169,28 @@ impl RuntimeAgentJobSubmitter {
     }
 
     async fn reconcile_expired_jobs(&self) -> Result<(), String> {
+        // Profile jobs also include detached workers, other tenants and
+        // interactive approval checkpoints. The agent reaper has no
+        // authority to expire those leases, even if they look abandoned.
+        let now = Timestamp::now();
+        let mut observed = self.list_jobs_in_states(vec![JobState::Running]).await?;
+        observed.retain(|row| {
+            self.owns_record(row)
+                && Self::is_agent_record(row)
+                && row
+                    .lease
+                    .as_ref()
+                    .is_some_and(|lease| lease.holder == AGENT_JOB_WORKER && lease.is_expired(now))
+        });
+        if observed.is_empty() {
+            return Ok(());
+        }
         let store = Arc::clone(&self.job_store);
         tokio::task::spawn_blocking(move || {
-            let mut cursor = None;
-            loop {
-                let page = store
-                    .reconcile_expired(Timestamp::now(), AGENT_RECOVERY_PAGE, cursor.as_ref())
+            for row in observed {
+                store
+                    .reconcile_expired_exact(&row)
                     .map_err(|error| error.to_string())?;
-                cursor = page.next_cursor;
-                if cursor.is_none() {
-                    break;
-                }
             }
             Ok::<(), String>(())
         })

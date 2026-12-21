@@ -22,7 +22,35 @@ pub use work_driver_activity::{
     MAX_ASSISTANT_WORK_DRIVER_REFERENCE_BYTES,
 };
 mod history_wire;
+mod inbox;
+pub use inbox::{
+    AssistantInboxReply, AssistantInboxRequest, MAX_ASSISTANT_INBOX_MESSAGE_BYTES,
+    MAX_INBOX_AVATAR_BYTES, MAX_INBOX_AVATAR_EDGE, presentation_initials,
+};
+mod operator_routes;
+pub use operator_routes::{AssistantOperatorRoute, AssistantRouteInput, AssistantRouteStatus};
+mod permissions;
+pub use permissions::{AssistantPermissionsReply, AssistantPermissionsRequest};
+mod setup;
+mod workbench;
+pub use workbench::{
+    ASSISTANT_NOTE_BYTES, ASSISTANT_WORKBENCH_PAGE, AssistantNoteAuthor, AssistantNoteRow,
+    AssistantScheduleKind, AssistantScheduleRow, AssistantScheduleStatus,
+    AssistantWorkbenchAction, AssistantWorkbenchReply, AssistantWorkbenchRequest, AssistantWorkbenchResult,
+};
+pub use setup::{
+    AssistantSetupHandoff, AssistantSetupHealth, AssistantSetupReply, AssistantSetupRequest,
+};
 mod persona_revision;
+mod lifecycle;
+pub use lifecycle::{
+    AssistantLifecycleAction, AssistantLifecycleChange, AssistantLifecycleReply, AssistantLifecycleRequest,
+};
+mod settings;
+pub use settings::{
+    AssistantModelChoice, AssistantSettingsChange, AssistantSettingsReply, AssistantSettingsRequest,
+    MAX_ASSISTANT_MODEL_CHOICES,
+};
 mod receipt_wire;
 mod submit_wire;
 mod work_reference;
@@ -31,7 +59,8 @@ pub use activity_wire::{
 };
 pub use history_wire::{
     AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryPart, AssistantHistoryPartRequest,
-    AssistantHistoryRequest, AssistantHistoryRole,
+    AssistantHistoryRecordedAt, AssistantHistoryRequest, AssistantHistoryRole,
+    AssistantObservedHistoryPage, AssistantRecordedItem,
     AssistantHistoryToken, MAX_ASSISTANT_HISTORY_MESSAGE_BYTES, MAX_ASSISTANT_HISTORY_PAGE_MESSAGES,
     MAX_ASSISTANT_HISTORY_TEXT_BYTES,
 };
@@ -44,6 +73,7 @@ pub use submit_wire::{
     AssistantSubmitOutcome, AssistantSubmitProof, AssistantSubmitReply, AssistantSubmitRequest,
     MAX_ASSISTANT_SUBMIT_MESSAGE_BYTES, MAX_ASSISTANT_SUBMIT_TEXT_BYTES,
     is_personal_author_item_id, personal_author_item_id,
+    is_personal_interaction_item_id, personal_interaction_item_id,
 };
 pub use work_reference::{AssistantOwnerWorkReference, MAX_ASSISTANT_OWNER_WORK_REFERENCE_BYTES};
 
@@ -57,6 +87,11 @@ const MAX_AVATAR_EDGE: u32 = 512;
 const MAX_CAPABILITIES: usize = 11;
 
 pub const MAX_DISCOVERY_LIMIT: u16 = 64;
+
+/// Per open profile. Each mounted writer owns independent transcript,
+/// admission and policy descriptors. The transport also bounds each page
+/// separately, so a client must follow cursors even below this limit.
+pub const MAX_PROFILE_ASSISTANTS: usize = 64;
 
 /// Stable service-assigned identifier. Names and aliases are presentation.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
@@ -195,6 +230,8 @@ pub enum AssistantCapability {
     ManageTriggers,
     /// Separate permission for an explicitly negotiated persona revision read.
     ReadPersonaRevision,
+    /// Independently negotiated, expiring Owner authorization for pause/resume.
+    ManageLifecycle,
 }
 
 /// Last verified presentation and effective actions for one visible instance.

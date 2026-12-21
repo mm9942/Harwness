@@ -3,8 +3,19 @@ package dev.harw.mobile
 import android.view.KeyEvent
 import org.junit.Assert.*
 import org.junit.Test
+import uniffi.harw_mobile_ffi.MobileTerminalStreamIssue
 
 class RemoteTerminalInputTest {
+    @Test fun everyTerminalKeyAndStreamNoticeHasADistinctAccessibleLabel() {
+        val keyLabels = TerminalKey.entries.map { it.terminalKeyDescription() }
+        val issues = MobileTerminalStreamIssue.entries.map { it.label() }
+        assertEquals(keyLabels.size, keyLabels.distinct().size)
+        assertEquals(issues.size, issues.distinct().size)
+        assertEquals(R.string.shell_input_unconfirmed, MobileTerminalStreamIssue.INPUT_UNCONFIRMED.label())
+        assertEquals(R.string.shell_key_delete, TerminalKey.Delete.terminalKeyDescription())
+        assertEquals(R.string.shell_key_backspace, TerminalKey.Backspace.terminalKeyDescription())
+    }
+
     @Test fun rotatedPresenterDoesNotInheritTheWriterOrLoseItToALatePause() {
         val presentation = TerminalPresentationOwner()
         val input = RemoteTerminalInputGate<Any>()

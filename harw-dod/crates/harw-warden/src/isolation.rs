@@ -136,6 +136,8 @@ use harw_types::CgroupId;
 
 use crate::seccomp::AllowedSyscall;
 
+mod readback;
+
 /// Adressfamilie der eigenen nftables-Tabelle (IPv4 und IPv6 gemeinsam).
 pub const NFT_TABLE_FAMILY: &str = "inet";
 
@@ -1038,10 +1040,11 @@ impl<B: NetfilterBackend> NetworkIsolator for NftNetworkIsolator<B> {
 pub struct NativeNetworkIsolator {
     netlink: harw_dod_nft::NftNetlink,
     cgroup_parent: Vec<String>,
+    readback: Option<readback::Publisher>,
 }
 
 impl NativeNetworkIsolator {
-    pub fn open(cgroup_root: &Path) -> WardenResult<Self> {
+    pub fn open(cgroup_root: &Path, holds_dir: &Path) -> WardenResult<Self> {
         let cgroup_parent = parent_segments(cgroup_root).ok_or_else(|| {
             WardenError::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1052,6 +1055,7 @@ impl NativeNetworkIsolator {
         Ok(Self {
             netlink,
             cgroup_parent,
+            readback: readback::Publisher::open(holds_dir, cgroup_root),
         })
     }
 
@@ -1090,18 +1094,30 @@ impl NetworkIsolator for NativeNetworkIsolator {
         target: &harw_dod_warden_proto::CgroupTarget,
         verify_target: &dyn Fn() -> bool,
     ) -> WardenResult<()> {
-        self.netlink
-            .isolate_checked(&self.rule(target)?, verify_target)
+        let rule = self.rule(target)?;
+        let publication = self.readback.as_ref().and_then(|publisher| publisher.begin(target));
+        let generation = self.netlink
+            .isolate_with_generation(&rule, verify_target)
             .map_err(|error| match error {
                 harw_dod_nft::NftError::TargetChanged => WardenError::TargetChanged,
                 other => WardenError::Io(other.into()),
-            })
+            })?;
+        if let Some(publication) = publication {
+            publication.publish(generation, true);
+        }
+        Ok(())
     }
 
     fn release_target(&self, target: &harw_dod_warden_proto::CgroupTarget) -> WardenResult<()> {
-        self.netlink
-            .release_verified(&self.rule(target)?)
-            .map_err(|error| WardenError::Io(error.into()))
+        let rule = self.rule(target)?;
+        let publication = self.readback.as_ref().and_then(|publisher| publisher.begin(target));
+        let generation = self.netlink
+            .release_with_generation(&rule)
+            .map_err(|error| WardenError::Io(error.into()))?;
+        if let Some(publication) = publication {
+            publication.publish(generation, false);
+        }
+        Ok(())
     }
 }
 

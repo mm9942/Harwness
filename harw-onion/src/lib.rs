@@ -53,7 +53,7 @@ pub use client::{OnionClient, OnionClientConfig};
 #[cfg(feature = "service")]
 pub use server::{
     AcceptLimits, DEFAULT_NICKNAME, IsolatedOnionPair, IsolatedOnionPlan, IsolatedOnionSpec,
-    OnionAggregateLimits, OnionCandidatePublisher, OnionCandidateTurn, OnionPublisherStatus,
+    OnionAggregateLimits, OnionCandidatePublisher, OnionCandidateReservation, OnionCandidateTurn, OnionPublisherStatus,
     OnionServer, OnionServerConfig, OnionServiceManager, OnionServiceSpec, OnionServiceStatus,
     OnionSupervisor, PublisherBudget,
 };
@@ -256,6 +256,25 @@ impl DialedOnionStream {
     }
 }
 
+/// A sealed isolated dial retaining the actual selected locator and circuit
+/// group. The application adapter checks the group before any upgrade.
+pub struct DialedIsolatedOnionStream {
+    io: OnionStream,
+    locator: OnionLocator,
+    scope: IsolationScope,
+}
+
+impl DialedIsolatedOnionStream {
+    #[must_use]
+    pub fn locator(&self) -> &OnionLocator { &self.locator }
+
+    #[must_use]
+    pub fn scope(&self) -> IsolationScope { self.scope }
+
+    #[must_use]
+    pub fn into_io(self) -> OnionStream { self.io }
+}
+
 /// Created exclusively by the dedicated DoD-purpose Arti dial.
 pub struct DialedDodOnionStream {
     io: OnionStream,
@@ -347,6 +366,13 @@ impl AcceptedOnionIngress {
 }
 
 impl AcceptedOnionStream {
+    /// Borrow the accepting publication before passing the intact stream to
+    /// the authenticated application listener.
+    #[must_use]
+    pub fn publication(&self) -> &OnionPublication {
+        self.1.publication()
+    }
+
     #[must_use]
     pub fn into_parts(self) -> (OnionStream, AcceptedOnionIngress) {
         (self.0, self.1)

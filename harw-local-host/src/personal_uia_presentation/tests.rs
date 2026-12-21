@@ -66,6 +66,8 @@ impl Fixture {
             issued_revision: 1,
         };
         let record = PersonalUiaRecord {
+            created_at: None,
+            lifecycle: Default::default(),
             instance: AssistantInstanceKey {
                 scope: AssistantScope {
                     issuer: coordinator.node.clone(),

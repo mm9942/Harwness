@@ -187,6 +187,8 @@ pub enum LearnedField {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum PersonaAge {
+    /// Explicit omission also overrides an inherited age in a local edit.
+    Unspecified {},
     Fixed {
         years: u16,
     },
@@ -211,6 +213,7 @@ pub enum PersonaAge {
 impl PersonaAge {
     pub fn validate(&self) -> Result<(), PersonaError> {
         match self {
+            Self::Unspecified {} => Ok(()),
             Self::Fixed { years } => validate_years(*years),
             Self::BirthDate { timezone, .. } => validate_timezone(timezone),
             Self::Anchored {
@@ -231,6 +234,28 @@ impl PersonaAge {
         }
     }
 
+    /// Return the actual age transition in this civil year. The anchor
+    /// itself starts the calendar and is never a synthesized anniversary.
+    #[must_use]
+    pub fn anniversary_in(&self, year: i32) -> Option<PersonaDate> {
+        if !(1..=9999).contains(&year) {
+            return None;
+        }
+        let (start, annual, rule) = match self {
+            Self::Unspecified {} | Self::Fixed { .. } => return None,
+            Self::BirthDate { birth_date, leap_day, .. } => {
+                (*birth_date, MonthDay::of(birth_date.0), *leap_day)
+            }
+            Self::Anchored { as_of_local_date, birthday, leap_day, .. } => (
+                *as_of_local_date,
+                birthday.unwrap_or_else(|| MonthDay::of(as_of_local_date.0)),
+                *leap_day,
+            ),
+        };
+        let observed = PersonaDate(annual.in_year(year, rule)?);
+        (observed > start && self.age_on(observed).is_some()).then_some(observed)
+    }
+
     /// Evaluate with the date already resolved in the configured timezone by
     /// the host. A date before the configured birth or anchor is unavailable.
     #[must_use]
@@ -238,6 +263,7 @@ impl PersonaAge {
         self.validate().ok()?;
         let current = local_date.0;
         let years = match self {
+            Self::Unspecified {} => return None,
             Self::Fixed { years } => return Some(*years),
             Self::BirthDate {
                 birth_date, leap_day, ..

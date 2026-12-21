@@ -1,0 +1,205 @@
+"use client";
+
+import Link from "next/link";
+import { useState, type JSX } from "react";
+
+import { personalUiaTitle } from "@/components/ui/PersonalUiaLink";
+import { avatar, type Entry, type Session, type View } from "@/lib/assistant";
+import { ChatComposer } from "../../../(chat)/chat/_components/ChatComposer";
+import { ChatTurnList } from "../../../(chat)/chat/_components/ChatTurnList";
+import { CodeForm } from "./CodeForm";
+import { NotebookPanel } from "./NotebookPanel";
+import { IncidentEvidence } from "./Evidence";
+import { DiagnosticPanel } from "./DiagnosticPanel";
+import { Preferences, Tasks } from "./Details";
+import { useAssistant, type Notice, type Run, type State } from "./useAssistant";
+import "./assistant.css";
+
+const notices: Record<Notice, string> = {
+  idle: "Für diese Ansicht liegt keine autorisierte UIA-Auswahl vor.",
+  signed_out: "Du bist abgemeldet. Die Ansicht wurde geleert.",
+  cleanup_failed: "Du bist abgemeldet. Das verbundene Gerät konnte die Löschung der Prüfbelege nicht bestätigen.",
+  expired: "Die Gerätefreigabe oder Sitzung ist abgelaufen. Melde dich erneut an.",
+  login_required: "Die Anmeldung ist ungültig oder abgelaufen. Erzeuge einen neuen Einmalcode.",
+  withdrawn: "Die Berechtigung fehlt oder wurde entzogen. Die Ansicht wurde geleert.",
+  changed: "Name, Einstellung oder Zugriff hat sich geändert. Wähle die UIA erneut aus.",
+  unsupported: "Der Dienst unterstützt diese Funktion nicht. Prüfe, ob beide Geräte aktuell sind.",
+  offline: "Die UIA ist gerade nicht erreichbar. Du kannst die Verbindung erneut prüfen.",
+  busy: "Das Gerät bearbeitet noch eine Anfrage. Warte kurz und aktualisiere die Ansicht.",
+  invalid: "Die Eingabe passt nicht zur gewählten UIA.",
+  review: "Die Bestätigung stimmt nicht mehr. Rufe die Vorschau erneut ab.",
+  refresh: "Der Verlauf hat sich geändert. Lies die neuen Nachrichten vor dem Senden.",
+  restart: "Der Koordinator wurde neu gestartet. Bestätige die erneute Verbindung zum selben Gerät.",
+  page_expired: "Diese Lesesitzung ist beendet. Lade die neuesten Nachrichten erneut.",
+  recovery: "Der geschützte Prüfbeleg ist nicht verfügbar. Prüfe den Verlauf und die Verbindung zum Gerät.",
+  unknown: "Die Antwort ist ausgeblieben. Prüfe den Status, bevor du eine neue Aktion beginnst.",
+  user_committed: "Die Nachricht ist gespeichert. Die Antwort steht noch aus.",
+  completed: "Nachricht und Antwort sind gespeichert.",
+  applied: "Die Einstellung wurde geändert. Wähle die UIA erneut aus.",
+  admitted: "Der Auftrag wurde angenommen. Sein Ergebnis ist noch offen.",
+};
+
+function availability(view: View): string {
+  const word = { available: "Verfügbar", connecting: "Verbindet", offline: "Offline" }[view.availability];
+  return view.unread ? word + " · " + view.unread + " ungelesen" : word;
+}
+
+function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook }: {
+  state: State; session: Session; busy?: string; run: Run; dismissEvidence: () => void; dismissNotebook: () => void;
+}) {
+  type Tab = "chat" | "work" | "notebook" | "incidents" | "preferences";
+  const [tab, setTab] = useState<Tab>("chat");
+  const [recover, setRecover] = useState(false);
+  function show(next: Tab) {
+    if (next !== tab) {
+      dismissEvidence();
+      dismissNotebook();
+    }
+    setTab(next);
+  }
+  const view = session.view!;
+  const caps = view.capabilities;
+  const history = state.history;
+  const index = new Map(history?.messages.map(m => [m.id, m]));
+  const disabled = !!busy;
+  const image = avatar(view);
+  const observing = busy === "assigned_incidents" || busy === "original_question" || busy === "setup" || busy === "notebook";
+  return (
+    <>
+      <div className="assistant-bar">
+        {image ? <img src={image} alt="" width={42} height={42} className="assistant-avatar" />
+          : view.initials && <span className="assistant-avatar" aria-hidden="true">{view.initials}</span>}
+        <span className="assistant-presence" data-status={view.availability}>{availability(view)}</span>
+        <bdi>{view.instance}</bdi>
+        <button disabled={disabled || session.pending} onClick={() => void run({ action: "discover" })}>UIA wechseln</button>
+      </div>
+      {view.availability !== "available" && <button disabled={disabled} onClick={() => void run({ action: "resume" })}>Verbindung prüfen</button>}
+      {session.permissions_supported === false && <p>Der Dienst unterstützt die erweiterte Rechteabfrage nicht.</p>}
+      <>
+        <nav aria-label="Ansicht">
+          <button disabled={observing} aria-pressed={tab === "chat"} onClick={() => show("chat")}>Gespräch</button>
+          <button disabled={observing} aria-pressed={tab === "work"} onClick={() => show("work")}>Aufträge</button>
+          {session.permissions_supported && caps.includes("read_conversation") && caps.includes("send_message")
+            && <button disabled={observing} aria-pressed={tab === "notebook"} onClick={() => show("notebook")}>Notizbuch</button>}
+          {session.permissions_supported && caps.includes("discover")
+            && <button disabled={observing} aria-pressed={tab === "incidents"} onClick={() => show("incidents")}>Sicherheit</button>}
+          <button disabled={observing} aria-pressed={tab === "preferences"} onClick={() => show("preferences")}>Einstellungen</button>
+        </nav>
+        {session.pending && <aside>
+          <p>Für die letzte Nachricht fehlt die Bestätigung. Sie wird nicht erneut gesendet.</p>
+          {session.restored && <p>Ein verschlüsselter Prüfbeleg wurde gefunden. Du kannst nur den Empfang prüfen.</p>}
+          <button disabled={disabled} onClick={() => void run({ action: "receipt", restart: false })}>Empfang prüfen</button>
+        </aside>}
+        {tab === "preferences" && <Preferences session={session} state={state} busy={disabled} run={run} />}
+        {tab === "notebook" && <NotebookPanel view={state.notebook} busy={disabled} pending={session.pending} run={run} />}
+        {tab === "incidents" && <IncidentEvidence view={state.incidents} busy={disabled} run={run} />}
+        {tab === "work" && <Tasks session={session} state={state} busy={disabled} run={run} />}
+        {tab === "chat" && (caps.includes("read_conversation") ? <>
+          <div className="assistant-bar">
+            {history?.older && <button disabled={disabled} onClick={() => void run({ action: "history", before: history.older! })}>Ältere Nachrichten</button>}
+            <button disabled={disabled} onClick={() => void run({ action: "history" })}>Neueste laden</button>
+            {history && view.inbox_supported && !!view.unread && <button
+              disabled={disabled || session.pending || !history.messages.length || !!history.messages.at(-1)?.truncated}
+              onClick={() => void run({ action: "mark_read", head: history.head })}>
+              Bis zur letzten Nachricht als gelesen markieren
+            </button>}
+          </div>
+          {history?.older && history.messages.some(message => message.more) && (
+            <small>Öffne längere Nachrichten vor dem Seitenwechsel. Danach kannst du sie über „Neueste laden“ erneut aufrufen.</small>
+          )}
+          {history && !history.messages.length && <p>Hier beginnt dein Gespräch mit {view.name}.</p>}
+          <ChatTurnList turns={(history?.messages ?? []).map(message => ({ ...message, feedback: null }))}
+            feedbackRouteMissing personal={{
+              name: view.name,
+              opening: id => !!index.get(id)?.opening,
+              recordedAt: id => index.get(id)?.recorded_at,
+              continuation: id => {
+                const message = index.get(id);
+                const cursor = message?.more;
+                return cursor ? <button disabled={disabled} onClick={() => void run({ action: "history_part", cursor })}>Weiterlesen</button>
+                  : message?.truncated ? <span>Gekürzt</span> : null;
+              },
+            }} />
+          {caps.includes("send_message") ? <>
+            <ChatComposer pending={busy === "send"} byteLimit={4096}
+              disabled={disabled || view.availability !== "available" || !history || session.pending || state.notice === "refresh"}
+              onSubmit={text => history && void run({ action: "send", text, head: history.head, ...(recover ? { recover: true } : {}) })} />
+            {session.permissions_supported && !session.pending && <label className="assistant-recovery">
+              <input type="checkbox" checked={recover} disabled={disabled} onChange={event => setRecover(event.currentTarget.checked)} />
+              <span>Empfang nach einem Neustart prüfen
+                <small>Das verbundene Gerät speichert nur den Prüfbeleg verschlüsselt, höchstens 24 Stunden.
+                  Eine Bestätigung oder Abmeldung löscht ihn.</small>
+              </span>
+            </label>}
+          </>
+            : <p>Dieses Gerät hat nur Lesezugriff.</p>}
+        </> : <p>Der Gesprächsverlauf ist für dieses Gerät nicht freigegeben.</p>)}
+      </>
+    </>
+  );
+}
+
+function Directory({ entries, busy, run }: { entries: Entry[]; busy: boolean; run: Run }) {
+  const [query, setQuery] = useState("");
+  const term = query.trim().toLocaleLowerCase("de");
+  const matches = term ? entries.filter(({ view }) =>
+    [view.name, view.instance].some(field => field.toLocaleLowerCase("de").includes(term))) : entries;
+  return <>
+    {entries.length > 1 && <>
+      <label>Name oder Instanz-ID
+        <input type="search" autoComplete="off" maxLength={160} value={query} disabled={busy}
+          onChange={event => setQuery(event.currentTarget.value)} />
+      </label>
+      <p aria-live="polite">{matches.length} von {entries.length} UIAs</p>
+    </>}
+    {entries.length === 0 && <p>Für dieses Gerät ist keine persönliche UIA freigegeben.</p>}
+    <ul className="assistant-list">
+      {matches.map(({ choice, view }) => <li key={choice}>
+        <button disabled={busy} onClick={() => void run({ action: "select", choice })}>
+          <strong><bdi>{view.name}</bdi></strong>
+          <span className="assistant-presence" data-status={view.availability}>{availability(view)}</span>
+          <small><bdi>{view.instance}</bdi></small>
+        </button>
+      </li>)}
+    </ul>
+  </>;
+}
+
+export function AssistantWorkspace(): JSX.Element {
+  const { state, authenticated, busy, run, dismissEvidence, dismissNotebook } = useAssistant();
+  const { session, notice, entries, diagnostics } = state;
+  const [diagnosticLogin, preferDiagnostic] = useState(false);
+  return (
+    <main className="harw-assistant" aria-labelledby="personal-uia-title">
+      <header>
+        <Link href="/" prefetch={false}>Sitzungen</Link>
+        {authenticated && <button disabled={busy === "logout"} onClick={() => void run({ action: "logout" })}>Abmelden</button>}
+      </header>
+      <h1 id="personal-uia-title"><bdi>{diagnostics ? session?.host : session?.view?.name ?? personalUiaTitle}</bdi></h1>
+      <div role="status" aria-live="polite">
+        {busy ? busy === "send" ? "Nachricht wird gesendet …" : "Verbindung wird geprüft …" : notice && notices[notice]}
+      </div>
+      {!authenticated && <>
+        <nav aria-label="Startansicht">
+          <button aria-pressed={!diagnosticLogin} onClick={() => preferDiagnostic(false)}>Persönliche UIA</button>
+          <button aria-pressed={diagnosticLogin} onClick={() => preferDiagnostic(true)}>Gerätediagnose</button>
+        </nav>
+        <CodeForm disabled={!!busy} onCode={code => void run({ action: "login" }, code, diagnosticLogin)} label="Gerät verbinden" />
+        <button disabled={!!busy} onClick={() => void run({ action: "resume" }, undefined, diagnosticLogin)}>Sitzung fortsetzen</button>
+      </>}
+      {authenticated && !session && notice === "restart" && <>
+        <button disabled={!!busy} onClick={() => void run({ action: "reconnect" })}>Verbindung erneut bestätigen</button>
+        <button disabled={!!busy} onClick={() => void run({ action: "receipt", restart: true })}>Offenen Empfang nach Neustart prüfen</button>
+      </>}
+      {authenticated && !session && <button disabled={!!busy} onClick={() => void run({ action: "resume" })}>Zugriff erneut prüfen</button>}
+      {session && diagnostics && <DiagnosticPanel host={session.host} data={diagnostics} busy={!!busy} run={run} />}
+      {authenticated && !diagnostics && !session?.selection && <button disabled={!!busy} onClick={() => void run({ action: "endpoints" })}>Gerätediagnose öffnen</button>}
+      {session && !session.selection && !diagnostics && <>
+        <h2>Posteingang</h2>
+        {entries && <Directory entries={entries} busy={!!busy} run={run} />}
+        <button disabled={!!busy} onClick={() => void run({ action: "discover" })}>Liste aktualisieren</button>
+      </>}
+      {session?.view && <Selected key={session.selection} dismissEvidence={dismissEvidence} dismissNotebook={dismissNotebook} state={state} session={session} busy={busy} run={run} />}
+    </main>
+  );
+}

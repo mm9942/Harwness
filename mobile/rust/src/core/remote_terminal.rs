@@ -26,7 +26,7 @@ mod writer;
 use receipts::{Receipts, Scope};
 pub use screen::MobileTerminalStyle;
 pub use window::{
-    MobileTerminalFrame, MobileTerminalPartialInput, MobileTerminalResizeReceipt,
+    MobileTerminalFrame, MobileTerminalStreamIssue, MobileTerminalPartialInput, MobileTerminalResizeReceipt,
     MobileTerminalRow, MobileTerminalRowChange, MobileTerminalScreenUpdate, MobileTerminalWindow,
 };
 
@@ -277,17 +277,19 @@ impl MobileCore {
             server_pin: fingerprint(profile.public_key())?,
             caller: self.local.node_id().as_str().into(),
             caller_pin: fingerprint(&self.local.identity.public_key)?,
+            enrollment: None,
         };
         let client =
             NodeContext::from_transport_node(self.local.clone(), std::slice::from_ref(&profile))?
                 .terminal(&profile)?;
         #[cfg(all(unix, feature = "android-vpn"))]
-        let (client, managed) = match self.shared.dialer.managed_for(&target, &self.local) {
+        let (client, managed, scope) = match self.shared.dialer.managed_for(&target, &self.local) {
             Some(mounted) => {
                 self.shared.dialer.bind_managed(&anchor, &mounted)?;
-                (client.with_managed_rollover(mounted.owner.clone())?, true)
+                let scope = Scope { enrollment: Some(mounted.owner.enrollment_digest()), ..scope };
+                (client.with_managed_rollover(mounted.owner.clone())?, true, scope)
             }
-            None => (client, false),
+            None => (client, false, scope),
         };
         let source = Arc::new(MobileTerminalSource {
             runtime: self

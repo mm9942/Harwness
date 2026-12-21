@@ -85,7 +85,7 @@ pub fn build_production_warden(
     policy: WardenPolicy,
     state: WardenState,
 ) -> WardenResult<ProductionWarden> {
-    let (isolator, sandbox) = network_isolator(cgroup_root, &policy)?;
+    let (isolator, sandbox) = network_isolator(cgroup_root, holds_dir, &policy)?;
     let warden = Warden::new(WardenParts {
         freezer: Box::new(CgroupV2Executor::new(cgroup_root)),
         thawer: Box::new(CgroupV2Executor::new(cgroup_root)),
@@ -105,11 +105,12 @@ pub fn build_production_warden(
 // Isolator ohne Sandbox-Bedarf.
 fn network_isolator(
     cgroup_root: &Path,
+    holds_dir: &Path,
     policy: &WardenPolicy,
 ) -> WardenResult<(Box<dyn NetworkIsolator + Send + Sync>, SandboxNeeds)> {
     let backend: Box<dyn NetworkIsolator + Send + Sync> =
         if network_actions_enabled(policy.actions()) {
-            Box::new(NativeNetworkIsolator::open(cgroup_root)?)
+            Box::new(NativeNetworkIsolator::open(cgroup_root, holds_dir)?)
         } else {
             Box::new(DisabledNetworkIsolator)
         };

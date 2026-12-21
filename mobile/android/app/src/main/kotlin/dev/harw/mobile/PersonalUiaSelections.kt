@@ -1,10 +1,15 @@
 package dev.harw.mobile
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+
 import uniffi.harw_mobile_ffi.MobilePersonalUiaActivityReference
 import uniffi.harw_mobile_ffi.MobilePersonalUiaActivityStatus
 import uniffi.harw_mobile_ffi.MobilePersonalUiaSelection
 
-internal const val MaxPersonalUiaSelections = 16
+// Keep every authorized profile row selectable, including after switching repeatedly.
+internal const val MaxPersonalUiaSelections = 64
 
 /** A reopened chat starts on the saved slot. Only its own verified replacement may take over. */
 internal class PersonalUiaReopenSlot(private val original: Any) {
@@ -32,6 +37,10 @@ internal class PersonalUiaEntry(
     val completedReceipt: PersonalUiaReceiptEntry? = null,
     val cycleDocument: ByteArray? = null,
 ) {
+    // A transient verified projection, never part of recovery. Changing the
+    // entry or clearing the foreground presentation drops this badge.
+    var inbox by mutableStateOf<PersonalUiaBadge?>(null)
+
     fun nameFor(current: PersonalUiaSource?): String? = verifiedName.takeIf { current != null && current == source }
 
     fun withoutPresentation() = PersonalUiaEntry(

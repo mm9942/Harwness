@@ -812,6 +812,8 @@ mod tests {
     fn fixture() -> TestResult<(PersonalUiaRecord, Binding, TriggerSchedule)> {
         let owner = NodeId::try_from_str("local-origin")?;
         let record = PersonalUiaRecord {
+            created_at: None,
+            lifecycle: Default::default(),
             profile_policy: None,
             instance: AssistantInstanceKey {
                 scope: AssistantScope {

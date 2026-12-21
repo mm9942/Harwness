@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="usage_residual">Entrada medida menos estimación · %1$s tokens sin atribuir.</string>
+    <string name="usage_inspector_unavailable">No hay más detalles de la solicitud.</string>
+    <string name="usage_mode_chat">Chat</string>
+    <string name="usage_mode_plan">Planificación</string>
+    <string name="usage_mode_explore">Exploración</string>
+    <string name="usage_mode_work">Trabajo</string>
+    <string name="usage_mode_shell">Terminal</string>
+    <string name="usage_role_user">Usuario</string>
+    <string name="usage_role_assistant">Asistente</string>
+    <string name="usage_role_system">Sistema</string>
+    <string name="usage_role_tool">Herramienta</string>
+    <string name="usage_role_agent">Agente</string>
+    <string name="usage_round">Ronda %1$s · modo %2$s · rol %3$s</string>
+    <string name="usage_estimated_tokens">Tokens estimados · sistema %1$s, instrucciones %2$s, datos %3$s, historial %4$s, medios %5$s, esquemas de herramientas %6$s.</string>
+    <string name="usage_ceiling">Unidades de coste del contexto · usadas %1$s, límite %2$s, autorizadas %3$s.</string>
+    <string name="usage_ceiling_unknown">Límite de coste del contexto desconocido.</string>
+    <string name="usage_omitted">Omisiones · exceden el presupuesto %1$s, bajo el límite %2$s, excluidas por el programa %3$s, sustituidas %4$s, otras %5$s.</string>
+    <string name="usage_preflight_yes">Compactación antes de la solicitud · sí</string>
+    <string name="usage_preflight_no">Compactación antes de la solicitud · no</string>
+    <string name="usage_skill_count">Habilidades · %1$s</string>
+    <string name="usage_hide">Ocultar alias de sesión</string>
+    <string name="usage_show">Mostrar alias de sesión</string>
+    <string name="usage_identifiers">Modelo %1$s · versión del contexto %2$s</string>
+    <string name="usage_tools">Alias de herramientas visibles · %1$s</string>
+    <string name="usage_skills">Alias de habilidades visibles · %1$s</string>
+</resources>

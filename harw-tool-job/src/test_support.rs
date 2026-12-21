@@ -549,6 +549,7 @@ pub(crate) fn stub_job_meta(
         cgroup_path: Some(format!("{}/harw-job-{attempt}", fake_cgroup::FAKE_ROOT)),
         dedicated_cgroup: Some(DedicatedCgroupProof {
             job_id: Some(job_id.clone()),
+            observation: None,
             attempt_id: attempt.to_owned(),
             delegated_root: fake_cgroup::FAKE_ROOT.to_owned(),
         }),

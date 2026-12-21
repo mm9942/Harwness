@@ -2,6 +2,7 @@
 //! Gilt fuer jede aktive Verbindung, Cloud-Gateway wie On-Device-Host; die Berechtigungen (observe/steer) und
 //! die Mandantenpruefung liegen beim Host.
 
+use harw_protocol::channel::{JobAction, JobProgress, JobView};
 use harw_protocol::session_wire::{
     AgentDefinition, AgentStopParams, AgentsListParams, AgentsListResult, JobDetail,
     JobHistoryEntry, JobRow, JobTargetParams, JobsListParams, JobsListResult, RunningAgent,
@@ -49,6 +50,10 @@ pub struct OverviewJobEvent {
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct OverviewJobDetail {
     pub job: OverviewJob,
+    /// Opaque, local selection for the exact displayed attempt. Never persist.
+    pub control_observation: Option<String>,
+    /// Some intermediate records changed since the preceding detail view.
+    pub observed_gap: bool,
     pub spec_summary: String,
     pub history: Vec<OverviewJobEvent>,
     pub holder: Option<String>,
@@ -133,10 +138,25 @@ impl From<JobDetail> for OverviewJobDetail {
     fn from(detail: JobDetail) -> Self {
         Self {
             job: detail.job.into(),
+            control_observation: None,
+            observed_gap: false,
             spec_summary: detail.spec_summary,
             history: detail.history.into_iter().map(Into::into).collect(),
             holder: detail.holder,
             output_tail: detail.output_tail,
+        }
+    }
+}
+
+impl From<JobView> for OverviewJobDetail {
+    fn from(view: JobView) -> Self {
+        Self {
+            control_observation: view.selection,
+            observed_gap: matches!(
+                view.progress,
+                Some(JobProgress::Gap | JobProgress::AttemptChangedWithGap)
+            ),
+            ..Self::from(view.detail)
         }
     }
 }
@@ -181,7 +201,7 @@ impl From<AgentsListResult> for OverviewAgents {
     }
 }
 
-fn overview_call<T, F>(core: &MobileCore, call: F) -> Result<T, MobileError>
+fn overview_call<T, F>(core: &MobileCore, isolated: bool, call: F) -> Result<T, MobileError>
 where
     T: Send + 'static,
     F: for<'a> FnOnce(
@@ -190,7 +210,7 @@ where
         + Send
         + 'static,
 {
-    core.manage_call(features::OVERVIEW, call).map_err(|error| match error {
+    core.manage_call_routed(features::OVERVIEW, isolated, call).map_err(|error| match error {
         MobileError::Denied { detail } if detail == crate::manage::NO_MANAGE_DETAIL => {
             MobileError::Denied {
                 detail: NO_OVERVIEW_DETAIL.to_owned(),
@@ -214,7 +234,7 @@ impl MobileCore {
         limit: Option<u32>,
     ) -> Result<OverviewJobs, MobileError> {
         let params = JobsListParams { states, limit };
-        overview_call(self, move |port| port.jobs_list(params)).map(Into::into)
+        overview_call(self, true, move |port| port.jobs_list(params)).map(Into::into)
     }
 
     /// `jobs.get`: Spezifikation, Statusverlauf und Ausgabe-Ende eines Jobs.
@@ -224,7 +244,7 @@ impl MobileCore {
             work_id,
             client_msg_id: String::new(),
         };
-        overview_call(self, move |port| port.jobs_get(params)).map(Into::into)
+        overview_call(self, true, move |port| port.job_view(params)).map(Into::into)
     }
 
     /// `jobs.cancel` (Cap steer).
@@ -233,14 +253,7 @@ impl MobileCore {
         work_id: String,
         client_msg_id: String,
     ) -> Result<ManageRunResult, MobileError> {
-        check_target_id(&work_id)?;
-        check_client_msg_id(&client_msg_id)?;
-        let params = JobTargetParams {
-            work_id,
-            client_msg_id,
-        };
-        let result = overview_call(self, move |port| port.jobs_cancel(params))?;
-        run_result(result, jiff::Timestamp::now())
+        self.overview_job_decide(work_id, client_msg_id, false, None)
     }
 
     /// `jobs.retry` (Cap steer): fordert einen gescheiterten oder abgebrochenen Job erneut an.
@@ -249,19 +262,34 @@ impl MobileCore {
         work_id: String,
         client_msg_id: String,
     ) -> Result<ManageRunResult, MobileError> {
+        self.overview_job_decide(work_id, client_msg_id, true, None)
+    }
+
+    /// Apply a human decision to the exact detail captured when the dialog
+    /// opened. A newer background refresh cannot supply another target.
+    pub fn overview_job_decide(
+        &self,
+        work_id: String,
+        client_msg_id: String,
+        retry: bool,
+        control_observation: Option<String>,
+    ) -> Result<ManageRunResult, MobileError> {
         check_target_id(&work_id)?;
         check_client_msg_id(&client_msg_id)?;
+        let action = if retry { JobAction::Retry } else { JobAction::Cancel };
         let params = JobTargetParams {
             work_id,
             client_msg_id,
         };
-        let result = overview_call(self, move |port| port.jobs_retry(params))?;
+        let result = overview_call(self, true, move |port| {
+            port.job_view_control(params, action, control_observation)
+        })?;
         run_result(result, jiff::Timestamp::now())
     }
 
     /// `agents.list`: laufende Agenten ueber alle Sessions und die Agentenbibliothek.
     pub fn overview_agents(&self) -> Result<OverviewAgents, MobileError> {
-        overview_call(self, move |port| port.agents_list(AgentsListParams {})).map(Into::into)
+        overview_call(self, false, move |port| port.agents_list(AgentsListParams {})).map(Into::into)
     }
 
     /// `agents.stop` (Cap steer).
@@ -281,7 +309,7 @@ impl MobileCore {
             agent_id,
             client_msg_id,
         };
-        let result = overview_call(self, move |port| port.agents_stop(params))?;
+        let result = overview_call(self, false, move |port| port.agents_stop(params))?;
         run_result(result, jiff::Timestamp::now())
     }
 }

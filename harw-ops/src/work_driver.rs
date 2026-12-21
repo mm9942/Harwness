@@ -110,6 +110,8 @@ use harw_types::{ApprovalActor, ContentDigest, Principal, PrincipalKind, TenantI
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
+pub mod personal;
+
 /// `JobKind::Custom` discriminator of a WorkDriver job. Must equal
 /// `harw_runtime::job_ledger::WORK_DRIVER_JOB_KIND` (see module docs).
 pub const WORK_DRIVER_JOB_KIND: &str = "work_driver";

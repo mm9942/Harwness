@@ -78,6 +78,11 @@ pub struct DodIncidentObservation {
     pub severity: ImpactSeverity,
     pub rule: String,
     pub summary: String,
+    pub sensor: Option<String>,
+    pub basis: Option<harw_protocol::dod::FindingBasis>,
+    pub target_digest: Option<ContentDigest>,
+    /// Boot, scope, kernel identity, UID, PID and exact observed start.
+    pub process_digest: Option<ContentDigest>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,7 +153,7 @@ impl DodAssignmentPolicy {
         };
         let now = revalidate()?;
         let capture = export.read_checked(MAX_TAIL_BYTES, now);
-        revalidate()?;
+        let checked_at = revalidate()?;
         export.confirm().map_err(|_| ExportUnavailable)?;
         let capture = capture.map_err(|_| ExportUnavailable)?;
         if capture.unstable {
@@ -160,26 +165,44 @@ impl DodAssignmentPolicy {
         });
         let row = positions.next().ok_or(FindingUnavailable)?;
         if positions.next().is_some()
+            || !matches!(row.schema_version, Some(3 | 4))
+            || row.observed_at > checked_at
             || row.finding_id != incident.finding
             || row.host != scope.source.export_host
             || row.rule_id != scope.rule
-            || row.record_digest.and_then(|digest| digest.parse::<ContentDigest>().ok())
+            || row.record_digest.as_deref().and_then(|digest| digest.parse::<ContentDigest>().ok())
                 != Some(incident.record_digest)
         {
             return Err(FindingUnavailable);
         }
+        let target_digest = match (row.scope_boot.as_deref(), row.scope.as_deref(), row.cgroup_kid) {
+            (Some(boot), Some(scope), Some(kid)) if kid > 0 && !row.scope_obfuscated
+                && row.dispatch.is_some() && row.first_seen.is_some_and(|at| at <= row.observed_at) =>
+                Some(harw_types::dod_audit::NetworkReadback::target(boot, scope, kid)),
+            _ => None,
+        };
+        use harw_dod_client::findings::FindingHardness;
+        use harw_protocol::dod::FindingBasis;
         Ok(DodIncidentObservation {
+            process_digest: row.process_identity(),
             source: scope.source.clone(),
             incident,
             observed_at: row.observed_at,
             severity: row.severity,
             rule: row.rule_id,
             summary: row.summary,
+            sensor: row.dispatch.map(|dispatch| dispatch.sensor),
+            basis: row.hardness.map(|basis| match basis {
+                FindingHardness::Observed => FindingBasis::Observed,
+                FindingHardness::Correlated => FindingBasis::Correlated,
+                FindingHardness::Inferred => FindingBasis::Inferred,
+            }),
+            target_digest,
         })
     }
 }
 
-fn valid_rule(rule: &str) -> bool {
+pub fn valid_rule(rule: &str) -> bool {
     !rule.is_empty()
         && rule.len() <= MAX_RULE_ID_BYTES
         && rule.bytes().all(|byte| {

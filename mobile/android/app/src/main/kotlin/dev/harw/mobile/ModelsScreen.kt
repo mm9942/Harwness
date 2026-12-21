@@ -42,6 +42,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import java.util.Locale
@@ -250,19 +251,19 @@ internal fun ProjectorBlock(
         }
     }
 
-    fun attach(fileName: String) = changeProjector("Projektor konnte nicht zugeordnet werden") {
+    // Changing the projector invalidates the native cache on the next
+    // turn. It never writes the model selection, even after a slow import.
+    fun attach(fileName: String) = changeProjector(context.getString(R.string.live_vision_attach_error)) {
         val result = manager.attachProjectorFile(model.id, fileName)
-        message = projectorAttachmentMessage(result.info, result.message)
-        if (result.info != null) reloadActiveProjector(manager, context, model.id)
+        message = projectorAttachmentMessage(context, result.info, result.message)
     }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
-        changeProjector("Projektor konnte nicht übernommen werden") {
+        changeProjector(context.getString(R.string.live_vision_import)) {
             val result = ModelImport(context.applicationContext, ModelStore(context.applicationContext))
                 .attachProjector(model.id, uri) {}
-            message = projectorAttachmentMessage(result.info, result.message)
-            if (result.info != null) reloadActiveProjector(manager, context, model.id)
+            message = projectorAttachmentMessage(context, result.info, result.message)
         }
     }
 
@@ -273,7 +274,7 @@ internal fun ProjectorBlock(
         if (current.result is DownloadResult.Done) {
             attach(wanted.file.fileName)
         } else {
-            message = "Der Standard-Projektor konnte nicht geladen werden."
+            message = context.getString(R.string.live_vision_default_error)
             rev++
         }
     }
@@ -282,10 +283,9 @@ internal fun ProjectorBlock(
         attach = ::attach,
         openPicker = { picker.launch(arrayOf("*/*")) },
         detach = {
-            changeProjector("Projektor konnte nicht entfernt werden", clearMessage = false) {
+            changeProjector(context.getString(R.string.live_vision_detach_error), clearMessage = false) {
                 manager.detachProjectorOf(model.id)
-                message = "Projektor entfernt"
-                reloadActiveProjector(manager, context, model.id)
+                message = context.getString(R.string.live_vision_removed)
             }
         },
         download = { addon ->
@@ -296,7 +296,7 @@ internal fun ProjectorBlock(
     val runningDefault = (current as? ModelDownloadState.Running)
         ?.takeIf { it.modelId == waitingDefault?.file?.id }
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text("Bildverständnis", style = MaterialTheme.typography.titleSmall)
+        Text(stringResource(R.string.live_vision_title), style = MaterialTheme.typography.titleSmall)
         ProjectorStatus(info)
         ProjectorProgress(runningDefault)
         ProjectorOptions(
@@ -316,13 +316,8 @@ private suspend fun <T> readProjectorValue(default: T, read: suspend () -> T): T
         default
     }
 
-private fun projectorAttachmentMessage(info: ProjectorInfo?, message: String?): String? =
-    if (info == null) message else "Projektor zugeordnet (gilt ab der nächsten Antwort)"
-
-private suspend fun reloadActiveProjector(manager: ModelManager, context: Context, modelId: String) {
-    val path = context.filesDir.path
-    if (manager.activeLocal(path) == modelId) manager.useLocal(path, modelId)
-}
+private fun projectorAttachmentMessage(context: Context, info: ProjectorInfo?, message: String?): String? =
+    if (info == null) message else context.getString(R.string.live_vision_attached)
 
 private data class ProjectorOptionState(
     val info: ProjectorInfo?,
@@ -377,7 +372,7 @@ private fun ProjectorOptions(state: ProjectorOptionState, actions: ProjectorActi
     }
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         OutlinedButton(enabled = state.ready && state.enabled, onClick = actions.openPicker) {
-            Text("Projektor-Datei wählen")
+            Text(stringResource(R.string.live_vision_choose))
         }
         if (state.info != null) {
             OutlinedButton(enabled = state.enabled, onClick = actions.detach) { Text("Entfernen") }
@@ -470,9 +465,9 @@ internal fun ModelsScreen(manager: ModelManager, onBack: () -> Unit) {
     fun startDownload(modelId: String) {
         when (ModelDownloads.start(context, modelId)) {
             StartResult.Started -> show(null)
-            StartResult.AlreadyRunning -> show("Ein Download läuft bereits", error = true)
-            StartResult.Refused -> show("Das System hat den Download nicht gestartet", error = true)
-            StartResult.UnknownModel -> show("Unbekanntes Modell", error = true)
+            StartResult.AlreadyRunning -> show(context.getString(R.string.live_vision_running), error = true)
+            StartResult.Refused -> show(context.getString(R.string.live_vision_refused), error = true)
+            StartResult.UnknownModel -> show(context.getString(R.string.live_vision_unknown), error = true)
         }
     }
 

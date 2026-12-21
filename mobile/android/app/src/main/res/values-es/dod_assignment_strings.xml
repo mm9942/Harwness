@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_assigned_title">Asistente asignado · %1$s</string>
+    <string name="dod_assigned_finding">Hallazgo %1$s · %2$s</string>
+    <string name="dod_assigned_monitor">Seguir observando este hallazgo.</string>
+    <string name="dod_assigned_coverage">Revisar posibles lagunas de cobertura.</string>
+    <string name="dod_assigned_controls">Revisar las medidas de contención y protección.</string>
+    <string name="dod_assigned_owner">Pendiente de la decisión del propietario.</string>
+    <string name="dod_assigned_until">Válido hasta %1$s</string>
+    <string name="dod_assigned_open">Revisar la pregunta original</string>
+    <string name="dod_assigned_less">Ocultar detalles</string>
+    <string name="dod_assigned_more">Mostrar detalles de asignación</string>
+    <string name="dod_assigned_instance">Asistente %1$s\nRevisión de asignación %2$s · autorización %3$s</string>
+    <string name="dod_assigned_source">Origen %1$s\nÉpoca del coordinador %2$s · Sentinel %3$s · secuencia %4$s</string>
+    <string name="dod_assigned_rights">Esta asignación es consultiva. Responder requiere un permiso independiente y tu confirmación.</string>
+    <string name="dod_assigned_stale">No se han podido verificar juntas la asignación actual y la pregunta original.</string>
+</resources>

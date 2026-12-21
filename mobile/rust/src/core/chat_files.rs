@@ -193,7 +193,7 @@ impl MobileCore {
             scope.check(&shared.state(), &link, true)?;
             let port = link.backend.port();
             let begin = link
-                .request_with_timeout(
+                .domain_request_with_timeout(
                     FILE_REQUEST_TIMEOUT,
                     port.file_begin(FileBeginParams {
                         session_id: scope.session.clone(),
@@ -217,7 +217,7 @@ impl MobileCore {
                 source.read_exact(&mut buf[..n]).await.map_err(file_io)?;
                 scope.check(&shared.state(), &link, true)?;
                 let part = link
-                    .request_with_timeout(
+                    .domain_request_with_timeout(
                         FILE_REQUEST_TIMEOUT,
                         port.file_chunk(FileChunkParams {
                             session_id: scope.session.clone(),
@@ -243,7 +243,7 @@ impl MobileCore {
             }
             scope.check(&shared.state(), &link, true)?;
             let file = link
-                .request_with_timeout(
+                .domain_request_with_timeout(
                     FILE_REQUEST_TIMEOUT,
                     port.file_finish(FileFinishParams {
                         session_id: scope.session.clone(),
@@ -355,7 +355,7 @@ impl MobileCore {
             loop {
                 scope.check(&shared.state(), &link, false)?;
                 let part = link
-                    .request_with_timeout(
+                    .domain_request_with_timeout(
                         FILE_REQUEST_TIMEOUT,
                         link.backend.port().file_read(FileReadParams {
                             session_id: scope.session.clone(),

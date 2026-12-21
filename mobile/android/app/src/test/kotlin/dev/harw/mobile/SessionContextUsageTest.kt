@@ -13,9 +13,19 @@ import uniffi.harw_mobile_ffi.MobileApprovalQuestionOption
 import uniffi.harw_mobile_ffi.ConnectionPhase
 import uniffi.harw_mobile_ffi.MobileContextRound
 import uniffi.harw_mobile_ffi.MobileTurnContext
+import uniffi.harw_mobile_ffi.MobileRequestRole
+import uniffi.harw_mobile_ffi.MobileRequestMode
 import uniffi.harw_mobile_ffi.SessionSnapshot
 
 class SessionContextUsageTest {
+    @Test
+    fun redactedRequestModesAndRolesUseClosedLocalizedVocabularies() {
+        assertEquals(MobileRequestMode.entries.size, MobileRequestMode.entries.map { it.contextMode() }.distinct().size)
+        assertEquals(MobileRequestRole.entries.size, MobileRequestRole.entries.map { it.contextRole() }.distinct().size)
+        assertEquals(R.string.usage_role_assistant, MobileRequestRole.ASSISTANT.contextRole())
+        assertEquals(R.string.usage_mode_work, MobileRequestMode.WORK.contextMode())
+    }
+
     private val context = MobileTurnContext(
         turnId = "turn-a",
         round = MobileContextRound(

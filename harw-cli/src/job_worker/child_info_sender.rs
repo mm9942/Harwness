@@ -45,6 +45,7 @@ use harw_session_remote::{
     },
 };
 use harw_session_store::JobStore;
+use harw_protocol::internal_probe::runtime::RuntimeAttempt;
 use harw_types::{ContentDigest, NodeId, SessionId, WorkId};
 use serde::Deserialize;
 use tokio::{
@@ -52,6 +53,14 @@ use tokio::{
     time::Instant,
 };
 use zeroize::Zeroizing;
+
+#[path = "child_info_sender/channels.rs"]
+mod channels;
+#[path = "child_info_sender/enrollment.rs"]
+mod enrollment;
+#[path = "child_info_sender/maintenance.rs"]
+mod maintenance;
+pub(crate) use maintenance::sender_journal;
 
 const CONFIG_ENV: &str = "HARW_WORKER_CHILD_INFO_CONFIG";
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
@@ -76,13 +85,18 @@ struct Grant {
     grant_revision: NonZeroU64,
     policy_revision: NonZeroU64,
     lease_commitment: ContentDigest,
+    runtime: Option<RuntimeAttempt>,
     valid_until_ms: NonZeroU64,
+    #[serde(default)]
     outbox: PathBuf,
+    #[serde(default)]
     checkpoint_floor: PathBuf,
     outbound_directory: PathBuf,
     sender: Enrollment,
     recipient: Enrollment,
     route: RouteSettings,
+    /// Optional, independently provisioned fixed Internal operations.
+    channels: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -165,6 +179,22 @@ impl Grant {
         }
     }
 
+    fn local_work(&self) -> &str {
+        self.runtime.as_ref().map_or(self.work_id.as_str(), |runtime| runtime.work_id.as_str())
+    }
+
+    fn local_attempt(&self) -> u32 {
+        self.runtime.as_ref().map_or(self.attempt, |runtime| runtime.attempt).get()
+    }
+
+    fn local_epoch(&self) -> u64 {
+        self.runtime.as_ref().map_or(self.grant_revision, |runtime| runtime.epoch).get()
+    }
+
+    fn local_commitment(&self) -> ContentDigest {
+        self.runtime.as_ref().map_or(self.lease_commitment, |runtime| runtime.lease_commitment)
+    }
+
     fn names_worker(&self, work_id: &WorkId) -> bool {
         let work = match &self.recipient.role {
             Role::Owner => &self.sender.role,
@@ -174,34 +204,36 @@ impl Grant {
             && matches!(work, Role::Runtime { work_id, attempt, .. }
                 if work_id == &self.work_id && *attempt == self.attempt)
             && self.execution_session == super::durable_job_session_id(work_id)
-            && self.work_id == work_id.as_str()
+            && self.local_work() == work_id.as_str()
+            && (self.runtime.is_none() || self.channels.is_some())
     }
 
     fn matches_claim(&self, claim: &JobClaim) -> bool {
         self.names_worker(&claim.job.id)
             && claim.job.kind == JobKind::Worker
-            && claim.job.attempts.checked_add(1) == Some(self.attempt.get())
-            && self.grant_revision.get() == claim.token.epoch
-            && self.lease_commitment == claim.token.endpoint_commitment()
+            && claim.job.attempts.checked_add(1) == Some(self.local_attempt())
+            && self.local_epoch() == claim.token.epoch
+            && self.local_commitment() == claim.token.endpoint_commitment()
             && self.tenant == claim.scope.tenant().as_str()
             && self.workspace == claim.scope.workspace().as_str()
     }
 
     fn matches_record(&self, record: &StoredJob) -> bool {
         record.job.kind == JobKind::Worker
-            && self.work_id == record.job.id.as_str()
+            && self.local_work() == record.job.id.as_str()
             && self.tenant == record.scope.tenant().as_str()
             && self.workspace == record.scope.workspace().as_str()
     }
 }
 
 impl Enrollment {
-    fn verify<'wire>(
+    fn verify_for<'wire>(
         &self,
         grant: &Grant,
         issuer: &EndpointIssuerPin<'_>,
         wire: &'wire [u8],
         now: u64,
+        purpose: EndpointUse,
     ) -> Option<VerifiedEndpointCredential<'wire>> {
         let owner_epoch = grant.owner_epoch.get();
         let role = match &self.role {
@@ -233,7 +265,7 @@ impl Enrollment {
                     policy_revision: grant.policy_revision.get(),
                     valid_until_ms: grant.valid_until_ms.get(),
                 },
-                EndpointUse::SealedControl,
+                purpose,
                 now,
             )
             .ok()
@@ -367,9 +399,9 @@ impl Policy {
             && self.jobs.get(&self.work_id).is_ok_and(|record| {
                 self.grant.matches_record(&record)
                     && record.admits_endpoint_attempt(
-                        self.grant.attempt.get(),
-                        self.grant.grant_revision.get(),
-                        self.grant.lease_commitment,
+                        self.grant.local_attempt(),
+                        self.grant.local_epoch(),
+                        self.grant.local_commitment(),
                         jiff::Timestamp::now(),
                     )
             })
@@ -387,9 +419,9 @@ impl Policy {
         self.jobs
             .with_admitted_endpoint_attempt(
                 &self.work_id,
-                self.grant.attempt.get(),
-                self.grant.grant_revision.get(),
-                self.grant.lease_commitment,
+                self.grant.local_attempt(),
+                self.grant.local_epoch(),
+                self.grant.local_commitment(),
                 |record| (self.custody_current() && self.grant.matches_record(record)).then(effect),
             )
             .ok()
@@ -414,6 +446,15 @@ impl Credentials {
         VerifiedEndpointCredential<'_>,
         VerifiedEndpointCredential<'_>,
     )> {
+        self.resolve_for(grant, now, EndpointUse::SealedControl)
+    }
+
+    fn resolve_for(
+        &self, grant: &Grant, now: u64, purpose: EndpointUse,
+    ) -> Option<(
+        VerifiedEndpointCredential<'_>,
+        VerifiedEndpointCredential<'_>,
+    )> {
         let issuer = EndpointIssuerPin::from_public_key(
             grant.scope(),
             &grant.issuer,
@@ -422,10 +463,10 @@ impl Credentials {
         )
         .ok()?;
         Some((
-            grant.sender.verify(grant, &issuer, &self.sender, now)?,
+            grant.sender.verify_for(grant, &issuer, &self.sender, now, purpose)?,
             grant
                 .recipient
-                .verify(grant, &issuer, &self.recipient, now)?,
+                .verify_for(grant, &issuer, &self.recipient, now, purpose)?,
         ))
     }
 }
@@ -436,15 +477,21 @@ struct Sender {
     local: LocalNode,
     route: Route,
     onion: OnionClient,
+    sealed: Option<SealedCompletion>,
+    channels: Option<channels::Outbound>,
+    dispatch: Mutex<()>,
+}
+
+struct SealedCompletion {
     outbox: Arc<SealedChildInfoOutbox>,
     operation: [u8; 16],
     had_prior: bool,
-    dispatch: Mutex<()>,
 }
 
 pub(super) struct Mounted {
     sender: Arc<Sender>,
     stop: ConnectCancellation,
+    direct: Option<channels::Completion>,
 }
 
 impl Drop for Mounted {
@@ -457,17 +504,31 @@ pub(super) async fn mount(
     claim: &JobClaim,
     jobs: Arc<JobStore>,
     cancellation: watch::Receiver<bool>,
-) -> Option<Mounted> {
-    let path = PathBuf::from(std::env::var_os(CONFIG_ENV)?);
+) -> Result<Option<Mounted>, ()> {
+    let slot = std::env::var_os(enrollment::ENV)
+        .map(|root| enrollment::Slot::select(Path::new(&root), claim))
+        .transpose()?.flatten();
+    let (path, required) = if let Some(slot) = slot {
+        (slot.grant(claim, &jobs, cancellation.clone()).await.ok_or(())?, true)
+    } else if let Some(path) = std::env::var_os(CONFIG_ENV) {
+        (PathBuf::from(path), false)
+    } else {
+        return Ok(None);
+    };
     let claim = claim.clone();
-    let sender = Arc::new(
-        tokio::task::spawn_blocking(move || {
-            Sender::open(&path, SenderMount::Claimed(&claim), jobs, cancellation)
-        })
-        .await
-        .ok()??,
-    );
+    let sender = tokio::task::spawn_blocking(move || {
+        let mode = if required { SenderMount::Commissioned(&claim) } else { SenderMount::Claimed(&claim) };
+        Sender::open(&path, mode, jobs, cancellation)
+    }).await.ok().flatten();
+    let Some(sender) = sender.filter(|sender| sender.policy.current()) else {
+        return if required { Err(()) } else { Ok(None) };
+    };
+    let sender = Arc::new(sender);
     let stop = ConnectCancellation::new();
+    let direct = channels::start(sender.clone(), stop.clone(), false);
+    if sender.sealed.is_none() {
+        return Ok(Some(Mounted { sender, stop, direct }));
+    }
     tokio::spawn({
         let sender = sender.clone();
         let stop = stop.clone();
@@ -490,7 +551,7 @@ pub(super) async fn mount(
             }
         }
     });
-    Some(Mounted { sender, stop })
+    Ok(Some(Mounted { sender, stop, direct }))
 }
 
 /// Own a receipt-only recovery loop for an earlier process's still-live
@@ -522,10 +583,16 @@ pub(super) fn recover_on_start(
                 () = stop.cancelled() => return,
                 _ = shutdown.wait_for(|requested| *requested) => return,
                 result = mount => match result {
-                    Ok(Some(sender)) => sender,
+                    Ok(Some(sender)) => Arc::new(sender),
                     _ => return,
                 },
             };
+            // The recovery guard retains cancellation. Dropping this
+            // completion port cannot authorize any new result delivery.
+            let _recovery = channels::start(sender.clone(), stop.clone(), true);
+            if sender.sealed.is_none() {
+                return;
+            }
             loop {
                 tokio::select! {
                     biased;
@@ -555,7 +622,7 @@ pub(super) fn recover_on_start(
 impl Mounted {
     /// Stage only the existing, persisted final assistant text for this
     /// configured worker. Delivery cannot change the job outcome.
-    pub(super) async fn publish_completed(&self, outcome: &JobOutcome) {
+    pub(super) async fn publish_completed(mut self, outcome: &JobOutcome, remaining: Duration) {
         let JobOutcome::Succeeded { result } = outcome else {
             return;
         };
@@ -563,7 +630,18 @@ impl Mounted {
             return;
         };
         let text = text.trim();
-        if text.is_empty() || text.len() > CHILD_INFO_MAX_TEXT_BYTES || self.sender.had_prior {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(direct) = self.direct.take() {
+            direct.finish(text, remaining).await;
+        } else {
+            self.publish_child_info(text).await;
+        }
+    }
+
+    async fn publish_child_info(&self, text: &str) {
+        if text.len() > CHILD_INFO_MAX_TEXT_BYTES || self.sender.sealed.as_ref().is_none_or(|sealed| sealed.had_prior) {
             return;
         }
         let text = text.to_owned();
@@ -588,12 +666,45 @@ impl Mounted {
 #[derive(Clone, Copy)]
 enum SenderMount<'a> {
     Claimed(&'a JobClaim),
+    Commissioned(&'a JobClaim),
     ReceiptRecovery,
 }
 
 enum PendingSend {
     Submit([u8; 16]),
     Receipt,
+}
+
+/// One user-visible completion per logical attempt. Credential versions,
+/// grant revisions and owner restarts can change the envelope, never this
+/// operation. Preserve the legacy comparison for retained frames only.
+fn completion_operation(grant: &Grant) -> Option<[u8; 16]> {
+    let bytes = serde_json::to_vec(&(
+        "harw.worker.sealed-completion/v2",
+        &grant.deployment,
+        &grant.tenant,
+        &grant.workspace,
+        &grant.issuer,
+        &grant.sender.session,
+        &grant.recipient.session,
+        &grant.work_id,
+        grant.attempt,
+    )).ok()?;
+    let operation: [u8; 16] = ContentDigest::of(&bytes).as_bytes()[..16].try_into().ok()?;
+    (operation != [0; 16]).then_some(operation)
+}
+
+fn legacy_message_id(context: ContentDigest) -> [u8; 16] {
+    let mut legacy = [0; 16];
+    let bytes = [b"harw:worker:sealed-completion:v1\0".as_slice(), context.as_bytes()].concat();
+    legacy.copy_from_slice(&ContentDigest::of(&bytes).as_bytes()[..16]);
+    legacy
+}
+
+fn fresh_message_id(operation: [u8; 16]) -> Option<[u8; 16]> {
+    let mut id = [0; 16];
+    getrandom::fill(&mut id).ok()?;
+    (id != [0; 16] && id != operation).then_some(id)
 }
 
 impl Sender {
@@ -607,8 +718,10 @@ impl Sender {
         private_directory(directory)?;
         let (config_pin, raw) = Pin::read(path, MAX_CONFIG_BYTES)?;
         let grant: Grant = toml::from_str(std::str::from_utf8(&raw).ok()?).ok()?;
-        let work_id = WorkId::try_from_str(&grant.work_id).ok()?;
+        let work_id = WorkId::try_from_str(grant.local_work()).ok()?;
         match mode {
+            SenderMount::Commissioned(claim) if grant.runtime.is_none()
+                || grant.channels.is_none() || !grant.matches_claim(claim) => return None,
             SenderMount::Claimed(claim) if !grant.matches_claim(claim) => return None,
             SenderMount::ReceiptRecovery if !grant.names_worker(&work_id) => return None,
             _ => {}
@@ -642,20 +755,24 @@ impl Sender {
             .ok()?,
         };
         let now = unix_ms()?;
-        let _ = credentials.resolve(&grant, now)?;
         let context = grant.context().commitment().ok()?;
-        let mut operation = [0; 16];
-        operation.copy_from_slice(
-            &ContentDigest::of(
-                &[
-                    b"harw:worker:sealed-completion:v1\0".as_slice(),
-                    context.as_bytes(),
-                ]
-                .concat(),
-            )
-            .as_bytes()[..16],
-        );
         let route = grant.route.target(&grant, route_key.to_vec())?;
+        let channels = match &grant.channels {
+            None => {
+                if grant.outbox.as_os_str().is_empty() || grant.checkpoint_floor.as_os_str().is_empty() {
+                    return None;
+                }
+                credentials.resolve(&grant, now)?;
+                None
+            }
+            Some(path) => {
+                if !matches!(route, Route::Direct(_)) || !matches!(grant.recipient.role, Role::Owner) {
+                    return None;
+                }
+                credentials.resolve_for(&grant, now, EndpointUse::Direct)?;
+                Some(channels::Outbound::load(path, &grant, context, jobs.root())?)
+            }
+        };
         let hub = crate::secret_store::authhub_client(&grant.infrastructure).ok()?;
         let signer = AuthHubNodeSigner::for_service(
             Arc::new(crate::session_listener::HubSign(hub)),
@@ -700,8 +817,14 @@ impl Sender {
             observed_ms: now,
             observed_at: Instant::now(),
         });
-        let outbox = policy
-            .with_lease(|| {
+        let sealed = if let Some(channel) = &channels {
+            if !policy.current() || (matches!(mode, SenderMount::ReceiptRecovery) && !channel.has_pending()) {
+                return None;
+            }
+            None
+        } else {
+            let operation = completion_operation(&policy.grant)?;
+            let outbox = policy.with_lease(|| {
                 let outbox = SealedChildInfoOutbox::reconcile_interrupted(
                     &policy.grant.outbox,
                     &policy.grant.checkpoint_floor,
@@ -716,7 +839,9 @@ impl Sender {
                 Some(outbox)
             })
             .flatten()?;
-        let had_prior = outbox.has_staged_history().ok()?;
+            let had_prior = outbox.has_staged_history().ok()?;
+            Some(SealedCompletion { outbox: Arc::new(outbox), operation, had_prior })
+        };
         let onion = OnionClient::launch(&OnionClientConfig::new(state, cache)).ok()?;
         Some(Self {
             policy,
@@ -724,17 +849,17 @@ impl Sender {
             local,
             route,
             onion,
-            outbox: Arc::new(outbox),
-            operation,
-            had_prior,
+            sealed,
+            channels,
             dispatch: Mutex::new(()),
         })
     }
 
     fn stage(&self, text: &str, stop: &ConnectCancellation) -> bool {
+        let Some(sealed) = self.sealed.as_ref() else { return false; };
         self.policy
             .with_lease(|| {
-                if stop.is_cancelled() || self.outbox.has_staged_history().ok()? {
+                if stop.is_cancelled() || sealed.outbox.has_staged_history().ok()? {
                     return None;
                 }
                 let grant = &self.policy.grant;
@@ -748,18 +873,18 @@ impl Sender {
                     recipient: &recipient,
                     context: &context,
                 };
-                let info = SealedChildInfo::new(self.operation, text).ok()?;
+                let info = SealedChildInfo::new(sealed.operation, text).ok()?;
                 let expires = now
                     .saturating_add(CHILD_INFO_MAX_LIFETIME_MS)
                     .min(sender.valid_until_ms())
                     .min(recipient.valid_until_ms())
                     .min(grant.valid_until_ms.get());
-                self.outbox
+                sealed.outbox
                     .stage(
                         &destination,
                         &self.credentials.signer,
                         &info,
-                        self.operation,
+                        fresh_message_id(sealed.operation)?,
                         now,
                         expires,
                     )
@@ -770,12 +895,13 @@ impl Sender {
     }
 
     async fn retry(&self, stop: &ConnectCancellation, timeout: Duration) -> bool {
+        let Some(sealed) = self.sealed.as_ref() else { return false; };
         let _serial = self.dispatch.lock().await;
         let status = {
             let policy = self.policy.clone();
-            let outbox = self.outbox.clone();
+            let outbox = sealed.outbox.clone();
             let stop = stop.clone();
-            let operation = self.operation;
+            let operation = sealed.operation;
             tokio::task::spawn_blocking(move || {
                 if stop.is_cancelled() || !policy.current() {
                     return None;
@@ -783,10 +909,18 @@ impl Sender {
                 policy
                     .with_lease(|| {
                         let status = outbox.status_after_unsent_expiry(policy.time()?).ok()?;
-                        let id = (status == SealedChildInfoOutboxStatus::Ready)
-                            .then(|| outbox.ready_message_id().ok())
-                            .flatten()
-                            .filter(|id| *id == operation);
+                        let id = if status == SealedChildInfoOutboxStatus::Ready {
+                            let grant = &policy.grant;
+                            let expected = SealedChildInfo::delivery_id_for(
+                                &grant.sender.session,
+                                &grant.recipient.session,
+                                operation,
+                            ).ok()?;
+                            let legacy = legacy_message_id(grant.context().commitment().ok()?);
+                            Some(outbox.ready_message_for(&expected, Some(legacy)).ok()?)
+                        } else {
+                            None
+                        };
                         Some((status, id))
                     })
                     .flatten()
@@ -805,8 +939,9 @@ impl Sender {
     }
 
     async fn reconcile_retained_receipt(&self, stop: &ConnectCancellation) -> bool {
+        let Some(sealed) = self.sealed.as_ref() else { return false; };
         let policy = self.policy.clone();
-        let outbox = self.outbox.clone();
+        let outbox = sealed.outbox.clone();
         let cancelled = stop.clone();
         let unresolved = tokio::task::spawn_blocking(move || {
             if cancelled.is_cancelled() {
@@ -834,6 +969,7 @@ impl Sender {
         stop: &ConnectCancellation,
         timeout: Duration,
     ) -> bool {
+        let Some(sealed) = self.sealed.as_ref() else { return false; };
         let Some(now) = self.policy.time() else {
             return false;
         };
@@ -866,13 +1002,13 @@ impl Sender {
                 match delivery {
                     PendingSend::Submit(id) => {
                         let _ = sender
-                            .submit_pending(&self.outbox, &destination, id, timeout, stop, current)
+                            .submit_pending(&sealed.outbox, &destination, id, timeout, stop, current)
                             .await;
                     }
                     PendingSend::Receipt => {
                         let _ = sender
                             .reconcile_pending(
-                                self.outbox.clone(),
+                                sealed.outbox.clone(),
                                 &destination,
                                 timeout,
                                 stop,
@@ -889,13 +1025,13 @@ impl Sender {
                 match delivery {
                     PendingSend::Submit(id) => {
                         let _ = sender
-                            .submit_pending(&self.outbox, &destination, id, timeout, stop, current)
+                            .submit_pending(&sealed.outbox, &destination, id, timeout, stop, current)
                             .await;
                     }
                     PendingSend::Receipt => {
                         let _ = sender
                             .reconcile_pending(
-                                self.outbox.clone(),
+                                sealed.outbox.clone(),
                                 &destination,
                                 timeout,
                                 stop,

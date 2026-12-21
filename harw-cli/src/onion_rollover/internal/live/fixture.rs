@@ -19,7 +19,8 @@ use harw_protocol::onion_rollover::{
 };
 use harw_session_remote::{
     ConnectionProfile,
-    rollover::{LocatorAuthority, RolloverEnrollment, RoutePinStore},
+    internal_probe::InternalRecipient,
+    rollover::{LocatorAuthority, PinMount, RolloverEnrollment},
 };
 use harw_types::{ContentDigest, NodeId, TenantId};
 use serde_json::json;
@@ -117,7 +118,9 @@ pub(super) struct Deployment {
     config: PathBuf,
     directory: PathBuf,
     exchange: PathBuf,
-    pins: RoutePinStore,
+    pins: PathBuf,
+    floor: PathBuf,
+    enrollment: RolloverEnrollment,
 }
 
 impl Deployment {
@@ -235,8 +238,10 @@ impl Deployment {
             pin,
             LocatorGeneration::FIRST,
         )?;
-        let pins = RoutePinStore::provision(&root.join("peer-pins"), enrollment)?;
-        Ok(Self {
+        let pins = root.join("peer-pins");
+        let floor = root.join("peer-independent-floor");
+        DirBuilder::new().mode(0o700).create(&floor)?;
+        let installed = Self {
             genesis,
             next,
             intake,
@@ -249,8 +254,44 @@ impl Deployment {
             directory,
             exchange: exchange.join(OFFER_FILE),
             pins,
+            floor,
+            enrollment,
             receipt: root.join("peer-confirmed.json"),
-        })
+        };
+        drop(installed.mount(PinMount::ProvisionIfAbsent)?);
+        Ok(installed)
+    }
+
+    fn mount(&self, mode: PinMount) -> TestResult<InternalRecipient> {
+        let owner = crate::attach_cmd::hosted::FileCheckpointOwner::open(
+            &self.floor,
+            self.enrollment.scope(),
+            mode == PinMount::ProvisionIfAbsent,
+            || true,
+        )?;
+        Ok(InternalRecipient::mount(
+            &self.pins,
+            self.enrollment.clone(),
+            Arc::new(owner),
+            mode,
+        )?)
+    }
+
+    pub(super) fn recipient(&self) -> TestResult<InternalRecipient> {
+        self.mount(PinMount::Existing)
+    }
+
+    pub(super) fn retained_stage(
+        &self,
+    ) -> TestResult<harw_protocol::onion_rollover::CandidateResponse> {
+        let bytes = std::fs::read(self.pins.join("routes-v1.json"))?;
+        let document: serde_json::Value = serde_json::from_slice(&bytes)?;
+        Ok(serde_json::from_value(
+            document
+                .get("internal_stage")
+                .ok_or("missing durable probe")?
+                .clone(),
+        )?)
     }
 
     fn load(
@@ -302,19 +343,18 @@ impl Deployment {
         assert!(state.decision.is_none());
         assert_eq!((state.progress.required, state.progress.staged), (1, 0));
         assert_eq!(state.progress.committed, 0);
-        let current = self.pins.current()?;
-        let staged = self.pins.stage(current.revision(), state.offer.clone())?;
+        let mut recipient = self.recipient()?;
+        let current = recipient.current()?;
+        let staged = recipient.ingest(&state)?;
         assert!(staged.active() == current.active());
         assert!(staged.pending() == Some(&state.offer));
         let checkpoint = state.offer.offer.staged_checkpoint(self.anchor)?;
         assert_eq!(&staged.checkpoint().retained_bytes()[32..], &checkpoint);
         assert_eq!(state.offer.offer.candidate.generation, 2);
         assert!(state.offer.offer.candidate.locator == self.next.to_string());
-        assert!(
-            self.pins
-                .stage(current.revision(), state.offer.clone())
-                .is_err()
-        );
+        assert!(self.recipient().is_err());
+        drop(recipient);
+        assert!(self.recipient()?.current()?.checkpoint() == staged.checkpoint());
         Ok(state.offer)
     }
 
@@ -342,6 +382,10 @@ impl Deployment {
     pub(super) fn verify_reopen(&self) -> TestResult {
         let ack = CommittedAck::from_wire(&std::fs::read(&self.receipt)?)?;
         let id = ack.decision_digest;
+        let committed = self.recipient()?.current()?;
+        assert!(committed.active_record() == id);
+        assert!(committed.active().locator() == &self.next);
+        assert!(!committed.is_recovering() && committed.pending().is_none());
         let mut config: serde_json::Value = serde_json::from_slice(&std::fs::read(&self.config)?)?;
         config["provision"] = false.into();
         config["retained_checkpoint"] = json!(checkpoint(self.anchor, id, id, 2, None));

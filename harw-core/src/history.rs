@@ -410,7 +410,14 @@ impl ConversationHistory {
     /// nie an das Modell und erscheinen nur als Platzhalter im Text.
     #[must_use]
     pub fn to_model_messages(&self) -> Vec<ModelMessage> {
+        self.messages_and_file_data_bytes().0
+    }
+
+    /// Count only bytes appended from the typed, immutable file snapshots.
+    /// A literal prompt containing matching markers still counts as history.
+    pub(crate) fn messages_and_file_data_bytes(&self) -> (Vec<ModelMessage>, u64) {
         let mut out = Vec::with_capacity(self.items.len());
+        let mut file_bytes = 0u64;
         let mut pending_images = Vec::new();
         let mut pending_labels = Vec::new();
         for item in &self.items {
@@ -432,10 +439,12 @@ impl ConversationHistory {
                     text: {
                         let mut text = flatten_text(&m.content);
                         if !m.file_context.is_empty() {
+                            let literal = text.len();
                             if !text.is_empty() {
                                 text.push_str("\n\n");
                             }
                             crate::context_budget::append_user_file_data(&mut text, &m.file_context);
+                            file_bytes = file_bytes.saturating_add((text.len() - literal) as u64);
                         }
                         text
                     },
@@ -493,7 +502,7 @@ impl ConversationHistory {
                 images: pending_images,
             });
         }
-        out
+        (out, file_bytes)
     }
 
     #[must_use]

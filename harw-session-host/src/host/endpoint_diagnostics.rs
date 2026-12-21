@@ -126,6 +126,59 @@ mod client_onion {
     use super::*;
     use crate::{HostConnection, SessionHost, listeners::ListenerAdmission};
 
+    impl SessionHost {
+        /// Only a mounted trusted registry can support an endpoint visit.
+        #[must_use]
+        pub fn endpoint_memberships_available(&self) -> bool {
+            self.inner.user_memberships.get().is_some() && !self.inner.is_draining()
+        }
+    }
+
+    impl HostConnection {
+        /// Resolve the exact human authenticated by this Client transport.
+        /// This supplies identity evidence only. Each endpoint still grants
+        /// access independently, including to a second device of that user.
+        #[doc(hidden)]
+        pub fn endpoint_member(&self) -> Option<VerifiedUserMembership> {
+            let id = self.identity();
+            if !self.ordinary_presence || self.transport_admission.is_none()
+                || !self.granted().is_ok_and(|caps| caps.observe)
+                || !self.identity_is_current() || self.host.is_draining()
+                || id.zone != TrustZone::Remote || id.strength != AuthStrength::MutualTls
+                || id.principal.kind() != PrincipalKind::Human
+                || id.principal.surface() != IngressSurface::Gateway || id.agent.is_some()
+                || !id.device.as_ref().is_some_and(|device| id.principal.id() == format!("device:{device}"))
+            {
+                return None;
+            }
+            self.host.user_memberships.get()?.resolve_current(id).ok().flatten().filter(|binding| {
+                binding.matches(id) && binding.issued_revision != 0 && binding.key_fingerprint != [0; 32]
+            })
+        }
+
+        #[doc(hidden)]
+        pub fn endpoint_member_current(&self, binding: &VerifiedUserMembership) -> bool {
+            self.host.user_memberships.get().is_some_and(|registry| {
+                registry.binding_is_current(binding).unwrap_or(false)
+            })
+        }
+
+        #[doc(hidden)]
+        pub fn with_endpoint_members(
+            &self,
+            members: &[VerifiedUserMembership],
+            write: &mut dyn FnMut() -> Result<(), harw_protocol::PortError>,
+        ) -> Result<(), harw_protocol::PortError> {
+            if !members.first().is_some_and(|member| member.matches(self.identity()))
+                || !self.identity_is_current() || self.host.is_draining()
+            {
+                return Err(harw_protocol::PortError::Revoked);
+            }
+            self.host.user_memberships.get().ok_or(harw_protocol::PortError::Revoked)?
+                .with_endpoint_members(members, write)
+        }
+    }
+
     pub(super) struct ClientEndpoint {
         host: SessionHost,
         scope: EndpointDiagnosticScope,

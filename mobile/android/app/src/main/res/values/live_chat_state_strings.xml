@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="live_chat_not_active">The session is offline.</string>
+    <string name="live_chat_no_manage">The server does not support session management.</string>
+    <string name="live_chat_no_control">Changing models requires the Full profile.</string>
+    <string name="live_chat_reloading">Reloading the reply…</string>
+    <string name="live_chat_sync">Checking reply status…</string>
+    <string name="live_chat_pending">Waiting for approval.</string>
+    <string name="live_chat_streaming">Receiving the reply…</string>
+    <string name="live_chat_generating">Preparing a reply. No reply text has arrived yet.</string>
+    <string name="live_chat_after_reply">Write now and send after the reply</string>
+    <string name="live_chat_compose">Message Harw</string>
+    <string name="live_chat_offline">Read only until reconnected</string>
+    <string name="live_chat_held">Write now and send once the session is free</string>
+    <string name="live_chat_readonly">Read only. The server does not accept input here.</string>
+    <string name="live_chat_on_device">Running on this device</string>
+    <string name="live_chat_on_gateway">Running on gateway</string>
+    <string name="live_chat_in_terminal">Open in terminal</string>
+    <string name="live_chat_in_job">In use by a job</string>
+    <string name="live_chat_busy">In use</string>
+    <string name="live_chat_terminal_lock">This session is open in the terminal. Sending is paused until it is released there.</string>
+    <string name="live_chat_job_lock">A job is writing to this session. Sending is paused.</string>
+    <string name="live_chat_unknown_lock">This session is in use. Sending is paused.</string>
+    <string name="live_chat_local_running">A reply is in progress on this device.</string>
+    <string name="live_chat_gateway_running">A turn is running on the gateway. You can follow along.</string>
+    <string name="live_chat_readonly_banner">This session is read only.</string>
+</resources>

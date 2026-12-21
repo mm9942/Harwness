@@ -36,6 +36,7 @@ struct Peer {
 struct Lease {
     original_request_started: Instant,
     until: Instant,
+    grant_issued: Option<NonZeroU64>,
     view: CandidateAuthorityView,
     members: BTreeSet<Member>,
     services: BTreeMap<(Role, PeerBinding), Peer>,
@@ -74,8 +75,18 @@ impl Trust {
         !self.stop.is_cancelled() && self.network.is_current()
     }
 
-    pub(super) fn prepared(&self) {
-        self.prepared.store(true, Ordering::Release);
+    /// A durable preparation belongs to the exact grant that existed when
+    /// the predecessor revision was selected. A replacement using identical
+    /// public keys must not inherit a prior preparation after a restart.
+    pub(super) fn prepared_at(&self, revision: u64) -> Result<()> {
+        self.granted(|lease| {
+            if lease.grant_issued?.get() > revision || revision > lease.view.original.revision {
+                return None;
+            }
+            self.prepared.store(true, Ordering::Release);
+            Some(())
+        })
+        .ok_or(Error::Denied)
     }
 
     pub(super) fn revoke(&self) {
@@ -174,25 +185,41 @@ impl Trust {
         if !members.contains(&view.owner) {
             return Err(Error::Denied);
         }
-        if let CandidateGrant::Current(grant) = &view.grant {
+        let mut active = view.status.candidates.iter().filter(|row| {
+            row.grant.endpoint == self.local
+                && row.grant.role == Role::HubCandidate
+                && row.revoked.is_none()
+        });
+        let grant_issued = if let CandidateGrant::Current(grant) = &view.grant {
+            let membership = active.next().ok_or(Error::Denied)?;
             if grant.role != Role::HubCandidate
                 || grant.host != view.owner
                 || grant.endpoint != self.local
                 || grant.worker_epoch.is_some()
-                || !view
-                    .status
-                    .candidates
-                    .iter()
-                    .any(|row| row.revoked.is_none() && &row.grant == grant)
+                || &membership.grant != grant
+                || membership.issued > view.original.revision
+                || active.next().is_some()
             {
                 return Err(Error::Denied);
             }
-        }
+            Some(NonZeroU64::new(membership.issued).ok_or(Error::Denied)?)
+        } else {
+            if active.next().is_some() {
+                return Err(Error::Denied);
+            }
+            None
+        };
         let mut lease = self.lease.lock().map_err(|_| Error::Unavailable)?;
         if !self.network_current() || Instant::now() >= until {
             return Err(Error::AuthorityExpired);
         }
         if let Some(old) = lease.as_ref() {
+            if old.grant_issued.is_some() && old.grant_issued != grant_issued {
+                // This covers withdrawal and revocation followed by reissue
+                // between refreshes, even if the role and keys look identical.
+                self.revoke();
+                return Err(Error::Denied);
+            }
             if old.view.owner != view.owner
                 || old.original_request_started >= started
                 || old.view.original.revision > view.original.revision
@@ -204,6 +231,7 @@ impl Trust {
         *lease = Some(Lease {
             original_request_started: started,
             until,
+            grant_issued,
             view,
             members,
             services,

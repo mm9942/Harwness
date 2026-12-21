@@ -18,10 +18,9 @@
 //! - stdio-Server: `Permission::ExecuteProcess` ([`require_permission`]), da
 //!   der Aufruf Code in einem lokalen Fremdprozess ausführt.
 //!
-//! Der Serverprozess bzw. die HTTP-Session selbst entsteht bereits beim
-//! Verbinden, also außerhalb jeder Sandbox-Prüfung — der Integrator
-//! entscheidet über die Konfiguration, welche Server überhaupt gestartet
-//! werden.
+//! Die Runtime prüft auch den Verbindungsaufbau und liefert nur vorab
+//! zugelassene Endpunkte und isolierte Prozesskommandos. Direkte Aufrufer
+//! von `connect` müssen diese Prüfung vor dem Aufruf selbst vornehmen.
 //!
 //! # Fehlerbild
 //! Fachliche Tool-Fehler (`isError: true`) und Transportfehler werden als
@@ -43,7 +42,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
 
 use crate::stdio::McpStdioClient;
-use crate::{McpClient, McpContent, McpError, McpResult, McpTool};
+use crate::{McpClient, McpContent, McpResult, McpTool};
 
 /// Obergrenze der an das Modell gereichten Tool-Ausgabe in Bytes.
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
@@ -64,6 +63,12 @@ pub enum McpEndpoint {
         /// Optionales Bearer-Token; wird nie geloggt oder im `Debug` gezeigt.
         token: Option<Vec<u8>>,
     },
+    /// Explicit local Harwness principal. This credential is restricted to
+    /// the fixed loopback socket and the listener's /mcp path.
+    LocalListener {
+        address: std::net::SocketAddr,
+        token: Vec<u8>,
+    },
     /// Lokaler Serverprozess, der MCP über stdin/stdout spricht.
     Stdio {
         /// Auszuführendes Programm.
@@ -73,26 +78,29 @@ pub enum McpEndpoint {
         /// Zusätzliche Umgebungsvariablen.
         env: Vec<(String, String)>,
     },
+    /// Runtime-only sandbox plan with a read-only workspace. Never fall
+    /// back to running the requested executable directly.
+    IsolatedStdio {
+        command: String,
+        args: Vec<String>,
+        workspace: std::path::PathBuf,
+    },
 }
 
 impl fmt::Debug for McpEndpoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Http { url, token } => f
+            Self::Http { token, .. } => f
                 .debug_struct("Http")
-                .field("url", url)
-                .field("token", &token.as_ref().map(|_| "<redacted>"))
-                .finish(),
-            // Umgebungswerte können Geheimnisse enthalten: nur die Schlüssel zeigen.
-            Self::Stdio { command, args, env } => f
+                .field("authenticated", &token.is_some())
+                .finish_non_exhaustive(),
+            Self::LocalListener { .. } => f.write_str("LocalListener { .. }"),
+            Self::Stdio { args, env, .. } => f
                 .debug_struct("Stdio")
-                .field("command", command)
-                .field("args", args)
-                .field(
-                    "env_keys",
-                    &env.iter().map(|(key, _)| key.as_str()).collect::<Vec<_>>(),
-                )
-                .finish(),
+                .field("argument_count", &args.len())
+                .field("env_count", &env.len())
+                .finish_non_exhaustive(),
+            Self::IsolatedStdio { .. } => f.write_str("IsolatedStdio { .. }"),
         }
     }
 }
@@ -118,8 +126,14 @@ impl Connection {
     async fn open(endpoint: &McpEndpoint) -> McpResult<Self> {
         match endpoint {
             McpEndpoint::Http { url, token } => Ok(Self::Http(McpClient::new(url, token.clone())?)),
+            McpEndpoint::LocalListener { address, token } => Ok(Self::Http(
+                McpClient::local_listener(*address, token.clone())?,
+            )),
             McpEndpoint::Stdio { command, args, env } => Ok(Self::Stdio(
                 McpStdioClient::spawn(command, args, env).await?,
+            )),
+            McpEndpoint::IsolatedStdio { command, args, .. } => Ok(Self::Stdio(
+                McpStdioClient::spawn(command, args, &[]).await?,
             )),
         }
     }
@@ -159,7 +173,9 @@ enum Authority {
     /// Netzwerkzugriff auf genau diesen Host.
     Network { host: String },
     /// Ausführung eines lokalen Prozesses.
-    Process,
+    Process {
+        workspace: Option<std::path::PathBuf>,
+    },
 }
 
 /// Geteilter Zustand eines verbundenen Servers.
@@ -198,16 +214,8 @@ impl McpToolExecutor {
         };
         match result {
             Ok(content) => ToolOutput::text(render_content(&content)),
-            Err(McpError::ToolCallFailed(content)) => {
-                let rendered = render_content(&content);
-                if rendered.is_empty() {
-                    ToolOutput::error(format!("{}: MCP tool reported an error", self.name))
-                } else {
-                    ToolOutput::error(format!("{}: {rendered}", self.name))
-                }
-            }
             Err(error) => {
-                tracing::warn!(tool = %self.name, %error, "mcp.tool_call.failed");
+                tracing::warn!(%error, "mcp.tool_call.failed");
                 ToolOutput::error(format!("{}: {error}", self.name))
             }
         }
@@ -222,9 +230,29 @@ impl ToolExecutor for McpToolExecutor {
     ) -> ToolExecutorFuture<'a> {
         Box::pin(async move {
             let denied = match &self.server.authority {
-                Authority::Network { host } => require_host_access(context, host, &self.name),
-                Authority::Process => {
-                    require_permission(context, Permission::ExecuteProcess, &self.name)
+                Authority::Network { host } => {
+                    if !context
+                        .sandbox()
+                        .network_scope()
+                        .hosts()
+                        .any(|entry| entry.eq_ignore_ascii_case(host))
+                    {
+                        return Ok(ToolOutput::error(
+                            "MCP host is outside the explicit network scope",
+                        ));
+                    }
+                    require_host_access(context, host, &self.name)
+                }
+                Authority::Process { workspace } => {
+                    if workspace
+                        .as_deref()
+                        .is_some_and(|root| root != context.sandbox().workspace().canonical_root())
+                    {
+                        return Ok(ToolOutput::error("MCP workspace changed"));
+                    }
+                    require_permission(context, Permission::ExecuteProcess, &self.name).or_else(
+                        || require_permission(context, Permission::ReadWorkspace, &self.name),
+                    )
                 }
             };
             if let Some(denied) = denied {
@@ -401,19 +429,23 @@ async fn open_and_list(
 /// Leitet die für Aufrufe erforderliche Autorität aus dem Endpunkt ab.
 fn authority_for(endpoint: &McpEndpoint) -> Result<Authority, String> {
     match endpoint {
-        McpEndpoint::Http { url, .. } => {
-            let parsed = url::Url::parse(url).map_err(|error| format!("invalid URL: {error}"))?;
-            let host = parsed
-                .host_str()
-                .ok_or_else(|| "URL has no host".to_owned())?;
+        McpEndpoint::Http { url, token } => {
+            let host =
+                crate::endpoint_host(url, token.is_some()).map_err(|error| error.to_string())?;
+            Ok(Authority::Network { host })
+        }
+        McpEndpoint::LocalListener { address, .. } => {
+            if !address.ip().is_loopback() || address.port() == 0 {
+                return Err("unavailable local listener".into());
+            }
             Ok(Authority::Network {
-                host: host
-                    .trim_start_matches('[')
-                    .trim_end_matches(']')
-                    .to_owned(),
+                host: address.ip().to_string(),
             })
         }
-        McpEndpoint::Stdio { .. } => Ok(Authority::Process),
+        McpEndpoint::Stdio { .. } => Ok(Authority::Process { workspace: None }),
+        McpEndpoint::IsolatedStdio { workspace, .. } => Ok(Authority::Process {
+            workspace: Some(workspace.clone()),
+        }),
     }
 }
 
@@ -455,10 +487,22 @@ fn select_tools(
     listed: Vec<McpTool>,
     warnings: &mut Vec<String>,
 ) -> Vec<(String, McpTool)> {
+    // Distinct remote names must never silently select the first normalized
+    // spelling. Drop the whole colliding group, including duplicate entries.
+    let mut counts = BTreeMap::new();
+    for tool in &listed {
+        *counts.entry(sanitize_segment(&tool.name)).or_insert(0usize) += 1;
+    }
+    if counts.values().any(|count| *count > 1) {
+        warnings.push("MCP server advertised ambiguous tool names".to_owned());
+    }
     let mut matched = vec![false; server.allowed_tools.len()];
     let mut selected = Vec::new();
     for tool in listed {
         let sanitized = sanitize_segment(&tool.name);
+        if counts.get(&sanitized) != Some(&1) {
+            continue;
+        }
         let allowed = server.allowed_tools.is_empty()
             || server
                 .allowed_tools
@@ -777,6 +821,18 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_normalized_tools_never_select_a_remote_winner() {
+        let mut warnings = Vec::new();
+        let selected = select_tools(
+            &server("srv", &["read_file"]),
+            vec![tool("read-file"), tool("read_file")],
+            &mut warnings,
+        );
+        assert!(selected.is_empty());
+        assert!(!warnings.is_empty());
+    }
+
+    #[test]
     fn spec_uses_prefixed_description_and_input_schema() -> TestResult {
         let mut mcp_tool = tool("echo");
         mcp_tool.input_schema = json!({
@@ -826,17 +882,17 @@ mod tests {
     #[test]
     fn debug_redacts_token_and_env_values() {
         let http = McpEndpoint::Http {
-            url: "https://example.com/mcp".to_owned(),
+            url: "https://example.com/secret-endpoint".to_owned(),
             token: Some(b"secret-token".to_vec()),
         };
         let stdio = McpEndpoint::Stdio {
-            command: "srv".to_owned(),
-            args: Vec::new(),
+            command: "secret-path".to_owned(),
+            args: vec!["secret-argument".to_owned()],
             env: vec![("API_KEY".to_owned(), "secret-value".to_owned())],
         };
         let rendered = format!("{http:?} {stdio:?}");
         assert!(!rendered.contains("secret"));
-        assert!(rendered.contains("API_KEY"));
+        assert!(!rendered.contains("API_KEY"));
     }
 
     #[test]
@@ -975,7 +1031,9 @@ for line in sys.stdin:
             .get("mcp.fake.fail")
             .ok_or(TestError::Missing("fail executor"))?;
         match fail.invoke(Value::Null).await {
-            ToolOutput::Error { message } => assert_eq!(message, "mcp.fake.fail: kaputt"),
+            ToolOutput::Error { message } => {
+                assert_eq!(message, "mcp.fake.fail: MCP tool call reported an error")
+            }
             other => return Err(TestError::Unexpected(format!("{other:?}"))),
         }
 

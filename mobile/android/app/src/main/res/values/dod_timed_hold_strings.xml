@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_timed_hold">At %1$s, Warden planned release at %2$s. Actual release is unverified.</string>
+</resources>

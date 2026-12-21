@@ -1,4 +1,4 @@
-//! Resolve one explicitly named Personal UIA fact for a sealed foreground turn.
+//! Resolve an explicit, bounded memory selection for a sealed foreground turn.
 //! A memory grant never conveys transport or conversation authority.
 
 use std::{path::Path, sync::Arc};
@@ -14,7 +14,8 @@ use harw_runtime::{
     },
     personal_recall::{
         CurrentFactAccess, MemoryStorageScope, PersonalFactNamespace, PersonalRecallAuthority,
-        PersonalRecallCheck, PersonalRecallCommitGate, PersonalRecallSendCheck, ProcessorDestination,
+        PersonalRecallCheck, PersonalRecallCommitGate, PersonalRecallSendCheck, PersonalRecallSelection,
+        PersonalSpaceAuthority, PersonalSpaceDisclosure, ProcessorDestination,
         RemoteProcessingAuthority, processor_route_for_config,
     },
 };
@@ -27,7 +28,7 @@ use harw_types::{ContentDigest, IngressSurface, ItemId, PermissionTier, Principa
 use jiff::Timestamp;
 
 use crate::personal_uia_memory::{
-    MemoryRecord, PERSONA_DISCLOSURE_SLOT, RecallDirectory, valid_fact_name,
+    MemoryRecord, PERSONA_DISCLOSURE_SLOT, RecallDirectory, SpaceSelection, valid_fact_name,
 };
 
 /// The exact local profile and runtime layering that constructed the
@@ -73,6 +74,12 @@ impl ProcessorRoutePolicy {
 
     fn matches(&self, request: &Request) -> bool {
         let route = &request.target.model_route;
+        if !request.record.is_active()
+            || !crate::personal_uia_lifecycle::hosted_here(&self.spec.home, &request.record)
+            || !request.record.lifecycle.visible_at(request.target.instance.coordinator.epoch)
+        {
+            return false;
+        }
         self.load().is_ok_and(|config| {
             processor_route_for_config(
                 &config,
@@ -106,16 +113,21 @@ fn selection(text: &str) -> Result<Selection<'_>, PortError> {
             fact: None,
             persona: true,
         }),
-        "/recall" | "/recall+persona" => {
+        "/recall" | "/recall+persona" | "/recall-spaces" | "/recall-spaces+persona" => {
             let Some((name, question)) = rest.trim_start().split_once(char::is_whitespace) else {
                 return Err(unavailable());
             };
-            if !valid_fact_name(name) || question.trim().is_empty() {
+            let valid = if directive.starts_with("/recall-spaces") {
+                SpaceSelection::parse(name).is_some()
+            } else {
+                valid_fact_name(name)
+            };
+            if !valid || question.trim().is_empty() {
                 return Err(unavailable());
             }
             Ok(Selection {
                 fact: Some(name),
-                persona: directive == "/recall+persona",
+                persona: directive.ends_with("+persona"),
             })
         }
         _ => Ok(Selection::default()),
@@ -134,6 +146,7 @@ pub(crate) struct Request {
     connection: Arc<HostConnection>,
     target: AssistantTurnTarget,
     name: String,
+    purpose: PersonalTurnPurpose,
     message_id: ItemId,
     digest: ContentDigest,
     route: String,
@@ -191,7 +204,12 @@ fn bind_request(
     name: &str,
 ) -> Result<Request, PortError> {
     let binding = composer.binding();
-    if message.purpose != PersonalTurnPurpose::Converse
+    let supports_purpose = if name == PERSONA_DISCLOSURE_SLOT {
+        crate::personal_uia_persona::purpose(&message.text) == message.purpose
+    } else {
+        message.purpose == PersonalTurnPurpose::Converse
+    };
+    if !supports_purpose
         || &binding.instance != admission.instance()
         || binding.instance.key != record.instance
         || binding.config_revision != record.config_revision
@@ -223,6 +241,7 @@ fn bind_request(
         connection: Arc::clone(connection),
         target,
         name: name.to_owned(),
+        purpose: message.purpose,
         message_id,
         digest: ContentDigest::of(message.text.as_bytes()),
         route: composer
@@ -263,9 +282,16 @@ impl Request {
     pub(crate) fn open(
         self,
         processor: Arc<ProcessorRoutePolicy>,
-    ) -> Result<PersonalForegroundRecall, PortError> {
+    ) -> Result<PersonalRecallSelection, PortError> {
         if self.name == PERSONA_DISCLOSURE_SLOT {
             return Err(unavailable());
+        }
+        if let Some(selected) = SpaceSelection::parse(&self.name) {
+            return Ok(PersonalRecallSelection::Spaces(Arc::new(SpaceGrant {
+                request: Arc::new(self),
+                selected: Arc::new(selected),
+                processor,
+            })));
         }
         let grant = self.current().ok_or_else(unavailable)?;
         let store = self
@@ -282,7 +308,7 @@ impl Request {
             fact_name,
             store,
             authority,
-        })
+        }.into())
     }
 
     pub(crate) fn open_persona(
@@ -317,7 +343,7 @@ impl Request {
             && turn.expected_head == target.expected_head
             && turn.message_id == &self.message_id
             && turn.message_digest == self.digest
-            && turn.purpose == PersonalTurnPurpose::Converse
+            && turn.purpose == self.purpose
             && turn.provider == &target.model_route.provider
             && turn.model == &target.model_route.model
     }
@@ -337,6 +363,71 @@ impl Request {
             && check.route.route == self.route
             && matches!(check.route.destination, ProcessorDestination::RemoteInference(p)
                 if p.route == self.route && p.provider == turn.provider && p.model == turn.model)
+    }
+}
+
+#[derive(Clone)]
+struct SpaceGrant {
+    request: Arc<Request>,
+    selected: Arc<SpaceSelection>,
+    processor: Arc<ProcessorRoutePolicy>,
+}
+
+impl SpaceGrant {
+    fn with_current<T>(
+        &self,
+        expected: Option<ContentDigest>,
+        effect: impl FnOnce(
+            Vec<harw_memory::routing::federation::AuthorizedEvidence>,
+            ContentDigest,
+            Timestamp,
+        ) -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        let request = &self.request;
+        if !self.processor.matches(request) {
+            return Err(HostError::Revoked);
+        }
+        self.selected.with_authorized(
+            (&self.processor.spec.home, &request.directory), &request.record, &request.admission, &request.route, expected,
+            |hits, proof, expiry| {
+                if !self.processor.matches(request) || Timestamp::now() >= expiry {
+                    return Err(HostError::Revoked);
+                }
+                effect(hits, proof, expiry)
+            },
+        )
+    }
+}
+
+impl PersonalSpaceAuthority for SpaceGrant {
+    fn resolve(
+        &self,
+        turn: &PersonalTurnCheck<'_>,
+        processor_route: &str,
+    ) -> Option<PersonalSpaceDisclosure> {
+        if !self.request.matches_turn(turn) || self.request.route != processor_route {
+            return None;
+        }
+        let (evidence, proof, expires_at) = self.request.with_current_sender(|| {
+            self.with_current(None, |hits, proof, expiry| Ok((hits, proof, expiry)))
+        }).ok()?;
+        let dispatch = self.clone();
+        let provider_check = Arc::new(move || {
+            dispatch.request.with_current_sender(|| {
+                dispatch.with_current(Some(proof), |_, _, _| Ok(()))
+            }).is_ok()
+        });
+        let commit = self.clone();
+        let commit_gate: PersonalRecallCommitGate = Arc::new(move |append| {
+            // The host writer already holds the send grant. Retain the
+            // selected spaces' shared lock until the transcript append ends.
+            commit.with_current(Some(proof), |_, _, _| Ok(append())).map_err(|_| {
+                SessionStoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied, "personal space disclosure unavailable",
+                ))
+            })?
+        });
+        Some(PersonalSpaceDisclosure { evidence, provider_check, commit_gate, expires_at })
     }
 }
 
@@ -454,7 +545,8 @@ impl PersonaGrant {
         self.bound.request.matches_turn(&check.turn)
             && self.bound.request.route == check.processor_route
             && self.bound.grant.fact_digest
-                == crate::personal_uia_persona::disclosure_digest(
+                == crate::personal_uia_persona::purpose_disclosure_digest(
+                    check.turn.purpose,
                     self.persona.revision,
                     check.projection_digest,
                 )
@@ -517,6 +609,8 @@ mod tests {
                 false,
             ),
             ("/recall tea /persona is quoted", Some("tea"), false),
+            ("/recall-spaces one:x,two:x Compare these", Some("one:x,two:x"), false),
+            ("/recall-spaces+persona one:x Compare", Some("one:x"), true),
             ("/persona /recall tea is quoted", None, true),
             (
                 "/recall+persona tea What should I order?",
@@ -549,6 +643,12 @@ mod tests {
             "/recall+persona tea \n",
             "/recall+persona ../other secret",
             "/recall+persona persona/definition secret",
+            "/recall-spaces",
+            "/recall-spaces one:x",
+            "/recall-spaces one:x,../two:y question",
+            "/recall-spaces one:x,invalid question",
+            "/recall one:x question",
+            "/recall-spaces+persona x question",
         ] {
             assert!(selection(invalid).is_err());
         }

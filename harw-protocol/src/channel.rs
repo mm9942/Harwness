@@ -3,6 +3,9 @@
 
 use serde::{Deserialize, Serialize};
 
+mod domains;
+pub use domains::*;
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ChannelFamily {
     Client(ClientChannel),
@@ -23,6 +26,7 @@ pub enum ClientChannel {
     Dod,
     DodAction,
     Assistant,
+    Endpoint,
     Library,
 }
 
@@ -56,6 +60,8 @@ pub const ASSISTANT_DISCOVERY_FEATURE: &str = "assistant.discovery.v1";
 pub const ASSISTANT_HISTORY_FEATURE: &str = "assistant.history.v1";
 /// Optional read-only continuation on the same personal history carrier.
 pub const ASSISTANT_HISTORY_PART_FEATURE: &str = "assistant.history.part.v1";
+/// Exact record timestamps on a history page, negotiated in addition to parts.
+pub const ASSISTANT_HISTORY_OBSERVATION_FEATURE: &str = "assistant.history.recorded_at.v1";
 pub const ASSISTANT_SUBMIT_FEATURE: &str = "assistant.submit.v1";
 pub const ASSISTANT_SUBMIT_STATUS_FEATURE: &str = "assistant.submit-status.v1";
 /// Optional exact digest corroboration of a historical, lookup-only receipt.
@@ -66,6 +72,17 @@ pub const ASSISTANT_ACTIVITY_FEATURE: &str = "assistant.activity-status.v1";
 pub const ASSISTANT_WORK_DRIVER_ACTIVITY_FEATURE: &str = "assistant.work-driver-activity.v1";
 /// A dedicated read of one independently authorized persona revision.
 pub const ASSISTANT_PERSONA_REVISION_FEATURE: &str = "assistant.persona-revision.v1";
+/// Current effective actions for one exact, independently granted device.
+pub const ASSISTANT_INBOX_FEATURE: &str = "assistant.inbox.v1";
+pub const ASSISTANT_PERMISSIONS_FEATURE: &str = "assistant.permissions.v1";
+/// A separate read of a locally approved, redacted historical setup handoff.
+pub const ASSISTANT_SETUP_FEATURE: &str = "assistant.setup.v1";
+/// A separate human notebook read or exact revision edit.
+pub const ASSISTANT_WORKBENCH_FEATURE: &str = "assistant.workbench.v1";
+pub const MAX_ASSISTANT_WORKBENCH_MESSAGE_BYTES: usize = 64 * 1024;
+/// Exactly one configuration read or owner-constrained comparison and update.
+pub const ASSISTANT_LIFECYCLE_FEATURE: &str = "assistant.lifecycle.v1";
+pub const ASSISTANT_SETTINGS_FEATURE: &str = "assistant.settings.v1";
 pub const MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES: usize = 8 * 1024;
 
 /// Presentation lookup selects one instance. Owner and tenant come from the
@@ -88,7 +105,8 @@ impl ClientChannel {
             Self::Files => Some((CLIENT_FILES_PATH, CLIENT_FILES_SUBPROTOCOL)),
             Self::Dod => Some((CLIENT_DOD_PATH, CLIENT_DOD_SUBPROTOCOL)),
             Self::Assistant => Some((CLIENT_ASSISTANT_PATH, CLIENT_ASSISTANT_SUBPROTOCOL)),
-            _ => None,
+            Self::Endpoint => Some(("/harw/endpoint/v1", "harw.endpoint.v1")),
+            _ => self.domain_route(),
         }
     }
 
@@ -98,6 +116,10 @@ impl ClientChannel {
             Self::Session => !matches!(
                 method,
                 crate::methods::METHOD_ASSISTANT_PRESENTATION
+                    | METHOD_ATTACHMENT_READ
+                    | METHOD_JOB_EVENTS
+                    | METHOD_JOB_TABLE
+                    | METHOD_JOB_CONTROL
                     | crate::methods::METHOD_ASSISTANT_DISCOVERY
                     | crate::methods::METHOD_ASSISTANT_HISTORY
                     | crate::methods::METHOD_ASSISTANT_HISTORY_PART
@@ -106,11 +128,21 @@ impl ClientChannel {
                     | crate::methods::METHOD_ASSISTANT_JOB_STATUS
                     | crate::methods::METHOD_ASSISTANT_WORK_DRIVER_STATUS
                     | crate::methods::METHOD_ASSISTANT_PERSONA_REVISION
+                    | crate::methods::METHOD_ASSISTANT_INBOX
+                    | crate::methods::METHOD_ASSISTANT_PERMISSIONS
+                    | crate::methods::METHOD_ASSISTANT_SETUP
+                    | crate::methods::METHOD_ASSISTANT_WORKBENCH
+                    | crate::methods::METHOD_ASSISTANT_SETTINGS
+                    | crate::methods::METHOD_ASSISTANT_LIFECYCLE
+                    | crate::endpoint::METHOD
                     | crate::methods::METHOD_ASSISTANT_CYCLE_PREVIEW
                     | crate::methods::METHOD_ASSISTANT_CYCLE_START
             ),
             Self::Files => method == crate::methods::METHOD_SESSION_HELLO || is_files_method(method),
-            Self::Dod => method == crate::methods::METHOD_SESSION_HELLO || is_dod_method(method),
+            Self::Dod => matches!(method,
+                crate::methods::METHOD_SESSION_HELLO | crate::methods::METHOD_DOD_SNAPSHOT),
+            Self::Endpoint => matches!(method,
+                crate::methods::METHOD_SESSION_HELLO | crate::endpoint::METHOD),
             Self::Assistant => matches!(
                 method,
                 crate::methods::METHOD_SESSION_HELLO
@@ -123,10 +155,16 @@ impl ClientChannel {
                     | crate::methods::METHOD_ASSISTANT_JOB_STATUS
                     | crate::methods::METHOD_ASSISTANT_WORK_DRIVER_STATUS
                     | crate::methods::METHOD_ASSISTANT_PERSONA_REVISION
+                    | crate::methods::METHOD_ASSISTANT_INBOX
+                    | crate::methods::METHOD_ASSISTANT_PERMISSIONS
+                    | crate::methods::METHOD_ASSISTANT_SETUP
+                    | crate::methods::METHOD_ASSISTANT_WORKBENCH
+                    | crate::methods::METHOD_ASSISTANT_SETTINGS
+                    | crate::methods::METHOD_ASSISTANT_LIFECYCLE
                     | crate::methods::METHOD_ASSISTANT_CYCLE_PREVIEW
                     | crate::methods::METHOD_ASSISTANT_CYCLE_START
             ),
-            _ => false,
+            _ => self.domain_method_allowed(method),
         }
     }
 }
@@ -272,7 +310,8 @@ mod tests {
         }
         assert!(!ClientChannel::Files.session_method_allowed(METHOD_DOD_ASK_ANSWER));
         assert!(!ClientChannel::Files.session_method_allowed(METHOD_DOD_ASK_RECEIPT));
-        assert!(ClientChannel::Dod.session_method_allowed(METHOD_DOD_ASK_RECEIPT));
+        assert!(!ClientChannel::Dod.session_method_allowed(METHOD_DOD_ASK_RECEIPT));
+        assert!(ClientChannel::DodAction.session_method_allowed(METHOD_DOD_ASK_RECEIPT));
         assert!(!ClientChannel::Dod.session_method_allowed(METHOD_CLOUD_FILE_CHUNK));
         assert!(ClientChannel::Terminal.session_wire_route().is_none());
         assert!(

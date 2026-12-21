@@ -43,6 +43,10 @@ pub struct EmbeddedAgent {
     rights: EffectiveRights,
     #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
     worker_mount: Option<crate::deployment::worker_mount::WorkerMountEvidence>,
+    #[cfg(all(target_os = "linux", feature = "eop-agent-outbound"))]
+    network_mount: Option<crate::deployment::network::NetworkMountEvidence>,
+    #[cfg(all(target_os = "linux", feature = "eop-client-gateway"))]
+    gateway_mount: Option<crate::deployment::network::GatewayMountEvidence>,
 }
 
 impl EmbeddedAgent {
@@ -113,6 +117,10 @@ impl EmbeddedAgent {
             rights,
             #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
             worker_mount: None,
+            #[cfg(all(target_os = "linux", feature = "eop-agent-outbound"))]
+            network_mount: None,
+            #[cfg(all(target_os = "linux", feature = "eop-client-gateway"))]
+            gateway_mount: None,
         })
     }
 
@@ -208,6 +216,73 @@ impl EmbeddedAgent {
     pub fn with_rights(mut self, rights: EffectiveRights) -> Self {
         self.rights = self.rights.intersect(&rights);
         self
+    }
+
+    #[cfg(all(target_os = "linux", feature = "eop-client-gateway"))]
+    pub(crate) fn with_gateway_mount(
+        mut self, evidence: crate::deployment::network::GatewayMountEvidence,
+    ) -> RuntimeResult<Self> {
+        self.gateway_mount = Some(evidence);
+        if !self.has_gateway_mount() {
+            return Err(RuntimeError::Config { detail: "native gateway unavailable".into() });
+        }
+        Ok(self)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "eop-client-gateway"))]
+    pub(crate) fn has_gateway_mount(&self) -> bool {
+        self.gateway_mount.as_ref().is_some_and(|mount| mount.matches(self))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "eop-dual-plane"))]
+    pub(crate) fn admits_gateway_child(&self, digest: harw_types::ContentDigest) -> bool {
+        self.gateway_mount.as_ref().is_some_and(|mount| {
+            mount.matches(self) && mount.admits_child(digest)
+        })
+    }
+
+    /// The network worker's grant is installed only by its authenticated
+    /// deployment owner. Clones carry weak evidence, never signing keys.
+    #[cfg(all(target_os = "linux", feature = "eop-agent-outbound"))]
+    pub(crate) fn with_network_mount(
+        mut self, evidence: crate::deployment::network::NetworkMountEvidence,
+    ) -> RuntimeResult<Self> {
+        self.network_mount = Some(evidence);
+        if !self.has_network_mount() {
+            return Err(RuntimeError::Config { detail: "native worker mount unavailable".into() });
+        }
+        Ok(self)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "eop-agent-outbound"))]
+    pub(crate) fn has_network_mount(&self) -> bool {
+        self.network_mount.as_ref().is_some_and(|mount| mount.matches(self))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "eop-agent-outbound"))]
+    pub(crate) fn network_turn_token(&self, prompt: &str) -> Option<harw_types::cancel::CancelToken> {
+        self.network_mount.as_ref()?.turn_token(self, prompt)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "eop-agent-outbound"))]
+    pub(crate) fn network_worker_session(
+        &self, home: &std::path::Path, workspace: &std::path::Path,
+    ) -> Option<harw_types::SessionId> {
+        self.network_mount.as_ref()?.session(self, home, workspace)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "eop-agent-outbound"))]
+    pub(crate) fn network_worker_config(&self, config: &mut harw_config::ResolvedConfig) -> Option<()> {
+        self.network_mount.as_ref()?.configure(self, config)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "eop-agent-outbound"))]
+    pub(crate) fn network_worker_provider(
+        &self,
+        config: &harw_config::ResolvedConfig,
+        limit: u64,
+    ) -> Option<std::sync::Arc<dyn harw_core::ModelProvider>> {
+        self.network_mount.as_ref()?.provider(self, config, limit)
     }
 
     /// Binds a live local worker mount to this exact selected root artifact.

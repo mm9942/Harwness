@@ -553,7 +553,7 @@ pub(crate) fn read_peer_pins(path: &Path) -> Result<String, String> {
 
 /// Path-bound trust source for fenced owner status, terminal and operator commands.
 /// Ordinary attach retains its existing policy-file compatibility.
-#[cfg(all(unix, any(feature = "onion", feature = "onion-terminal-client", feature = "onion-operator-command-client")))]
+#[cfg(all(unix, any(feature = "onion", feature = "eop-client", feature = "onion-terminal-client", feature = "onion-operator-command-client")))]
 pub(crate) fn read_private_peer_pins(directory: &Path) -> Result<String, String> {
     use std::fs::File;
     use std::os::{fd::AsFd as _, unix::fs::MetadataExt as _};
@@ -639,6 +639,10 @@ impl PeerPolicyGate {
     }
 
     fn current_with(&self, read: impl FnOnce() -> Result<String, String>) -> bool {
+        #[cfg(all(unix, feature = "onion"))]
+        if !crate::embedded_uia::gateway_mounted() {
+            return false;
+        }
         if self.stale.load(Ordering::Acquire) {
             return false;
         }
@@ -675,6 +679,11 @@ impl IdentityMapper for PolicyIdentityMapper {
 
     #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
     fn operator_command_identity_current(&self, identity: &harw_session_host::ClientIdentity) -> bool {
+        self.personal_uia_submit_identity_current(identity)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    fn client_domain_identity_current(&self, identity: &harw_session_host::ClientIdentity) -> bool {
         self.personal_uia_submit_identity_current(identity)
     }
 
@@ -755,6 +764,8 @@ pub struct RemoteIngress {
     rollover: Option<crate::onion_rollover::RunningRollover>,
     #[cfg(all(target_os = "linux", feature = "onion"))]
     profile_watch: Option<personal_uia::RunningWatch>,
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    personal_events: Option<personal_uia::EventDrivers>,
     #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
     fleet: Option<crate::fleet_cmd::MountedFleetWorker>,
     #[cfg(all(unix, feature = "direct-owner-placement"))]
@@ -793,6 +804,28 @@ impl RemoteIngress {
     #[cfg(feature = "onion")]
     pub(crate) fn attach_onion(&mut self, publisher: harw_onion::OnionSupervisor) {
         self.onion.push(publisher);
+    }
+
+    /// Return the real publisher watches only for an unambiguous fixed pair
+    /// or single fixed Client listener. Managed rollover has its own entries.
+    #[cfg(all(target_os = "linux", any(feature = "eop-client-gateway", feature = "eop-dual-plane")))]
+    pub(crate) fn embedded_publications(&self) -> Option<(
+        crate::session_listener::OnionPublicationStatus,
+        Option<crate::session_listener::OnionPublicationStatus>,
+    )> {
+        if self.addr.is_some() || self.rollover.is_some() || *self.shutdown.borrow()
+            || self.task.is_finished() || self.host.is_draining()
+        {
+            return None;
+        }
+        let mut pairs = self.guards.iter().filter_map(|guard| {
+            guard.downcast_ref::<harw_onion::IsolatedOnionPair>().map(|pair| pair.initial_statuses())
+        });
+        match (self.onion.as_slice(), pairs.next(), pairs.next()) {
+            ([client], None, None) => Some((client.status(), None)),
+            ([], Some((client, internal)), None) => Some((client, Some(internal))),
+            _ => None,
+        }
     }
 
     #[cfg(all(target_os = "linux", feature = "onion"))]
@@ -954,6 +987,8 @@ impl RemoteIngress {
             rollover,
             #[cfg(all(target_os = "linux", feature = "onion"))]
             profile_watch,
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            personal_events,
             #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
             fleet,
             #[cfg(all(unix, feature = "direct-owner-placement"))]
@@ -961,6 +996,10 @@ impl RemoteIngress {
             ..
         } = self;
         let _ = shutdown.send(true);
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        if let Some(drivers) = personal_events {
+            drivers.join().await;
+        }
         #[cfg(all(target_os = "linux", feature = "onion"))]
         if let Some(watch) = profile_watch {
             watch.stop_and_join().await;
@@ -1395,7 +1434,6 @@ async fn start_remote_composed(
         if std::env::var_os("HARW_DOD_ADVISORY_MODEL").is_some() && config.dod_watch.is_none() {
             return Err("The exact configured DoD advisory owner is unavailable".into());
         }
-        mount_mobile_dod(config, &host)?;
         let files = remote_dir.join("cloud-files-v1");
         if files.try_exists().unwrap_or(false) {
             let install = if std::env::var("HARW_CLOUD_FILES_OWNER_ROOT").as_deref() == Ok("1") {
@@ -1472,6 +1510,10 @@ async fn start_remote_composed(
     let mut personal_uia_submit = None;
     #[cfg(all(target_os = "linux", feature = "onion"))]
     let mut personal_uia_follow = None;
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    let mut personal_uia_events = None;
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    let mut assigned = None;
     match crate::admin::membership::Registry::open(remote_dir.clone()) {
         Ok(resolver) => {
             let resolver = Arc::new(resolver);
@@ -1485,6 +1527,8 @@ async fn start_remote_composed(
                 Ok(Some(mount)) => {
                     personal_uia_submit = mount.submit;
                     personal_uia_follow = mount.follow;
+                    personal_uia_events = mount.events;
+                    assigned = mount.assigned;
                 }
                 Ok(None) => {}
                 Err(_) => tracing::warn!("Personal UIA presentation could not be mounted"),
@@ -1495,6 +1539,8 @@ async fn start_remote_composed(
         }
         Err(_) => tracing::warn!("Current user membership lookup unavailable"),
     }
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    mount_mobile_dod(config, &host, assigned)?;
     let mapper: Arc<dyn IdentityMapper> = Arc::new(PolicyIdentityMapper {
         mapper: RegistryIdentityMapper::new(&remote_dir),
         pins: Arc::clone(&pins),
@@ -1503,7 +1549,18 @@ async fn start_remote_composed(
         #[cfg(not(all(unix, feature = "direct-owner-placement")))]
         proof_only_hub: None,
     });
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    let diagnostics = if config.private_remote_writer {
+        None
+    } else {
+        crate::diagnose::server::mount(Arc::clone(&host), &remote_dir, &authenticated_local_node, server.local_public_key())
+    };
     let node_listener = NodeListener::new(server, Arc::clone(&host), mapper, WsLimits::default());
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    let node_listener = match diagnostics {
+        Some(source) => node_listener.with_endpoint_diagnostics(source),
+        None => node_listener,
+    };
     #[cfg(all(target_os = "linux", feature = "onion"))]
     let node_listener = match personal_uia_submit {
         Some(submit) => node_listener.with_personal_uia_submit(submit),
@@ -1630,6 +1687,10 @@ async fn start_remote_composed(
     let profile_watch = personal_uia_follow.map(|follow| {
         follow.start(Arc::clone(&host), shutdown.subscribe(), task.abort_handle())
     });
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    let personal_events = personal_uia_events.map(|mount| {
+        mount.start(Arc::clone(&host), shutdown.subscribe(), task.abort_handle())
+    });
     #[cfg(all(unix, feature = "onion-agent-tools"))]
     if let Some(publication) = agent_publication {
         guards.push(Box::new(publication));
@@ -1654,6 +1715,8 @@ async fn start_remote_composed(
         rollover: None,
         #[cfg(all(target_os = "linux", feature = "onion"))]
         profile_watch,
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        personal_events,
         #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
         fleet: None,
         #[cfg(all(unix, feature = "direct-owner-placement"))]
@@ -1741,7 +1804,9 @@ fn invalidated_devices(
 }
 
 #[cfg(all(target_os = "linux", feature = "onion"))]
-fn mount_mobile_dod(config: &RemoteServeConfig, host: &SessionHost) -> Result<(), String> {
+fn mount_mobile_dod(
+    config: &RemoteServeConfig, host: &Arc<SessionHost>, assigned: Option<personal_uia::AssignedRead>,
+) -> Result<(), String> {
     use harw_session_host::dod_read::{DodAnswerProvider, DodReadGrant, DodReceiptProvider};
     let raw = match std::env::var("HARW_DOD_MOBILE_READ_GRANT") {
         Ok(raw) => raw,
@@ -1772,8 +1837,19 @@ fn mount_mobile_dod(config: &RemoteServeConfig, host: &SessionHost) -> Result<()
         }
     };
     let home = config.home.clone();
+    let weak = Arc::downgrade(host);
     host.install_dod_owner_with_receipts(grant, Arc::new(move |request, options| {
-        crate::dod_session_view::snapshot(&home, request, options, owner.as_ref())
+        let viewer = assigned.as_ref().zip(options.assignment_reader.clone()).zip(weak.upgrade());
+        if request.assignments_only && !viewer.as_ref().is_some_and(|((projection, reader), host)| {
+            projection.admitted(host, reader).unwrap_or(false)
+        }) {
+            return Ok(harw_protocol::dod::Snapshot::no_assignments());
+        }
+        let mut snapshot = crate::dod_session_view::snapshot(&home, request, options, owner.as_ref())?;
+        if let Some(((projection, reader), host)) = viewer {
+            projection.append(&host, &reader, &mut snapshot);
+        }
+        Ok(snapshot)
     }), inbox_mounted, answer, receipt).map_err(|error| format!("DoD read service: {error}"))
 }
 

@@ -147,6 +147,7 @@ pub struct ModelRequest {
 /// Selected facts carry metadata only and are used for exact ledger matching.
 pub(crate) struct AssembledContextRequest {
     pub(crate) request: ModelRequest,
+    pub(crate) admitted_cost: Option<harw_types::AdmittedContextCost>,
     pub(crate) remaining: Option<harw_context::ContextBudgetSpec>,
     pub(crate) included_skill_labels: Vec<String>,
     pub(crate) selected_facts: Option<Vec<crate::context_ledger_hook::FragmentFacts>>,
@@ -213,6 +214,39 @@ impl ModelRequest {
             identity: None,
             stream: None,
         }
+    }
+
+    /// Opt in to sending legacy fragments as untrusted Data. The caller must
+    /// supply an actual grant for the legacy.v1 section. Existing constructors
+    /// continue to keep their compatibility-only context off the HTTP wire.
+    ///
+    /// # Errors
+    /// A malformed label rejects the entire conversion. Program, ceiling and
+    /// budget failures use the same path as other typed context.
+    pub fn with_admitted_legacy_context(
+        instructions: LoadedInstructions,
+        context: Vec<ContextFragment>,
+        history: ConversationHistory,
+        tools: Vec<ToolSpec>,
+        budget: ContextBudget,
+        program: Option<&ContextProgram>,
+        ceiling: &ContextCeiling,
+    ) -> Result<Self, ModelError> {
+        use harw_extension_api::contributors::{ContextRead, ContextSourceRevision};
+        let offered = context.len();
+        let read = ContextRead::from_v1(context, ContextSourceRevision::Unversioned);
+        if read.fragments.len() != offered {
+            return Err(ModelError::RequestFailed("invalid legacy context label".to_owned()));
+        }
+        Self::with_context_program(
+            instructions,
+            read.fragments,
+            history,
+            tools,
+            budget,
+            program,
+            Some(ceiling),
+        )
     }
 
     /// Assemble typed context under the explicitly supplied ceiling, using
@@ -400,6 +434,11 @@ impl ModelRequest {
                     identity: None,
                     stream: None,
                     },
+                    admitted_cost: Some(harw_types::AdmittedContextCost {
+                        spent: assembled.spent.0,
+                        limit: effective_budget.total.total,
+                        granted: ceiling.budget.total.total,
+                    }),
                     remaining: Some(remaining),
                     included_skill_labels,
                     selected_facts: Some(selected_facts),
@@ -410,6 +449,7 @@ impl ModelRequest {
                 let legacy = fragments.into_iter().map(fragment_to_v1).collect();
                 Ok(AssembledContextRequest {
                     request: Self::with_context_budget(instructions, legacy, history, tools, budget),
+                    admitted_cost: None,
                     remaining: None,
                     included_skill_labels: Vec::new(),
                     selected_facts: None,

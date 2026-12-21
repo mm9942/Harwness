@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_permissions">Permisos de este dispositivo</string>
+    <string name="uia_permissions_detail">Verificados para esta selección. Cada acción vuelve a comprobar el acceso.</string>
+    <string name="uia_permission_revision">Revisión del permiso %1$s</string>
+    <string name="uia_cap_discover">Encontrar esta UIA</string>
+    <string name="uia_cap_read">Leer la conversación</string>
+    <string name="uia_cap_send">Enviar mensajes</string>
+    <string name="uia_cap_configure">Cambiar los ajustes de modelo autorizados</string>
+    <string name="uia_cap_activity">Consultar el progreso</string>
+    <string name="uia_cap_delegate">Delegar tareas autorizadas</string>
+    <string name="uia_cap_persona">Leer la revisión del perfil</string>
+    <string name="uia_cap_lifecycle">Pausar o reanudar la UIA</string>
+    <string name="uia_management_title">Pausar o reanudar</string>
+    <string name="uia_management_unconfirmed">Cambio sin confirmar. Vuelve a abrir la UIA y comprueba su estado antes de continuar.</string>
+    <string name="uia_management_unavailable">No se pudo verificar el acceso actual.</string>
+    <string name="uia_management_unsupported">El coordinador no admite esta acción.</string>
+    <string name="uia_management_denied">Este dispositivo no tiene permiso para esta acción.</string>
+    <string name="uia_management_check">Comprobando permisos…</string>
+    <string name="uia_management_pending">Termina el borrador o comprueba el recibo pendiente.</string>
+    <string name="uia_paused_confirmed">Pausa confirmada. Vuelve a abrir la UIA para comprobar su estado.</string>
+    <string name="uia_resumed_confirmed">Reanudación confirmada. Vuelve a abrir la UIA para comprobar su estado.</string>
+    <string name="uia_review_pause">Esta UIA está activa. ¿Pausarla en el coordinador para todos los dispositivos? Consulta las tareas en curso por separado.</string>
+    <string name="uia_review_resume">Esta UIA está pausada. ¿Reanudarla en el coordinador para todos los dispositivos? No se reenviarán mensajes anteriores.</string>
+    <string name="uia_pause">Pausar UIA</string>
+    <string name="uia_resume">Reanudar UIA</string>
+</resources>

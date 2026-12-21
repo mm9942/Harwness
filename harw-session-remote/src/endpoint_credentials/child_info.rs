@@ -47,6 +47,12 @@ impl SealedMessageSigner {
             && self.key.public_key().as_ref() == sender.credential().signing_public_key.as_slice()
     }
 
+    pub(super) fn matches_direct(&self, sender: &VerifiedEndpointCredential<'_>) -> bool {
+        sender.purpose == EndpointUse::Direct
+            && sender.credential().signing_version == u64::from(self.version.get())
+            && self.public_key() == sender.credential().signing_public_key.as_slice()
+    }
+
     pub(super) fn sign(
         &self,
         transcript: &[u8],

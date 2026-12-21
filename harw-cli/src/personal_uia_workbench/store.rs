@@ -1,0 +1,392 @@
+//! Single commit point for private notes, reviewed calendar and publication
+//! receipts. The small cleartext routing prefix contains only a revision,
+//! device ID and next UTC wake. It is authenticated with the encrypted body
+//! and never grants authority. A sweep can skip idle notebooks without
+//! decrypting notes or touching AuthHub.
+
+use std::{
+    ffi::OsStr,
+    fs::File,
+    io::{self, Read},
+    os::{fd::AsFd as _, unix::fs::MetadataExt as _},
+    path::Path,
+};
+
+use harw_fsutil::{
+    AtomicWriteOptions, AtomicWriteOutcome, EntryType, OpenMode, atomic::write_atomic_at_checked,
+    ensure_private_regular, entry_type_at, open_beneath, same_file_at,
+};
+use harw_knowledge::workbench::assistant::{AssistantScope, Notebook};
+use harw_ops::workbench::agenda::{Action, Agenda, Binding};
+use harw_session_host::HostError;
+use harw_types::{ContentDigest, DeviceId};
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use crate::personal_uia_memory::custody;
+
+use super::unavailable;
+
+const DATA: &str = "personal-notebook.v1";
+const LOCK: &str = ".personal-notebook.lock";
+const PURPOSE: &str = "workbench";
+const MAX_ROUTING: usize = 8192;
+const MAX_BODY: usize = 8 * 1024 * 1024;
+const MAX_FILE: usize = 4 * MAX_BODY + 64 * 1024;
+pub(super) const MAX_DEVICES: usize = 8;
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Wake {
+    device: DeviceId,
+    at: Timestamp,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Header {
+    version: u8,
+    revision: u64,
+    wake: Vec<Wake>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct State {
+    pub(super) notes: Notebook,
+    pub(super) agenda: Agenda,
+    pub(super) enrolled: Vec<Binding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) sharing: Vec<Sharing>,
+    #[serde(default, skip_serializing_if = "super::diagnosis::History::empty")]
+    pub(super) diagnosis: super::diagnosis::History,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Sharing {
+    pub(super) binding: Binding,
+    pub(super) revision: std::num::NonZeroU64,
+    pub(super) writable: bool,
+}
+
+impl State {
+    fn valid_sharing(&self, revision: u64) -> bool {
+        self.sharing.len() <= self.enrolled.len()
+            && self.sharing.iter().enumerate().all(|(index, share)| {
+                share.revision.get() <= revision
+                    && share.revision.get() > share.binding.enrollment
+                    && self.enrolled.contains(&share.binding)
+                    && !self.sharing[..index]
+                        .iter()
+                        .any(|other| other.binding.device == share.binding.device)
+            })
+    }
+
+    fn wake(&self) -> Vec<Wake> {
+        self.enrolled
+            .iter()
+            .filter_map(|binding| {
+                let at = self
+                    .agenda
+                    .entries
+                    .iter()
+                    .filter(|row| &row.binding == binding)
+                    .filter_map(|row| row.wake())
+                    .min()?;
+                Some(Wake {
+                    device: binding.device.clone(),
+                    at,
+                })
+            })
+            .collect()
+    }
+
+    /// Keep room for results and tombstones on already admitted work. An
+    /// unrelated note write cannot prevent a confirmed reminder publication.
+    fn remaining_space(&self) -> usize {
+        let reserve =
+            self.agenda
+                .entries
+                .iter()
+                .filter(|row| row.status.active())
+                .map(|row| {
+                    let max = match &row.plan.action {
+                        Action::Reminder | Action::PersonaAnniversary { .. } => 1,
+                        Action::Research { max_runs, .. }
+                        | Action::SetupHealth { max_runs, .. } => usize::from(*max_runs),
+                    };
+                    max.saturating_sub(row.runs.len()).saturating_mul(4096)
+                })
+                .fold(0usize, usize::saturating_add);
+        MAX_BODY.saturating_sub(reserve)
+    }
+}
+
+fn routing(file: &mut File) -> Result<(Header, Vec<u8>), HostError> {
+    let mut length = [0; 4];
+    file.read_exact(&mut length)?;
+    let len = u32::from_be_bytes(length) as usize;
+    if !(1..=MAX_ROUTING).contains(&len) {
+        return Err(unavailable());
+    }
+    let mut bytes = vec![0; len];
+    file.read_exact(&mut bytes)?;
+    let header: Header = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
+    if header.version != 1 || header.revision == 0 || header.wake.len() > MAX_DEVICES {
+        return Err(unavailable());
+    }
+    Ok((header, bytes))
+}
+
+fn data(dir: &File) -> Result<Option<File>, HostError> {
+    let path = Path::new(DATA);
+    match entry_type_at(dir.as_fd(), path)? {
+        None => return Ok(None),
+        Some(EntryType::File) => {}
+        _ => return Err(unavailable()),
+    }
+    let file = open_beneath(dir.as_fd(), path, OpenMode::read_only())?;
+    ensure_private_regular(&file)?;
+    let meta = file.metadata()?;
+    if meta.nlink() != 1 || meta.len() > MAX_FILE as u64 || !same_file_at(dir.as_fd(), path, &file)?
+    {
+        return Err(unavailable());
+    }
+    Ok(Some(file))
+}
+
+/// A routing hint only. The command path reopens the exact mounted target
+/// with its live catalog, epoch, enrollment and grant before decrypting.
+pub(super) fn due_devices(dir: &File, now: Timestamp) -> Result<Vec<DeviceId>, HostError> {
+    let Some(mut file) = data(dir)? else {
+        return Ok(Vec::new());
+    };
+    let (header, _) = routing(&mut file)?;
+    Ok(header
+        .wake
+        .into_iter()
+        .filter(|row| row.at <= now)
+        .map(|row| row.device)
+        .collect())
+}
+
+pub(super) struct Session<'a> {
+    dir: &'a File,
+    lock: File,
+    scope: ContentDigest,
+    revision: u64,
+    pub(super) state: State,
+}
+
+/// Identity of one encrypted snapshot. Pin the descriptor across a delayed
+/// response to prevent inode reuse, retaining no plaintext across the wait.
+pub(super) struct Snapshot {
+    file: File,
+    changed: (i64, i64, u64),
+}
+
+impl Snapshot {
+    pub(super) fn capture(dir: &File) -> Result<Self, HostError> {
+        let file = data(dir)?.ok_or(HostError::Revoked)?;
+        let meta = file.metadata()?;
+        Ok(Self {
+            file,
+            changed: (meta.ctime(), meta.ctime_nsec(), meta.len()),
+        })
+    }
+
+    pub(super) fn confirm(&self, dir: &File) -> Result<(), HostError> {
+        let meta = self.file.metadata()?;
+        if self.changed != (meta.ctime(), meta.ctime_nsec(), meta.len())
+            || meta.nlink() != 1
+            || !same_file_at(dir.as_fd(), Path::new(DATA), &self.file)?
+        {
+            return Err(HostError::Revoked);
+        }
+        Ok(())
+    }
+
+    pub(super) fn hold(&self, dir: &File) -> Result<File, HostError> {
+        let lock = Session::lock(dir, false)?;
+        self.confirm(dir)?;
+        Ok(lock)
+    }
+}
+
+fn context(scope: ContentDigest, prefix: &[u8]) -> Result<Vec<u8>, HostError> {
+    serde_json::to_vec(&(
+        "harw.personal-uia.notebook/v1",
+        scope,
+        ContentDigest::of(prefix),
+    ))
+    .map_err(|_| unavailable())
+}
+
+impl<'a> Session<'a> {
+    pub(super) fn open(dir: &'a File, scope: ContentDigest) -> Result<Self, HostError> {
+        Self::open_inner(dir, scope, true)
+    }
+
+    pub(super) fn existing(dir: &'a File, scope: ContentDigest) -> Result<Option<Self>, HostError> {
+        if data(dir)?.is_none() {
+            return Ok(None);
+        }
+        Self::open_inner(dir, scope, false).map(Some)
+    }
+
+    fn lock(dir: &File, create: bool) -> Result<File, HostError> {
+        let path = Path::new(LOCK);
+        if entry_type_at(dir.as_fd(), path)?.is_some_and(|kind| kind != EntryType::File) {
+            return Err(unavailable());
+        }
+        let lock = open_beneath(
+            dir.as_fd(),
+            path,
+            OpenMode {
+                create,
+                ..OpenMode::read_write()
+            },
+        )?;
+        ensure_private_regular(&lock)?;
+        lock.try_lock()
+            .map_err(|_| HostError::Busy("Notizbuch wird gerade geändert.".into()))?;
+        if lock.metadata()?.nlink() != 1 || !same_file_at(dir.as_fd(), path, &lock)? {
+            return Err(unavailable());
+        }
+        Ok(lock)
+    }
+
+    fn open_inner(dir: &'a File, scope: ContentDigest, create: bool) -> Result<Self, HostError> {
+        let lock = Self::lock(dir, create)?;
+        let binding = AssistantScope::from_catalog_digest(scope);
+        let Some(mut file) = data(dir)? else {
+            return Ok(Self {
+                dir,
+                lock,
+                scope,
+                revision: 0,
+                state: State {
+                    notes: Notebook::new(binding),
+                    agenda: Agenda::default(),
+                    enrolled: Vec::new(),
+                    sharing: Vec::new(),
+                    diagnosis: Default::default(),
+                },
+            });
+        };
+        let (header, prefix) = routing(&mut file)?;
+        let mut sealed = Vec::new();
+        (&file)
+            .take((MAX_FILE + 1) as u64)
+            .read_to_end(&mut sealed)?;
+        if 4 + prefix.len() + sealed.len() > MAX_FILE
+            || !same_file_at(dir.as_fd(), Path::new(DATA), &file)?
+        {
+            return Err(unavailable());
+        }
+        let bytes = custody::open(dir, PURPOSE, &context(scope, &prefix)?, &sealed)?;
+        if bytes.len() > MAX_BODY {
+            return Err(unavailable());
+        }
+        let state: State = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
+        if !state.notes.belongs_to(binding)
+            || state.enrolled.len() > MAX_DEVICES
+            || !state.valid_sharing(header.revision)
+            || !state.diagnosis.valid(&state.enrolled)
+            || state.wake() != header.wake
+        {
+            return Err(unavailable());
+        }
+        Ok(Self {
+            dir,
+            lock,
+            scope,
+            revision: header.revision,
+            state,
+        })
+    }
+
+    pub(super) fn next_revision(&self) -> Result<u64, HostError> {
+        self.revision.checked_add(1).ok_or_else(unavailable)
+    }
+
+    pub(super) fn save(&mut self, deadline: Timestamp) -> Result<(), HostError> {
+        self.save_checked(deadline, None)
+    }
+
+    pub(super) fn save_checked(
+        &mut self,
+        deadline: Timestamp,
+        live: Option<std::time::Instant>,
+    ) -> Result<(), HostError> {
+        self.save_guarded(deadline, live, || true)
+    }
+
+    pub(super) fn save_guarded(
+        &mut self,
+        deadline: Timestamp,
+        live: Option<std::time::Instant>,
+        current: impl Fn() -> bool,
+    ) -> Result<(), HostError> {
+        self.state.diagnosis.prune(Timestamp::now());
+        if !self.state.diagnosis.valid(&self.state.enrolled) {
+            return Err(unavailable());
+        }
+        let revision = self.next_revision()?;
+        if !self.state.valid_sharing(revision) {
+            return Err(unavailable());
+        }
+        let prefix = serde_json::to_vec(&Header {
+            version: 1,
+            revision,
+            wake: self.state.wake(),
+        })
+        .map_err(|_| unavailable())?;
+        let bytes = Zeroizing::new(serde_json::to_vec(&self.state).map_err(|_| unavailable())?);
+        if prefix.len() > MAX_ROUTING || bytes.len() > self.state.remaining_space() {
+            return Err(HostError::Busy(
+                "Das Notizbuch hat seine Speichergrenze erreicht.".into(),
+            ));
+        }
+        let sealed = custody::seal(self.dir, PURPOSE, &context(self.scope, &prefix)?, &bytes)?;
+        let mut file = Vec::with_capacity(4 + prefix.len() + sealed.len());
+        file.extend_from_slice(&(prefix.len() as u32).to_be_bytes());
+        file.extend_from_slice(&prefix);
+        file.extend_from_slice(&sealed);
+        if file.len() > MAX_FILE {
+            return Err(unavailable());
+        }
+        let outcome = write_atomic_at_checked(
+            self.dir.as_fd(),
+            OsStr::new(DATA),
+            &file,
+            AtomicWriteOptions::private(),
+            || {
+                if !current()
+                    || Timestamp::now() >= deadline
+                    || live.is_some_and(|until| std::time::Instant::now() >= until)
+                    || !same_file_at(self.dir.as_fd(), Path::new(LOCK), &self.lock)?
+                    || self.lock.metadata()?.nlink() != 1
+                {
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                }
+                Ok(())
+            },
+        )?;
+        match outcome {
+            AtomicWriteOutcome::Committed => {
+                self.revision = revision;
+                Ok(())
+            }
+            AtomicWriteOutcome::DurabilityUncertain(_) => Err(HostError::Storage(
+                "Speicherbestätigung unklar. Dieselbe Notizrevision oder Termin-ID erneut prüfen."
+                    .into(),
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

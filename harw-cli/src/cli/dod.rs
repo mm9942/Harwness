@@ -10,6 +10,11 @@ use std::time::Duration;
 
 use clap::{Args, Subcommand, ValueEnum, ValueHint};
 
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod preferences;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub use preferences::*;
+
 /// Aktionen des `harw dod`-Subcommands.
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum DodAction {
@@ -34,6 +39,16 @@ pub enum DodAction {
     Inbox(DodInboxArgs),
     /// Sendet genau eine gespeicherte Frage-Antwort-Anfrage; keine automatische Wiederholung.
     Answer(DodAnswerArgs),
+    /// Bindet eine vorhandene persönliche UIA an eine Regel des lokalen, verifizierten DoD.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    Assistant(DodAssistantArgs),
+    /// Liest nur aktuelle Hinweise der zugewiesenen Assistenten auf den gewählten Onion-Hosts.
+    #[cfg(feature = "onion-dod-client")]
+    Assigned {
+        /// Eingerichteter Onion-Alias. Für bis zu acht verschiedene Hosts einzeln wiederholen.
+        #[arg(long = "host", required = true, value_name = "ALIAS", value_parser = assignment_host)]
+        hosts: Vec<String>,
+    },
     /// Zeigt den Gesundheitsbericht des Sentinels (`health.json`).
     Sensors,
     /// Prüft die Systemkonfiguration oder gibt eine Profilvorlage aus.
@@ -70,6 +85,139 @@ pub enum DodAction {
         /// Eingebettete systemd-Unit ausgeben (z. B. `harw-warden.socket`); ohne UNIT alle.
         #[arg(long, value_name = "UNIT", num_args = 0..=1, value_hint = ValueHint::Other)]
         print_systemd: Option<Option<String>>,
+    },
+}
+
+#[cfg(feature = "onion-dod-client")]
+fn assignment_host(alias: &str) -> Result<String, String> {
+    harw_session_remote::alias::validate_alias(alias)
+        .map_err(|_| "Gib einen einzelnen gültigen Host-Alias an.".to_owned())?;
+    Ok(alias.to_owned())
+}
+
+#[cfg(all(target_os = "linux", feature = "onion"))]
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct DodAssistantArgs {
+    /// Aktives Owner-Gerät des angemeldeten Benutzers.
+    #[arg(long)]
+    pub owner_device: String,
+    /// Vorhandene Instanz-ID ohne automatische Auswahl.
+    #[arg(long)]
+    pub instance: String,
+    /// Genau eine Regel des installierten Sentinels.
+    #[arg(long)]
+    pub rule: String,
+    #[command(subcommand)]
+    pub action: DodAssistantAction,
+}
+
+#[cfg(all(target_os = "linux", feature = "onion"))]
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct DodOccurrence {
+    #[arg(long)]
+    pub finding_id: String,
+    /// UUID der Sentinel-Instanz aus dem Export.
+    #[arg(long)]
+    pub sentinel: String,
+    #[arg(long)]
+    pub sequence: u64,
+    #[arg(long)]
+    pub record_digest: String,
+}
+
+#[cfg(all(target_os = "linux", feature = "onion"))]
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct DodReview {
+    /// Bestätigungswert aus der unveränderten Vorschau. Ohne Wert nur Vorschau.
+    #[arg(long)]
+    pub confirm: Option<String>,
+}
+
+#[cfg(all(target_os = "linux", feature = "onion"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DodDecisionUse {
+    Normal,
+    Pin,
+    Ignore,
+    Forget,
+}
+
+#[cfg(all(target_os = "linux", feature = "onion"))]
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum DodAssistantAction {
+    /// Zeigt Zuweisung, eigene Rechte, letzte Analyse und befristete lokale Entscheidungshinweise.
+    Show,
+    /// Neue primäre Zuweisung ohne Rechte. Ersetzt vorherige Zuweisung und deren Freigaben.
+    Assign {
+        /// RFC 3339, maximal 24 Stunden.
+        #[arg(long)]
+        expires_at: String,
+        #[command(flatten)]
+        review: DodReview,
+    },
+    /// Leserecht für genau diese Zuweisung mit optionalen zusätzlichen Aufgaben.
+    Grant {
+        /// RFC 3339, höchstens bis zum Ende der Zuweisung.
+        #[arg(long)]
+        expires_at: String,
+        #[arg(long)]
+        orient: bool,
+        #[arg(long)]
+        recommend: bool,
+        #[arg(long)]
+        analyze: bool,
+        #[arg(long)]
+        recover: bool,
+        #[arg(long)]
+        learn: bool,
+        #[command(flatten)]
+        review: DodReview,
+    },
+    /// Entzieht alle Leserechte und löscht optionale Entscheidungshinweise.
+    Revoke(DodReview),
+    /// Beendet die Zuweisung. DoD, Warnungen und laufende Schutzmaßnahmen bleiben bestehen.
+    Unassign(DodReview),
+    /// Löscht gelernte Entscheidungshinweise unabhängig vom originalen Audit.
+    Forget(DodReview),
+    /// Korrigiert nur die Verwendung eines Hinweises. Der Originalentscheid bleibt unverändert.
+    Decision {
+        #[arg(long)]
+        receipt: String,
+        #[arg(long, value_enum)]
+        usage: DodDecisionUse,
+        #[command(flatten)]
+        review: DodReview,
+    },
+    /// Verwaltet lokale Vorlieben je Feld unter einer gesonderten Lernfreigabe.
+    Preferences {
+        #[command(subcommand)]
+        action: DodPreferenceAction,
+    },
+    /// Zeigt einen bestätigten Vorfall ohne Rohtext des Sensors.
+    Observe(DodOccurrence),
+    /// Verknüpft den Befund lokal mit dem verfügbaren Triage- und Schutzverlauf.
+    Orient(DodOccurrence),
+    /// Bereitet einen befristeten Vorschlag zur unabhängigen manuellen Prüfung vor.
+    Recommend(DodOccurrence),
+    /// Ermittelt offene Wiederherstellungsschritte ohne Freigabe und Neustart.
+    Recover(DodOccurrence),
+    /// Analysiert nur normalisierte Metadaten in einem separaten, obligatorisch isolierten Job.
+    Analyze {
+        #[command(flatten)]
+        occurrence: DodOccurrence,
+        #[command(flatten)]
+        review: DodReview,
+    },
+    /// Übernimmt genau einen bestätigten menschlichen Entscheid als lokalen Hinweis.
+    Learn {
+        #[command(flatten)]
+        occurrence: DodOccurrence,
+        /// Exakte Request-UUID eines vorhandenen Antwortbelegs.
+        #[arg(long)]
+        receipt: String,
+        #[command(flatten)]
+        review: DodReview,
     },
 }
 

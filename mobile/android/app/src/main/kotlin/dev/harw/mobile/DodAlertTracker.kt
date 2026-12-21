@@ -36,10 +36,7 @@ internal fun dodAlertFrame(snapshot: MobileDodSnapshot): DodAlertFrame = DodAler
     replay = snapshot.feed?.let { page ->
         DodReplayObservation(
             page.next, page.gap, page.more, page.rows.size,
-            page.rows.any {
-                it.severity in setOf("high", "critical") ||
-                    (it.scopeObfuscated && it.severity == "medium")
-            },
+            page.rows.any { it.isPriority() },
         )
     },
     verifiedEmpty = snapshot.source == "system" && snapshot.verifiedEmpty,

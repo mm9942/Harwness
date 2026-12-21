@@ -1,7 +1,9 @@
 //! Explicit object contract.  An ELF is accepted only if its selected program,
 //! named maps, and ABI agree with the profile being attached.
 
-use crate::{BpfError, BpfProgramKind, BpfProgramSource, BpfScope, WIRE_VERSION_V1};
+use crate::{
+    BpfError, BpfProgramKind, BpfProgramSource, BpfScope, WIRE_VERSION_V1, WIRE_VERSION_V2,
+};
 use harw_types::SensorId;
 
 /// Exact map names emitted by every v1 C object.  The loader rejects an
@@ -54,7 +56,7 @@ impl BpfObjectContract {
             kind,
             attach_point: attach_point.into(),
             source,
-            wire_version: WIRE_VERSION_V1,
+            wire_version: WIRE_VERSION_V2,
             scope,
         }
     }
@@ -62,7 +64,7 @@ impl BpfObjectContract {
     pub fn validate(&self) -> Result<(), BpfError> {
         if self.program_name.is_empty()
             || self.attach_point.is_empty()
-            || self.wire_version != WIRE_VERSION_V1
+            || !matches!(self.wire_version, WIRE_VERSION_V1 | WIRE_VERSION_V2)
             || !is_exact_program_contract(&self.program_name, self.kind, &self.attach_point)
         {
             return Err(BpfError::InvalidProgramContract);
@@ -157,6 +159,8 @@ mod tests {
             include_str!("../../../bpf/src/tcp_v6_connect.bpf.c"),
         );
         assert!(header.contains("#define HWD_WIRE_HEADER_LEN_V1 56"));
+        assert!(header.contains("#define HWD_WIRE_HEADER_LEN_V2 64"));
+        assert!(header.contains("leader_start_boottime_ns_le) == 56"));
         assert!(header.contains("#define HWD_MAX_SCOPE_CGROUP_IDS 16384"));
         for name in ["EVENTS", "SCOPE_CGROUP_IDS", "LOSS_COUNTS", "SEQUENCE"] {
             assert!(header.contains(name));

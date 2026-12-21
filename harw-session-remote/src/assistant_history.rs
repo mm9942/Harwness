@@ -4,12 +4,14 @@ use std::num::{NonZeroU16, NonZeroU64};
 use std::sync::Arc;
 
 use harw_protocol::PortError;
-use harw_protocol::channel::{ASSISTANT_HISTORY_FEATURE, ASSISTANT_HISTORY_PART_FEATURE};
+use harw_protocol::channel::{
+    ASSISTANT_HISTORY_FEATURE, ASSISTANT_HISTORY_OBSERVATION_FEATURE, ASSISTANT_HISTORY_PART_FEATURE,
+};
 use harw_protocol::methods::{METHOD_ASSISTANT_HISTORY, METHOD_ASSISTANT_HISTORY_PART};
 use harw_protocol::uia::{
     AssistantHistoryPage as WireHistoryPage, AssistantHistoryPart as WireHistoryPart,
     AssistantHistoryPartRequest, AssistantHistoryRequest, AssistantHistoryToken,
-    AssistantInstanceRef, AssistantSubmitProof, MAX_ASSISTANT_HISTORY_MESSAGE_BYTES,
+    AssistantInstanceRef, AssistantObservedHistoryPage, AssistantSubmitProof, MAX_ASSISTANT_HISTORY_MESSAGE_BYTES,
 };
 
 use crate::{
@@ -64,6 +66,13 @@ pub struct AssistantHistoryPageWithParts {
     pub next: Option<AssistantHistoryCursor>,
 }
 
+/// Exact record times by message index. Older peers omit the entire list.
+/// Keep each value with its original message when appending text fragments.
+pub struct AssistantHistoryObservation {
+    pub page: AssistantHistoryPageWithParts,
+    pub recorded_at: Option<Vec<harw_protocol::uia::AssistantHistoryRecordedAt>>,
+}
+
 impl AssistantHistoryPageWithParts {
     pub(crate) fn without_parts(self) -> AssistantHistoryPage {
         AssistantHistoryPage {
@@ -113,6 +122,20 @@ impl AssistantHistoryConnection {
         limit: NonZeroU16,
         cancellation: &ConnectCancellation,
     ) -> Result<AssistantHistoryPageWithParts, PortError> {
+        self.history_with_observations(expected, config_revision, before, limit, cancellation)
+            .await
+            .map(|observed| observed.page)
+    }
+
+    /// The same authenticated page with original capture times when supported.
+    pub async fn history_with_observations(
+        &self,
+        expected: &AssistantInstanceRef,
+        config_revision: NonZeroU64,
+        before: Option<&AssistantHistoryCursor>,
+        limit: NonZeroU16,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantHistoryObservation, PortError> {
         let (page, proof) = self.history_with_submit_proof(
             expected, config_revision, before, limit, cancellation,
         ).await?;
@@ -200,7 +223,7 @@ impl AssistantHistoryConnection {
         before: Option<&AssistantHistoryCursor>,
         limit: NonZeroU16,
         cancellation: &ConnectCancellation,
-    ) -> Result<(AssistantHistoryPageWithParts, Option<AssistantSubmitProof>), PortError> {
+    ) -> Result<(AssistantHistoryObservation, Option<AssistantSubmitProof>), PortError> {
         if before.is_some_and(|cursor| {
             !Arc::ptr_eq(&self.visit, &cursor.visit)
                 || &cursor.instance != expected
@@ -215,12 +238,21 @@ impl AssistantHistoryConnection {
             limit,
         };
         query.validate().map_err(|_| PortError::Protocol("invalid Assistant history limit".into()))?;
-        let page: WireHistoryPage = self.channel.call_assistant(
-            expected,
-            METHOD_ASSISTANT_HISTORY,
-            &query,
-            cancellation,
-        ).await?;
+        let (page, recorded_at) = if self.channel.has_feature(ASSISTANT_HISTORY_OBSERVATION_FEATURE) {
+            let observed: AssistantObservedHistoryPage = self.channel.call_assistant(
+                expected, METHOD_ASSISTANT_HISTORY, &query, cancellation,
+            ).await?;
+            observed.validate().map_err(|_| {
+                PortError::Protocol("invalid Assistant history observations".into())
+            })?;
+            let times = observed.observations.into_iter().map(|record| record.recorded_at).collect();
+            (observed.page, Some(times))
+        } else {
+            let page: WireHistoryPage = self.channel.call_assistant(
+                expected, METHOD_ASSISTANT_HISTORY, &query, cancellation,
+            ).await?;
+            (page, None)
+        };
         validate_page(expected, &query, &page)?;
         let continuations = page
             .messages
@@ -232,15 +264,18 @@ impl AssistantHistoryConnection {
             return Err(PortError::Protocol("submit proof on older Assistant history".into()));
         }
         Ok((
-            AssistantHistoryPageWithParts {
-                messages: page.messages,
-                continuations,
-                next: page.next.map(|token| AssistantHistoryCursor {
-                    visit: Arc::clone(&self.visit),
-                    instance: expected.clone(),
-                    config_revision,
-                    token,
-                }),
+            AssistantHistoryObservation {
+                page: AssistantHistoryPageWithParts {
+                    messages: page.messages,
+                    continuations,
+                    next: page.next.map(|token| AssistantHistoryCursor {
+                        visit: Arc::clone(&self.visit),
+                        instance: expected.clone(),
+                        config_revision,
+                        token,
+                    }),
+                },
+                recorded_at,
             },
             page.submit_proof,
         ))
@@ -254,6 +289,7 @@ pub(crate) fn connect_options() -> ConnectOptions {
         MAX_ASSISTANT_HISTORY_MESSAGE_BYTES,
     );
     options.features.push(ASSISTANT_HISTORY_PART_FEATURE.into());
+    options.features.push(ASSISTANT_HISTORY_OBSERVATION_FEATURE.into());
     options
 }
 
@@ -306,7 +342,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_last_history_part_feature_is_optional() {
+    fn history_extensions_must_be_an_exact_ordered_prefix() {
         for options in [
             connect_options(),
             crate::assistant_conversation::connect_options(),
@@ -320,8 +356,16 @@ mod tests {
             assert!(assistant_presentation::negotiated(&ack, &options));
             assert_eq!(
                 ack.features.pop().as_deref(),
+                Some(ASSISTANT_HISTORY_OBSERVATION_FEATURE)
+            );
+            assert!(assistant_presentation::negotiated(&ack, &options));
+            assert_eq!(
+                ack.features.pop().as_deref(),
                 Some(ASSISTANT_HISTORY_PART_FEATURE)
             );
+            ack.features.push(ASSISTANT_HISTORY_OBSERVATION_FEATURE.into());
+            assert!(!assistant_presentation::negotiated(&ack, &options));
+            ack.features.pop();
             assert!(assistant_presentation::negotiated(&ack, &options));
             ack.features.pop();
             assert!(!assistant_presentation::negotiated(&ack, &options));
@@ -407,7 +451,22 @@ mod tests {
                 next: None,
                 submit_proof: None,
             };
-            respond(&mut peer, request.id, page).await?;
+            let mut observed = AssistantObservedHistoryPage {
+                observations: page.messages.iter().zip([10, 9]).map(|(message, second)| {
+                    Ok(harw_protocol::uia::AssistantRecordedItem {
+                        id: message.id.clone(),
+                        recorded_at: harw_protocol::uia::AssistantHistoryRecordedAt::new(second, 123_456_789)?,
+                    })
+                }).collect::<TestResult<Vec<_>>>()?,
+                page,
+            };
+            observed.validate()?;
+            observed.observations.reverse();
+            assert!(observed.validate().is_err());
+            observed.observations.reverse();
+            respond(&mut peer, request.id, &observed).await?;
+            observed.observations.pop();
+            assert!(observed.validate().is_err());
 
             let middle = "🌍".repeat(MAX / 4);
             for attempt in 0..8 {
@@ -464,9 +523,14 @@ mod tests {
             ));
             let cancel = ConnectCancellation::new();
             let limit = NonZeroU16::new(2).ok_or("page size")?;
-            let page = history
-                .history_with_parts(&expected, revision, None, limit, &cancel)
+            let observed = history
+                .history_with_observations(&expected, revision, None, limit, &cancel)
                 .await?;
+            let page = observed.page;
+            assert_eq!(observed.recorded_at.ok_or("missing capture times")?, [
+                harw_protocol::uia::AssistantHistoryRecordedAt::new(10, 123_456_789)?,
+                harw_protocol::uia::AssistantHistoryRecordedAt::new(9, 123_456_789)?,
+            ]);
             let [None, Some(cursor)] = page.continuations.as_slice() else {
                 return Err("expected one continuation on the second message".into());
             };
@@ -551,7 +615,10 @@ mod tests {
             assert_eq!(hello.method, harw_protocol::methods::METHOD_SESSION_HELLO);
             assert_eq!(
                 params.features.as_slice(),
-                [ASSISTANT_HISTORY_FEATURE, ASSISTANT_HISTORY_PART_FEATURE]
+                [
+                    ASSISTANT_HISTORY_FEATURE, ASSISTANT_HISTORY_PART_FEATURE,
+                    ASSISTANT_HISTORY_OBSERVATION_FEATURE,
+                ]
             );
             assert_eq!(params.requested_caps, Some(ClientCaps::OBSERVE));
             let ack = HelloAck {

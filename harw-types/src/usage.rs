@@ -48,6 +48,102 @@ pub struct RequestDiagnostics {
     pub omitted_fragments: u32,
     pub history_items_dropped: u32,
     pub observed_usage: Option<TokenUsage>,
+    /// Optional on pre-inspector peers and historical event logs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspector: Option<Box<RequestInspector>>,
+}
+
+/// Cumulative rounding preserves the calibrated whole-request total. Media
+/// uses its estimated token-to-byte equivalent in that same calculation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestTokenBreakdown {
+    pub system: u64,
+    pub instructions: u64,
+    pub data: u64,
+    pub history: u64,
+    pub media: u64,
+    pub tool_schemas: u64,
+}
+
+/// Context fragment cost units. A granted zero is a closed ceiling. No
+/// ceiling at all is expressed by the outer Option on the legacy path.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdmittedContextCost {
+    pub spent: u32,
+    pub limit: u32,
+    pub granted: u32,
+}
+
+/// Fixed counters keep fragment labels and provider-defined text off the wire.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestOmissions {
+    pub over_budget: u32,
+    pub below_ceiling: u32,
+    pub excluded_by_program: u32,
+    pub superseded: u32,
+    pub other: u32,
+}
+
+/// Metadata about the final admitted round. IDs are short, session-scoped
+/// aliases. They grant no lookup capability and carry no raw names or paths.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestInspector {
+    pub round: u32,
+    #[serde(deserialize_with = "inspector::mode")]
+    pub mode: String,
+    #[serde(deserialize_with = "inspector::role")]
+    pub role: String,
+    #[serde(default, deserialize_with = "inspector::id")]
+    pub model_id: Option<String>,
+    #[serde(deserialize_with = "inspector::ids")]
+    pub tool_ids: Vec<String>,
+    #[serde(deserialize_with = "inspector::ids")]
+    pub skill_ids: Vec<String>,
+    pub skill_count: u32,
+    /// Revision of the witnessed context sources, absent for unversioned reads.
+    #[serde(default, deserialize_with = "inspector::id")]
+    pub revision: Option<String>,
+    pub estimated: RequestTokenBreakdown,
+    pub ceiling: Option<AdmittedContextCost>,
+    pub omissions: RequestOmissions,
+    pub preflight_compaction: bool,
+}
+
+mod inspector;
+
+impl RequestInspector {
+    /// Also used by transport adapters when projecting a trusted local value.
+    pub const MAX_IDS: usize = 32;
+
+    #[must_use]
+    pub fn is_alias(id: &str) -> bool {
+        id.len() == 16 && id.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    }
+
+    #[must_use]
+    pub fn valid_labels(&self) -> bool {
+        inspector::known_mode(&self.mode)
+            && inspector::known_role(&self.role)
+            && self.model_id.as_deref().is_none_or(Self::is_alias)
+            && self.revision.as_deref().is_none_or(Self::is_alias)
+            && [&self.tool_ids, &self.skill_ids].into_iter().all(|ids| {
+                ids.len() <= Self::MAX_IDS && ids.iter().all(|id| Self::is_alias(id))
+            })
+    }
+}
+
+impl RequestDiagnostics {
+    /// Difference between measured and estimated input. Includes tokenizer
+    /// error, provider framing and native opaque replay. Either sign is possible.
+    #[must_use]
+    pub fn residual_tokens(&self) -> Option<i128> {
+        let measured = self.observed_usage.as_ref()?.prompt_tokens();
+        Some(i128::from(measured) - i128::from(self.estimated_prompt_tokens))
+    }
 }
 
 /// Aggregierte Token-Nutzung für einen Turn oder eine Session.

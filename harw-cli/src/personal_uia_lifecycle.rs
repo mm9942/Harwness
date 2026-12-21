@@ -1,0 +1,422 @@
+//! Local Owner transitions. The canonical store moves as a single volume.
+//! A copied profile or an unreachable peer never authorizes a second writer.
+
+use std::{
+    fs::File,
+    io::{self, Read, Write},
+    num::NonZeroU64,
+    os::{fd::AsFd as _, unix::fs::MetadataExt as _},
+    path::Path,
+};
+
+use clap::{Args, Subcommand};
+use harw_fsutil::{OpenMode, ensure_private_regular, open_beneath, open_nofollow, same_file_at};
+use harw_session_host::{
+    HostError,
+    record::RecordStore,
+    uia_catalog::{LifecycleChange, PersonalUiaRecord, PersonalUiaState},
+};
+use harw_session_store::{HolderKind, SessionLease, TranscriptStore};
+use harw_types::{ContentDigest, DeviceId, PermissionTier};
+use serde_json::{Value, json};
+use zeroize::Zeroizing;
+
+use crate::{
+    cli::GlobalArgs,
+    output::Printer,
+    personal_uia_cycle::require_local_writer,
+    personal_uia_grant::{Target, active_device},
+    personal_uia_provision::{INVALID_CONFIRMATION, STORAGE_ERROR, open_private},
+};
+
+const RECEIVER: &str = ".personal-uia-receiver";
+const RECEIVER_REQUIRED: &str =
+    "Erzeuge zuerst mit harw uia lifecycle receiver --create eine lokale Zielkennung.";
+
+#[derive(Debug, Args)]
+pub struct LifecycleArgs {
+    #[command(subcommand)]
+    operation: Operation,
+}
+
+#[derive(Debug, Subcommand)]
+enum Operation {
+    /// Zeigt die lokale Zielkennung. --create legt bei Bedarf den privaten Hostschlüssel an.
+    Receiver {
+        #[arg(long)]
+        create: bool,
+    },
+    /// Liest den gespeicherten Zustand, ohne einen laufenden Prozess zu behaupten.
+    Status(Selection),
+    /// Stoppt neue Nachrichten und Aufträge. Der Verlauf bleibt lesbar.
+    Pause(Change),
+    /// Aktiviert eine pausierte Instanz am zuständigen Host.
+    Resume(Change),
+    /// Sperrt die pausierte Instanz endgültig. Gespeicherte Daten bleiben erhalten.
+    Retire(Change),
+    /// Übergibt einen pausierten Zustand unwiderruflich an den exakten Zielhost.
+    Release {
+        #[command(flatten)]
+        change: Change,
+        #[arg(long, value_name = "RECEIVER_ID")]
+        recipient: String,
+    },
+    /// Übernimmt den unveränderten Datenträger nach einem Gateway-Epochenwechsel.
+    /// Die Instanz bleibt bis zur ausdrücklichen Aktivierung pausiert.
+    Accept(Change),
+}
+
+#[derive(Debug, Args)]
+struct Selection {
+    #[arg(long)]
+    device: String,
+    #[arg(long)]
+    instance: String,
+}
+
+#[derive(Debug, Args)]
+struct Change {
+    #[command(flatten)]
+    selection: Selection,
+    /// Exakte Bestätigung der Vorschau für diesen Zustand und diese Host-Epoche.
+    #[arg(long)]
+    confirm: Option<String>,
+}
+
+impl Operation {
+    fn selection(&self) -> Option<(&Selection, Option<&str>)> {
+        match self {
+            Self::Receiver { .. } => None,
+            Self::Status(selected) => Some((selected, None)),
+            Self::Pause(change)
+            | Self::Resume(change)
+            | Self::Retire(change)
+            | Self::Release { change, .. }
+            | Self::Accept(change) => Some((&change.selection, change.confirm.as_deref())),
+        }
+    }
+
+    fn change(&self, target: &Target) -> Result<Option<LifecycleChange>, HostError> {
+        Ok(Some(match self {
+            Self::Status(_) => return Ok(None),
+            Self::Receiver { .. } => return Err(HostError::Revoked),
+            Self::Pause(_) => LifecycleChange::Pause,
+            Self::Resume(_) => LifecycleChange::Resume,
+            Self::Retire(_) => LifecycleChange::Retire,
+            Self::Release { recipient, .. } => LifecycleChange::Release {
+                recipient: recipient
+                    .parse::<ContentDigest>()
+                    .ok()
+                    .filter(|id| id.to_string() == *recipient)
+                    .ok_or_else(|| HostError::Denied("Ungültige Zielkennung.".into()))?,
+                checkpoint: checkpoint(target)?,
+            },
+            Self::Accept(_) => LifecycleChange::Accept {
+                checkpoint: checkpoint(target)?,
+            },
+        }))
+    }
+}
+
+pub(crate) fn run(global: &GlobalArgs, args: LifecycleArgs) -> Result<(), String> {
+    let home = crate::home::resolve_home(global.home.clone())?;
+    let value = match args.operation {
+        Operation::Receiver { create } => {
+            let id = receiver(&home, create)
+                .map_err(|_| STORAGE_ERROR)?
+                .ok_or(RECEIVER_REQUIRED)?;
+            json!({"version": 1, "receiver_id": id})
+        }
+        operation => {
+            let (selected, confirm) = operation.selection().ok_or(INVALID_CONFIRMATION)?;
+            let device =
+                DeviceId::try_from_str(&selected.device).map_err(|_| "Ungültige Geräte-ID.")?;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| error.to_string())?;
+            let target = runtime.block_on(Target::open_for_lifecycle(
+                &home,
+                &device,
+                Some(&selected.instance),
+            ))?;
+            inspect_or_apply(&home, &target, &operation, confirm)
+                .map_err(|error| error.to_string())?
+        }
+    };
+    let text = serde_json::to_string_pretty(&value).map_err(|_| STORAGE_ERROR)?;
+    Printer::new(global.output()).value(&text, value)
+}
+
+fn inspect_or_apply(
+    home: &Path,
+    target: &Target,
+    operation: &Operation,
+    confirm: Option<&str>,
+) -> Result<Value, HostError> {
+    let transfer = matches!(operation, Operation::Release { .. } | Operation::Accept(_));
+    let needs_pin = !matches!(operation, Operation::Status(_))
+        && (transfer || target.record().lifecycle.host.is_some());
+    let local_pin = || -> Result<Option<ContentDigest>, HostError> {
+        if !needs_pin {
+            return Ok(None);
+        }
+        let id =
+            receiver(home, false)?.ok_or_else(|| HostError::Denied(RECEIVER_REQUIRED.into()))?;
+        Ok(Some(id))
+    };
+    let identity = local_pin()?;
+    let records = RecordStore::new(&target.remote_dir().join("host"));
+    let epoch = records.durable_epoch()?;
+    let require_owner = || -> Result<(), HostError> {
+        if active_device(target.remote_dir(), target.member())?.tier != PermissionTier::Owner {
+            return Err(HostError::Revoked);
+        }
+        Ok(())
+    };
+    if transfer {
+        target.with_current_catalog(|_, _| require_owner())?;
+    }
+    // Pausing has already fenced canonical writes. Hashing the retained
+    // transcript must not block enrollment or another instance's writer.
+    let change = operation.change(target)?;
+    // Taking a writer lease writes holder metadata. Do it only following
+    // an exact confirmation, and never while holding policy/epoch locks.
+    let _lease = if transfer && let (Some(token), Some(change)) = (confirm, change) {
+        let exact = confirmation(target, target.record(), change, epoch, identity)?;
+        if token != exact.to_string() {
+            return Err(HostError::Denied(INVALID_CONFIRMATION.into()));
+        }
+        let root = target.instance_dir().join("transcripts");
+        let lease = SessionLease::acquire(
+            &root,
+            &target.record().canonical_session,
+            HolderKind::Gateway,
+        )?;
+        let retained = match change {
+            LifecycleChange::Release { checkpoint, .. }
+            | LifecycleChange::Accept { checkpoint } => checkpoint,
+            _ => return Err(HostError::Revoked),
+        };
+        if checkpoint(target)? != retained {
+            return Err(HostError::Revoked);
+        }
+        Some(lease)
+    } else {
+        None
+    };
+    target.with_current_catalog(|catalog, record| {
+        require_owner()?;
+        if local_pin()? != identity {
+            return Err(HostError::Revoked);
+        }
+        records
+            .with_stable_epoch(epoch.get(), || {
+                let mut value = json!({
+                    "version": 1,
+                    "state": "stored",
+                    "instance_id": record.instance.instance_id,
+                    "coordinator": record.coordinator_node,
+                    "epoch": epoch,
+                    "revision": record.config_revision,
+                    "lifecycle": record.lifecycle.state,
+                    "host": record.lifecycle.host,
+                    "minimum_epoch": record.lifecycle.minimum_epoch,
+                    "runtime_verified": false,
+                });
+                let Some(change) = change else {
+                    return Ok(value);
+                };
+                require_local_writer(target)?;
+                let next = record.lifecycle_successor(change, epoch, identity)?;
+                let exact = confirmation(target, record, change, epoch, identity)?;
+                value["change"] = json!(change);
+                value["next_revision"] = json!(next.config_revision);
+                value["next_lifecycle"] = json!(next.lifecycle.state);
+                match confirm {
+                    None => {
+                        value["state"] = json!("preview");
+                        value["confirmation"] = json!(exact);
+                    }
+                    Some(token) if token == exact.to_string() => {
+                        catalog.change_lifecycle(record, change, epoch, identity)?;
+                        value["state"] = json!("applied");
+                        value["revision"] = json!(next.config_revision);
+                        value["lifecycle"] = json!(next.lifecycle.state);
+                        value["host"] = json!(next.lifecycle.host);
+                        value["minimum_epoch"] = json!(next.lifecycle.minimum_epoch);
+                    }
+                    Some(_) => return Err(HostError::Denied(INVALID_CONFIRMATION.into())),
+                }
+                Ok(value)
+            })
+            .ok_or(HostError::Revoked)?
+    })
+}
+
+fn confirmation(
+    target: &Target,
+    record: &PersonalUiaRecord,
+    change: LifecycleChange,
+    epoch: NonZeroU64,
+    identity: Option<ContentDigest>,
+) -> Result<ContentDigest, HostError> {
+    let member = target.member();
+    let review = serde_json::to_vec(&(
+        "harw.personal-uia.lifecycle/v1",
+        target.profile_name(),
+        target.directory_identity()?,
+        &member.device,
+        &member.node,
+        member.key_fingerprint,
+        member.issued_revision,
+        record,
+        epoch,
+        identity,
+        change,
+    ))
+    .map_err(|_| HostError::Revoked)?;
+    Ok(ContentDigest::of(&review))
+}
+
+pub(crate) fn hosted_here(home: &Path, record: &PersonalUiaRecord) -> bool {
+    matches!(
+        record.lifecycle.state,
+        PersonalUiaState::Active | PersonalUiaState::Paused
+    ) && record
+        .lifecycle
+        .host
+        .is_none_or(|pin| receiver(home, false).is_ok_and(|id| id == Some(pin)))
+}
+
+// The receiver secret stays outside profiles/. Never serialize it, accept it
+// as an argument, or create a missing key as part of a status, mount or claim.
+fn receiver(home: &Path, create: bool) -> io::Result<Option<ContentDigest>> {
+    let root = match open_private(home) {
+        Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
+            let parent = home
+                .parent()
+                .ok_or_else(|| io::Error::other(STORAGE_ERROR))?;
+            let name = home
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| io::Error::other(STORAGE_ERROR))?;
+            let parent = File::from(harw_fsutil::open_dir_nofollow(parent)?);
+            crate::personal_uia_provision::private_child(&parent, name)?
+        }
+        other => other?,
+    };
+    let name = Path::new(RECEIVER);
+    let read = || open_beneath(root.as_fd(), name, OpenMode::read_only());
+    let mut file = match read() {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound && create => {
+            let mut nonce = Zeroizing::new([0u8; 32]);
+            getrandom::fill(nonce.as_mut()).map_err(|_| io::Error::other(STORAGE_ERROR))?;
+            let mut output = open_beneath(root.as_fd(), name, OpenMode::write_create_new(0o600))?;
+            output.write_all(&nonce[..])?;
+            output.sync_all()?;
+            root.sync_all()?;
+            read()?
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    ensure_private_regular(&file)?;
+    let meta = file.metadata()?;
+    if meta.nlink() != 1 || meta.len() != 32 || !same_file_at(root.as_fd(), name, &file)? {
+        return Err(io::Error::other(STORAGE_ERROR));
+    }
+    let mut nonce = Zeroizing::new([0u8; 32]);
+    file.read_exact(nonce.as_mut())?;
+    let after = file.metadata()?;
+    if (meta.ctime(), meta.ctime_nsec(), meta.len(), meta.nlink())
+        != (
+            after.ctime(),
+            after.ctime_nsec(),
+            after.len(),
+            after.nlink(),
+        )
+        || !same_file_at(root.as_fd(), name, &file)?
+    {
+        return Err(io::Error::other(STORAGE_ERROR));
+    }
+    let mut machine = String::new();
+    let local = open_nofollow(Path::new("/etc/machine-id"), OpenMode::read_only())?;
+    let meta = local.metadata()?;
+    if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+        return Err(io::Error::other(STORAGE_ERROR));
+    }
+    local.take(34).read_to_string(&mut machine)?;
+    let machine = machine.strip_suffix('\n').unwrap_or(&machine);
+    if machine.len() != 32
+        || !machine.bytes().all(|ch| ch.is_ascii_hexdigit())
+        || machine.bytes().all(|ch| ch == b'0')
+    {
+        return Err(io::Error::other(STORAGE_ERROR));
+    }
+    let mut input = Zeroizing::new(b"harw.personal-uia.host/v1\0".to_vec());
+    input.extend_from_slice(machine.as_bytes());
+    input.extend_from_slice(&nonce[..]);
+    Ok(Some(ContentDigest::of(&input)))
+}
+
+fn checkpoint(target: &Target) -> Result<ContentDigest, HostError> {
+    let record = target.record();
+    if !matches!(
+        record.lifecycle.state,
+        PersonalUiaState::Paused | PersonalUiaState::Released { .. }
+    ) {
+        return Err(HostError::Revoked);
+    }
+    let dir = target.instance_dir().join("transcripts");
+    let store = TranscriptStore::new(&dir);
+    let root = open_private(&dir)?;
+    let path = store.transcript_path(&record.canonical_session)?;
+    let name = Path::new(path.file_name().ok_or(HostError::Revoked)?);
+    let contents = match open_beneath(root.as_fd(), name, OpenMode::read_only()) {
+        Ok(file) => Some(transcript_digest(&root, name, file)?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    let commitment = serde_json::to_vec(&(
+        "harw.personal-uia.retained-transcript/v1",
+        &record.instance,
+        &record.coordinator_node,
+        record.coordinator_key,
+        &record.canonical_session,
+        &record.definition,
+        record.created_at,
+        &record.model_route,
+        &record.profile_policy,
+        contents,
+    ))
+    .map_err(|_| HostError::Revoked)?;
+    Ok(ContentDigest::of(&commitment))
+}
+
+fn transcript_digest(root: &File, name: &Path, file: File) -> Result<ContentDigest, HostError> {
+    ensure_private_regular(&file)?;
+    let meta = file.metadata()?;
+    if meta.nlink() != 1 {
+        return Err(HostError::Revoked);
+    }
+    // Bound the read to the original length even if another local writer
+    // grows the file. Large histories use constant memory.
+    let mut digest = blake3::Hasher::new();
+    let read = io::copy(&mut (&file).take(meta.len()), &mut digest)?;
+    let now = file.metadata()?;
+    if read != meta.len()
+        || now.len() != meta.len()
+        || now.nlink() != 1
+        || now.ctime() != meta.ctime()
+        || now.ctime_nsec() != meta.ctime_nsec()
+        || !same_file_at(root.as_fd(), name, &file)?
+    {
+        return Err(HostError::Revoked);
+    }
+    Ok(ContentDigest::of(digest.finalize().as_bytes()))
+}
+
+#[cfg(test)]
+mod tests;

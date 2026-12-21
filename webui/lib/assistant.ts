@@ -1,0 +1,203 @@
+// Typed data contract of the registered assistant.client operation.
+// Proofs, actual SDK cursors, authorization scopes and host pins stay in Rust.
+
+export type Action =
+  | { action: "login" | "resume" | "logout" | "discover" | "refresh" | "reconnect" }
+  | { action: "endpoints" | "invite_endpoint" | "close_endpoints" }
+  | { action: "endpoint"; target: string; operation: import("./diagnostics").Operation }
+  | { action: "select"; choice: string }
+  | { action: "history"; before?: string }
+  | { action: "history_part"; cursor: string }
+  | { action: "mark_read"; head: string }
+  | { action: "send"; text: string; head: string; recover?: boolean }
+  | { action: "receipt"; restart: boolean }
+  | { action: "settings" | "persona" | "activity" | "export_source" | "preview_cycle" }
+  | { action: "lifecycle" | "setup" | "assigned_incidents" }
+  | { action: "original_question"; review: string }
+  | { action: "notebook"; operation: import("./assistantNotebook").NotebookCommand }
+  | { action: "apply_lifecycle"; review: string }
+  | { action: "apply_settings"; review: string; choice: number }
+  | { action: "watch"; kind: ActivityKind; document: string }
+  | { action: "start_cycle"; review: string };
+
+export type ActivityKind = "cycle" | "work_driver";
+export type View = {
+  name: string;
+  instance: string;
+  description: string | null;
+  revision: string;
+  availability: "available" | "offline" | "connecting";
+  capabilities: string[];
+  unread: number | null;
+  initials?: string;
+  inbox_supported?: boolean;
+  avatar_png?: number[] | null;
+  grant_ms?: number;
+  grant_expires_at?: string;
+};
+export type Entry = { choice: string; view: View };
+export type Message = {
+  id: string;
+  text: string;
+  role: "user" | "assistant";
+  opening: boolean;
+  recorded_at?: string | null;
+  truncated: boolean;
+  more: string | null;
+};
+export type History = { messages: Message[]; older: string | null; head: string };
+export type Model = { model: string; provider: string; effort?: string };
+export type Settings = {
+  current: Model | null;
+  choices: { value: Model; review: string }[];
+};
+export type Cycle = {
+  id: string;
+  review: string;
+  document: string;
+  digest: string;
+  due_at: string;
+  expires_at: string;
+  token_budget: string;
+  read_targets: number;
+  checks: number;
+};
+export type Activity = {
+  id: string;
+  kind: ActivityKind;
+  revision: string;
+  state: string;
+  updated_at: string;
+  attempt?: string;
+  result?: { verified: number; owner_acceptance: boolean; attempt: string; sequence: string };
+};
+
+export type Failure =
+  | "login_required" | "expired" | "signed_out" | "cleanup_failed" | "withdrawn" | "changed"
+  | "unsupported" | "invalid" | "offline" | "unknown" | "busy" | "restart"
+  | "refresh" | "review" | "page_expired" | "recovery";
+
+export type Session = {
+  csrf: string;
+  selection: string | null;
+  expires_in: number;
+  host: string;
+  view: View | null;
+  pending: boolean;
+  restored?: boolean;
+  exportable: boolean;
+  watching: boolean;
+  permissions_supported?: boolean;
+};
+
+export type Reply =
+  | (Session & { state: "ok"; data: unknown })
+  | { state: Failure; csrf?: string; selection?: string | null; pending?: boolean };
+
+export function isToken(value: unknown): value is string {
+  return typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+}
+
+function png(value: unknown): value is number[] {
+  return Array.isArray(value) && value.length >= 58 && value.length <= 64 * 1024
+    && value.every(n => Number.isInteger(n) && n >= 0 && n <= 255)
+    && [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82].every((n, i) => value[i] === n)
+    && [0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130].every((n, i) => value[value.length - 12 + i] === n);
+}
+
+export function avatar(view: View): string | undefined {
+  if (!view.inbox_supported || !view.capabilities.includes("read_conversation") || !png(view.avatar_png)) return;
+  let binary = "";
+  for (const byte of view.avatar_png) binary += String.fromCharCode(byte);
+  return "data:image/png;base64," + btoa(binary);
+}
+
+function isView(value: unknown): value is View {
+  const view = value as Partial<View> | null;
+  return !!view && typeof view.name === "string" && !!view.name
+    && typeof view.instance === "string" && !!view.instance
+    && typeof view.revision === "string"
+    && (view.description === null || typeof view.description === "string")
+    && ["available", "offline", "connecting"].includes(view.availability ?? "")
+    && Array.isArray(view.capabilities) && view.capabilities.includes("discover")
+    && view.capabilities.every(c => typeof c === "string")
+    && new Set(view.capabilities).size === view.capabilities.length
+    && ((view.grant_ms === undefined && view.grant_expires_at === undefined)
+      || (typeof view.grant_ms === "number" && Number.isSafeInteger(view.grant_ms)
+        && view.grant_ms >= 0 && view.grant_ms <= 86_400_000 && typeof view.grant_expires_at === "string"
+        && Number.isFinite(Date.parse(view.grant_expires_at))))
+    && (view.initials === undefined || (typeof view.initials === "string" && Array.from(view.initials).length <= 2))
+    && (view.unread === null || (view.capabilities.includes("read_conversation")
+      && typeof view.unread === "number" && Number.isInteger(view.unread) && view.unread >= 0))
+    && (view.avatar_png == null || (view.inbox_supported === true
+      && view.capabilities.includes("read_conversation") && png(view.avatar_png)));
+}
+
+export function readReply(value: unknown): Reply {
+  const result = value as Reply | undefined;
+  if (!result || typeof result.state !== "string") return { state: "unsupported" };
+  if (result.state !== "ok") {
+    const allowed = ["login_required", "expired", "signed_out", "cleanup_failed", "withdrawn", "changed",
+      "unsupported", "invalid", "offline", "unknown", "busy", "restart", "refresh",
+      "review", "page_expired", "recovery"];
+    return allowed.includes(result.state) ? result : { state: "unsupported" };
+  }
+  if (!isToken(result.csrf) || !Number.isInteger(result.expires_in) || result.expires_in < 0
+    || result.expires_in > 900 || typeof result.host !== "string"
+    || typeof result.pending !== "boolean" || typeof result.watching !== "boolean"
+    || typeof result.exportable !== "boolean"
+    || (result.restored !== undefined && typeof result.restored !== "boolean")
+    || (result.restored && (!result.pending || result.exportable || !result.selection || !result.permissions_supported))
+    || (result.permissions_supported === true) !== (result.view?.grant_ms !== undefined)
+    || (result.selection === null ? result.view !== null : !isToken(result.selection) || !isView(result.view))) {
+    return { state: "unsupported" };
+  }
+  return result;
+}
+
+// Mirrors harw_protocol::uia::MAX_PROFILE_ASSISTANTS across the complete cursor walk.
+const maxAssistants = 64;
+
+export function directory(data: unknown): Entry[] {
+  const rows = (data as { items: Entry[] }).items;
+  if (!Array.isArray(rows) || rows.length > maxAssistants || rows.some(row => !isToken(row.choice) || !isView(row.view)
+      || row.view.avatar_png != null || row.view.unread != null || row.view.grant_ms !== undefined || row.view.capabilities.length !== 1)
+    || new Set(rows.map(row => row.view.instance)).size !== rows.length
+    || new Set(rows.map(row => row.choice)).size !== rows.length) throw Error();
+  return rows;
+}
+
+function recorded(value: unknown): boolean {
+  // Retain every stored digit in the original spelling, including submillisecond precision.
+  return value == null || (typeof value === "string"
+    && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/.test(value)
+    && Number.isFinite(Date.parse(value)));
+}
+
+// Older pages are already chronological. A replacement page is canonical.
+// Never guess an order by timestamp or merge across a broken cursor.
+export function readPage(data: unknown, previous?: History): History {
+  const page = data as History;
+  if (!isToken(page.head) || (page.older !== null && !isToken(page.older))
+    || !Array.isArray(page.messages) || page.messages.length > 8
+    || page.messages.some(m => typeof m.id !== "string" || typeof m.text !== "string"
+      || !recorded(m.recorded_at) || typeof m.truncated !== "boolean"
+      || (m.opening !== undefined && typeof m.opening !== "boolean")
+      || !["user", "assistant"].includes(m.role) || (m.more !== null && (!m.truncated || !isToken(m.more))))
+    || (page.messages.some(m => m.recorded_at != null) && page.messages.some(m => m.recorded_at == null))
+    || (previous?.messages.length && page.messages.length
+      && (previous.messages[0]?.recorded_at == null) !== (page.messages[0]?.recorded_at == null))
+    || (previous && page.head !== previous.head)) throw Error();
+  const messages = previous ? [...page.messages, ...previous.messages.map(m => ({ ...m, more: null }))] : page.messages;
+  if (new Set(messages.map(m => m.id)).size !== messages.length) throw Error();
+  return { ...page, messages };
+}
+
+export function appendPart(data: unknown, page: History, cursor: string): History {
+  const part = data as Pick<Message, "id" | "text" | "truncated" | "more">;
+  if (!page.messages.some(m => m.more === cursor && m.id === part.id)
+    || typeof part.text !== "string" || !part.text || typeof part.truncated !== "boolean"
+    || (part.more !== null && (!part.truncated || !isToken(part.more)))) throw Error();
+  return { ...page, messages: page.messages.map(m => m.more !== cursor ? m
+    : { ...m, text: m.text + part.text, more: part.more, truncated: part.truncated }) };
+}

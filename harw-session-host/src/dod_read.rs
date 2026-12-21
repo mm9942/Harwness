@@ -108,6 +108,9 @@ pub type DodReadProvider =
 /// Options bound by the authenticated connection and completed feature negotiation.
 #[derive(Default)]
 pub struct DodReadOptions {
+    /// Present only on an independently negotiated, authenticated Owner
+    /// inbox visit. The application must also check the assignment and grant.
+    pub assignment_reader: Option<crate::membership::VerifiedUserMembership>,
     pub question_paging: bool,
     /// Exact actor allowed to see its receipts. `None` withholds receipts.
     pub actor: Option<String>,
@@ -186,6 +189,7 @@ pub(crate) struct DodReadService {
 
 /// Independent DoD admission installed only on a protected Unix listener.
 pub struct LocalDodService {
+    pub(crate) application: crate::ApplicationAudit,
     uid: u32,
     principal: String,
     tenant: Option<TenantId>,
@@ -214,6 +218,7 @@ impl LocalDodService {
         Self {
             uid,
             principal: format!("uid:{uid}"),
+            application: crate::ApplicationAudit::new(tenant.clone()),
             tenant,
             read,
             answer,

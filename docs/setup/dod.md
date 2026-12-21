@@ -26,6 +26,11 @@ names keep their existing spelling; renaming them would break every
 installation for no functional gain (see the
 [facade charter](../design/harw-dod-charter.md#2-the-name)).
 
+See [Read DoD evidence on one host](dod-observations.md) for sensor coverage,
+job identity, application events and independent containment readback.
+For optional owner-scoped incident observations and isolated metadata checks,
+see [Assign a DoD incident to a Personal UIA](dod-assistant.md).
+
 ## Operator flow (PL-97)
 
 The short path from a fresh host to `harw dod status` reporting a running,

@@ -1,0 +1,149 @@
+//! No setup projection is negotiated on a generic presentation handshake.
+use super::*;
+use crate::{AssistantSetupConnection, ChannelLiveness, assistant_setup};
+use harw_protocol::{
+    channel::ASSISTANT_SETUP_FEATURE,
+    methods::{METHOD_ASSISTANT_SETUP, METHOD_SESSION_HELLO},
+    uia::{
+        AssistantSetupHandoff, AssistantSetupHealth, AssistantSetupReply, AssistantSetupRequest,
+    },
+};
+use serde_json::json;
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+fn request() -> TestResult<AssistantSetupRequest> {
+    let mut row = snapshot()?;
+    row.instance.key.scope.issuer = row.instance.coordinator.node.clone();
+    row.instance.key.scope.issuer_key_fingerprint = row.instance.coordinator.key_fingerprint;
+    Ok(AssistantSetupRequest {
+        instance: row.instance,
+        definition: row.definition,
+        config_revision: row.config_revision,
+    })
+}
+
+fn reply(request: &AssistantSetupRequest) -> TestResult<AssistantSetupReply> {
+    let observed = "2026-01-01T00:00:00Z".parse()?;
+    Ok(AssistantSetupReply {
+        instance: request.instance.clone(),
+        definition: request.definition.clone(),
+        config_revision: request.config_revision,
+        grant_revision: NonZeroU64::MIN,
+        checked_at: observed,
+        expires_at: "2030-01-01T00:00:00Z".parse()?,
+        handoff: Some(AssistantSetupHandoff {
+            handed_off_at: observed,
+            health: Some(AssistantSetupHealth {
+                observed_at: observed,
+                local_configuration_valid: true,
+                auth_file_private: false,
+                local_storage_ready: true,
+                configured_model_available: false,
+                configured_uia_installed: true,
+            }),
+        }),
+    })
+}
+
+fn ack() -> HelloAck {
+    HelloAck {
+        wire_minor: SESSION_WIRE_MINOR,
+        features: vec![ASSISTANT_SETUP_FEATURE.into()],
+        host_epoch: 2,
+        granted: ClientCaps::OBSERVE,
+    }
+}
+
+#[test]
+fn setup_negotiates_only_a_single_observe_visit() {
+    let options = assistant_setup::connect_options();
+    assert!(negotiated(&ack(), &options));
+    assert_eq!(options.limits.max_in_flight, 1);
+    assert!(!negotiated(&ack(), &connect_options()));
+    let mut wrong = ack();
+    wrong.granted.steer = true;
+    assert!(!negotiated(&wrong, &options));
+    wrong = ack();
+    wrong
+        .features
+        .push(ASSISTANT_PRESENTATION_FEATURE.to_owned());
+    assert!(!negotiated(&wrong, &options));
+}
+
+#[tokio::test]
+async fn setup_rejects_projection_substitution_and_denies_another_read() -> TestResult {
+    let target = request()?;
+    let expected = reply(&target)?;
+    let valid = serde_json::to_value(&expected)?;
+    let mut wrong = valid.clone();
+    wrong["instance"]["key"]["scope"]["user_id"] = json!("foreign");
+    let mut future = valid.clone();
+    future["handoff"]["health"]["observed_at"] = json!("2030-01-01T00:00:00Z");
+    let mut extra = valid.clone();
+    extra["handoff"]["health"]["receipt"] = json!("must not cross");
+    for answer in [wrong, future, extra, valid.clone()] {
+        let options = assistant_setup::connect_options();
+        let host = &target.instance.coordinator;
+        let (a, b) = tokio::io::duplex(16 * 1024);
+        let mut server = WebSocketStream::from_raw_socket(a, Role::Server, None).await;
+        let client = WebSocketStream::from_raw_socket(b, Role::Client, None).await;
+        let cancel = ConnectCancellation::new();
+        let handshake = async {
+            let frame = server.next().await.ok_or("no hello")??;
+            let Inbound::Request(req) = decode(frame, &options.limits)? else {
+                return Err("expected hello".into());
+            };
+            assert_eq!(req.method, METHOD_SESSION_HELLO);
+            let hello: HelloParams = serde_json::from_value(req.params)?;
+            assert_eq!(hello.features, ack().features);
+            assert_eq!(hello.requested_caps, Some(ClientCaps::OBSERVE));
+            server
+                .send(encode_response(&ok_response(req.id, json!(ack())))?)
+                .await?;
+            TestResult::Ok(())
+        };
+        let (sent, remote) = tokio::join!(
+            handshake,
+            crate::conn::start_with_liveness(
+                client,
+                &options,
+                Some(host.node.clone()),
+                false,
+                Some(ChannelLiveness::new(cancel.clone(), None)),
+            )
+        );
+        sent?;
+        let lane = AssistantPresentationConnection::new(
+            remote?,
+            host.node.clone(),
+            host.key_fingerprint,
+            AssistantReceiptSource::fixture(),
+        );
+        let connection = AssistantSetupConnection::new(lane);
+        let (result, sent) = tokio::join!(connection.setup(target.clone(), &cancel), async {
+            let frame = server.next().await.ok_or("no query")??;
+            let Inbound::Request(req) = decode(frame, &options.limits)? else {
+                return Err("expected query".into());
+            };
+            assert_eq!(req.method, METHOD_ASSISTANT_SETUP);
+            assert_eq!(req.params, json!(target));
+            assert!(matches!(
+                connection.setup(target.clone(), &cancel).await,
+                Err(PortError::Denied(_))
+            ));
+            server
+                .send(encode_response(&ok_response(req.id, answer.clone()))?)
+                .await?;
+            TestResult::Ok(())
+        });
+        sent?;
+        if answer == valid {
+            assert!(result? == expected);
+        } else {
+            assert!(matches!(result, Err(PortError::Protocol(_))));
+        }
+        assert!(connection.setup(target.clone(), &cancel).await.is_err());
+    }
+    Ok(())
+}

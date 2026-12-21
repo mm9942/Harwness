@@ -116,7 +116,7 @@ async fn discovery_keeps_distinct_ids_and_projects_only_visible_metadata() -> Te
     let rows = collect(
         async || Ok(()),
         async |request: DiscoveryRequest| {
-            assert_eq!(request.limit.get(), MAX_INSTANCES);
+            assert_eq!(request.limit.get(), DISCOVERY_PAGE_SIZE);
             match request.cursor {
                 None => Ok(first.clone()),
                 Some(cursor) if cursor.as_str() == "private-cursor" => Ok(second.clone()),
@@ -218,14 +218,29 @@ async fn discovery_stops_on_lost_local_authority_before_or_after_each_read() -> 
 }
 
 #[tokio::test]
-async fn discovery_stops_before_following_a_loop_or_ninth_page() -> TestResult {
+async fn discovery_walks_the_full_profile_with_distinct_ids_and_duplicate_names() -> TestResult {
+    let mut pages = Vec::new();
+    for index in 0..MAX_PROFILE_ASSISTANTS {
+        let id = format!("assistant-{index}");
+        pages.push(page(&id, (index + 1 < MAX_PROFILE_ASSISTANTS).then_some(id.as_str()))?);
+    }
+    let rows = replay(pages.clone()).await?;
+    assert_eq!(rows.len(), MAX_PROFILE_ASSISTANTS);
+    assert_eq!(rows.last().ok_or("last instance")?.instance_id, "assistant-63");
+    *pages.last_mut().ok_or("last page")? = page("assistant-0", None)?;
+    assert!(matches!(replay(pages).await, Err(error) if error == INVALID));
+    Ok(())
+}
+
+#[tokio::test]
+async fn discovery_stops_before_following_a_loop_or_exceeding_the_profile_limit() -> TestResult {
     let repeated = vec![
         page("alpha", Some("one"))?,
         page("beta", Some("two"))?,
         page("gamma", Some("one"))?,
     ];
     let mut excessive = Vec::new();
-    for index in 0..MAX_INSTANCES {
+    for index in 0..MAX_PROFILE_ASSISTANTS {
         let id = format!("assistant-{index}");
         excessive.push(page(&id, Some(&id))?);
     }

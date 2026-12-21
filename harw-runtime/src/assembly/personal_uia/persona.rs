@@ -1,21 +1,20 @@
-//! Explicit, per-turn disclosure of three fields of the catalog-bound persona.
+//! Explicit per-turn disclosure of a bounded, catalog-bound Persona.
+
+mod fields;
+mod preference;
+
+pub use fields::{PersonaFields, PersonalPersonaOverrides, PersonalPersonaProjection};
+pub use preference::{
+    PreferenceField, PreferenceScope, PreferenceValue, ScopedPreference, resolve_preference,
+};
 
 use std::sync::Arc;
 
-use harw_agent_dsl::{
-    ExecutableAgentIr,
-    persona::{PersonaDefinition, PersonaIdentity, PersonaPersonality, PersonaSections},
-    roles::AgentRoleId,
-};
 use harw_context::{Fragment, FragmentLabel, FragmentOrigin, SectionName, Stability, TrustClass};
 use harw_core::turn_loop::{PersonalTurnPurpose, TurnControl};
 use harw_lens_types::CostEstimate;
-use harw_protocol::{
-    session_wire::Cursor,
-    uia::{DefinitionRef, is_safe_display_name},
-};
+use harw_protocol::session_wire::Cursor;
 use harw_types::{ContentDigest, ItemId, ModelId, ProviderId};
-use serde::{Deserialize, Serialize};
 
 use super::{
     DisclosureCommit, PersonalTurnCheck, PersonalUiaBinding,
@@ -128,193 +127,17 @@ impl PreparedPersonalPersona {
     }
 }
 
-/// The complete bounded set of fields the Owner reviews locally. This type
-/// carries no consent, and cannot be constructed from user input or a DTO.
-#[derive(Serialize)]
-pub struct PersonalPersonaProjection {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    self_description: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    communication_style: Option<String>,
-}
-
-/// Only locally reviewed descriptive fields can vary independently of the IR.
-/// Missing values inherit the exact installed base.
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "OverrideInput")]
-pub struct PersonalPersonaOverrides {
-    name: Option<String>,
-    self_description: Option<String>,
-    communication_style: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct OverrideInput {
-    name: Option<String>,
-    self_description: Option<String>,
-    communication_style: Option<String>,
-}
-
-impl TryFrom<OverrideInput> for PersonalPersonaOverrides {
-    type Error = RuntimeError;
-
-    fn try_from(input: OverrideInput) -> RuntimeResult<Self> {
-        Self::new(
-            input.name,
-            input.self_description,
-            input.communication_style,
-        )
-    }
-}
-
-impl PersonalPersonaOverrides {
-    /// Validate data using the existing discovery and compiled Persona bounds.
-    ///
-    /// # Errors
-    /// Rejects invalid display names and invalid Persona text.
-    pub fn new(
-        name: Option<String>,
-        self_description: Option<String>,
-        communication_style: Option<String>,
-    ) -> RuntimeResult<Self> {
-        if name
-            .as_deref()
-            .is_some_and(|value| !is_safe_display_name(value))
-        {
-            return Err(denied());
-        }
-        PersonaDefinition::try_from(PersonaSections {
-            identity: Some(PersonaIdentity {
-                self_description: self_description.clone(),
-                ..Default::default()
-            }),
-            personality: Some(PersonaPersonality {
-                communication_style: communication_style.clone(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        })
-        .map_err(|_| denied())?;
-        Ok(Self {
-            name,
-            self_description,
-            communication_style,
-        })
-    }
-
-    pub fn name(&self) -> Option<&str> {
-        self.name.as_deref()
-    }
-
-    pub fn self_description(&self) -> Option<&str> {
-        self.self_description.as_deref()
-    }
-
-    pub fn communication_style(&self) -> Option<&str> {
-        self.communication_style.as_deref()
-    }
-}
-
 pub(super) type DeclaredPersona = PersonalPersonaProjection;
 
 impl PersonalPersonaProjection {
-    pub fn name(&self) -> Option<&str> {
-        self.name.as_deref()
-    }
-
-    /// Compute the bounded effective data without touching the installed IR.
-    ///
-    /// # Errors
-    /// Rejects effective data over the foreground disclosure size limit.
-    pub fn with_owner_overrides(&self, edits: &PersonalPersonaOverrides) -> RuntimeResult<Self> {
-        let fields = Self {
-            name: edits.name.clone().or_else(|| self.name.clone()),
-            self_description: edits
-                .self_description
-                .clone()
-                .or_else(|| self.self_description.clone()),
-            communication_style: edits
-                .communication_style
-                .clone()
-                .or_else(|| self.communication_style.clone()),
-        };
-        fields.encoded()?;
-        Ok(fields)
-    }
-
-    /// Resolve the same projection used by the composer from the exact
-    /// catalog definition. A similarly named or stale installed UIA fails.
-    ///
-    /// # Errors
-    /// Rejects different identity, digest, role or unavailable fields.
-    pub fn from_catalog_definition(
-        binding: &DefinitionRef,
-        ir: &ExecutableAgentIr,
-    ) -> RuntimeResult<Self> {
-        if ir.role() != AgentRoleId::UserInterface
-            || ir.id().to_string() != binding.id
-            || ir.snapshot_id().to_string().parse::<ContentDigest>().ok() != Some(binding.digest)
-        {
-            return Err(denied());
-        }
-        let fields = Self::from_definition(ir).ok_or_else(denied)?;
-        fields.encoded()?;
-        Ok(fields)
-    }
-
-    pub(super) fn from_definition(definition: &ExecutableAgentIr) -> Option<Self> {
-        let sections = definition.persona()?.sections();
-        Some(Self {
-            name: definition.persona_name().map(str::to_owned),
-            self_description: sections
-                .identity
-                .as_ref()
-                .and_then(|identity| identity.self_description.clone()),
-            communication_style: sections
-                .personality
-                .as_ref()
-                .and_then(|personality| personality.communication_style.clone()),
-        })
-    }
-
-    fn encoded(&self) -> RuntimeResult<String> {
-        if self.name.is_none()
-            && self.self_description.is_none()
-            && self.communication_style.is_none()
-        {
-            return Err(denied());
-        }
-        // The canonical top-level name also existed on old definitions and
-        // needs its own bound before it is used as presentation data.
-        if self.name.as_deref().is_some_and(|name| {
-            name.is_empty() || name.trim() != name || name.chars().count() > 96
-                || name.chars().any(|ch| ch.is_control() || matches!(ch,
-                    '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{206f}'))
-        }) {
-            return Err(denied());
-        }
-        let text = serde_json::to_string(self).map_err(|_| denied())?;
-        if text.len() > TurnControl::MAX_PERSONAL_PERSONA_BYTES {
-            return Err(denied());
-        }
-        Ok(text)
-    }
-
-    /// Digest of the bounded fields shown in the owner preview.
-    pub fn digest(&self) -> RuntimeResult<ContentDigest> {
-        Ok(ContentDigest::of(self.encoded()?.as_bytes()))
-    }
-
     pub(super) fn prepare(
         &self,
         turn: PersonalTurnCheck<'_>,
         processor_route: &str,
         current: &dyn PersonalPersonaDisclosureAuthority,
     ) -> RuntimeResult<PreparedPersonalPersona> {
-        let body = self.encoded()?;
+        let projection = Arc::new(self.for_purpose(turn.purpose.into())?);
+        let body = projection.encoded()?;
         let projection_digest = ContentDigest::of(body.as_bytes());
         let check = PersonalPersonaCheck {
             turn,
@@ -326,6 +149,17 @@ impl PersonalPersonaProjection {
             .filter(|approval| approval.allow_canonical_readership && (approval.revalidate)())
             .ok_or_else(denied)?;
         let (commit, expires_at) = current.commit_gate(&check).ok_or_else(denied)?;
+        let calendar = Arc::clone(&projection);
+        let current: PersonalPersonaSendCheck =
+            Arc::new(move || (approval.revalidate)() && calendar.age_is_current());
+        let commit: PersonalRecallCommitGate = Arc::new(move |publish| {
+            commit(&mut || {
+                if !projection.age_is_current() {
+                    return Err(recall_commit_denied());
+                }
+                publish()
+            })
+        });
         let section = TurnControl::PERSONAL_PERSONA_SECTION;
         let fragment = Fragment {
             label: FragmentLabel::try_new(section).map_err(|_| denied())?,
@@ -351,7 +185,7 @@ impl PersonalPersonaProjection {
             purpose: turn.purpose,
             processor_route: processor_route.to_owned(),
             fragment,
-            current: approval.revalidate,
+            current,
             commit,
             expires_at,
         })
@@ -454,15 +288,26 @@ initiative = "proactive"
             time::OffsetDateTime::UNIX_EPOCH,
         )?)?;
         let declared = DeclaredPersona::from_definition(&ir).ok_or("expected compiled persona")?;
-        let body = declared.encoded()?;
+        let body = declared
+            .at(
+                &PersonalPersonaOverrides::default(),
+                PreferenceScope::Converse,
+                "2024-02-28T23:59:59Z".parse()?,
+            )?
+            .encoded()?;
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&body)?,
             serde_json::json!({
                 "name": "Example assistant",
                 "self_description": "synthetic self description",
                 "communication_style": "concise",
+                "pronouns": ["they", "them"],
+                "traits": ["curious"],
+                "initiative": "proactive",
+                "persona_age_years": 23,
             })
         );
+        assert!(!body.contains("2000-02-29") && !body.contains("Etc/UTC"));
         let issuer = NodeId::try_from_str("local-issuer")?;
         let binding = PersonalUiaBinding {
             instance: AssistantInstanceRef {
@@ -540,7 +385,7 @@ initiative = "proactive"
             .prepare(turn, route, &consent)?
             .for_turn(&turn, route, None)?;
         assert_eq!(fragment.trust, TrustClass::Data);
-        assert_eq!(fragment.body, body);
+        assert_eq!(fragment.body, declared.encoded()?);
         let mut writes = 0;
         let mut append = || {
             writes += 1;

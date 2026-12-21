@@ -17,7 +17,7 @@ mod supervisor;
 pub use health::OnionServiceStatus;
 pub use isolation_plan::{IsolatedOnionPair, IsolatedOnionPlan, IsolatedOnionSpec, PublisherBudget};
 pub use manager::{
-    OnionAggregateLimits, OnionCandidatePublisher, OnionCandidateTurn, OnionServiceManager,
+    OnionAggregateLimits, OnionCandidatePublisher, OnionCandidateReservation, OnionCandidateTurn, OnionServiceManager,
     OnionServiceSpec,
 };
 #[cfg(all(unix, feature = "protected-service"))]

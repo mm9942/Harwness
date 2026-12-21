@@ -30,7 +30,7 @@ use crate::job_worker::{
 
 const STARTUP_PROBE: Duration = Duration::from_millis(150);
 const OWNER_CHECK: Duration = Duration::from_millis(250);
-const WORKER_OWNER: &str = "durable-job-worker-owner-v1";
+const WORKER_OWNER: &str = harw_job_runtime::lanes::profile::COMPATIBILITY_LOCK;
 
 pub(crate) fn launcher(home: &Path, profile: String, cwd: &Path) -> harw_tui::WorkDriverLauncher {
     let recover_home = home.to_path_buf();
@@ -189,20 +189,67 @@ fn recover_ready_matching(
     };
     let records = metadata
         .list_all(|record| {
-            record.job.state == JobState::Ready
+            matches!(record.job.state, JobState::Ready | JobState::Running)
                 && harw_ops::work_driver::is_work_driver_job(record)
                 && validate_proposal_id(record.job.id.as_str()).is_ok()
         })
         .map_err(|error| error.to_string())?;
+    let mut interrupted = Vec::new();
     for record in records {
         let id = &record.job.id;
-        if let Ok(route) = require_launch_binding(&metadata, cwd, id)
-            && check_local_record(&record, cwd, route.as_deref()).is_ok()
-            && eligible(id, route.as_deref())
-            && (route.is_none() || personal_ready(jobs, &record))
+        let Ok(route) = require_launch_binding(&metadata, cwd, id) else {
+            continue;
+        };
+        if check_local_record(&record, cwd, route.as_deref()).is_err()
+            || !eligible(id, route.as_deref())
+        {
+            continue;
+        }
+        if record.job.state == JobState::Running {
+            if let Some(lease) = record.lease.as_ref()
+                && harw_job_runtime::lanes::profile::abandoned_charge(jobs.root(), &record)
+                    .map_err(|error| error.to_string())?
+            {
+                interrupted.push((lease.expires_at, record, route));
+            }
+            continue;
+        }
+        if (route.is_none() || personal_ready(jobs, &record))
             && let Err(error) = start(id)
         {
             tracing::warn!(%id, %error, "could not recover a local WorkDriver launch");
+        }
+    }
+    // This one-shot recovery thread is separate from the TUI and its
+    // resume factory. Start Ready candidates first, then wait at most one
+    // lease window for abandoned attempts. No lock is held during sleep.
+    interrupted.sort_by_key(|(expiry, _, _)| *expiry);
+    let began = Instant::now();
+    let window = Duration::from_secs(crate::job_worker::LEASE_TTL_SECONDS.unsigned_abs());
+    for (expiry, observed, route) in interrupted {
+        let wait = Duration::try_from(expiry.duration_since(jiff::Timestamp::now()))
+            .unwrap_or_default();
+        if wait > window.saturating_sub(began.elapsed()) {
+            continue;
+        }
+        std::thread::sleep(wait);
+        let id = &observed.job.id;
+        if !harw_job_runtime::lanes::profile::abandoned_charge(jobs.root(), &observed)
+            .map_err(|error| error.to_string())?
+            || require_launch_binding(&metadata, cwd, id).ok().as_ref() != Some(&route)
+            || !eligible(id, route.as_deref())
+            || !jobs.reconcile_expired_exact(&observed).map_err(|error| error.to_string())?
+        {
+            continue;
+        }
+        let recovered = jobs.get(id).map_err(|error| error.to_string())?;
+        if recovered.job.state == JobState::Ready
+            && route.is_none()
+            && check_local_record(&recovered, cwd, None).is_ok()
+            && !remaining_wall(&recovered).is_zero()
+            && let Err(error) = start(id)
+        {
+            tracing::warn!(%id, %error, "could not retry an interrupted WorkDriver");
         }
     }
     Ok(())
@@ -341,7 +388,7 @@ pub(crate) fn run_detached(home: Option<PathBuf>, raw_work_id: &str) -> Result<(
     )
 }
 
-fn remaining_wall(record: &StoredJob) -> Duration {
+pub(crate) fn remaining_wall(record: &StoredJob) -> Duration {
     let wall = record.job.budget.max_wall.unwrap_or(DEFAULT_WORK_DRIVER_WALL);
     let elapsed = jiff::Timestamp::now().duration_since(record.submitted_at);
     Duration::try_from(wall.saturating_sub(elapsed.max(record.job.usage.wall))).unwrap_or_default()
@@ -362,18 +409,17 @@ fn drive_detached(
     let mut deadline = None;
     loop {
         let record = jobs.get(work_id).map_err(|error| error.to_string())?;
-        let mut delay = OWNER_CHECK;
+        // Waiting for an older profile owner or a future not_before is
+        // part of the original wall budget, including every continuation.
+        let now = Instant::now();
+        let wall = remaining_wall(&record);
+        let until = deadline.get_or_insert_with(|| now.checked_add(wall).unwrap_or(now));
+        let left = until.saturating_duration_since(now).min(wall);
+        if left.is_zero() {
+            return Ok(());
+        }
+        let delay = OWNER_CHECK.min(left);
         if route.is_some() {
-            // Limit both elapsed and wall time, including clock changes and
-            // every continuation, by the original admission's wall budget.
-            let now = Instant::now();
-            let wall = remaining_wall(&record);
-            let until = deadline.get_or_insert_with(|| now.checked_add(wall).unwrap_or(now));
-            let left = until.saturating_duration_since(now).min(wall);
-            if left.is_zero() {
-                return Ok(());
-            }
-            delay = delay.min(left);
             if let Some(fence) = parked {
                 if record.lease_epoch != fence || record.job.attempts != 0 {
                     return Ok(());
@@ -396,7 +442,7 @@ fn drive_detached(
         }
         check_local_record(&record, cwd, route)?;
         if record.not_before <= jiff::Timestamp::now()
-            && let Some(owner) = try_worker_owner(jobs)?
+            && let Some(owner) = try_worker_share(jobs)?
         {
             let launch = DetachedLaunch::capture(work_id, cwd, route);
             launch.check(jobs, cwd, &record)?;
@@ -426,6 +472,9 @@ fn run_detached_claim(
     launch: DetachedLaunch,
     personal_route: Option<&[u8]>,
 ) -> Result<(), String> {
+    let options = JobWorkerOptions::for_profile(&home,&jobs)?;
+    harw_job_runtime::lanes::profile::read_limits_checked(jobs.root())
+        .map_err(|error| error.to_string())?;
     let spec = crate::runtime_entry::runtime_spec(
         EntryKind::Tui,
         &home,
@@ -486,7 +535,6 @@ fn run_detached_claim(
         .enable_all()
         .build()
         .map_err(|error| error.to_string())?;
-    let options = JobWorkerOptions::from_config(&config);
     runtime.block_on(run_admitted_work_driver(
         jobs,
         provider,
@@ -513,8 +561,19 @@ fn launch_store(jobs: &JobStore) -> Result<RecordStore<StoredJob>, String> {
         .ok_or_else(|| "approved WorkDriver job store is unavailable".to_owned())
 }
 
-/// Shared by `serve` and the local one-job worker while either is using the
-/// WorkDriver lane. This cap-relative lock releases on normal exit or crash.
+/// Old consumers hold the barrier exclusively. Modern consumers coordinate
+/// through profile admission while excluding that obsolete protocol.
+fn try_worker_share(jobs: &JobStore) -> Result<Option<RecordLock>, String> {
+    let store = launch_store(jobs)?;
+    match store.lock_shared(WORKER_OWNER) {
+        Ok(lock) => Ok(Some(lock)),
+        Err(StoreError::Contended { .. }) => Ok(None),
+        Err(error) => Err(format!("could not enter profile worker barrier: {error}")),
+    }
+}
+
+/// Simulate a v1 worker for the mixed-version process fixtures.
+#[cfg(test)]
 pub(crate) fn try_worker_owner(jobs: &JobStore) -> Result<Option<RecordLock>, String> {
     let store =
         RecordStore::<StoredJob>::create_ambient(jobs.root()).map_err(|error| error.to_string())?;
@@ -603,6 +662,22 @@ fn launch_binding(cwd: &Path, route: Option<&[u8]>) -> Vec<u8> {
         binding.extend_from_slice(ContentDigest::of(route).as_bytes());
     }
     binding
+}
+
+/// Recheck the approved workspace and origin during a live model turn.
+/// A lost sidecar cannot turn a prepared job into a direct launch.
+pub(crate) fn require_active_binding(
+    jobs: &JobStore,
+    cwd: &Path,
+    row: &StoredJob,
+    personal: bool,
+) -> Result<(), String> {
+    let metadata = launch_store(jobs)?;
+    let route = require_launch_binding(&metadata, cwd, &row.job.id)?;
+    if route.is_some() != personal {
+        return Err("WorkDriver launch authority changed.".into());
+    }
+    check_local_record(row, cwd, route.as_deref())
 }
 
 /// Binds the provider selected before lane setup to the launch that must
@@ -838,6 +913,8 @@ mod tests {
         let reopened = JobStore::new(&root);
         assert!(ordinary_activity_matches(&reopened, &first, &work));
         assert!(!ordinary_activity_matches(&reopened, &second, &work));
+        assert!(reopened.prepared_local_work_driver(&work, &first).map_err(ctx("first"))?);
+        assert!(!reopened.prepared_local_work_driver(&work, &second).map_err(ctx("second"))?);
         Ok(())
     }
 

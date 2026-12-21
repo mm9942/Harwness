@@ -462,16 +462,10 @@ async fn discovery_pages_fit_the_frame_and_include_each_visible_id_once() -> Tes
     let fx = fixture()?;
     let root = tempfile::tempdir()?;
     let a = member("phone", "alice", "one", 1)?;
-    let keys = [
-        ("a", 0),
-        ("b", 0),
-        ("c", 0),
-        ("d", 0),
-        ("e", 0),
-        ("f", 0),
-        ("g", 0),
-        ("h", 0),
-    ];
+    let names = (0..harw_protocol::uia::MAX_PROFILE_ASSISTANTS)
+        .map(|index| format!("uia-{index:02}"))
+        .collect::<Vec<_>>();
+    let keys = names.iter().rev().map(|name| (name.as_str(), 0)).collect::<Vec<_>>();
     let directory = mount(&fx.host, root.path(), vec![a.clone()], &keys)?;
     for (_, store) in &directory.stores {
         store.grant(&a, None, Timestamp::MAX, &[Discover])?;
@@ -491,6 +485,6 @@ async fn discovery_pages_fit_the_frame_and_include_each_visible_id_once() -> Tes
         }
     }
     assert!(request.cursor.is_none());
-    assert_eq!(seen, ["a", "b", "c", "d", "e", "f", "g", "h"]);
+    assert_eq!(seen, names);
     Ok(())
 }

@@ -49,6 +49,13 @@ impl WorkspaceAgentTarget {
         })
     }
 
+    /// Exact locator for an isolated dial through a platform-owned Tor client.
+    #[cfg(feature = "remote-workspace-shared-carrier")]
+    #[must_use]
+    pub fn locator(&self) -> &OnionLocator {
+        self.target.locator()
+    }
+
     /// Node ID selected for this connection.
     #[must_use]
     pub fn node_id(&self) -> &str {
@@ -113,6 +120,28 @@ impl WorkspaceAgentClient {
             .connect_workspace_agent(&self.target.target, &cancellation)
             .await
             .map_err(RemoteConnectError::from_remote)?;
+        WorkspaceAgentConnection::described(connection, &self.target).await
+    }
+}
+
+impl WorkspaceAgentConnection {
+    /// Authenticate the exact independently enrolled agent and read its
+    /// available grants over a platform-owned, sealed workspace circuit.
+    #[cfg(feature = "remote-workspace-shared-carrier")]
+    pub async fn connect_over(
+        target: &WorkspaceAgentTarget,
+        local: &harw_node_transport::LocalNode,
+        stream: harw_onion::DialedIsolatedOnionStream,
+        cancellation: &ConnectCancellation,
+    ) -> Result<Self> {
+        let connection = harw_session_remote::connect_agent_tools_over(
+            &target.target, local, stream, harw_session_remote::OnionConnectBudgets::default(),
+            cancellation,
+        ).await.map_err(RemoteConnectError::from_remote)?;
+        Self::described(connection, target).await
+    }
+
+    async fn described(connection: AgentToolConnection, target: &WorkspaceAgentTarget) -> Result<Self> {
         let described = connection
             .list_tools(ToolListParams { session_id: connection.session().clone() })
             .await
@@ -126,7 +155,7 @@ impl WorkspaceAgentClient {
             .collect::<Result<Vec<_>>>()?;
         #[cfg(test)]
         let connection = tests::Connection::Wire(Box::new(connection));
-        Ok(WorkspaceAgentConnection { connection, target: self.target.clone(), tools })
+        Ok(Self { connection, target: target.clone(), tools })
     }
 }
 

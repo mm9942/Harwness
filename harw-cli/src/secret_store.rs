@@ -129,6 +129,10 @@ pub(super) fn open_personal_uia_secret_resolver(
     let provider = config.providers.get(provider_id.as_str())
         .filter(|provider| provider.enabled)
         .ok_or("Der ausgewählte UIA-Provider ist nicht verfügbar.")?;
+    // Reject the route before opening even the credential store. This also
+    // covers background cycle, worker, learning, outreach and recall paths.
+    harw_provider_http::ExactRequestAdmission::effective_endpoint(provider)
+        .map_err(|_| "Der UIA-Endpoint ist für diesen Auftrag nicht freigegeben.")?;
     if matches!(provider.auth, Some(SecretRef::Secrets(_))) {
         open_sealed_resolver(home, config).map(Some)
     } else {
@@ -1106,6 +1110,26 @@ mod tests {
             ));
         };
         assert!(error.contains("requires a configured KEK"));
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    #[test]
+    fn personal_route_denial_precedes_kek_or_hub_access() -> TestResult {
+        let mut config = sealed_provider_config()?;
+        let provider = config.providers.get_mut("sealed")
+            .ok_or(TestError::Missing("fixture provider"))?;
+        provider.allow_insecure_lan = true;
+        provider.base_url = "http://192.168.10.11:8080/v1".to_owned();
+        let home = TempDir::new().map_err(ctx("temporary home"))?;
+        let Err(error) = super::open_personal_uia_secret_resolver(
+            home.path(), &config, &harw_types::ProviderId::from("sealed"),
+        ) else {
+            return Err(TestError::Unexpected("permitted unapproved personal endpoint".into()));
+        };
+        assert!(error.contains("UIA-Endpoint"));
+        assert!(!error.contains("192.168"));
+        assert!(home.path().read_dir().map_err(ctx("temporary home"))?.next().is_none());
         Ok(())
     }
 

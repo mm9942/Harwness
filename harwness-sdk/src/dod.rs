@@ -26,6 +26,7 @@ const FEATURES: &[&str] = &[
     features::DOD_READ_V1,
     features::DOD_INBOX_V1,
     features::DOD_INBOX_PAGES_V1,
+    features::DOD_ASSIGNED_V1,
     features::DOD_ANSWER_V1,
     features::DOD_ANSWER_RECEIPT_V1,
     features::DOD_VERDICTS_V1,
@@ -139,6 +140,7 @@ impl DodClient {
         self.stop.cancel();
         if let Carrier::Managed(owner) = &self.carrier {
             owner.retire_visit(ClientChannel::Dod, self.purpose(), &dod_options());
+            owner.retire_visit(ClientChannel::DodAction, self.purpose(), &action_options());
         }
     }
 
@@ -152,12 +154,13 @@ impl DodClient {
             return Err(DodError::Stale);
         }
         let _active = self.active.try_lock().map_err(|_| DodError::Busy)?;
-        let port = self.connect().await?;
+        let port = self.connect(ClientChannel::Dod).await?;
         let supports = |feature| has(&port, feature);
         if after.is_some() && !supports(features::DOD_INBOX_PAGES_V1) {
             return Err(DodError::Unavailable);
         }
         let cursor = after.map(|page| page.cursor.clone());
+        let started = Instant::now();
         let reply = self
             .rpc(
                 &port,
@@ -174,13 +177,40 @@ impl DodClient {
             && supports(features::DOD_INBOX_V1)
             && (paged || supports(features::DOD_ANSWER_RECEIPT_V1)))
             .then_some(self.caller.as_str());
-        Ok(DodSnapshot::from_wire(
+        let mut snapshot = DodSnapshot::from_wire(
             reply,
             &self.visit,
             cursor,
             caller,
             paged,
-        ))
+        );
+        snapshot.assignments_supported = supports(features::DOD_ASSIGNED_V1);
+        snapshot.assignment_start = started;
+        snapshot.retirement = self.stop.clone();
+        Ok(snapshot)
+    }
+
+    /// Read only assigned occurrences on this visit. This never falls back
+    /// to the ordinary inbox, feed, or verdict list. The result cannot prepare
+    /// an answer, even if a separate decision grant is installed.
+    ///
+    /// # Errors
+    /// Returns an error when the negotiated projection or visit is unavailable.
+    pub async fn read_assignments(&self) -> Result<DodSnapshot, DodError> {
+        let _active = self.active.try_lock().map_err(|_| DodError::Busy)?;
+        let port = self.connect(ClientChannel::Dod).await?;
+        if !has(&port, features::DOD_ASSIGNED_V1) || !has(&port, features::DOD_INBOX_V1) {
+            return Err(DodError::Unavailable);
+        }
+        let started = Instant::now();
+        let reply = self
+            .rpc(&port, port.dod_snapshot(wire::SnapshotRequest::assigned()))
+            .await?;
+        let mut snapshot = DodSnapshot::from_wire(reply, &self.visit, None, None, false);
+        snapshot.assignments_supported = true;
+        snapshot.assignment_start = started;
+        snapshot.retirement = self.stop.clone();
+        Ok(snapshot)
     }
 
     /// Prepare a single typed triage answer to an exact question from this client.
@@ -243,7 +273,7 @@ impl DodClient {
             return Err(DodError::Stale);
         }
         let _active = self.active.try_lock().map_err(|_| DodError::Busy)?;
-        let port = self.connect().await?;
+        let port = self.connect(ClientChannel::DodAction).await?;
         require_receipts(&port)?;
         let paged = has(&port, features::DOD_INBOX_PAGES_V1);
         if intent.page.is_some() && !paged {
@@ -309,7 +339,7 @@ impl DodClient {
             return Err(DodError::Stale);
         }
         let _active = self.active.try_lock().map_err(|_| DodError::Busy)?;
-        let port = self.connect().await?;
+        let port = self.connect(ClientChannel::DodAction).await?;
         require_receipts(&port)?;
         let paged = has(&port, features::DOD_INBOX_PAGES_V1);
         let dedicated = has(&port, features::DOD_ANSWER_RECEIPT_V1);
@@ -391,19 +421,23 @@ impl DodClient {
         self.visit.0.as_str().as_bytes()
     }
 
-    async fn connect(&self) -> Result<DodSocket, DodError> {
+    async fn connect(&self, channel: ClientChannel) -> Result<DodSocket, DodError> {
         let acquire = async {
-            let options = dod_options();
+            let options = match channel {
+                ClientChannel::Dod => dod_options(),
+                ClientChannel::DodAction => action_options(),
+                _ => return Err(DodError::Denied),
+            };
             match &self.carrier {
                 Carrier::Context(context) => {
                     let connector = context
                         .onion_connector()
                         .await
                         .map_err(|_| DodError::Unavailable)?;
-                    self.connect_pinned(connector, options).await
+                    self.connect_pinned(connector, channel, options).await
                 }
                 #[cfg(feature = "dod-shared-carrier")]
-                Carrier::Pinned(connector) => self.connect_pinned(connector, options).await,
+                Carrier::Pinned(connector) => self.connect_pinned(connector, channel, options).await,
                 Carrier::Managed(owner) => {
                     let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
                     owner
@@ -412,7 +446,7 @@ impl DodClient {
                         .map_err(rollover_failure)?;
                     let connection = owner
                         .acquire_channel(
-                            ClientChannel::Dod,
+                            channel,
                             self.purpose(),
                             options,
                             deadline,
@@ -447,10 +481,15 @@ impl DodClient {
     async fn connect_pinned(
         &self,
         connector: &harw_session_remote::OnionConnector,
+        channel: ClientChannel,
         options: ConnectOptions,
     ) -> Result<RemotePort, DodError> {
-        Box::pin(connector.connect_dod(&self.profile.0, options, &self.stop))
-            .await
+        let connected = match channel {
+            ClientChannel::Dod => Box::pin(connector.connect_dod(&self.profile.0, options, &self.stop)).await,
+            ClientChannel::DodAction => Box::pin(connector.connect_dod_action(&self.profile.0, options, &self.stop)).await,
+            _ => return Err(DodError::Denied),
+        };
+        connected
             .map(RemotePort::new)
             .map_err(connect_failure)
     }
@@ -488,6 +527,14 @@ fn dod_options() -> ConnectOptions {
     let mut options = ConnectOptions::new("Harwness DoD");
     options.requested_caps = Some(ClientCaps::OBSERVE);
     options.features = FEATURES.iter().map(|feature| (*feature).to_owned()).collect();
+    options
+}
+
+fn action_options() -> ConnectOptions {
+    let mut options = ConnectOptions::new("Harwness DoD decision");
+    options.requested_caps = Some(ClientCaps::OBSERVE);
+    options.features = ClientChannel::DodAction.domain_features().iter()
+        .map(|name| (*name).to_owned()).collect();
     options
 }
 
@@ -641,6 +688,9 @@ impl std::error::Error for DodError {}
 
 #[cfg(test)]
 mod tests {
+    mod assignments;
+    mod observations;
+
     use serde_json::json;
 
     use super::*;

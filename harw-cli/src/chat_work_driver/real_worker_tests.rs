@@ -1,5 +1,7 @@
 //! Offline process fixture for the configured Goal WorkDriver lane.
 
+mod profile_permits;
+
 use std::{
     error::Error,
     fs,
@@ -276,11 +278,15 @@ fn configure_profile(profile: &Path, endpoint: std::net::SocketAddr) -> TestResu
 }
 
 pub(crate) fn set_goal(goal_store: &FileGoalStore) -> TestResult {
+    set_named_goal(goal_store, GOAL)
+}
+
+fn set_named_goal(goal_store: &FileGoalStore, name: &str) -> TestResult {
     let now = Timestamp::now();
     goal_store.apply(
         GoalAction::Set {
             goal: Goal {
-                id: GoalId::new(GOAL),
+                id: GoalId::new(name),
                 revision: 1,
                 statement: "Verify a harmless fixture artifact after a worker report.".into(),
                 non_goals: Vec::new(),
@@ -313,12 +319,30 @@ fn admit(
     workspace: &harw_authority::WorkspaceBinding,
     owner: &harw_types::Principal,
 ) -> TestResult<WorkId> {
-    set_goal(goal_store)?;
+    admit_with_name(jobs, goal_store, workspace, owner, GOAL)
+}
+
+fn admit_with_name(
+    jobs: &JobStore,
+    goal_store: &FileGoalStore,
+    workspace: &harw_authority::WorkspaceBinding,
+    owner: &harw_types::Principal,
+    name: &str,
+) -> TestResult<WorkId> {
+    set_named_goal(goal_store, name)?;
     let now = Timestamp::now();
-    let id = WorkId::from_str(format!(
-        "work-driver-{}",
-        ContentDigest::of(GOAL.as_bytes())
-    ));
+    let mut proposal = b"harw/work-driver/approved-proposal/v1\0".to_vec();
+    serde_json::to_writer(
+        &mut proposal,
+        &(
+            workspace.tenant(),
+            workspace.workspace(),
+            name,
+            goal_store.current()?.revision,
+            None::<(&str, u64)>,
+        ),
+    )?;
+    let id = WorkId::from_str(format!("work-driver-{}", ContentDigest::of(&proposal)));
     prepare(jobs, workspace.canonical_root(), &id, false)?;
     let mut job = Job::new(
         id.clone(),
@@ -337,7 +361,7 @@ fn admit(
         now,
     );
     job.mark_ready(now)?;
-    jobs.admit(&StoredJob {
+    let mut admitted = StoredJob {
         job,
         scope: JobScope::new(
             workspace.tenant().clone(),
@@ -348,7 +372,7 @@ fn admit(
         ),
         input: serde_json::to_value(WorkDriverJobInput {
             schema_version: WORK_DRIVER_INPUT_SCHEMA_VERSION,
-            goal_id: GOAL.into(),
+            goal_id: name.into(),
             plan_id: None,
             plan_revision: None,
             admitted_plan: None,
@@ -377,7 +401,12 @@ fn admit(
         cancellation: None,
         revision: 0,
         trace: None,
-    })?;
+    };
+    admitted.input["admitted_launch_digest"] = json!(
+        jobs.work_driver_launch_digest(&id)?
+            .ok_or("missing launch binding")?
+    );
+    jobs.admit(&admitted)?;
     Ok(id)
 }
 
@@ -403,6 +432,8 @@ pub(crate) struct ModelProbe {
     pub(crate) approval_note: OnceLock<Box<dyn Fn() -> Option<&'static str> + Send + Sync>>,
     /// Hold a verified continuation while the fixture starts a competing child.
     pub(crate) resume_gate: OnceLock<(mpsc::SyncSender<()>, tokio::sync::Notify)>,
+    /// One independent release per process in the profile admission test.
+    process_gates: OnceLock<mpsc::SyncSender<tokio::sync::oneshot::Sender<()>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -560,7 +591,11 @@ async fn model_response(
             })
             .ok_or("missing worker report tool")?;
         let index = probe.first_requests.fetch_add(1, Ordering::SeqCst);
-        if index == 0 {
+        if let Some(arrivals) = probe.process_gates.get() {
+            let (release, gate) = tokio::sync::oneshot::channel();
+            arrivals.try_send(release)?;
+            tokio::time::timeout(script.barrier_timeout, gate).await??;
+        } else if index == 0 {
             let release = gate.lock().await.take().ok_or("missing worker gate")?;
             entered.try_send(())?;
             tokio::time::timeout(script.barrier_timeout, release).await??;

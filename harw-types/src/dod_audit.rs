@@ -10,6 +10,84 @@ pub const DEFENSE_AUDIT_DIR: &str = "/run/harw-escalator/audit";
 pub const DEFENSE_AUDIT_FILE: &str = "outcomes.json";
 pub const MAX_DEFENSE_AUDIT_ROWS: usize = 32;
 pub const MAX_DEFENSE_AUDIT_BYTES: u64 = 8192;
+/// Maximum age of an affirmative timer observation, independent of expiry.
+pub const MAX_TIMED_HOLD_AGE_SECS: u64 = 10;
+
+/// Observation-only equality key for a cgroup configured under the unified
+/// mount. A mount-relative name or an old path alone cannot identify it.
+#[must_use]
+pub fn observed_cgroup(boot: &str, scope: &str, kernel_id: u64) -> Option<ContentDigest> {
+    let id = uuid::Uuid::parse_str(boot).ok()?;
+    let relative = scope.strip_prefix("/sys/fs/cgroup/")?;
+    if id.get_version_num() != 4
+        || id.get_variant() != uuid::Variant::RFC4122
+        || id.to_string() != boot
+        || kernel_id == 0
+        || relative
+            .split('/')
+            .any(|part| matches!(part, "" | "." | ".."))
+        || scope.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(NetworkReadback::target(boot, scope, kernel_id))
+}
+
+/// Last affirmative Warden status of an exact timed freeze. The deadline
+/// describes the original timer and is never evidence that thaw occurred.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimedHoldReadback {
+    pub record_digest: ContentDigest,
+    pub kernel_id: u64,
+    pub checked_unix: i64,
+    pub thaw_at_unix: i64,
+}
+
+impl TimedHoldReadback {
+    #[must_use]
+    pub fn slot(record: ContentDigest) -> String {
+        format!("hold-{:02x}.json", record.as_bytes()[0])
+    }
+
+    #[must_use]
+    pub fn current(&self, record: ContentDigest, kid: u64, since: i64, at: i64) -> bool {
+        self.record_digest == record
+            && kid != 0
+            && self.kernel_id == kid
+            && (since.max(0)..=at).contains(&self.checked_unix)
+            && at.abs_diff(self.checked_unix) <= MAX_TIMED_HOLD_AGE_SECS
+            && self.thaw_at_unix > at
+    }
+}
+
+/// A read-only native rule observation, independent of signed requests and
+/// their outcomes. Only the current boot and a matching target can consume it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkReadback {
+    pub target_digest: ContentDigest,
+    pub generation: u32,
+    pub observed_unix: i64,
+    pub ingress: bool,
+    pub egress: bool,
+}
+
+impl NetworkReadback {
+    /// Same definition on the trusted writer and unprivileged observer.
+    /// Neither paths nor kernel IDs are disclosed to authenticated clients.
+    #[must_use]
+    pub fn target(boot: &str, scope: &str, kernel_id: u64) -> ContentDigest {
+        ContentDigest::of(format!("harw:dod:cgroup:v1\0{boot}\0{kernel_id}\0{scope}").as_bytes())
+    }
+
+    /// Fixed-size direct-mapped cache. Collisions discard evidence and can
+    /// never transfer a report across targets (the digest is checked too).
+    #[must_use]
+    pub fn slot(target: ContentDigest) -> String {
+        format!("net-{:02x}.json", target.as_bytes()[0])
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -98,6 +176,22 @@ impl DefenseAudit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timed_hold_is_only_a_recent_observation_of_the_exact_original() {
+        let record = ContentDigest::of(b"record");
+        let hold = TimedHoldReadback {
+            record_digest: record,
+            kernel_id: 44,
+            checked_unix: 5,
+            thaw_at_unix: 15,
+        };
+        assert!(hold.current(record, 44, 1, 14));
+        assert!(!hold.current(record, 44, 1, 15));
+        assert!(!hold.current(record, 44, 6, 14));
+        assert!(!hold.current(record, 45, 1, 14));
+        assert!(!hold.current(ContentDigest::of(b"another"), 44, 1, 14));
+    }
 
     #[test]
     fn keeps_a_bounded_distinct_history_with_explicit_coverage() {

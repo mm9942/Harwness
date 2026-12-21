@@ -314,6 +314,18 @@ fn revocation_and_cancellation_fence_the_final_exec_release() -> io::Result<()> 
     let mut decision = [0];
     launcher.read_exact(&mut decision)?;
     assert_eq!(decision, [local::COMMIT]);
+    let mut withdrawn = access.authority.clone();
+    for (epoch, policy, lifetime) in [(false, true, 60), (true, false, 60), (true, true, 0)] {
+        withdrawn.fleet_release = Some(harw_protocol::fleet_process::ProcessRelease {
+            preflight: Arc::new(move || epoch),
+            local: Arc::new(move || policy),
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(lifetime),
+        });
+        assert_eq!(
+            withdrawn.authorize_gate(&run, profile, 1, true, release),
+            Err(Refusal::Denied)
+        );
+    }
     run.inner
         .lock()
         .map_err(|_| io::Error::other("fixture state unavailable"))?

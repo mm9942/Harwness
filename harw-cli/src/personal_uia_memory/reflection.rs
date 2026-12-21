@@ -152,6 +152,7 @@ pub(super) fn review(
     let work = WorkId::try_from_str(args.work.as_str()).map_err(|_| HostError::NotFound)?;
     let member = target.member();
     target.with_current_work_directory_at_live_epoch(|directory, _, catalog, epoch| {
+        catalog.require_active()?;
         let send = target.current_send_grant()?;
         let row =
             storage::load_at(directory, &member.device, &args.fact)?.ok_or(HostError::NotFound)?;

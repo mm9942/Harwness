@@ -23,6 +23,25 @@ pub enum UiaAction {
         #[arg(long, value_name = "ALIAS")]
         host: String,
     },
+    /// Öffnet eine namentlich gewählte persönliche UIA am eingerichteten Onion-Host.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    Chat(crate::attach_cmd::hosted::personal::ChatArgs),
+    /// Prüft und bestätigt das private PNG-Profilbild einer persönlichen UIA.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    Avatar(crate::personal_uia_avatar::Args),
+    /// Gibt einen einmaligen Code für die persönliche Web-UIA dieses Geräts aus.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    WebLogin {
+        /// Derselbe eingerichtete Onion-Alias wie bei `harw uia discover`.
+        #[arg(long, value_name = "ALIAS")]
+        host: String,
+        /// Exakter HTTPS-Ursprung der eigenen Weboberfläche ohne Pfad.
+        #[arg(long, value_name = "HTTPS_ORIGIN")]
+        origin: String,
+        /// Bestätigt genau die angezeigte Änderung der angemeldeten Sitzung.
+        #[arg(long, value_name = "REVIEW")]
+        step_up: Option<String>,
+    },
     /// Zeigt die für die gewählte UIA und den Zweck verfügbaren Werkzeuge.
     #[cfg(all(target_os = "linux", feature = "onion"))]
     Capabilities {
@@ -32,6 +51,9 @@ pub enum UiaAction {
         instance: Option<String>,
         #[arg(long, value_enum, default_value_t)]
         purpose: crate::personal_uia_capabilities::Purpose,
+        /// Zeigt auch die gesondert bestätigungspflichtige Stoppfunktion für den Zweck work.
+        #[arg(long)]
+        allow_reviewed_stop: bool,
     },
     /// Öffnet eine separate interaktive Arbeitssitzung mit lokalen Freigaben.
     #[cfg(all(target_os = "linux", feature = "onion"))]
@@ -43,6 +65,10 @@ pub enum UiaAction {
         /// Exportiert die exakte Aktivitätsreferenz eines freigegebenen WorkDriver-Jobs.
         #[arg(long, value_name = "WORK_ID")]
         export_activity: Option<String>,
+        /// Erlaubt Rückfragen zum Stoppen eigener WorkDriver-Aufträge für diese Sitzung.
+        /// Jeder Stopp braucht eine aktuelle Statusprüfung und die lokale Bestätigung.
+        #[arg(long, conflicts_with = "export_activity", requires = "instance")]
+        allow_reviewed_stop: bool,
     },
     /// Zeigt den gespeicherten Status bekannter Aufträge einer persönlichen UIA.
     /// Im ursprünglichen Arbeitsverzeichnis mit dem Ursprungsgerät ausführen.
@@ -56,6 +82,15 @@ pub enum UiaAction {
         #[arg(long, required = true, value_name = "WORK_ID")]
         work_id: Vec<String>,
     },
+    /// Prüft oder ändert den Betriebszustand einer persönlichen UIA.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    Lifecycle(crate::personal_uia_lifecycle::LifecycleArgs),
+    /// Verwaltet persönliche Notizen, Erinnerungen und freigegebene Recherchen.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    Notebook(crate::personal_uia_workbench::NotebookArgs),
+    /// Verwaltet freiwillige Kontaktaufnahme und den persönlichen Posteingang.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    Outreach(crate::personal_uia_outreach::UiaOutreachArgs),
     /// Verwaltet explizite, zeitlich begrenzte Freigaben einzelner Erinnerungen.
     #[cfg(all(target_os = "linux", feature = "onion"))]
     Memory(crate::personal_uia_memory::MemoryArgs),
@@ -100,7 +135,7 @@ pub enum UiaAction {
         #[arg(
             long,
             requires_all = ["instance", "read_conversation", "send_messages"],
-            conflicts_with_all = ["observe_activity", "delegate_tasks", "read_persona_revision"]
+            conflicts_with_all = ["observe_activity", "delegate_tasks", "read_persona_revision", "configure", "manage_lifecycle"]
         )]
         until_revoked: bool,
         /// Schließt den lesenden Zugriff auf den Gesprächsverlauf ein.
@@ -120,6 +155,13 @@ pub enum UiaAction {
         /// abzurufen. Die Freigabe der Persona für das Modell erfolgt getrennt.
         #[arg(long)]
         read_persona_revision: bool,
+        /// Erlaubt einem Owner-Gerät mit approve die Einsicht und Auswahl exakt
+        /// geprüfter Modelle und Denkstufen für diese Instanz.
+        #[arg(long, requires_all = ["instance", "read_conversation", "send_messages"])]
+        configure: bool,
+        /// Erlaubt einem Owner-Gerät mit approve das Pausieren und Fortsetzen dieser UIA.
+        #[arg(long, requires = "instance", conflicts_with = "until_revoked")]
+        manage_lifecycle: bool,
         #[arg(long)]
         confirm: Option<String>,
     },
@@ -167,10 +209,15 @@ impl UiaAction {
             Self::List { .. } => true,
             #[cfg(all(target_os = "linux", feature = "onion"))]
             Self::Discover { .. }
+            | Self::Chat(_)
+            | Self::WebLogin { .. }
             | Self::ProvisionPersonal { .. }
             | Self::Capabilities { .. }
             | Self::Work { .. }
             | Self::Workbench { .. }
+            | Self::Lifecycle(_)
+            | Self::Notebook(_)
+            | Self::Outreach(_)
             | Self::Memory(_)
             | Self::Persona(_)
             | Self::CyclePersonal(_)

@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="usage_residual">Gemessene Eingabe minus Schätzung · %1$s Token ohne eindeutige Zuordnung.</string>
+    <string name="usage_inspector_unavailable">Keine weiteren Anfragedetails verfügbar.</string>
+    <string name="usage_mode_chat">Chat</string>
+    <string name="usage_mode_plan">Planung</string>
+    <string name="usage_mode_explore">Erkundung</string>
+    <string name="usage_mode_work">Arbeit</string>
+    <string name="usage_mode_shell">Shell</string>
+    <string name="usage_role_user">Benutzer</string>
+    <string name="usage_role_assistant">Assistenz</string>
+    <string name="usage_role_system">System</string>
+    <string name="usage_role_tool">Werkzeug</string>
+    <string name="usage_role_agent">Agent</string>
+    <string name="usage_round">Runde %1$s · Modus %2$s · Rolle %3$s</string>
+    <string name="usage_estimated_tokens">Geschätzte Token · System %1$s, Anweisungen %2$s, Daten %3$s, Verlauf %4$s, Medien %5$s, Werkzeugschemata %6$s.</string>
+    <string name="usage_ceiling">Kosteneinheiten für Kontext · verbraucht %1$s, Grenze %2$s, freigegeben %3$s.</string>
+    <string name="usage_ceiling_unknown">Kostengrenze für Kontext unbekannt.</string>
+    <string name="usage_omitted">Auslassungen · Budget überschritten %1$s, unterhalb der Grenze %2$s, durch Programm ausgeschlossen %3$s, ersetzt %4$s, sonstige %5$s.</string>
+    <string name="usage_preflight_yes">Verdichtung vor der Anfrage · ja</string>
+    <string name="usage_preflight_no">Verdichtung vor der Anfrage · nein</string>
+    <string name="usage_skill_count">Skills · %1$s</string>
+    <string name="usage_hide">Sitzungskennungen ausblenden</string>
+    <string name="usage_show">Sitzungskennungen anzeigen</string>
+    <string name="usage_identifiers">Modell %1$s · Kontextversion %2$s</string>
+    <string name="usage_tools">Sichtbare Werkzeugkennungen · %1$s</string>
+    <string name="usage_skills">Sichtbare Skill-Kennungen · %1$s</string>
+</resources>

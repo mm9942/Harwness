@@ -195,6 +195,30 @@ async fn lost_ack_consumes_intent_and_reconciliation_only_requests_status() {
 }
 
 #[tokio::test]
+async fn retired_route_discards_a_buffered_command_reply_and_never_issues_a_second_submit() {
+    use tokio_util::sync::CancellationToken;
+    let (node, mut connection, mut peer) = setup().await;
+    let retired = CancellationToken::new();
+    connection.route = Some(crate::ChannelLiveness::new(retired.clone(), None));
+    let mut prepared = intent(node);
+    let status = accepted(&prepared);
+    let submission = connection.begin_submit(&mut prepared).await.expect("first write");
+    assert!(matches!(read_request(&mut peer).await, Client::Submit { receipt, .. } if receipt == status.receipt));
+    send_control(&mut peer, Server::Submitted { status: status.clone(), streaming: true }).await;
+    retired.cancel();
+    assert_eq!(submission.finish().await, Err(CommandError::OutcomeUnknown));
+    assert!(connection.profiles().is_empty());
+    assert!(!connection.is_streaming());
+    let (_, mut fresh, mut peer) = setup().await;
+    assert_eq!(fresh.submit(&mut prepared).await, Err(CommandError::Invalid));
+    let (read, ()) = tokio::join!(fresh.status(prepared.receipt()), async {
+        assert!(matches!(read_request(&mut peer).await, Client::Status { receipt } if receipt == status.receipt));
+        send_control(&mut peer, Server::Status { status: status.clone() }).await;
+    });
+    assert_eq!(read, Ok(status));
+}
+
+#[tokio::test]
 async fn independent_output_offsets_must_agree_with_the_final_receipt() {
     let (node, mut connection, mut peer) = setup().await;
     let mut intent = intent(node);

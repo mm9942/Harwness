@@ -15,6 +15,11 @@ use harw_protocol::{
         AssistantHistoryToken, AssistantInstanceId, AssistantPresentationSnapshot,
         AssistantJobStatusReply, AssistantJobStatusRequest,
         AssistantPersonaRevisionReply, AssistantPersonaRevisionRequest,
+        AssistantInboxReply, AssistantInboxRequest,
+        AssistantPermissionsReply, AssistantPermissionsRequest,
+        AssistantSetupReply, AssistantSetupRequest,
+        AssistantWorkbenchReply, AssistantWorkbenchRequest,
+        AssistantSettingsReply, AssistantSettingsRequest, AssistantLifecycleReply, AssistantLifecycleRequest,
         AssistantWorkDriverStatusReply, AssistantWorkDriverStatusRequest,
         AssistantSubmitOutcome, AssistantSubmitRequest, AssistantSubmitStatusReply, AssistantSubmitStatusRequest,
     },
@@ -43,6 +48,7 @@ pub(super) struct Reader {
     delivery: Option<Arc<OnceLock<CarrierDecisionGate>>>,
     submit_proof: SubmitProofSlot,
     cycle_proof: cycle::ProofSlot,
+    endpoint: Option<crate::endpoint::Binding>,
 }
 
 impl Reader {
@@ -61,7 +67,13 @@ impl Reader {
             delivery,
             submit_proof: SubmitProofSlot::default(),
             cycle_proof: cycle::ProofSlot::default(),
+            endpoint: None,
         }
+    }
+
+    pub(super) fn with_endpoint(mut self, endpoint: Option<crate::endpoint::Binding>) -> Self {
+        self.endpoint = endpoint;
+        self
     }
 
     fn resolve_cursor(&self, token: AssistantHistoryToken) -> Result<AssistantHistoryCursor, PortError> {
@@ -92,6 +104,24 @@ impl Reader {
 }
 
 impl AssistantPresentationPort for Reader {
+    fn presentation_available(&self) -> bool {
+        self.endpoint.is_none() && self.host.persistent_uia_presentation_available()
+    }
+
+    fn endpoint_available(&self) -> bool {
+        self.endpoint.as_ref().is_some_and(crate::endpoint::Binding::available)
+    }
+
+    fn endpoint(
+        &self,
+        request: harw_protocol::endpoint::EndpointRequest,
+    ) -> PortFuture<'_, PrivateResponse<harw_protocol::endpoint::EndpointResponse>> {
+        Box::pin(async move {
+            self.endpoint.as_ref().ok_or(PortError::NotFound)?.exchange(request).await
+        })
+    }
+
+
     fn cycle_start_available(&self) -> bool {
         self.connection.identity_is_current()
             && cycle::eligible(self.connection.identity())
@@ -125,6 +155,144 @@ impl AssistantPresentationPort for Reader {
                 .ok_or(PortError::Revoked)?;
             let (value, held) = mount.port.cycle_start(self.connection.clone(), offer).await?;
             value.validate_for(&preview).map_err(|_| PortError::Revoked)?;
+            Ok(PrivateResponse {
+                value,
+                guard: PrivateResponseGuard::new_polling(move |transmit| held.try_release(transmit)),
+            })
+        })
+    }
+
+    fn settings_available(&self) -> bool {
+        self.host.persistent_uia_settings_available()
+            && cycle::eligible(self.connection.identity())
+            && self.delivery.as_ref().is_some_and(|gate| gate.get().is_some())
+            && self.connection.identity_is_current()
+    }
+
+    fn settings(
+        &self,
+        request: AssistantSettingsRequest,
+    ) -> PortFuture<'_, PrivateResponse<AssistantSettingsReply>> {
+        Box::pin(async move {
+            if !self.settings_available() {
+                return Err(PortError::Revoked);
+            }
+            let (value, held) = self
+                .connection
+                .persistent_uia_settings(request)
+                .await
+                .map_err(read_error)?;
+            Ok(PrivateResponse {
+                value,
+                guard: PrivateResponseGuard::new_polling(move |transmit| held.try_release(transmit)),
+            })
+        })
+    }
+
+    fn lifecycle_available(&self) -> bool {
+        self.host.persistent_uia_lifecycle_available()
+            && cycle::eligible(self.connection.identity())
+            && self.delivery.as_ref().is_some_and(|gate| gate.get().is_some())
+            && self.connection.identity_is_current()
+    }
+
+    fn lifecycle(
+        &self,
+        request: AssistantLifecycleRequest,
+    ) -> PortFuture<'_, PrivateResponse<AssistantLifecycleReply>> {
+        Box::pin(async move {
+            if !self.lifecycle_available() {
+                return Err(PortError::Revoked);
+            }
+            let (value, held) = self
+                .connection
+                .persistent_uia_lifecycle(request)
+                .await
+                .map_err(read_error)?;
+            Ok(PrivateResponse {
+                value,
+                guard: PrivateResponseGuard::new_polling(move |transmit| held.try_release(transmit)),
+            })
+        })
+    }
+
+    fn inbox_available(&self) -> bool {
+        self.host.persistent_uia_history_available()
+            && self.delivery.as_ref().is_some_and(|gate| gate.get().is_some())
+            && self.connection.identity_is_current()
+    }
+
+    fn inbox(
+        &self, request: AssistantInboxRequest,
+    ) -> PortFuture<'_, PrivateResponse<AssistantInboxReply>> {
+        Box::pin(async move {
+            if !self.inbox_available() {
+                return Err(PortError::Revoked);
+            }
+            let (value, held) = self.connection.persistent_uia_inbox(request).await.map_err(read_error)?;
+            Ok(PrivateResponse {
+                value,
+                guard: PrivateResponseGuard::new_polling(move |transmit| held.try_release(transmit)),
+            })
+        })
+    }
+
+    fn permissions_available(&self) -> bool {
+        self.host.persistent_uia_history_available()
+            && self.delivery.as_ref().is_some_and(|gate| gate.get().is_some())
+            && self.connection.identity_is_current()
+    }
+
+    fn permissions(
+        &self, request: AssistantPermissionsRequest,
+    ) -> PortFuture<'_, PrivateResponse<AssistantPermissionsReply>> {
+        Box::pin(async move {
+            if !self.permissions_available() {
+                return Err(PortError::Revoked);
+            }
+            let (value, held) = self.connection.persistent_uia_permissions(request).await.map_err(read_error)?;
+            Ok(PrivateResponse {
+                value,
+                guard: PrivateResponseGuard::new_polling(move |transmit| held.try_release(transmit)),
+            })
+        })
+    }
+
+    fn setup_available(&self) -> bool {
+        self.host.persistent_uia_setup_available()
+            && self.delivery.as_ref().is_some_and(|gate| gate.get().is_some())
+            && self.connection.identity_is_current()
+    }
+
+    fn setup(
+        &self, request: AssistantSetupRequest,
+    ) -> PortFuture<'_, PrivateResponse<AssistantSetupReply>> {
+        Box::pin(async move {
+            if !self.setup_available() {
+                return Err(PortError::Revoked);
+            }
+            let (value, held) = self.connection.persistent_uia_setup(request).await.map_err(read_error)?;
+            Ok(PrivateResponse {
+                value,
+                guard: PrivateResponseGuard::new_polling(move |transmit| held.try_release(transmit)),
+            })
+        })
+    }
+
+    fn workbench_available(&self) -> bool {
+        self.host.persistent_uia_workbench_available()
+            && self.delivery.as_ref().is_some_and(|gate| gate.get().is_some())
+            && self.connection.identity_is_current()
+    }
+
+    fn workbench(
+        &self, request: AssistantWorkbenchRequest,
+    ) -> PortFuture<'_, PrivateResponse<AssistantWorkbenchReply>> {
+        Box::pin(async move {
+            if !self.workbench_available() {
+                return Err(PortError::Revoked);
+            }
+            let (value, held) = self.connection.persistent_uia_workbench(request).await.map_err(read_error)?;
             Ok(PrivateResponse {
                 value,
                 guard: PrivateResponseGuard::new_polling(move |transmit| held.try_release(transmit)),
@@ -241,6 +409,22 @@ impl AssistantPresentationPort for Reader {
         include_submit_proof: bool,
     ) -> PortFuture<'_, PrivateResponse<AssistantHistoryPage>> {
         Box::pin(async move {
+            let PrivateResponse { value, guard } =
+                self.observed_history(request, include_submit_proof).await?;
+            Ok(PrivateResponse { value: value.page, guard })
+        })
+    }
+
+    fn observed_history_available(&self) -> bool {
+        self.history_part_available()
+    }
+
+    fn observed_history(
+        &self,
+        request: AssistantHistoryRequest,
+        include_submit_proof: bool,
+    ) -> PortFuture<'_, PrivateResponse<harw_protocol::uia::AssistantObservedHistoryPage>> {
+        Box::pin(async move {
             let mut parts = self.parts.begin()?;
             let newest = request.before.is_none();
             let before = request.before.map(|token| self.resolve_cursor(token)).transpose()?;
@@ -290,6 +474,19 @@ impl AssistantPresentationPort for Reader {
                 messages,
                 next,
                 submit_proof,
+            };
+            if page.recorded_at().len() != response.messages.len() {
+                return Err(unavailable());
+            }
+            let observations = response.messages.iter().zip(page.recorded_at())
+                .map(|(message, &recorded_at)| harw_protocol::uia::AssistantRecordedItem {
+                    id: message.id.clone(),
+                    recorded_at,
+                })
+                .collect();
+            let response = harw_protocol::uia::AssistantObservedHistoryPage {
+                page: response,
+                observations,
             };
             response.validate().map_err(|_| PortError::Protocol("invalid Assistant history page".into()))?;
             self.connection.revalidate_persistent_uia_history(&page).await.map_err(read_error)?;

@@ -3609,6 +3609,7 @@ async fn drive_turn(
         let budget = RoundBudget::of(session);
         let mut estimated_tokens =
             crate::context_budget::estimate_request_tokens(&request, session.token_calibration());
+        let mut preflight_compaction = false;
         let needs_emergency = !personal_compose && budget.window_tokens > 0
             && (session.pending_compaction()
                 || budget.overflows(estimated_tokens)
@@ -3636,6 +3637,7 @@ async fn drive_turn(
             .await
             {
                 last_compaction_tokens_after = Some(outcome.tokens_after);
+                preflight_compaction = !outcome.no_op;
             }
             let Some(reassembled) = assemble_round_request(
                 session,
@@ -3692,6 +3694,13 @@ async fn drive_turn(
                 .unwrap_or(u32::MAX),
             history_items_dropped: u32::try_from(history_items_dropped).unwrap_or(u32::MAX),
             observed_usage: None,
+            inspector: Some(Box::new(round_context.inspect(
+                session,
+                &request,
+                request_size,
+                round.saturating_add(1),
+                preflight_compaction,
+            ))),
         };
         // Races the model call itself against `control`'s `CancelToken`
         // (W4a A-LOOP Moduldoku: "Der Modellaufruf selbst läuft gegen
@@ -3719,6 +3728,11 @@ async fn drive_turn(
                 control.retry_progress(),
                 async {
                     let attempt = round_context.before_dispatch(session, ctx, &request)?;
+                    // A final revision check or ledger callback can itself
+                    // trigger cancellation while this select arm is polled.
+                    if control.cancel_token().reason().is_some() {
+                        return Ok::<_, CoreError>(Err(crate::model::ModelError::Cancelled));
+                    }
                     tracing::info!(
                         size_bytes = estimated_bytes,
                         estimated_tokens,

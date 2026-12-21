@@ -2,6 +2,9 @@
 
 use std::{collections::BTreeMap, num::NonZeroU64, path::Path};
 
+mod device;
+pub(crate) use device::device_choices_text;
+
 use harw_config::ResolvedConfig;
 use harw_provider_http::ExactRequestAdmission;
 use harw_session_host::{
@@ -48,6 +51,10 @@ pub struct RouteArgs {
     /// Bestätigt ein weiteres Anbieterziel für die Profilbindung, insgesamt bis zu acht.
     #[arg(long, requires = "follow_profile", value_name = "ID")]
     allow_profile_provider: Vec<String>,
+    /// Zusätzlich freigegebene Geräteauswahl als JSON mit provider, model und
+    /// optional effort. Wiederholbar, einschließlich des Grundmodells max. acht.
+    #[arg(long, requires_all = ["provider_id", "model_id", "instance"], conflicts_with_all = ["follow_profile", "from_profile"], value_name = "JSON")]
+    allow_device_choice: Vec<String>,
     #[arg(long, required_unless_present_any = ["from_profile", "follow_profile"])]
     provider_id: Option<String>,
     #[arg(long, required_unless_present_any = ["from_profile", "follow_profile"])]
@@ -59,6 +66,7 @@ pub struct RouteArgs {
 enum ProfileSource {
     UiaPin,
     ProfileDefault,
+    DeviceChoice,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -163,7 +171,10 @@ pub(crate) fn followed_selection(
     config: &ResolvedConfig,
     policy: &PersonalUiaProfilePolicy,
 ) -> Result<ProfileModelSnapshot, String> {
-    let selected = resolve_profile_model(config)?;
+    let selected = match &policy.device_choices {
+        Some(menu) => device::resolve_choice(config, menu.current().ok_or(INVALID_CONFIRMATION)?)?,
+        None => resolve_profile_model(config)?,
+    };
     let provider = selected.route.provider.as_str();
     if policy.destinations.len() > MAX_PROFILE_DESTINATIONS
         || policy.destinations.get(provider) != Some(&profile_destination(config, provider)?)
@@ -208,6 +219,9 @@ fn load_review(
         .map_err(|_| "Aktives Profil nicht verfügbar.")?;
     let config = harw_config::discover_config(&[home.to_path_buf(), profile])
         .map_err(|_| "Lokale Harwness-Konfiguration nicht lesbar.")?;
+    if !selection.allow_device_choice.is_empty() {
+        return device::review(&config, target, selection);
+    }
     let snapshot = resolve_profile_model(&config)?;
     let policy = if selection.follow_profile {
         let mut destinations = BTreeMap::new();
@@ -221,6 +235,7 @@ fn load_review(
             }
         }
         Some(PersonalUiaProfilePolicy {
+            device_choices: None,
             owner_device: target.member().device.clone(),
             membership_revision: target.member().issued_revision,
             destinations,
@@ -283,7 +298,7 @@ pub(crate) fn configure(
         .build()
         .map_err(|_| "Lokale Laufzeit konnte nicht gestartet werden.")?;
     let target = runtime.block_on(Target::open(&home, &device, instance))?;
-    let review = (selection.from_profile || selection.follow_profile)
+    let review = (selection.from_profile || selection.follow_profile || !selection.allow_device_choice.is_empty())
         .then(|| load_review(&home, &target, selection))
         .transpose()?;
     let snapshot = review.as_ref().map(|review| &review.snapshot);
@@ -294,7 +309,9 @@ pub(crate) fn configure(
         .ok_or(INVALID_CONFIRMATION)?;
     let current = target.record();
     let next = next_record(current, desired, policy).map_err(|error| error.to_string())?;
-    let history_notice = if policy.is_some() {
+    let history_notice = if policy.is_some_and(|policy| policy.device_choices.is_some()) {
+        Some(device::HISTORY_NOTICE)
+    } else if policy.is_some() {
         Some(FOLLOW_HISTORY_NOTICE)
     } else {
         next.is_some().then_some(HISTORY_NOTICE)
@@ -445,8 +462,9 @@ impl Report<'_> {
             .map(|(id, digest)| format!("{} ({digest})", id.escape_default()))
             .collect::<Vec<_>>()
             .join(", ");
+        let choices = device_choices_text(Some(policy));
         format!(
-            "Gerät {}, Mitgliedschaftsrevision {}, Ziele {destinations}",
+            "Gerät {}, Mitgliedschaftsrevision {}, Ziele {destinations}, Geräteauswahl {choices}",
             policy.owner_device.as_str().escape_default(),
             policy.membership_revision,
         )
@@ -474,6 +492,7 @@ impl Report<'_> {
                 String::new()
             };
         let snapshot = match self.profile_snapshot {
+            Some(ProfileSource::DeviceChoice) => "Die bestätigte Geräteauswahl gilt nur für diese Instanz.\n",
             Some(ProfileSource::UiaPin) if self.selected_profile_policy.is_some() => {
                 "Aktuell gilt die UIA-Auswahl des Profils.\n"
             }
@@ -579,6 +598,8 @@ mod tests {
         let catalog = PersonalUiaCatalog::open(directory.path()).map_err(ctx("open fixture"))?;
         let node = NodeId::try_from_str("fixture-node").map_err(ctx("fixture node"))?;
         let record = PersonalUiaRecord {
+            created_at: None,
+            lifecycle: Default::default(),
             instance: AssistantInstanceKey {
                 instance_id: AssistantInstanceId::parse("fixture-personal-uia")
                     .map_err(ctx("fixture instance"))?,

@@ -10,6 +10,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import uniffi.harw_mobile_ffi.MobileOnionRolloverReview
@@ -22,21 +23,25 @@ internal fun OnionRolloverReviewDialog(
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Onion-Rotationsschlüssel bestätigen") },
+        title = { Text(stringResource(R.string.onion_review_title)) },
         text = {
             Column(
                 Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text("Vergleiche den Fingerabdruck mit einer unabhängig erhaltenen Angabe deines Server-Betreibers. Nach der Bestätigung verwendet dieses Profil ausschließlich Onion-Verbindungen.")
-                Text("Server ${review.node}\nDienst ${review.service}\nInstallation ${review.deployment}\nMandant ${review.tenant}")
-                Text("Gerät ${review.recipient}\nAnmeldestand ${review.enrollmentRevision}\nRegelstand ${review.policyRevision}")
+                Text(stringResource(R.string.onion_review_details))
+                Text(stringResource(R.string.onion_review_server, review.node, review.service, review.deployment, review.tenant))
+                Text(stringResource(
+                    R.string.onion_review_client, review.recipient, review.enrollmentRevision.toString(),
+                    review.policyRevision.toString(), review.genesisGeneration.toString(),
+                ))
+                Text(stringResource(R.string.onion_review_high_water, review.genesisHighWater.toString()))
                 Text(review.genesisLocator, fontFamily = FontFamily.Monospace)
-                Text("Schlüssel ${review.authorityId}, Version ${review.authorityVersion}")
+                Text(stringResource(R.string.onion_review_authority, review.authorityId, review.authorityVersion.toString()))
                 Text(review.authorityFingerprint, style = MaterialTheme.typography.bodyMedium, fontFamily = FontFamily.Monospace)
             }
         },
-        confirmButton = { TextButton(onClick = onApprove) { Text("Schlüssel bestätigen") } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Abbrechen") } },
+        confirmButton = { TextButton(onClick = onApprove) { Text(stringResource(R.string.onion_review_accept)) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.common_cancel)) } },
     )
 }

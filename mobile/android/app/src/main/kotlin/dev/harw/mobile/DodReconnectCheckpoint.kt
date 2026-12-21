@@ -23,6 +23,7 @@ internal data class DodFindingCheckpoint(val position: MobileDodCursor?)
 internal data class DodReconnectCheckpoint(
     val finding: DodFindingCheckpoint?,
     val journal: DodJournalPosition?,
+    val defense: DodDefenseCheckpoint? = null,
 )
 
 /** Opaque replay positions only. Notification bodies, findings and questions stay off disk. */
@@ -62,20 +63,27 @@ internal data class DodNotificationCheckpoints(
                     output.writeUTF(checkedPositionId(it.epoch))
                     output.writeLong(it.sequence.toLong())
                 }
+                output.writeBoolean(record.defense != null)
+                record.defense?.let {
+                    output.writeLong(it.written)
+                    output.writeInt(it.seen.size)
+                    it.seen.forEach(output::writeUTF)
+                }
             }
         }
         return bytes.toByteArray().also { require(it.size <= MaxDodCheckpointBytes) }
     }
 
     companion object {
-        private const val Version = 1
+        private const val Version = 2
         private const val MaxScopes = 16
         private val ScopeKey = Regex("[A-Za-z0-9_-]{43}")
 
         fun decode(bytes: ByteArray): DodNotificationCheckpoints {
             require(bytes.size <= MaxDodCheckpointBytes)
             return DataInputStream(ByteArrayInputStream(bytes)).use { input ->
-                require(input.readInt() == Version)
+                val version = input.readInt()
+                require(version in 1..Version)
                 val count = input.readInt()
                 require(count in 0..MaxScopes)
                 val records = LinkedHashMap<String, DodReconnectCheckpoint>()
@@ -91,8 +99,16 @@ internal data class DodNotificationCheckpoints(
                     val journal = if (input.readBoolean()) {
                         DodJournalPosition(checkedPositionId(input.readUTF()), input.readLong().toULong())
                     } else null
-                    require(finding != null || journal != null)
-                    records[key] = DodReconnectCheckpoint(finding, journal)
+                    val defense = if (version >= 2 && input.readBoolean()) {
+                        val written = input.readLong()
+                        val size = input.readInt()
+                        require(size in 0..DodDefenseCheckpoint.MaxDefenseRows)
+                        val seen = List(size) { input.readUTF() }.toSet()
+                        require(seen.size == size)
+                        DodDefenseCheckpoint(written, seen)
+                    } else null
+                    require(finding != null || journal != null || defense != null)
+                    records[key] = DodReconnectCheckpoint(finding, journal, defense)
                 }
                 require(input.read() == -1)
                 DodNotificationCheckpoints(records)
@@ -101,7 +117,7 @@ internal data class DodNotificationCheckpoints(
     }
 }
 
-internal const val MaxDodCheckpointBytes = 16 * 1024
+internal const val MaxDodCheckpointBytes = 48 * 1024
 
 private fun checkedPositionId(value: String): String =
     value.also { require(it.length in 1..128 && it.all { c -> c in '!'..'~' }) }

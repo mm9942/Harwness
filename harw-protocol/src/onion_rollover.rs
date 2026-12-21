@@ -9,6 +9,9 @@ pub mod hub_observer;
 pub const VERSION: u16 = 1;
 pub const MAX_ROLLOVER_MESSAGE: usize = 32 * 1024;
 pub const MAX_ROLLOVER_STATE: usize = 64 * 1024;
+/// Bound the complete, verified archive replay, including consumed Aborts.
+/// A control exchange still returns at most one signed handover.
+pub const MAX_RETAINED_DECISIONS: usize = 80;
 pub const ML_DSA_87_SIGNATURE_BYTES: usize = 4627;
 pub const MAX_OFFER_LIFETIME_MS: u64 = 72 * 60 * 60 * 1000;
 pub const PROBE_PATH: &str = "/v1/onion-rollover/probe";
@@ -363,6 +366,28 @@ impl RouteVersion {
         }
         append_u64(out, self.generation);
         append_text(out, &self.locator, 68)
+    }
+
+    /// A separately reviewed Client recipient can join after one or more
+    /// signed Aborts. Preserve the active route and bind the independently
+    /// reviewed reservation floor. Ordinary enrollments retain their v1 root.
+    pub fn anchor_at_floor(
+        &self,
+        scope:&RouteScope,
+        authority_key_digest:Digest,
+        high_water:u64,
+    )->Result<Digest,ShapeError> {
+        let anchor=self.anchor(scope,authority_key_digest)?;
+        if high_water==self.generation {return Ok(anchor);}
+        if high_water<self.generation || scope.plane!=RolloverPlane::Client
+            || scope.service!=crate::channel::CLIENT_ONION_SERVICE
+        {
+            return Err(ShapeError::Generation);
+        }
+        let mut bytes=b"harw:onion-rollover:client-anchor-floor:v1\0".to_vec();
+        bytes.extend(anchor);
+        append_u64(&mut bytes,high_water);
+        Ok(digest(&bytes))
     }
 
     /// Commitment for the exact route record provisioned at trusted enrollment.

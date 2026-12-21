@@ -887,6 +887,7 @@ fn build_named_provider(
     };
 
     if provider.api == "anthropic-messages" {
+        credential_pool::validate_routes(&config.auth, provider_name, provider)?;
         // Credential-Pool liefert nur Failover-Kandidaten hinter dem
         // primären Credential (siehe Modul-Doku „Credential-Pool" und
         // `credential_pool`-Moduldoku). Jeder Pool-Eintrag wird nach
@@ -907,13 +908,6 @@ fn build_named_provider(
                     })
                 },
             )?;
-        if let Some(pool) = &pool {
-            for index in 0..pool.len() {
-                if let Some(url) = &pool.entry(index).base_url {
-                    validate_endpoint_with(url, provider.allow_insecure_lan)?;
-                }
-            }
-        }
         // `resolve_anthropic` ist der primäre Weg (explizite `provider.auth`
         // oder implizite Umgebungs-Auflösung) und wird immer zuerst
         // versucht. Gelingt er und ist ein Pool konfiguriert, wird das
@@ -944,20 +938,19 @@ fn build_named_provider(
                 );
                 let index = pool.select(None).unwrap_or(0);
                 let entry = pool.entry(index);
-                let base_url = entry.base_url.clone().unwrap_or_else(|| {
-                    if provider.base_url.trim().is_empty() {
-                        DEFAULT_ANTHROPIC_BASE_URL.to_owned()
-                    } else {
-                        provider.base_url.clone()
-                    }
-                });
+                // Only this entry owns its override. An entry without an
+                // override always targets the provider's configured base.
+                let base_url = provider.base_url.clone();
                 let credential = entry.value.clone();
                 (base_url, credential, Some(pool))
             }
             (Err(error), None) => return Err(error),
         };
-        let mut backend =
-            AnthropicMessagesProvider::from_base(&base_url, model.to_owned(), credential)?;
+        let mut backend = AnthropicMessagesProvider::with_validated_endpoint(
+            anthropic_messages_url(&base_url),
+            model.to_owned(),
+            credential,
+        )?;
         backend.configure(
             provider_name,
             configured_headers(provider_name, &provider.headers, sources)?,
@@ -1294,29 +1287,17 @@ fn redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
-/// Baut den HTTP-Client eines Providers mit [`redirect_policy`].
-///
-/// # Errors
-/// [`HttpProviderError::ClientBuild`], wenn `reqwest::ClientBuilder::build`
-/// scheitert (z. B. TLS-Backend nicht initialisierbar). Kein `expect` mehr
-/// (Bible R087/R165): Aufrufer entscheiden selbst, wie sie einen
-/// Client-Aufbaufehler behandeln.
-pub(crate) fn http_client() -> HttpProviderResult<reqwest::Client> {
-    reqwest::Client::builder()
-        .redirect(redirect_policy())
-        // Keep model replays at Harw's checked attempt boundary.
-        .retry(reqwest::retry::never())
-        .build()
-        .map_err(HttpProviderError::ClientBuild)
-}
-
-fn one_shot_http_client(endpoint: &str) -> HttpProviderResult<reqwest::Client> {
+/// Keep provider credentials and model inputs on the configured transport.
+/// A generic HTTP proxy cannot mediate a local development exception.
+fn http_client(endpoint: &str, redirects: reqwest::redirect::Policy) -> HttpProviderResult<reqwest::Client> {
     let endpoint = EgressUrl::parse(endpoint)
         .map_err(|_| HttpProviderError::Decode("invalid provider endpoint".into()))?;
+    let local_transport = endpoint.host().is_loopback()
+        || harw_config::host_is_private_lan(&endpoint.host_str());
     let mut builder = reqwest::Client::builder()
-        .https_only(endpoint.is_https())
+        .https_only(endpoint.is_https() || !local_transport)
         .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(redirects)
         .retry(reqwest::retry::never());
     // A resolver may forward *.localhost to DNS. Keep the development
     // exception on this machine even when the OS lacks special handling.
@@ -1334,31 +1315,14 @@ fn one_shot_http_client(endpoint: &str) -> HttpProviderResult<reqwest::Client> {
 }
 
 
-/// Runde 7, Teil L8: Baut den HTTP-Client für einen konkreten Endpunkt.
-///
-/// # Description
-/// Wie [`http_client`]; zeigt `base_url` aber auf einen Loopback-Host
-/// (`localhost`, `127.0.0.0/8`, `::1`), wird **kein** Proxy verwendet —
-/// ein gesetztes `HTTP(S)_PROXY` würde lokale Modell-Server sonst über
-/// einen entfernten Proxy ansprechen, der sie nicht erreicht. Das
-/// entspricht einem automatischen `NO_PROXY` für Loopback.
-///
-/// # Errors
-/// [`HttpProviderError::ClientBuild`], wenn der Client nicht gebaut
-/// werden kann.
+fn one_shot_http_client(endpoint: &str) -> HttpProviderResult<reqwest::Client> {
+    http_client(endpoint, reqwest::redirect::Policy::none())
+}
+
+/// Ordinary providers may follow guarded same-origin redirects. An exact
+/// Personal UIA dispatch always uses the stricter single-send path above.
 pub(crate) fn http_client_for_endpoint(base_url: &str) -> HttpProviderResult<reqwest::Client> {
-    let is_loopback = EgressUrl::parse(base_url)
-        .map(|endpoint| endpoint.host().is_loopback())
-        .unwrap_or(false);
-    let builder = reqwest::Client::builder()
-        .redirect(redirect_policy())
-        .retry(reqwest::retry::never());
-    let builder = if is_loopback {
-        builder.no_proxy()
-    } else {
-        builder
-    };
-    builder.build().map_err(HttpProviderError::ClientBuild)
+    http_client(base_url, redirect_policy())
 }
 
 /// Baut einen als sensitiv markierten Header-Wert für ein Credential.
@@ -2055,6 +2019,16 @@ impl OpenAiResponsesProvider {
         transport: Transport,
     ) -> HttpProviderResult<Self> {
         let base_url: String = base_url.into();
+        validate_endpoint(&base_url)?;
+        Self::with_validated_transport(base_url, model, api_key, transport)
+    }
+
+    fn with_validated_transport(
+        base_url: String,
+        model: impl Into<String>,
+        api_key: SecretString,
+        transport: Transport,
+    ) -> HttpProviderResult<Self> {
         Ok(Self {
             client: http_client_for_endpoint(&base_url)?,
             base_url,
@@ -2210,6 +2184,9 @@ impl OpenAiResponsesProvider {
         // Auch der öffentliche `from_config`-Pfad erzwingt https (http nur
         // Loopback bzw. mit `allow_insecure_lan` private LAN-IPs).
         validate_endpoint_with(&provider.base_url, provider.allow_insecure_lan)?;
+        if codex_route.is_none() && plan.is_none() {
+            credential_pool::validate_routes(&config.auth, provider_name, provider)?;
+        }
         let auth_header = provider
             .auth_header
             .as_deref()
@@ -2233,20 +2210,12 @@ impl OpenAiResponsesProvider {
         };
         let pool: Option<credential_pool::CredentialPool<SecretString>> =
             if codex_route.is_none() && plan.is_none() {
-                let pool = credential_pool::CredentialPool::from_auth_config(
+                credential_pool::CredentialPool::from_auth_config(
                     &config.auth,
                     provider_name,
                     sources,
                     Ok,
-                )?;
-                if let Some(pool) = &pool {
-                    for index in 0..pool.len() {
-                        if let Some(url) = &pool.entry(index).base_url {
-                            validate_endpoint_with(url, provider.allow_insecure_lan)?;
-                        }
-                    }
-                }
-                pool
+                )?
             } else {
                 None
             };
@@ -2278,7 +2247,7 @@ impl OpenAiResponsesProvider {
                 });
             }
         };
-        let mut http_provider = Self::with_transport(
+        let mut http_provider = Self::with_validated_transport(
             base_url.trim_end_matches('/').to_owned(),
             model.to_owned(),
             api_key,
@@ -2522,7 +2491,10 @@ pub fn validate_endpoint_with(value: &str, allow_insecure_lan: bool) -> HttpProv
     let endpoint = EgressUrl::parse(value)
         .map_err(|_| HttpProviderError::Decode("invalid provider endpoint".into()))?;
     let url = endpoint.as_url();
-    if value.contains(['<', '>']) || url.query().is_some() || url.fragment().is_some() {
+    if value.contains(['<', '>', '\\', '@'])
+        || value.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        || url.port_or_known_default().is_none_or(|port| port == 0)
+        || url.query().is_some() || url.fragment().is_some() {
         return Err(HttpProviderError::Decode("provider endpoint must be an HTTPS base URL (HTTP only for loopback hosts) without placeholders, credentials or query parameters".into()));
     }
     if endpoint.is_https() || endpoint.host().is_loopback() {
@@ -2561,7 +2533,12 @@ fn configured_headers(
                     "provider '{provider_name}' has an invalid header name: {error}"
                 ))
             })?;
-        let value = if harw_config::ProviderToml::is_sensitive_header_name(raw_name) {
+        if transport_header(&name) {
+            return Err(HttpProviderError::Decode("provider header changes transport authority or framing".into()));
+        }
+        let value = if harw_config::ProviderToml::is_sensitive_header_name(raw_name)
+            || name.as_str().contains("secret") || name.as_str().contains("cookie")
+        {
             let reference = value.parse::<harw_config::SecretRef>().map_err(|_| {
                 HttpProviderError::Decode(format!(
                     "provider '{provider_name}' header '{name}' carries credentials and must be a secret reference (env:/file:/file-json:/keyring:/secrets:)"
@@ -2583,6 +2560,13 @@ fn configured_headers(
         resolved.insert(name, value);
     }
     Ok(resolved)
+}
+
+fn transport_header(name: &reqwest::header::HeaderName) -> bool {
+    matches!(name.as_str(),
+        "host" | "connection" | "content-length" | "transfer-encoding"
+        | "proxy-authorization" | "proxy-connection" | "upgrade" | "te" | "trailer"
+    )
 }
 
 /// Returns a bounded request ID from common OpenAI-compatible gateway headers.
@@ -2879,6 +2863,7 @@ pub fn resolve_provider_credential(
     let Some(secret_ref) = &provider.auth else {
         return Ok(None);
     };
+    validate_endpoint_with(&provider.base_url, provider.allow_insecure_lan)?;
     let sources = SecretSources {
         env_layer,
         resolver,
@@ -2886,6 +2871,26 @@ pub fn resolve_provider_credential(
         endpoint: Some(&provider.base_url),
     };
     resolve_secret(secret_ref, sources).map(Some)
+}
+
+/// Resolves only owner-private files beneath the selected home secrets directory.
+/// A non-provider consumer cannot use the external CLI credential exception.
+///
+/// # Errors
+/// Rejects unsupported references, symlinks, oversized files and invalid JSON.
+pub fn resolve_local_credential_file(
+    home: Option<&Path>,
+    reference: &harw_config::SecretRef,
+) -> HttpProviderResult<SecretString> {
+    if !matches!(reference, harw_config::SecretRef::File(_) | harw_config::SecretRef::FileJson { .. }) {
+        return Err(HttpProviderError::Decode("expected a local credential file".into()));
+    }
+    resolve_secret(reference, SecretSources {
+        env_layer: &BTreeMap::new(),
+        resolver: None,
+        home,
+        endpoint: None,
+    })
 }
 
 /// Referenz-Form für Fehlertexte: Dateireferenzen ohne Pfad (kein Orakel für
@@ -2922,16 +2927,22 @@ fn read_private_secret_file(
 ) -> Result<SecretString, &'static str> {
     use std::io::Read as _;
     use std::os::fd::AsFd as _;
+    use std::os::unix::fs::MetadataExt as _;
 
     let home = home.ok_or(FILE_CREDENTIAL_NO_HOME_REASON)?;
     let (secrets_dir, relative) = secret_file_location(home, Path::new(raw_path))
         .ok_or(FILE_CREDENTIAL_OUTSIDE_SECRETS_REASON)?;
-    let root =
-        harw_fsutil::open_dir_nofollow(&secrets_dir).map_err(|_| FILE_CREDENTIAL_OPEN_REASON)?;
+    let root = std::fs::File::from(
+        harw_fsutil::open_dir_nofollow(&secrets_dir).map_err(|_| FILE_CREDENTIAL_OPEN_REASON)?,
+    );
+    harw_fsutil::ensure_owned_directory(&root).map_err(|_| FILE_CREDENTIAL_NOT_PRIVATE_REASON)?;
     let file =
         harw_fsutil::open_beneath(root.as_fd(), &relative, harw_fsutil::OpenMode::read_only())
             .map_err(|_| FILE_CREDENTIAL_OPEN_REASON)?;
     harw_fsutil::ensure_private_regular(&file).map_err(|_| FILE_CREDENTIAL_NOT_PRIVATE_REASON)?;
+    if file.metadata().map_err(|_| FILE_CREDENTIAL_READ_REASON)?.nlink() != 1 {
+        return Err(FILE_CREDENTIAL_NOT_PRIVATE_REASON);
+    }
     let mut contents = String::new();
     file.take(MAX_FILE_CREDENTIAL_BYTES + 1)
         .read_to_string(&mut contents)
@@ -5238,15 +5249,15 @@ impl ModelProvider for OpenAiResponsesProvider {
                     pool.mark_cooldown(used_idx);
                     tracing::warn!(
                         provider = %self.provider_id,
-                        credential_label = %pool.entry(used_idx).label,
-                        error = %error,
+                        credential_index = used_idx,
+                        named_entry = !pool.entry(used_idx).label.is_empty(),
                         "credential_pool.entry_cooldown"
                     );
                     match pool.select(Some(used_idx)) {
                         Some(next_idx) => {
                             tracing::info!(
                                 provider = %self.provider_id,
-                                credential_label = %pool.entry(next_idx).label,
+                                credential_index = next_idx,
                                 "credential_pool.failover_retry"
                             );
                             self.respond_once(request, Some(next_idx)).await
@@ -5272,6 +5283,7 @@ impl ModelProvider for OpenAiResponsesProvider {
 
 #[cfg(test)]
 mod tests {
+    mod context_admission;
     use super::*;
     use crate::test_support::{TestError, TestResult, ctx};
     use std::collections::HashMap;
@@ -9250,6 +9262,10 @@ mod tests {
     #[test]
     fn validate_endpoint_rejects_userinfo_query_fragment_and_placeholders() {
         for endpoint in [
+            "https://@api.example.com",
+            "https://api.example.com:0",
+            "https://api.example.com\\@other.example.com",
+            "http://local\nhost/v1",
             "https://user:pw@api.openai.com/v1",
             "https://user@api.openai.com/v1",
             "https://api.openai.com/v1?key=abc",
@@ -9309,6 +9325,57 @@ mod tests {
                     assert!(!error.to_string().contains("allow_insecure_lan"));
                     assert!(resolver.seen.borrow().is_empty());
                 }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn public_constructors_reject_plaintext_lan_without_profile_opt_in() {
+        for endpoint in ["http://10.0.0.2/v1", "http://example.test/v1"] {
+            assert!(OpenAiResponsesProvider::new(
+                endpoint, "fixture", SecretString::new("fixture-token".into()),
+            ).is_err());
+            assert!(AnthropicMessagesProvider::from_base(
+                endpoint, "fixture",
+                AnthropicCredential::ApiKey(SecretString::new("fixture-token".into())),
+            ).is_err());
+        }
+    }
+
+    #[test]
+    fn refuse_pool_origin_confusion_before_any_secret_lookup() -> TestResult {
+        let resolver = RecordingSecretResolver {
+            value: "fixture",
+            seen: std::cell::RefCell::new(Vec::new()),
+        };
+        for api in ["openai-chat", "anthropic-messages"] {
+            let mut config = secrets_config(api);
+            let provider = config.providers.get_mut("secrets-provider")
+                .ok_or(TestError::Missing("fixture provider"))?;
+            provider.base_url = "https://primary.example/v1".into();
+            let token = provider.auth.clone().ok_or(TestError::Missing("fixture token"))?;
+            let alternate = harw_config::SecretRef::Secrets("distinct".into());
+            for (url, secret, with_headers) in [
+                ("http://private.example/v1", alternate.clone(), false),
+                ("https://secondary.example/v1", token.clone(), false),
+                ("https://secondary.example/v1", alternate.clone(), true),
+                ("http://localhost:9000/v1", alternate.clone(), false),
+            ] {
+                let mut denied = config.clone();
+                if with_headers {
+                    denied.providers.get_mut("secrets-provider")
+                        .ok_or(TestError::Missing("fixture provider"))?.headers.insert(
+                            "cf-aig-authorization".into(), "secrets:gateway".into(),
+                        );
+                }
+                denied.auth.credential_pool.insert("secrets-provider".into(), vec![
+                    harw_config::CredentialEntry {
+                        secret, base_url: Some(url.into()), priority: 0, label: None,
+                    }
+                ]);
+                assert!(build_provider_with_home(&denied, Path::new("."), Some(&resolver)).is_err());
+                assert!(resolver.seen.borrow().is_empty());
             }
         }
         Ok(())
@@ -9726,6 +9793,10 @@ mod tests {
             "Bearer resolved-gateway-token".to_owned(),
         );
         let sources = test_sources(&env_layer, None, None);
+        for header in ["Host", "proxy-authorization", "Cookie", "X-Secret", "TE", "Content-Length"] {
+            let headers = HashMap::from([(header.to_owned(), "unapproved-value".to_owned())]);
+            assert!(configured_headers("gateway", &headers, sources).is_err());
+        }
 
         let plaintext = HashMap::from([(
             "cf-aig-authorization".to_owned(),

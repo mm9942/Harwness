@@ -36,6 +36,7 @@ operator-command = ["onion", "harw-session-remote/operator-command", "dep:hex"]
 # Internal platform adapter for an already-owned, command-isolated Tor carrier.
 operator-command-shared-carrier = ["operator-command", "dep:harw-onion"]
 remote-workspace = ["onion"]
+remote-workspace-shared-carrier = ["remote-workspace", "dep:harw-onion"]
 # Typed Onion fleet client. The coordinator and publisher are separate.
 fleet = ["operator-command", "dep:harw-cloud-gateway", "dep:harw-onion", "dep:serde"]
 # Rohe Erweiterungspunkte (eigene `ToolProvider`/`ContextProvider`/

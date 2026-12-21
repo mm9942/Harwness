@@ -22,11 +22,12 @@ use harw_types::{AgentRole, ContentDigest, ItemId, ModelId, ProviderId, SessionI
 use super::{RuntimeAssembly, context_budget_for_window, session_model_limits};
 use crate::{RuntimeError, RuntimeResult};
 
+mod interaction;
 pub mod persona;
 pub mod recall;
 use persona::{DeclaredPersona, PersonalPersonaDisclosureAuthority, PersonalPersonaSendCheck, PreparedPersonalPersona};
 use recall::{
-    BoundPersonalRecall, PersonalRecallCommitGate, PersonalRecallInput, PersonalRecallSendCheck,
+    BoundPersonalRecall, PersonalRecallCommitGate, PersonalRecallSelection, PersonalRecallSendCheck,
     PreparedPersonalRecall, recall_commit_denied,
 };
 
@@ -221,6 +222,7 @@ impl RuntimeAssembly {
             events,
         )
         .with_spawn_context(spawn)
+        .with_reasoning_effort(self.spec.reasoning_effort)
         .with_activation(self.activation.intersect(&SessionActivation::new(ToolProfile::Minimal)))
         .with_context_budget(context_budget_for_window(&self.config, limits.context_window))
         .with_configured_max_history_bytes(self.config.harness.compaction.max_history_bytes)
@@ -273,7 +275,7 @@ impl PersonalUiaComposer {
         self.recall_route_id.as_deref()
     }
 
-    /// Prepare one owner-approved fact for this exact canonical message.
+    /// Prepare an owner-approved selection for this exact canonical message.
     /// Source and processor identity are resolved from this live composer.
     ///
     /// # Errors
@@ -283,7 +285,7 @@ impl PersonalUiaComposer {
         expected_head: Cursor,
         purpose: PersonalTurnPurpose,
         message: &PersonalTurnMessage,
-        input: PersonalRecallInput,
+        input: impl Into<PersonalRecallSelection>,
     ) -> CoreResult<PreparedPersonalRecall> {
         if expected_head.live != 0 || message.text.trim().is_empty() {
             return Err(recall_unavailable());
@@ -301,7 +303,8 @@ impl PersonalUiaComposer {
                 .ok_or_else(recall_unavailable)?
                 .to_owned(),
         };
-        tokio::task::spawn_blocking(move || binding.prepare(input))
+        let selection = input.into();
+        tokio::task::spawn_blocking(move || binding.prepare_selected(selection))
             .await
             .map_err(|_| recall_unavailable())?
             .map_err(|_| recall_unavailable())

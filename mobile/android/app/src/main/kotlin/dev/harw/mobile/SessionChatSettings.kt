@@ -237,8 +237,9 @@ private fun ScopedChatSettings(
     } else null
     val localModelLabel = if (state.local) rememberLocalModelLabel(localModelRefresh, sessionId = sessionId).value else null
     val sessionCatalog = state.manage.catalog?.takeIf { state.manage.catalogSessionId == sessionId }
+    val placeholder = stringResource(R.string.live_chat_model)
     val cloudModelLabel = modelChipLabel(session?.model, sessionCatalog?.liveModel, sessionCatalog?.liveProvider)
-    val modelBlock = if (state.local) null else modelChipBlock(state.manage.support, active)
+    val modelBlock = if (state.local) null else modelChipBlock(state.manage.support, active)?.let { stringResource(it) }
     val openAgents = {
         if (currentPickerTarget() && localAgent?.canChoose == true) page = ChatSettingsPage.Agents
     }
@@ -258,7 +259,7 @@ private fun ScopedChatSettings(
         archiveMenu.quickPickers.openSettings = openOverview
         archiveMenu.quickPickers.publish(
             ChatQuickChoice(localAgent?.selectedName, localAgent?.canChoose == true, blockedAgent),
-            ChatQuickChoice((localModelLabel ?: cloudModelLabel).takeUnless { it == "Modell" },
+            ChatQuickChoice((localModelLabel ?: cloudModelLabel).takeUnless { it == placeholder },
                 modelBlock == null, modelBlock ?: blockedModel),
             openAgents, openModels,
         )
@@ -310,7 +311,7 @@ private fun ScopedChatSettings(
                     if (state.local) {
                         AssistChip(
                             onClick = openModels,
-                            label = { Text(localModelLabel ?: "Modell", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            label = { Text(localModelLabel ?: placeholder, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                         )
                         if (localAgent?.canChoose == true) {
                             AssistChip(
@@ -327,7 +328,7 @@ private fun ScopedChatSettings(
                             enabled = modelBlock == null,
                             label = {
                                 Text(
-                                    cloudModelLabel,
+                                    cloudModelLabel ?: placeholder,
                                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                                 )
                             },

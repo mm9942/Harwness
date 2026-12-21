@@ -21,14 +21,14 @@ function renderIntoContainer(node: ReactElement): { container: HTMLDivElement; r
   return { container, root };
 }
 
-describe("ChatView — Master-Chat ohne deklarierte Routen", () => {
+describe("ChatView — persönliche UIA und getrennte Sitzung", () => {
   const originalFetch = globalThis.fetch;
 
   afterEach(() => {
     globalThis.fetch = originalFetch;
   });
 
-  it("zeigt die Lücken-Meldungen für History- und Sende-Operation und ruft nie fetch", async () => {
+  it("lädt ohne explizite Anmeldung weder Gespräch noch Sitzungsdaten", async () => {
     const fetchSpy = vi.fn();
     globalThis.fetch = fetchSpy as unknown as typeof fetch;
 
@@ -41,12 +41,12 @@ describe("ChatView — Master-Chat ohne deklarierte Routen", () => {
       await Promise.resolve();
     });
 
-    expect(container.textContent).toContain(CHAT_OPERATIONS.masterHistory);
-    expect(container.textContent).toContain(CHAT_OPERATIONS.masterSend);
+    expect(container.textContent).toContain("keine autorisierte UIA-Auswahl");
+    expect(container.textContent).toContain("Gerät verbinden");
     expect(fetchSpy).not.toHaveBeenCalled();
 
     const textarea = container.querySelector("textarea");
-    expect(textarea?.disabled).toBe(true);
+    expect(textarea).toBeNull();
 
     act(() => root.unmount());
     container.remove();

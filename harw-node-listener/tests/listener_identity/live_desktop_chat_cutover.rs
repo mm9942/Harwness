@@ -43,6 +43,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 #[path = "live_desktop_chat_approval.rs"]
 mod approval;
+#[path = "live_desktop_chat_channels.rs"]
+mod channels;
+#[cfg(feature = "live-onion-operator-rollover")]
+#[path = "live_desktop_operator_cutover.rs"]
+mod command;
 
 const NETWORK: Duration = Duration::from_secs(500);
 const RPC: Duration = Duration::from_secs(20);
@@ -53,6 +58,33 @@ struct MemberMapper {
 }
 
 impl IdentityMapper for MemberMapper {
+    fn files_current(&self, identity: &ClientIdentity) -> bool {
+        self.client_domain_identity_current(identity) && self.registry.enrolled_for_files(identity)
+    }
+
+    fn dod_owner_current(&self, identity: &ClientIdentity) -> bool {
+        identity.principal.tier() == PermissionTier::Owner && self.client_domain_identity_current(identity)
+    }
+
+    #[cfg(feature = "live-onion-operator-rollover")]
+    fn operator_command_identity_current(&self, identity: &ClientIdentity) -> bool {
+        self.client_domain_identity_current(identity)
+    }
+
+    fn client_domain_identity_current(&self, identity: &ClientIdentity) -> bool {
+        identity.authenticated_node.as_ref() == Some(&self.member.node)
+            && identity.authenticated_key_fingerprint == Some(self.member.key_fingerprint)
+            && self.registry.enrolled_human_identity(identity)
+    }
+
+    fn with_human_policy(
+        &self,
+        write: &mut dyn FnMut() -> Result<(), harw_protocol::PortError>,
+    ) -> Result<(), harw_protocol::PortError> {
+        let _policy = self.registry.try_lock_human_policy()?;
+        write()
+    }
+
     fn map(&self, peer: &AuthenticatedPeer, id: ConnectionId) -> harw_node_listener::MapFuture<'_> {
         let mapped = self.registry.map(peer, id);
         Box::pin(async move {
@@ -208,16 +240,36 @@ async fn desktop_chat_replays_only_unseen_transcript_after_signed_cutover() -> T
 async fn desktop_chat_keeps_the_parked_approval_actor_across_signed_cutover() -> TestResult {
     run_cutover(
         true,
+        false,
         #[cfg(feature = "live-onion-terminal-rollover")]
         None,
     )
     .await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "requires Tor, disposable non-root Linux account, and HARW_FILES_TEST_ADMIN"]
+async fn desktop_chat_renews_files_and_recovers_one_independent_dod_answer() -> TestResult {
+    run_cutover(
+        true,
+        true,
+        #[cfg(feature = "live-onion-terminal-rollover")]
+        None,
+    ).await
+}
+
+#[cfg(feature = "live-onion-operator-rollover")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "requires Tor and disposable non-root VM with Files admin, Terminal and fixed test command launchers"]
+async fn desktop_chat_isolates_files_answer_command_and_terminal_input_through_cutover() -> TestResult {
+    run_cutover(true, true, Some(terminal::Launcher::from_env()?)).await
+}
+
 pub(super) async fn exercise_signed_cutover(
     #[cfg(feature = "live-onion-terminal-rollover")] launcher: Option<terminal::Launcher>,
 ) -> TestResult {
     run_cutover(
+        false,
         false,
         #[cfg(feature = "live-onion-terminal-rollover")]
         launcher,
@@ -227,10 +279,12 @@ pub(super) async fn exercise_signed_cutover(
 
 async fn run_cutover(
     with_approval: bool,
+    with_channels: bool,
     #[cfg(feature = "live-onion-terminal-rollover")] launcher: Option<terminal::Launcher>,
 ) -> TestResult {
     let base = tempfile::tempdir()?;
-    let mut device = record("node-a", "dev-1", PermissionTier::Operator);
+    let tier = if with_channels { PermissionTier::Owner } else { PermissionTier::Operator };
+    let mut device = record("node-a", "dev-1", tier);
     device.approve_optin = with_approval;
     DeviceRegistry::new(base.path()).enroll(&device)?;
     let gateway = test_node("gateway", 1)?;
@@ -267,6 +321,9 @@ async fn run_cutover(
         )?
     });
     host.install_user_memberships(mapper.clone())?;
+    let channels = with_channels.then(|| {
+        channels::Installed::mount(&host, base.path(), &gateway.id, &member)
+    }).transpose()?;
     let mut server_pins = PinnedPeers::new();
     server_pins.pin_identity(&desktop.identity)?;
     let listener = NodeListener::new(
@@ -275,6 +332,13 @@ async fn run_cutover(
         mapper,
         WsLimits::default(),
     );
+    #[cfg(feature = "live-onion-operator-rollover")]
+    let (listener, command_probe) = if with_channels && launcher.is_some() {
+        let (listener, probe) = command::Probe::mount(listener, &gateway.id, &member)?;
+        (listener, Some(probe))
+    } else {
+        (listener, None)
+    };
     #[cfg(feature = "live-onion-terminal-rollover")]
     let (listener, terminal_probe) = match launcher {
         Some(launcher) => {
@@ -287,8 +351,15 @@ async fn run_cutover(
     };
     let _activated = listener.activate_accepted()?;
     let successor_generation = LocatorGeneration::new(2)?;
-    let previous_spec = spec(base.path(), "chat-primary", LocatorGeneration::FIRST)?;
-    let successor_spec = spec(base.path(), "chat-successor", successor_generation)?;
+    let mut previous_spec = spec(base.path(), "chat-primary", LocatorGeneration::FIRST)?;
+    let mut successor_spec = spec(base.path(), "chat-successor", successor_generation)?;
+    // Two Chat streams, SessionQuery, the monitor, the signed probe and
+    // independent application channels can all overlap in this variant.
+    let per_publisher = if with_channels { 16 } else { 6 };
+    for service in [&mut previous_spec, &mut successor_spec] {
+        service.config.limits.max_circuits = per_publisher;
+        service.config.limits.max_streams = per_publisher;
+    }
     let genesis = previous_spec.config.expected_locator.clone().ok_or("primary locator")?;
     let prior = RouteVersion { generation: 1, locator: genesis.to_string() };
     let scope = RouteScope {
@@ -318,7 +389,7 @@ async fn run_cutover(
         },
     )?;
     let inventory = OnionServiceManager::new(
-        OnionAggregateLimits { circuits: 8, streams: 8 },
+        OnionAggregateLimits { circuits: 2 * per_publisher, streams: 2 * per_publisher },
         [previous_spec.clone()],
     )?;
     let primary = inventory.start(&previous_spec.id, |_| {}, {
@@ -533,9 +604,18 @@ async fn run_cutover(
             let _ = outcome.send(result);
         }
     });
+    let channels = match channels {
+        Some(installed) => Some(installed.prepare(&owner, &cancel).await?),
+        None => None,
+    };
+    #[cfg(feature = "live-onion-operator-rollover")]
+    let command = match command_probe {
+        Some(probe) => Some(probe.submit_without_ack(&owner, &cancel).await?),
+        None => None,
+    };
     #[cfg(feature = "live-onion-terminal-rollover")]
     let terminal_open = match terminal_probe {
-        Some(probe) => Some(probe.open(&owner, &cancel).await?),
+        Some(probe) => Some(probe.open(&owner, &cancel, with_channels).await?),
         None => None,
     };
     // Park only after publication and staging. The same turn must survive
@@ -545,8 +625,19 @@ async fn run_cutover(
     } else {
         None
     };
-    // The unmanaged wire must still answer immediately before the decision.
-    let before = tokio::time::timeout(RPC, predecessor_wire.list()).await??;
+    let channels = match channels {
+        Some(ready) => Some(ready.parked(&old, &session.session_id).await?),
+        None => None,
+    };
+    // The raw interactive visit must still answer immediately before the
+    // decision. Query the parked session separately on SessionQuery.
+    let (active, frames) = tokio::time::timeout(RPC, predecessor_wire.attach(AttachParams {
+        from: Some(shown), ..resume.clone()
+    })).await??;
+    assert_eq!(active.head.generation, shown.generation);
+    tokio::time::timeout(RPC, predecessor_wire.detach(session.session_id.clone())).await??;
+    drop(frames);
+    let before = tokio::time::timeout(RPC, old.list()).await??;
     assert!(
         before
             .iter()
@@ -683,7 +774,7 @@ async fn run_cutover(
     if let Some(pending) = pending {
         pending.finish(&new, &resumed, &mut *frames).await?;
     }
-    // RemotePort sends this RPC on the same connection used for attach.
+    // SessionQuery remains independent of the interactive attach.
     let listed = tokio::time::timeout(RPC, new.list()).await??;
     assert!(
         listed
@@ -715,6 +806,22 @@ async fn run_cutover(
     if let Some(open) = terminal_open {
         open.verify_successor(&owner, &cancel).await?;
     }
+    tokio::try_join!(
+        async {
+            if let Some(pending) = channels {
+                pending.recover(&owner, &cancel, &new).await?;
+            }
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        },
+        async {
+            #[cfg(feature = "live-onion-operator-rollover")]
+            if let Some(pending) = command {
+                pending.recover(&owner, &cancel).await?;
+            }
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        }
+    )?;
+    assert!(!new.connection().route_retired() && !new.connection().peer_revoked());
     drop(new);
     drop(predecessor_wire);
     drop(owner);

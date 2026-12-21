@@ -33,7 +33,7 @@ internal class ApprovalAuthorization(private val activity: ComponentActivity) {
         if (!awaitingCredential) return@registerForActivityResult
         awaitingCredential = false
         val request = pending ?: return@registerForActivityResult
-        finish(request, if (result.resultCode == Activity.RESULT_OK) null else "Device authentication was canceled.")
+        finish(request, if (result.resultCode == Activity.RESULT_OK) null else activity.getString(R.string.review_auth_cancelled))
     }
 
     fun restoreCredentialState(awaiting: Boolean) {
@@ -42,7 +42,7 @@ internal class ApprovalAuthorization(private val activity: ComponentActivity) {
 
     fun confirm(
         decisionLabel: String,
-        title: String = "Confirm Harw approval decision",
+        title: String = activity.getString(R.string.review_auth_title),
         onAbandoned: (() -> Unit)? = null,
         result: (String?) -> Unit,
     ) {
@@ -60,7 +60,7 @@ internal class ApprovalAuthorization(private val activity: ComponentActivity) {
             }
         } catch (_: Exception) {
             awaitingCredential = false
-            finish(request, "Android could not start device authentication.")
+            finish(request, activity.getString(R.string.review_auth_start))
         }
     }
 
@@ -77,7 +77,7 @@ internal class ApprovalAuthorization(private val activity: ComponentActivity) {
             BiometricManager.Authenticators.DEVICE_CREDENTIAL
         val biometrics = activity.getSystemService(BiometricManager::class.java)
         if (biometrics?.canAuthenticate(authenticators) != BiometricManager.BIOMETRIC_SUCCESS) {
-            finish(request, "Set up biometrics or a secure screen lock to decide approvals.")
+            finish(request, activity.getString(R.string.review_auth_setup))
             return
         }
         val prompt = BiometricPrompt.Builder(activity)
@@ -91,7 +91,7 @@ internal class ApprovalAuthorization(private val activity: ComponentActivity) {
             }
 
             override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                finish(request, "Device authentication: $errString")
+                finish(request, activity.getString(R.string.review_auth_error, errString))
             }
         })
     }
@@ -102,7 +102,7 @@ internal class ApprovalAuthorization(private val activity: ComponentActivity) {
         val intent = lock?.takeIf { it.isDeviceSecure }
             ?.createConfirmDeviceCredentialIntent(title, decisionLabel)
         if (intent == null) {
-            finish(request, "Set up a secure screen lock to decide approvals.")
+            finish(request, activity.getString(R.string.review_auth_lock))
         } else {
             awaitingCredential = true
             credential.launch(intent)

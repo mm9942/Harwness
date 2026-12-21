@@ -1,0 +1,347 @@
+//! Explicit, read-only projection of an intact setup handoff. This reader
+//! cannot invoke setup, refresh health, edit a note or request credentials.
+
+mod notebook;
+#[cfg(test)]
+pub(crate) use notebook::workbench_fixture;
+
+use std::{
+    collections::HashMap,
+    fs::File,
+    num::NonZeroU64,
+    os::{fd::AsFd as _, unix::fs::MetadataExt as _},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use harw_fsutil::{ensure_owned_directory, open_dir_at};
+use harw_knowledge::workbench::assistant::Author;
+use harw_ops::workbench::agenda::{Action, Binding, Observation, Status};
+use harw_protocol::{
+    PortError,
+    uia::{AssistantInstanceRef, AssistantSetupHandoff, AssistantSetupHealth},
+};
+use harw_session_host::{
+    AssistantAdmission, AssistantNotebookWitness, AssistantSetupProjection, AssistantSetupProvider,
+    HostError, SessionHost, membership::VerifiedUserMembership, uia_catalog::PersonalUiaRecord,
+};
+use harw_types::ContentDigest;
+use jiff::Timestamp;
+
+use crate::{
+    personal_uia_grant::require_delegate_owner,
+    personal_uia_provision::{STORE, open_private},
+    session_serve_remote::personal_uia::load_profile,
+};
+
+use super::{
+    Session, notebook_binding, notebook_scope, setup_content, standing_approval,
+    store::{Snapshot, State},
+};
+
+#[derive(Clone)]
+struct Source {
+    home: PathBuf,
+    remote: PathBuf,
+    profile: String,
+    identity: (u64, u64),
+    instance: AssistantInstanceRef,
+    directory: Arc<File>,
+}
+
+struct Opened<'a> {
+    session: Session<'a>,
+    snapshot: Snapshot,
+    binding: Binding,
+    scope: ContentDigest,
+}
+
+fn identity(file: &File) -> Result<(u64, u64), HostError> {
+    let meta = file.metadata()?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+impl Source {
+    fn current(&self) -> Result<(), HostError> {
+        if harw_home::active_profile_name(&self.home) != self.profile
+            || !matches!(self.remote.join("private-writer-v1").symlink_metadata(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Err(HostError::Revoked);
+        }
+        let remote = open_private(&self.remote)?;
+        if identity(&remote)? != self.identity {
+            return Err(HostError::Revoked);
+        }
+        let key = &self.instance.key;
+        let slot = load_profile(&remote)?.slot(key).ok_or(HostError::Revoked)?;
+        let state = open_dir_at(remote.as_fd(), Path::new(STORE))?;
+        ensure_owned_directory(&state)?;
+        let live = slot.open_root(&state, key)?;
+        if identity(&live)? != identity(&self.directory)? {
+            return Err(HostError::Revoked);
+        }
+        Ok(())
+    }
+
+    fn open(
+        &self,
+        record: &PersonalUiaRecord,
+        member: &VerifiedUserMembership,
+        revision: NonZeroU64,
+        expires_at: Timestamp,
+    ) -> Result<Opened<'_>, HostError> {
+        if !record.is_active()
+            || record.instance != self.instance.key
+            || record.coordinator_node != self.instance.coordinator.node
+            || record.coordinator_key != self.instance.coordinator.key_fingerprint
+            || Timestamp::now() >= expires_at
+        {
+            return Err(HostError::Revoked);
+        }
+        self.current()?;
+        require_delegate_owner(&self.remote, member)?;
+        let snapshot = Snapshot::capture(&self.directory)?;
+        let scope = notebook_scope(record)?;
+        let session = Session::existing(&self.directory, scope)?.ok_or(HostError::Revoked)?;
+        let mut matches = session
+            .state
+            .enrolled
+            .iter()
+            .filter(|row| row.device == member.device);
+        let selected = matches.next().ok_or(HostError::Revoked)?;
+        let binding = notebook_binding(
+            scope,
+            selected.enrollment,
+            &self.profile,
+            self.identity,
+            member,
+            revision,
+            expires_at,
+        )?;
+        if selected != &binding || matches.next().is_some() {
+            return Err(HostError::Revoked);
+        }
+        snapshot.confirm(&self.directory)?;
+        Ok(Opened {
+            session,
+            binding,
+            snapshot,
+            scope,
+        })
+    }
+
+    fn project(
+        &self,
+        record: &PersonalUiaRecord,
+        member: &VerifiedUserMembership,
+        revision: NonZeroU64,
+        expires_at: Timestamp,
+    ) -> Result<AssistantSetupProjection, HostError> {
+        let Opened {
+            scope,
+            session,
+            binding,
+            snapshot,
+        } = self.open(record, member, revision, expires_at)?;
+        let (handoff, until) = project(&session.state, scope, &binding, expires_at)?;
+        snapshot.confirm(&self.directory)?;
+        if Timestamp::now() >= until {
+            return Err(HostError::Revoked);
+        }
+        Ok(AssistantSetupProjection {
+            handoff,
+            witness: Box::new(Witness {
+                source: self.clone(),
+                snapshot,
+                until,
+            }),
+        })
+    }
+}
+
+/// A missing handoff is an authorized empty read. An edited, archived or
+/// deleted note, a reused note ID and a title copied by an owner do not count.
+fn project(
+    state: &State,
+    scope: ContentDigest,
+    binding: &Binding,
+    expires_at: Timestamp,
+) -> Result<(Option<AssistantSetupHandoff>, Timestamp), HostError> {
+    let latest = state
+        .notes
+        .search("setup", false)
+        .into_iter()
+        .filter_map(|note| {
+            let Author::Setup { receipt } = &note.current.author else {
+                return None;
+            };
+            (note.current.revision == 1
+                && note.id.as_str() == format!("setup-{receipt}")
+                && note.current.content.as_ref() == Some(&setup_content(*receipt)))
+            .then_some((note, *receipt))
+        })
+        .max_by_key(|(note, _)| note.current.at);
+    let Some((note, receipt)) = latest else {
+        return Ok((None, expires_at));
+    };
+    let source = note.source().ok_or(HostError::Revoked)?;
+    let now = Timestamp::now();
+    let mut health: Option<AssistantSetupHealth> = None;
+    let mut until = expires_at;
+    for entry in &state.agenda.entries {
+        if &entry.binding != binding
+            || entry.plan.source != source
+            || !matches!(&entry.plan.action, Action::SetupHealth { receipt: expected, .. }
+                if *expected == receipt)
+            || !matches!(entry.status, Status::Scheduled | Status::Finished)
+            || now >= entry.plan.expires_at
+        {
+            continue;
+        }
+        if entry.approval != standing_approval(scope, binding, &entry.plan)?
+            || entry.plan.expires_at > expires_at
+        {
+            return Err(HostError::Revoked);
+        }
+        // Never fall back to an older passing observation after a failed run.
+        let Some(run) = entry.runs.last() else {
+            continue;
+        };
+        let Observation::Setup(item) = &run.observation else {
+            continue;
+        };
+        if item.receipt != receipt
+            || item.observed_at < note.current.at
+            || item.observed_at > run.completed_at
+            || run.completed_at > now
+        {
+            return Err(HostError::Revoked);
+        }
+        if health
+            .as_ref()
+            .is_none_or(|old| old.observed_at < item.observed_at)
+        {
+            health = Some(AssistantSetupHealth {
+                observed_at: item.observed_at,
+                local_configuration_valid: item.local_configuration_valid,
+                auth_file_private: item.auth_file_private,
+                local_storage_ready: item.local_storage_ready,
+                configured_model_available: item.configured_model_available,
+                configured_uia_installed: item.configured_uia_installed,
+            });
+            until = entry.plan.expires_at;
+        }
+    }
+    Ok((
+        Some(AssistantSetupHandoff {
+            handed_off_at: note.current.at,
+            health,
+        }),
+        until,
+    ))
+}
+
+struct Witness {
+    source: Source,
+    snapshot: Snapshot,
+    until: Timestamp,
+}
+
+impl AssistantNotebookWitness for Witness {
+    fn while_current(
+        &self,
+        transmit: &mut dyn FnMut() -> Result<(), PortError>,
+    ) -> Result<(), PortError> {
+        self.source.current().map_err(|_| PortError::Revoked)?;
+        let _held = self
+            .snapshot
+            .hold(&self.source.directory)
+            .map_err(|_| PortError::Revoked)?;
+        if Timestamp::now() >= self.until {
+            return Err(PortError::Revoked);
+        }
+        transmit()
+    }
+}
+
+struct Fleet(HashMap<AssistantInstanceRef, Source>);
+
+impl AssistantSetupProvider for Fleet {
+    fn read_setup(
+        &self,
+        admission: &AssistantAdmission,
+        record: &PersonalUiaRecord,
+    ) -> Result<AssistantSetupProjection, HostError> {
+        self.0
+            .get(admission.instance())
+            .ok_or(HostError::Revoked)?
+            .project(
+                record,
+                admission.member(),
+                admission.grant_revision(),
+                admission.expires_at(),
+            )
+    }
+}
+
+pub(crate) fn install(
+    host: &SessionHost,
+    home: &Path,
+    remote: &Path,
+    pinned: &File,
+    profile: &str,
+    instances: impl Iterator<Item = (AssistantInstanceRef, Arc<File>)>,
+) -> Result<(), HostError> {
+    let mut sources = HashMap::new();
+    let identity = identity(pinned)?;
+    for (instance, directory) in instances {
+        let source = Source {
+            home: home.to_owned(),
+            remote: remote.to_owned(),
+            profile: profile.to_owned(),
+            identity,
+            instance: instance.clone(),
+            directory,
+        };
+        if sources.insert(instance, source).is_some() {
+            return Err(HostError::Revoked);
+        }
+    }
+    let provider = Arc::new(Fleet(sources));
+    host.install_persistent_uia_setup(provider.clone())?;
+    host.install_persistent_uia_workbench(provider)
+}
+
+#[cfg(test)]
+pub(crate) fn fixture(
+    home: &Path,
+    target: &crate::personal_uia_grant::Target,
+) -> Result<AssistantSetupProjection, HostError> {
+    super::authorized_owner(home, target, None, |owner| {
+        Source {
+            home: home.to_owned(),
+            remote: target.remote_dir().to_owned(),
+            profile: target.profile_name().to_owned(),
+            identity: target.directory_identity()?,
+            instance: AssistantInstanceRef {
+                key: owner.record.instance.clone(),
+                coordinator: harw_protocol::uia::CoordinatorRef {
+                    node: owner.record.coordinator_node.clone(),
+                    key_fingerprint: owner.record.coordinator_key,
+                    epoch: owner.epoch,
+                },
+            },
+            directory: Arc::new(owner.dir.try_clone()?),
+        }
+        .project(
+            owner.record,
+            target.member(),
+            owner.grant.revision,
+            owner.grant.expires_at,
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests;

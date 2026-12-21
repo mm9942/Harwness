@@ -1275,6 +1275,7 @@ mod tests {
                     ppid: Some(1),
                     comm: Some("curl\\u{202e}".to_owned()),
                     euid: Some(0),
+                    start_boottime_ns: None,
                 }),
             }),
             ..sample_event()

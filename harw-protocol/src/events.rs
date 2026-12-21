@@ -519,6 +519,18 @@ mod tests {
                 ..Default::default()
             },
             estimated_prompt_tokens: 193,
+            inspector: Some(Box::new(harw_types::RequestInspector {
+                round: 1,
+                mode: "plan".to_owned(),
+                role: "assistant".to_owned(),
+                tool_ids: vec!["0123456789abcdef".to_owned()],
+                estimated: harw_types::RequestTokenBreakdown {
+                    system: 41,
+                    tool_schemas: 152,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })),
             offered_tools: 2,
             included_fragments: 1,
             omitted_fragments: 3,

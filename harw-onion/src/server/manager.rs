@@ -68,6 +68,39 @@ pub struct OnionCandidateTurn {
     _permit: SemaphorePermit<'static>,
 }
 
+/// Physical capacity held for the exact generated identity. The caller must
+/// persist its signed offer before handing the reservation to a publisher.
+pub struct OnionCandidateReservation(Arc<Reservation>);
+
+impl OnionCandidateReservation {
+    pub fn spec(&self) -> &OnionServiceSpec {
+        &self.0.inventory.entries[self.0.index].spec
+    }
+
+    pub fn start<P, H, F>(self, progress: P, handler: H) -> Result<OnionCandidatePublisher, OnionError>
+    where
+        P: FnMut(&BootstrapProgress) + Clone + Send + 'static,
+        H: Fn(AcceptedOnionStream) -> F + Clone + Send + Sync + 'static,
+        F: Future<Output = ()> + Send + 'static,
+    {
+        self.0.verify_storage()?;
+        let spec = self.spec().clone();
+        let claim = self.0.publication_claim();
+        let reservation = Arc::downgrade(&self.0);
+        let supervisor = OnionSupervisor::spawn(
+            None,
+            spec.config,
+            spec.id,
+            spec.plane,
+            spec.locator_generation,
+            Some(self.0),
+            progress,
+            handler,
+        );
+        Ok(OnionCandidatePublisher { supervisor, claim, reservation })
+    }
+}
+
 pub(super) struct Reservation {
     inventory: Arc<Inventory>,
     index: usize,
@@ -314,24 +347,31 @@ impl OnionServiceManager {
             .candidate_turn
             .lock()
             .map_err(|_| config_error("candidate turn could not be retained"))? = Some(turn);
-        let physical_reservation = Arc::downgrade(&reservation);
-        let claim = reservation.publication_claim();
-        let spec = &inventory.0.entries[0].spec;
-        let supervisor = OnionSupervisor::spawn(
-            None,
-            spec.config.clone(),
-            spec.id.clone(),
-            spec.plane,
-            spec.locator_generation,
-            Some(reservation),
-            progress,
-            handler,
-        );
-        Ok(OnionCandidatePublisher {
-            supervisor,
-            claim,
-            reservation: physical_reservation,
-        })
+        OnionCandidateReservation(reservation).start(progress, handler)
+    }
+
+    /// The caller has persisted a scoped intent and acquired the shared turn.
+    /// Check all process budgets and aliases before generating any key. The
+    /// inventory lock stays held through provisioning and reservation, so a
+    /// competing ordinary publisher cannot spend the same resources.
+    pub fn provision_candidate_with_turn(
+        &self,
+        turn: OnionCandidateTurn,
+        predecessor: &OnionPublication,
+        high_water: LocatorGeneration,
+        candidate: OnionServiceSpec,
+    ) -> Result<OnionCandidateReservation, OnionError> {
+        if candidate.config.expected_locator.is_some()
+            || candidate.config.virtual_port != predecessor.locator().port()
+        {
+            return Err(config_error("candidate provisioning requires a fresh identity on the enrolled port"));
+        }
+        let entry = ValidatedSpec::validate_storage(candidate, self.0.limits)?;
+        let inventory = Self(Arc::new(Inventory { entries: vec![entry], limits: self.0.limits }));
+        let reservation = inventory.reserve_candidate(predecessor, high_water)?;
+        *reservation.candidate_turn.lock()
+            .map_err(|_| config_error("candidate turn could not be retained"))? = Some(turn);
+        Ok(OnionCandidateReservation(reservation))
     }
 
     fn reserve(&self, id: &OnionServiceId) -> Result<Arc<Reservation>, OnionError> {
@@ -404,15 +444,32 @@ impl OnionServiceManager {
                 "Onion process circuit or stream budget exhausted",
             ));
         }
+        let inventory = if entry.spec.config.expected_locator.is_none() {
+            if predecessor.is_none() || index != 0 || self.0.entries.len() != 1 {
+                return Err(config_error("identity generation requires a live candidate turn"));
+            }
+            entry.verify_storage()?;
+            let mut spec = entry.spec.clone();
+            let locator = super::OnionServer::provision_identity(&spec.config)?;
+            entry.verify_storage()?;
+            spec.config.expected_locator = Some(locator);
+            let prepared = ValidatedSpec::validate(spec, self.0.limits)?;
+            for running in active.iter() {
+                prepared.require_distinct_transport(&running.inventory.entries[running.index])?;
+            }
+            Arc::new(Inventory { entries: vec![prepared], limits: self.0.limits })
+        } else {
+            self.0.clone()
+        };
         let claim = Arc::new(());
         active.push(Active {
-            inventory: self.0.clone(),
+            inventory: inventory.clone(),
             index,
             claim: Arc::clone(&claim),
             candidate: predecessor.is_some(),
         });
         Ok(Arc::new(Reservation {
-            inventory: self.0.clone(),
+            inventory,
             index,
             stream_slots: Arc::new(Semaphore::new(entry.spec.config.limits.max_streams)),
             claim,
@@ -423,10 +480,10 @@ impl OnionServiceManager {
 
 impl ValidatedSpec {
     fn validate(
-        mut spec: OnionServiceSpec,
+        spec: OnionServiceSpec,
         limits: OnionAggregateLimits,
     ) -> Result<Self, OnionError> {
-        let config = &mut spec.config;
+        let config = &spec.config;
         let Some(locator) = config.expected_locator.as_ref() else {
             return Err(OnionError::Identity(
                 "managed Onion service needs a recorded locator",
@@ -437,6 +494,14 @@ impl ValidatedSpec {
                 "managed Onion service port differs from recorded locator",
             ));
         }
+        Self::validate_storage(spec, limits)
+    }
+
+    fn validate_storage(
+        mut spec: OnionServiceSpec,
+        limits: OnionAggregateLimits,
+    ) -> Result<Self, OnionError> {
+        let config = &mut spec.config;
         let accept = config.limits;
         if accept.max_circuits == 0
             || accept.max_streams == 0
@@ -664,6 +729,41 @@ mod tests {
                 Err(OnionError::Config(reason)) if reason.contains("budget exhausted")
             ));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn fresh_candidate_is_provisioned_only_inside_the_reserved_budget() -> TestResult {
+        let _test_reservations = TEST_RESERVATIONS.lock().map_err(|_| "test reservations")?;
+        let dir = tempfile::tempdir()?;
+        let client = publisher(dir.path(), "harw-session", OnionPlane::Client, 40)?;
+        let manager = OnionServiceManager::new(PROCESS_LIMITS, [client.clone()])?;
+        let primary = manager.reserve(&client.id)?;
+        let (_owner, current) = publication(&client, &primary)?;
+        let mut candidate = client.clone();
+        candidate.locator_generation = LocatorGeneration::new(2)?;
+        candidate.config.nickname = "fresh-session".into();
+        candidate.config.state_dir = dir.path().join("fresh-state");
+        candidate.config.cache_dir = dir.path().join("fresh-cache");
+        candidate.config.expected_locator = None;
+        for path in [&candidate.config.state_dir, &candidate.config.cache_dir] {
+            std::fs::DirBuilder::new().mode(0o700).create(path)?;
+        }
+        let reserve = |spec| {
+            let turn = OnionCandidateTurn { _permit: CANDIDATE_TURN.try_acquire()
+                .map_err(|_| config_error("test turn unavailable"))? };
+            manager.provision_candidate_with_turn(turn, &current, LocatorGeneration::FIRST, spec)
+        };
+        assert!(reserve(candidate.clone()).is_err());
+        assert!(OnionServer::stored_identity(&candidate.config)?.is_none());
+        candidate.config.limits.max_streams = 24;
+        candidate.config.limits.max_circuits = 24;
+        let prepared = reserve(candidate.clone())?;
+        assert!(CANDIDATE_TURN.try_acquire().is_err());
+        assert_ne!(prepared.spec().config.expected_locator, client.config.expected_locator);
+        assert_eq!(OnionServer::stored_identity(&candidate.config)?, prepared.spec().config.expected_locator);
+        drop(prepared);
+        assert!(reserve(candidate).is_err());
         Ok(())
     }
 

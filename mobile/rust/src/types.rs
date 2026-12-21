@@ -251,6 +251,11 @@ pub struct MobileContextCompaction {
     pub elided_results: u32,
 }
 
+mod request_inspector;
+pub use request_inspector::{
+    MobileAdmittedContextCost, MobileRequestInspector, MobileRequestMode, MobileRequestRole,
+};
+
 /// UniFFI representation of the shared RequestDiagnostics. Provider usage
 /// remains optional, including individual cache and reasoning counters.
 #[derive(Clone, Debug, uniffi::Record)]
@@ -273,6 +278,11 @@ pub struct MobileRequestDiagnostics {
     pub cache_write_tokens: Option<u64>,
     pub reasoning_tokens: Option<u64>,
     pub cache_separate: bool,
+    /// Full signed range, including negative values beyond i64.
+    #[uniffi(default = None)]
+    pub residual_tokens: Option<String>,
+    #[uniffi(default = None)]
+    pub inspector: Option<MobileRequestInspector>,
 }
 
 impl From<&harw_types::RequestDiagnostics> for MobileRequestDiagnostics {
@@ -298,6 +308,10 @@ impl From<&harw_types::RequestDiagnostics> for MobileRequestDiagnostics {
             cache_write_tokens: observed.and_then(|usage| usage.cache_write_tokens),
             reasoning_tokens: observed.and_then(|usage| usage.reasoning_tokens),
             cache_separate: observed.is_some_and(|usage| usage.cache_separate),
+            residual_tokens: diagnostics.residual_tokens().map(|value| {
+                if value > 0 { format!("+{value}") } else { value.to_string() }
+            }),
+            inspector: diagnostics.inspector.as_deref().and_then(MobileRequestInspector::project),
         }
     }
 }

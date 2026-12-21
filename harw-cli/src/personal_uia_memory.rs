@@ -1,9 +1,12 @@
-//! Owner-only opt-in for one exact Personal UIA fact disclosure.
+//! Owner-reviewed personal memory. Legacy named disclosures and sealed
+//! memory spaces have separate storage, selection and authority.
 
 mod correction;
+pub(crate) mod custody;
 mod inspect;
 mod persona;
 mod reflection;
+mod spaces;
 mod storage;
 
 use std::{
@@ -36,6 +39,10 @@ pub(crate) use persona::{PersonaArgs, installed_base as installed_persona_base, 
 #[cfg(test)]
 pub(crate) use persona::run_json as run_persona_json;
 pub(crate) use storage::{MemoryRecord, RecallDirectory};
+pub(crate) use correction::matches_source;
+pub(crate) use spaces::{with_outreach_fact, SpaceSelection};
+#[cfg(feature = "onion-internal-probe")]
+pub(crate) use spaces::MemorySource;
 #[cfg(test)]
 pub(crate) use correction::{run_json as run_correction_json, seed_fixture as seed_correction_fixture};
 
@@ -60,6 +67,8 @@ pub struct MemoryArgs {
 
 #[derive(Subcommand, Debug)]
 enum MemoryAction {
+    /// Getrennte, verschlüsselte Speicher und deren Zugriffsrechte verwalten.
+    Spaces(spaces::SpaceArgs),
     /// Zeigt Freigabe und lokale Dateispuren eines einzelnen Fakts ohne seinen Inhalt.
     Inspect {
         #[arg(long)]
@@ -268,6 +277,7 @@ pub(crate) fn publish_fixture(
 #[derive(Serialize)]
 #[serde(untagged)]
 enum CommandReport {
+    Spaces(serde_json::Value),
     Change(Box<Report>),
     Inspection(inspect::Inspection),
     Reflection(Box<reflection::Report>),
@@ -282,6 +292,7 @@ pub(crate) fn run(global: &GlobalArgs, args: MemoryArgs) -> Result<(), String> {
     };
     let json = serde_json::to_value(&report).map_err(|_| STORAGE_ERROR)?;
     let text = match report {
+        CommandReport::Spaces(report) => serde_json::to_string_pretty(&report).map_err(|_| STORAGE_ERROR)?,
         CommandReport::Change(report) => report.text(),
         CommandReport::Inspection(report) => report.text(),
         CommandReport::Reflection(report) => report.text(),
@@ -327,6 +338,10 @@ fn run_report(
     read_grant: impl FnOnce() -> Result<Zeroizing<String>, String>,
 ) -> Result<Option<CommandReport>, String> {
     let (fact_name, confirmation) = match &args.action {
+        MemoryAction::Spaces(spaces) => {
+            return spaces::run(global, &args.device, args.instance.as_deref(), spaces, read_grant)
+                .map(|report| Some(CommandReport::Spaces(report)));
+        }
         MemoryAction::Inspect { fact } => (fact.as_str(), None),
         MemoryAction::ReflectResult(review) => (&review.fact[..], review.confirm.as_deref()),
         MemoryAction::Grant(grant) | MemoryAction::GrantResult { grant, .. }
@@ -422,7 +437,7 @@ fn run_report(
         MemoryAction::Grant(_) | MemoryAction::Revoke { .. } => target.with_current_work_directory(
             |directory, catalog| apply(directory, catalog, stdin_grant.as_ref()),
         ),
-        MemoryAction::Correct(_) | MemoryAction::Feedback(_) => return Err(INVALID_CONFIRMATION.into()),
+        MemoryAction::Correct(_) | MemoryAction::Feedback(_) | MemoryAction::Spaces(_) => return Err(INVALID_CONFIRMATION.into()),
     }.map_err(|error| error.to_string())?;
     Ok(Some(CommandReport::Change(Box::new(report))))
 }

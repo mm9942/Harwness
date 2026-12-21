@@ -189,6 +189,7 @@ struct State {
 
 struct Shared {
     state: Mutex<State>,
+    last_inbound: Mutex<tokio::time::Instant>,
     next_id: AtomicU64,
     peer_revoked: CancellationToken,
 }
@@ -201,6 +202,7 @@ impl Shared {
     fn new() -> Self {
         Self {
             state: Mutex::new(State::default()),
+            last_inbound: Mutex::new(tokio::time::Instant::now()),
             next_id: AtomicU64::new(1),
             peer_revoked: CancellationToken::new(),
         }
@@ -604,8 +606,25 @@ impl ChannelLiveness {
     }
 }
 
+#[cfg(feature = "onion-files")]
+mod domain_visit;
+#[cfg(feature = "onion-files")]
+pub use domain_visit::DomainVisit;
+#[cfg(feature = "onion-files")]
+pub(crate) type PinnedDomains = Arc<dyn Fn(ClientChannel, Arc<DomainVisit>, ConnectOptions,
+    tokio::time::Instant, crate::ConnectCancellation) -> PortFuture<'static, Arc<RemoteConnection>>
+    + Send + Sync>;
+
 /// An upgraded, hello-completed connection. Owned by [`crate::RemotePort`].
 pub struct RemoteConnection {
+    // Set only by the authenticated, dedicated Client Onion upgrade.
+    pub(crate) isolated_domain: Option<harw_protocol::channel::ClientChannel>,
+    #[cfg(feature = "onion-files")]
+    pub(crate) authenticated_key: Option<[u8; 32]>,
+    #[cfg(feature = "onion-files")]
+    pub(crate) pinned_domains: Option<PinnedDomains>,
+    #[cfg(feature = "onion-files")]
+    pub(crate) domain_scope: std::sync::Mutex<std::sync::Weak<DomainVisit>>,
     shared: Arc<Shared>,
     out: mpsc::Sender<RequestEnvelope>,
     driver: AbortHandle,
@@ -631,6 +650,27 @@ impl fmt::Debug for RemoteConnection {
 }
 
 impl RemoteConnection {
+    /// Retain the application's authenticated Onion dialer with this exact
+    /// Session connection. The association grants no application privileges.
+    /// Each result must prove the same server identity and key, host epoch,
+    /// dedicated upgrade and negotiated scope before any RPC is submitted.
+    #[cfg(feature = "onion-files")]
+    #[must_use]
+    pub fn with_pinned_domains<F, Fut>(mut self, acquire: F) -> Self
+    where
+        F: Fn(ClientChannel, Arc<DomainVisit>, ConnectOptions, tokio::time::Instant, crate::ConnectCancellation)
+            -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Arc<Self>, crate::ConnectFailure>> + Send + 'static,
+    {
+        self.pinned_domains = Some(Arc::new(move |channel, scope, options, deadline, cancel| {
+            let visit = acquire(channel, scope, options, deadline, cancel);
+            Box::pin(async move {
+                visit.await.map_err(|_| PortError::Transport("isolated service unavailable".into()))
+            })
+        }));
+        self
+    }
+
     /// The host's `session.hello` acknowledgement for this connection.
     #[must_use]
     pub fn hello_ack(&self) -> &HelloAck {
@@ -661,6 +701,20 @@ impl RemoteConnection {
     /// Domain errors, EOF and local retirement leave this signal unset.
     pub async fn wait_for_peer_revocation(&self) {
         self.shared.peer_revoked.cancelled().await;
+    }
+
+    /// Check only this exact transport, including its peer's periodic WebSocket
+    /// pings. An unrelated SessionQuery channel cannot demonstrate liveness of
+    /// Chat, nor should its failure force a reconnect of every attachment.
+    ///
+    /// # Errors
+    /// Returns the original link termination or a bounded silence timeout.
+    pub fn check_session_link(&self, max_silence: std::time::Duration) -> Result<(), PortError> {
+        self.require_live()?;
+        if lock(&self.shared.last_inbound).elapsed() > max_silence {
+            return Err(PortError::Transport("no recent session frames or heartbeat".into()));
+        }
+        Ok(())
     }
 
     /// Whether this carrier's exact platform route has expired.
@@ -746,6 +800,11 @@ impl RemoteConnection {
         effect: Effect,
     ) -> Result<WireReply, PortError> {
         self.require_live()?;
+        if self.isolated_domain.is_some_and(|channel| {
+            !channel.negotiated_domain_method(method, &self.hello)
+        }) {
+            return Err(PortError::Denied("method not negotiated on this channel".into()));
+        }
         let params_len = serde_json::to_vec(&params)
             .map_err(|error| PortError::Protocol(format!("encode params: {error}")))?
             .len();
@@ -757,7 +816,14 @@ impl RemoteConnection {
         }
         // While waiting for queue space the caller can cancel without leaving
         // a pending request that was never handed to the writer.
-        let slot = self.out.reserve().await.map_err(|_| self.shared.end_error())?;
+        let slot = if self.isolated_domain.is_some() {
+            self.out.try_reserve().map_err(|error| match error {
+                mpsc::error::TrySendError::Full(()) => PortError::Busy("channel writer busy".into()),
+                mpsc::error::TrySendError::Closed(()) => self.shared.end_error(),
+            })?
+        } else {
+            self.out.reserve().await.map_err(|_| self.shared.end_error())?
+        };
         let id = format!("c{}", self.shared.next_id.fetch_add(1, Ordering::Relaxed));
         let (reply, answer) = oneshot::channel();
         {
@@ -875,6 +941,7 @@ where
                     Ok(message) => message,
                     Err(error) => break websocket_port_error(error),
                 };
+                *lock(&task_shared.last_inbound) = tokio::time::Instant::now();
                 if let harw_session_ws::Message::Binary(bytes) = &message
                     && offered_onion_files
                 {
@@ -952,6 +1019,13 @@ where
     }));
     let driver = supervisor.abort_handle();
     let mut connection = RemoteConnection {
+        isolated_domain: None,
+        #[cfg(feature = "onion-files")]
+        authenticated_key: None,
+        #[cfg(feature = "onion-files")]
+        pinned_domains: None,
+        #[cfg(feature = "onion-files")]
+        domain_scope: std::sync::Mutex::default(),
         shared,
         out,
         driver,
@@ -1284,6 +1358,8 @@ async fn upgrade_authenticated_node(
     pinned_onion: bool,
     channel: ClientChannel,
 ) -> Result<RemoteConnection, RemoteError> {
+    #[cfg(feature = "onion-files")]
+    let authenticated_key = verified_node_key(&client, &client.peer().node_id);
     let (ws, node) = open_node_socket_for(
         client,
         options,
@@ -1295,9 +1371,10 @@ async fn upgrade_authenticated_node(
         NodeUpgradeError::Wire(error) => error,
         NodeUpgradeError::Transport(error) => upgrade_error(error),
     })?;
-    start(ws, options, Some(node), pinned_onion)
-        .await
-        .map_err(hello_error)
+    let connection = start(ws, options, Some(node), pinned_onion).await.map_err(hello_error)?;
+    #[cfg(feature = "onion-files")]
+    let connection = RemoteConnection { authenticated_key, ..connection };
+    Ok(connection)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1366,10 +1443,13 @@ pub(crate) fn matches_publication(
     expected: harw_onion::rotation::LocatorGeneration,
 ) -> bool {
     let service = exact_header(headers, ONION_SERVICE_HEADER);
-    let locator_generation = exact_header(headers, ONION_LOCATOR_GENERATION_HEADER)
-        .and_then(|value| value.parse::<u64>().ok());
-    let publication_generation = exact_header(headers, ONION_PUBLICATION_GENERATION_HEADER)
-        .and_then(|value| value.parse::<u64>().ok());
+    let generation = |name| {
+        exact_header(headers, name)
+            .filter(|value| !value.starts_with('0') && value.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|value| value.parse::<u64>().ok())
+    };
+    let locator_generation = generation(ONION_LOCATOR_GENERATION_HEADER);
+    let publication_generation = generation(ONION_PUBLICATION_GENERATION_HEADER);
     service == Some(CLIENT_ONION_SERVICE)
         && locator_generation == Some(expected.get())
         && publication_generation.is_some_and(|generation| generation > 0)
@@ -1463,6 +1543,15 @@ mod tests {
         let mut options = ConnectOptions::new("DoD fixture");
         options.limits.max_in_flight = 1;
         let connection = start_with_liveness(ws, &options, None, false, Some(lifetime)).await?;
+        let silence = std::time::Duration::from_secs(60);
+        let last = *lock(&connection.shared.last_inbound);
+        connection.check_session_link(silence)?;
+        *lock(&connection.shared.last_inbound) = last - std::time::Duration::from_secs(61);
+        assert!(matches!(connection.check_session_link(silence), Err(PortError::Transport(_))));
+        // The observation is passive. A successful response may establish
+        // liveness again without reissuing any application request.
+        *lock(&connection.shared.last_inbound) = last;
+        connection.check_session_link(silence)?;
         let request = connection.request("dod.snapshot", Value::Null, Effect::None);
         tokio::pin!(request);
         tokio::select! {
@@ -1548,6 +1637,13 @@ mod tests {
         headers.insert(ONION_PUBLICATION_GENERATION_HEADER, http::HeaderValue::from_static("7"));
         assert!(matches_publication(&headers, successor));
         assert!(!matches_publication(&headers, LocatorGeneration::FIRST));
+        for invalid in ["+2", "02", "0", "2,2", "18446744073709551616"] {
+            for name in [ONION_LOCATOR_GENERATION_HEADER, ONION_PUBLICATION_GENERATION_HEADER] {
+                let mut foreign = headers.clone();
+                foreign.insert(name, http::HeaderValue::from_static(invalid));
+                assert!(!matches_publication(&foreign, successor));
+            }
+        }
         headers.append(ONION_LOCATOR_GENERATION_HEADER, http::HeaderValue::from_static("2"));
         assert!(!matches_publication(&headers, successor));
         Ok(())

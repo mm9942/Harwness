@@ -1,0 +1,454 @@
+//! An explicit, visit-bound read and a one-shot, reviewed model change.
+//!
+//! The UI can return only an index into the coordinator's exact approved catalog.
+//! No route, actor, grant, secret or revision supplied by Android reaches the wire.
+
+use std::sync::Arc;
+
+use super::MobilePersonalUiaVisit;
+
+#[cfg(feature = "onion")]
+use {
+    super::{Duration, MobileError, PersonalUiaCarrier, PersonalUiaLane, PersonalUiaReader},
+    harw_protocol::{
+        PortError,
+        uia::{
+            AssistantModelChoice, AssistantSettingsChange, AssistantSettingsReply,
+            AssistantSettingsRequest,
+        },
+    },
+    harw_session_remote::ConnectFailureKind,
+    std::sync::{Mutex, Weak},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, uniffi::Enum)]
+pub enum MobilePersonalUiaSettingsStatus {
+    Ready,
+    Applied,
+    Unsupported,
+    Denied,
+    Revoked,
+    Busy,
+    Unavailable,
+    RefreshRequired,
+    Unconfirmed,
+}
+
+use MobilePersonalUiaSettingsStatus as Status;
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobilePersonalUiaModelChoice {
+    pub provider: String,
+    pub model: String,
+    pub effort: Option<String>,
+}
+
+#[derive(uniffi::Record)]
+pub struct MobilePersonalUiaSettings {
+    pub status: MobilePersonalUiaSettingsStatus,
+    pub config_revision: Option<u64>,
+    pub current: Option<MobilePersonalUiaModelChoice>,
+    pub choices: Vec<MobilePersonalUiaModelChoice>,
+    pub review: Option<Arc<MobilePersonalUiaSettingsReview>>,
+}
+
+impl MobilePersonalUiaSettings {
+    fn failed(status: Status) -> Self {
+        Self {
+            status,
+            config_revision: None,
+            current: None,
+            choices: Vec::new(),
+            review: None,
+        }
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct MobilePersonalUiaSettingsReview {
+    #[cfg(feature = "onion")]
+    reader: Weak<PersonalUiaReader>,
+    #[cfg(feature = "onion")]
+    saved: Mutex<Option<AssistantSettingsReply>>,
+}
+
+#[uniffi::export]
+impl MobilePersonalUiaVisit {
+    /// Read settings on an independent carrier without consuming the chat cursor.
+    pub async fn model_settings(&self) -> MobilePersonalUiaSettings {
+        #[cfg(feature = "onion")]
+        {
+            match self.settings_exchange(None).await {
+                Err(status) => MobilePersonalUiaSettings::failed(status),
+                Ok(reply) => MobilePersonalUiaSettings {
+                    status: Status::Ready,
+                    config_revision: Some(reply.config_revision.get()),
+                    current: reply.current.as_ref().map(Into::into),
+                    choices: reply.choices.iter().map(Into::into).collect(),
+                    review: Some(Arc::new(MobilePersonalUiaSettingsReview {
+                        reader: Arc::downgrade(&self.reader),
+                        saved: Mutex::new(Some(reply)),
+                    })),
+                },
+            }
+        }
+        #[cfg(not(feature = "onion"))]
+        MobilePersonalUiaSettings::failed(Status::Unsupported)
+    }
+
+    /// Consume the review before any await. The caller must reopen this selection
+    /// after a change or an uncertain outcome. Never retry a mutation here.
+    pub async fn apply_model_settings(
+        &self,
+        review: Arc<MobilePersonalUiaSettingsReview>,
+        index: u32,
+    ) -> MobilePersonalUiaSettingsStatus {
+        #[cfg(feature = "onion")]
+        {
+            if !review.reader.ptr_eq(&Arc::downgrade(&self.reader)) || !self.reader.current() {
+                return Status::RefreshRequired;
+            }
+            let Some(saved) = review.saved.lock().ok().and_then(|mut slot| slot.take()) else {
+                return Status::RefreshRequired;
+            };
+            let Some(change) = reviewed_change(&self.settings_request(None), saved, index) else {
+                return Status::RefreshRequired;
+            };
+            match self.settings_exchange(Some(change)).await {
+                Ok(_) => Status::Applied,
+                Err(status) => status,
+            }
+        }
+        #[cfg(not(feature = "onion"))]
+        {
+            let _ = (review, index);
+            Status::Unsupported
+        }
+    }
+}
+
+#[cfg(feature = "onion")]
+impl From<&AssistantModelChoice> for MobilePersonalUiaModelChoice {
+    fn from(choice: &AssistantModelChoice) -> Self {
+        Self {
+            provider: choice.provider.clone(),
+            model: choice.model.clone(),
+            effort: choice.effort.clone(),
+        }
+    }
+}
+
+#[cfg(feature = "onion")]
+impl From<MobileError> for Status {
+    fn from(error: MobileError) -> Self {
+        match error {
+            MobileError::Busy { .. } => Self::Busy,
+            MobileError::Revoked => Self::Revoked,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+#[cfg(feature = "onion")]
+fn dial_failure(kind: ConnectFailureKind) -> Status {
+    match kind {
+        ConnectFailureKind::UnsupportedRoute => Status::Unsupported,
+        ConnectFailureKind::AuthorityDenied => Status::Denied,
+        ConnectFailureKind::AuthorityRevoked => Status::Revoked,
+        _ => Status::Unavailable,
+    }
+}
+
+#[cfg(feature = "onion")]
+fn operation_failure(error: &PortError, writing: bool) -> Status {
+    match error {
+        PortError::Revoked => Status::Revoked,
+        PortError::Denied(_) => Status::Denied,
+        PortError::Busy(_) => Status::Busy,
+        _ if writing => Status::Unconfirmed,
+        _ => Status::Unavailable,
+    }
+}
+
+#[cfg(feature = "onion")]
+fn reviewed_change(
+    selection: &AssistantSettingsRequest,
+    saved: AssistantSettingsReply,
+    index: u32,
+) -> Option<AssistantSettingsChange> {
+    saved.validate_for(selection).ok()?;
+    let choice = saved.choices.get(usize::try_from(index).ok()?)?;
+    saved.change_request(choice).ok()?.change
+}
+
+#[cfg(feature = "onion")]
+impl MobilePersonalUiaVisit {
+    fn settings_request(
+        &self,
+        change: Option<AssistantSettingsChange>,
+    ) -> AssistantSettingsRequest {
+        AssistantSettingsRequest {
+            instance: self.reader.expected.clone(),
+            definition: self.definition.clone(),
+            config_revision: self.config_revision,
+            change,
+        }
+    }
+
+    async fn settings_exchange(
+        &self,
+        change: Option<AssistantSettingsChange>,
+    ) -> Result<AssistantSettingsReply, Status> {
+        let request = self.settings_request(change);
+        let writing = request.change.is_some();
+        self.exchange_settings(request, writing).await
+    }
+}
+
+// Keep cancellation, coordinator checks and the lost-ack rule identical
+// across separately typed visits. No negotiated feature implies another.
+#[cfg(feature = "onion")]
+macro_rules! reviewed_exchange {
+    ($name:ident, $request:ty, $response:ty, $dial:ident, $method:ident) => {
+        impl MobilePersonalUiaVisit {
+            pub(super) async fn $name(
+                &self,
+                request: $request,
+                writing: bool,
+            ) -> Result<$response, Status> {
+                self.reader
+                    .$name(request, writing, PersonalUiaLane::Activity)
+                    .await
+            }
+        }
+
+        impl PersonalUiaReader {
+            pub(super) async fn $name(
+                self: &Arc<Self>,
+                request: $request,
+                writing: bool,
+                lane: PersonalUiaLane,
+            ) -> Result<$response, Status> {
+                let epoch = request.instance.coordinator.epoch.get();
+                // An optional background check has a shorter deadline and
+                // cannot occupy either foreground operation lane.
+                let budget = if matches!(lane, PersonalUiaLane::Alert) {
+                    15
+                } else {
+                    45
+                };
+
+                let unverified = if writing {
+                    Status::Unconfirmed
+                } else {
+                    Status::Unavailable
+                };
+                let (reply, _slot) = self
+                    .run_exclusive(
+                        lane,
+                        Duration::from_secs(budget),
+                        move |reader, deadline, cancellation| async move {
+                            let dial = reader.shared.dialer.$dial(
+                                &reader.route,
+                                &reader.profile,
+                                &reader.local,
+                                reader.link.backend.managed_rollover(),
+                                deadline,
+                                &cancellation,
+                            );
+                            let connection = match PersonalUiaCarrier::open_classified(
+                                &reader.shared,
+                                || reader.current(),
+                                dial,
+                                |error| dial_failure(error.kind()),
+                            )
+                            .await
+                            {
+                                Ok(connection) => connection,
+                                Err(status) => return Ok(Err(status)),
+                            };
+                            if !reader.current()
+                                || reader.link.backend.host_epoch() != epoch
+                                || connection.coordinator_epoch() != epoch
+                            {
+                                return Ok(Err(Status::RefreshRequired));
+                            }
+                            let reply = connection
+                                .$method(request.clone(), &cancellation)
+                                .await
+                                .map_err(|error| operation_failure(&error, writing))
+                                .and_then(|reply| {
+                                    reply.validate_for(&request).map_err(|_| unverified)?;
+                                    Ok(reply)
+                                });
+                            Ok(reply)
+                        },
+                    )
+                    .await
+                    .map_err(|error| match error {
+                        MobileError::Busy { .. } => Status::Busy,
+                        _ => unverified,
+                    })?;
+                if !self.current() || self.link.backend.host_epoch() != epoch {
+                    return Err(unverified);
+                }
+                reply
+            }
+        }
+    };
+}
+
+#[cfg(feature = "onion")]
+reviewed_exchange!(
+    exchange_settings,
+    AssistantSettingsRequest,
+    AssistantSettingsReply,
+    connect_assistant_settings,
+    settings
+);
+#[cfg(feature = "onion")]
+reviewed_exchange!(
+    exchange_inbox,
+    harw_protocol::uia::AssistantInboxRequest,
+    harw_protocol::uia::AssistantInboxReply,
+    connect_assistant_inbox,
+    inbox
+);
+#[cfg(feature = "onion")]
+reviewed_exchange!(
+    exchange_workbench,
+    harw_protocol::uia::AssistantWorkbenchRequest,
+    harw_protocol::uia::AssistantWorkbenchReply,
+    connect_assistant_workbench,
+    workbench
+);
+#[cfg(feature = "onion")]
+reviewed_exchange!(
+    exchange_setup,
+    harw_protocol::uia::AssistantSetupRequest,
+    harw_protocol::uia::AssistantSetupReply,
+    connect_assistant_setup,
+    setup
+);
+#[cfg(feature = "onion")]
+reviewed_exchange!(
+    exchange_permissions,
+    harw_protocol::uia::AssistantPermissionsRequest,
+    harw_protocol::uia::AssistantPermissionsReply,
+    connect_assistant_permissions,
+    permissions
+);
+#[cfg(feature = "onion")]
+reviewed_exchange!(
+    exchange_lifecycle,
+    harw_protocol::uia::AssistantLifecycleRequest,
+    harw_protocol::uia::AssistantLifecycleReply,
+    connect_assistant_lifecycle,
+    lifecycle
+);
+
+#[cfg(all(test, feature = "onion"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lost_mutation_reply_is_uncertain_but_dial_failure_is_not() {
+        let lost = PortError::Transport("fixture".into());
+        assert_eq!(operation_failure(&lost, true), Status::Unconfirmed);
+        assert_eq!(operation_failure(&lost, false), Status::Unavailable);
+        assert_eq!(
+            operation_failure(&PortError::Revoked, true),
+            Status::Revoked
+        );
+        assert_eq!(
+            dial_failure(ConnectFailureKind::UnsupportedRoute),
+            Status::Unsupported
+        );
+        assert_eq!(
+            dial_failure(ConnectFailureKind::AuthorityDenied),
+            Status::Denied
+        );
+        assert_eq!(
+            dial_failure(ConnectFailureKind::AuthorityRevoked),
+            Status::Revoked
+        );
+        assert_eq!(
+            dial_failure(ConnectFailureKind::Timeout),
+            Status::Unavailable
+        );
+    }
+
+    #[test]
+    fn review_uses_the_exact_grant_and_rejects_stale_or_repeated_choices()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let request: AssistantSettingsRequest = serde_json::from_value(serde_json::json!({
+            "instance": {
+                "key": { "scope": {
+                    "issuer": "gateway", "issuer_key_fingerprint": vec![1;32],
+                    "tenant": "tenant", "user_id": "owner"
+                }, "instance_id": "first" },
+                "coordinator": { "node": "gateway", "key_fingerprint": vec![1;32], "epoch": 5 }
+            },
+            "config_revision": 7,
+            "definition": { "id": "fixture", "revision": 3, "digest": "ab".repeat(32) }
+        }))?;
+        let first = AssistantModelChoice {
+            provider: "first".into(),
+            model: "same".into(),
+            effort: None,
+        };
+        let second = AssistantModelChoice {
+            provider: "second".into(),
+            ..first.clone()
+        };
+        let reply = AssistantSettingsReply {
+            instance: request.instance.clone(),
+            definition: request.definition.clone(),
+            config_revision: request.config_revision,
+            grant_revision: std::num::NonZeroU64::new(4).ok_or("revision")?,
+            current: Some(first.clone()),
+            choices: vec![first, second.clone()],
+        };
+        let change = reviewed_change(&request, reply.clone(), 1).ok_or("missing change")?;
+        assert!(change.choice == second && change.grant_revision == reply.grant_revision);
+        assert!(reviewed_change(&request, reply.clone(), 0).is_none());
+        assert!(reviewed_change(&request, reply.clone(), u32::MAX).is_none());
+        let mut stale = request.clone();
+        stale.config_revision = std::num::NonZeroU64::MIN;
+        assert!(reviewed_change(&stale, reply.clone(), 1).is_none());
+        let mut other = request.clone();
+        other.instance.key.instance_id = harw_protocol::uia::AssistantInstanceId::parse("second")?;
+        assert!(reviewed_change(&other, reply.clone(), 1).is_none());
+        let mut repeated = reply;
+        repeated.choices.push(second);
+        assert!(reviewed_change(&request, repeated, 1).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_settings_never_expose_old_selection_or_review() {
+        for failure in [
+            Status::Denied,
+            Status::Revoked,
+            Status::Unsupported,
+            Status::Unavailable,
+        ] {
+            let response = MobilePersonalUiaSettings::failed(failure);
+            assert_eq!(response.status, failure);
+            assert!(response.config_revision.is_none() && response.current.is_none());
+            assert!(response.choices.is_empty() && response.review.is_none());
+        }
+    }
+}
+
+#[cfg(all(test, not(feature = "onion")))]
+#[tokio::test]
+async fn settings_cannot_fall_back_to_an_ordinary_chat() {
+    let visit = MobilePersonalUiaVisit {};
+    assert_eq!(visit.model_settings().await.status, Status::Unsupported);
+    let review = Arc::new(MobilePersonalUiaSettingsReview {});
+    assert_eq!(
+        visit.apply_model_settings(review, 0).await,
+        Status::Unsupported
+    );
+}

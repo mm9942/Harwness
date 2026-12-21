@@ -93,6 +93,29 @@ pub struct MobileTerminalPartialInput {
     pub later_input_unconfirmed: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, uniffi::Enum)]
+pub enum MobileTerminalStreamIssue {
+    Denied,
+    InputUnconfirmed,
+    Ended,
+    InputRefused,
+    PasteLimit,
+    PasteTerminator,
+}
+
+impl MobileTerminalStreamIssue {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Denied => "Terminal stream denied. The final state is unknown.",
+            Self::InputUnconfirmed => "The connection ended before all input was confirmed. Nothing will be resent. Check the original terminal before typing again.",
+            Self::Ended => "Terminal stream ended. Refresh the original source to check the receipt.",
+            Self::InputRefused => "The host accepted no input. Nothing will be resent.",
+            Self::PasteLimit => "Paste exceeds the terminal input limit.",
+            Self::PasteTerminator => "Paste contains a terminal paste terminator.",
+        }
+    }
+}
+
 #[derive(uniffi::Object)]
 pub struct MobileTerminalFrame {
     revision: u64,
@@ -100,7 +123,7 @@ pub struct MobileTerminalFrame {
     display_epoch: u64,
     status: MobileTerminalStatus,
     screen: Option<Arc<Projection>>,
-    notice: Option<String>,
+    notice: Option<MobileTerminalStreamIssue>,
     partial_input: Option<MobileTerminalPartialInput>,
     resize_receipt: Option<MobileTerminalResizeReceipt>,
 }
@@ -129,7 +152,11 @@ impl MobileTerminalFrame {
     }
     /// Connection and queue notices, excluding the separately typed partial receipt.
     pub fn stream_notice(&self) -> Option<String> {
-        self.notice.clone()
+        self.notice.map(|issue| issue.message().to_owned())
+    }
+    /// Stable, localizable classification. Preserve stream_notice for older clients.
+    pub fn stream_issue(&self) -> Option<MobileTerminalStreamIssue> {
+        self.notice
     }
     pub fn partial_input(&self) -> Option<MobileTerminalPartialInput> {
         self.partial_input
@@ -528,18 +555,18 @@ fn frame_paste(
     bytes: &mut Vec<u8>,
     bracketed: bool,
     input_limit: usize,
-) -> std::result::Result<(), &'static str> {
+) -> std::result::Result<(), MobileTerminalStreamIssue> {
     let len = bytes.len();
     let wire_len = paste_wire_len(len, bracketed);
     if wire_len > input_limit {
-        return Err("Paste exceeds the terminal input limit.");
+        return Err(MobileTerminalStreamIssue::PasteLimit);
     }
     if bracketed {
         if [PASTE_END, PASTE_END_C1]
             .into_iter()
             .any(|end| bytes.windows(end.len()).any(|window| window == end))
         {
-            return Err("Paste contains a terminal paste terminator.");
+            return Err(MobileTerminalStreamIssue::PasteTerminator);
         }
         bytes.resize(wire_len, 0);
         bytes.copy_within(..len, PASTE_START.len());
@@ -555,11 +582,11 @@ enum Pending {
     Detach,
 }
 
-fn disconnect_notice(pending: &VecDeque<Pending>, sending_input: bool) -> &'static str {
+fn disconnect_notice(pending: &VecDeque<Pending>, sending_input: bool) -> MobileTerminalStreamIssue {
     if sending_input || pending.iter().any(|entry| matches!(entry, Pending::Input(_))) {
-        "The connection ended before all input was confirmed. Nothing will be resent. Check the original terminal before typing again."
+        MobileTerminalStreamIssue::InputUnconfirmed
     } else {
-        "Terminal stream ended. Refresh the original source to check the receipt."
+        MobileTerminalStreamIssue::Ended
     }
 }
 
@@ -836,7 +863,7 @@ struct Worker {
     status: MobileTerminalStatus,
     revision: u64,
     pending: VecDeque<Pending>,
-    notice: Option<String>,
+    notice: Option<MobileTerminalStreamIssue>,
     partial_input: Option<MobileTerminalPartialInput>,
     resize_receipt: Option<MobileTerminalResizeReceipt>,
     dirty: bool,
@@ -852,7 +879,7 @@ impl Worker {
             self.status.phase = Phase::Unknown;
             self.partial_input = None;
             if error == Error::GrantRequired {
-                self.notice = Some("Terminal stream denied. The final state is unknown.".into());
+                self.notice = Some(MobileTerminalStreamIssue::Denied);
             } else if let Some(receipt) = self.connection.partial_input_receipt()
                 && self.control.live()
             {
@@ -860,7 +887,7 @@ impl Worker {
                 self.notice = None;
                 self.record_partial_input(receipt.consumed_bytes, receipt.requested_bytes, true);
             } else {
-                self.notice = Some(disconnect_notice(&self.pending, self.sending_input).into());
+                self.notice = Some(disconnect_notice(&self.pending, self.sending_input));
             }
         }
         self.control.stop.cancel();
@@ -1071,7 +1098,7 @@ impl Worker {
                 if let Err(notice) =
                     frame_paste(bytes, self.parser.bracketed_paste(), self.input_limit)
                 {
-                    self.notice = Some(notice.into());
+                    self.notice = Some(notice);
                     self.dirty = true;
                     return Ok(());
                 }
@@ -1208,7 +1235,7 @@ impl Worker {
                 if matches!(self.pending.front(), Some(Pending::Input(_))) =>
             {
                 self.pending.pop_front();
-                self.notice = Some("The host accepted no input. Nothing will be resent.".into());
+                self.notice = Some(MobileTerminalStreamIssue::InputRefused);
             }
             TerminalEvent::Refused(code) => return Err(super::refusal(code)),
             _ => return Err(Error::Unknown),
@@ -1256,7 +1283,7 @@ impl Worker {
             display_epoch: self.control.display_epoch.load(Ordering::Acquire),
             status: self.status.clone(),
             screen: display.then(|| self.screen.clone()),
-            notice: self.notice.clone(),
+            notice: self.notice,
             partial_input: self.partial_input,
             resize_receipt: self.resize_receipt,
         }));
@@ -1273,14 +1300,14 @@ mod tests {
             Pending::Resize { request: 1, size: TerminalSize { rows: 24, cols: 80 } },
             Pending::Detach,
         ]);
-        assert!(!disconnect_notice(&controls, false).contains("input was confirmed"));
-        assert!(disconnect_notice(&controls, true).contains("input was confirmed"));
+        assert_eq!(disconnect_notice(&controls, false), MobileTerminalStreamIssue::Ended);
+        assert_eq!(disconnect_notice(&controls, true), MobileTerminalStreamIssue::InputUnconfirmed);
 
         let mut pending = controls;
         pending.push_front(Pending::Input(3));
-        assert!(disconnect_notice(&pending, false).contains("input was confirmed"));
+        assert_eq!(disconnect_notice(&pending, false), MobileTerminalStreamIssue::InputUnconfirmed);
         assert!(matches!(pending.pop_front(), Some(Pending::Input(3))));
-        assert!(!disconnect_notice(&pending, false).contains("input was confirmed"));
+        assert_eq!(disconnect_notice(&pending, false), MobileTerminalStreamIssue::Ended);
     }
 
     #[test]

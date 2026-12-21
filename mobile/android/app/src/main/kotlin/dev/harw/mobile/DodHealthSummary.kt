@@ -44,3 +44,19 @@ internal fun dodFindingSummary(
 /** Missing history differs from a page without membership events. Grouping provides no open/closed state. */
 internal fun dodIncidentMemberships(journal: MobileDodJournal?) =
     journal?.rows?.filter { it.kind == "grouped" && it.incidentId != null }?.groupBy { it.incidentId }
+
+internal data class DodSensorInventory(val expected: Int, val present: Int, val missing: List<String>)
+
+/** Only the trusted producer knows the expected sensors. A presence
+ * match is independent of whether the poll succeeded or was degraded. */
+internal fun dodSensorInventory(
+    source: String, health: String, stale: Boolean?, truncated: Boolean,
+    expected: List<String>?, reported: List<MobileDodSensor>,
+): DodSensorInventory? {
+    if (source != "system" || health != "readable" || stale != false || truncated || expected == null) return null
+    if (expected.distinct().size != expected.size || expected.any { it.isBlank() }) return null
+    val known = reported.mapTo(hashSetOf()) { it.id }
+    if (known.size != reported.size) return null
+    val missing = expected.filterNot(known::contains)
+    return DodSensorInventory(expected.size, expected.size - missing.size, missing)
+}

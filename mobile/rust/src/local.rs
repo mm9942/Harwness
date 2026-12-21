@@ -412,6 +412,34 @@ fn provider_revision(
 
 #[cfg(all(test, feature = "local-host"))]
 #[test]
+fn projector_arrival_and_removal_invalidate_only_the_selected_local_cache()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let home = crate::home::AppHome::open(dir.path())?;
+    home.set_local_models_dir(dir.path().to_str().ok_or("model directory")?)?;
+    let local = (crate::home::LOCAL_ROUTE_ID.to_owned(), "own-one".to_owned());
+    let other = (crate::home::LOCAL_ROUTE_ID.to_owned(), "own-two".to_owned());
+    home.set_active_route(&local.0, &local.1)?;
+    assert!(projector_fingerprint(&home, Some(&local)).is_none());
+
+    // A provider switch while a projector is in flight must survive its
+    // eventual arrival. A per-chat GGUF can still pick it up independently.
+    let network = ("custom-provider".to_owned(), "grok-4.6".to_owned());
+    home.set_active_route(&network.0, &network.1)?;
+    let mapping = dir.path().join(".harw-projectors.json");
+    std::fs::write(&mapping, br#"{"own-one":"vision.gguf"}"#)?;
+    std::fs::write(dir.path().join("vision.gguf"), b"fixture")?;
+    assert!(projector_fingerprint(&home, Some(&local)).is_some());
+    assert!(projector_fingerprint(&home, Some(&other)).is_none());
+    assert!(projector_fingerprint(&home, Some(&network)).is_none());
+    std::fs::remove_file(mapping)?;
+    assert!(projector_fingerprint(&home, Some(&local)).is_none());
+    assert_eq!(home.active_route()?, Some(network));
+    Ok(())
+}
+
+#[cfg(all(test, feature = "local-host"))]
+#[test]
 fn provider_revision_changes_when_only_the_keystore_slot_is_updated()
 -> Result<(), Box<dyn std::error::Error>> {
     use crate::secrets::{KeystoreSecretResolver, route_slot, test_support::MemoryKeystore};

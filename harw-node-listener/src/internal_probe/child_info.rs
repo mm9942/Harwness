@@ -27,6 +27,9 @@ use hyper::body::Incoming;
 use tokio::sync::watch;
 
 use super::attempt_child_info::{AttemptPeer, Attempts};
+use harw_protocol::internal_probe::runtime;
+
+mod channels;
 
 /// Exact channel, accepted publication, and independently registered attempt.
 #[derive(Clone)]
@@ -59,6 +62,20 @@ pub enum SealedChildInfoReceiptOutcome {
 /// Trusted composition installs a fixed recipient adapter on this route.
 /// The application must separately resolve the recipient and current grant.
 pub trait InternalSealedChildInfoHandler: Send + Sync {
+    /// No extra capability is implied by a ChildInfo enrollment. Only a
+    /// separately registered, direct per-attempt policy can opt in.
+    fn allows_route(&self, _route: runtime::Route) -> bool {
+        false
+    }
+
+    fn runtime_operation<'a>(
+        &'a self,
+        _admission: &'a InternalPeerAdmission,
+        _request: runtime::Signed<runtime::Request>,
+    ) -> Pin<Box<dyn Future<Output = Option<runtime::Signed<runtime::Reply>>> + Send + 'a>> {
+        Box::pin(ready(None))
+    }
+
     fn accept<'a>(
         &'a self,
         admission: &'a InternalPeerAdmission,
@@ -75,6 +92,11 @@ pub trait InternalSealedChildInfoHandler: Send + Sync {
 }
 
 impl InternalPeerAdmission {
+    /// Proof for the runtime's independently verified direct credential.
+    pub fn channel(&self) -> &OwnerProcessChannelBinding {
+        &self.channel
+    }
+
     pub fn publication(&self) -> &OnionPublication {
         &self.publication
     }
@@ -138,6 +160,7 @@ pub(super) struct Service {
     local_key: [u8; 32],
     probed: Arc<OnceLock<Arc<AttemptPeer>>>,
     used_application_route: Arc<AtomicBool>,
+    runtime: Arc<channels::Connection>,
 }
 
 impl Service {
@@ -156,11 +179,13 @@ impl Service {
             local_key,
             probed: Arc::default(),
             used_application_route: Arc::default(),
+            runtime: Arc::default(),
         }
     }
 
     pub(super) fn matches(path: &str) -> bool {
         matches!(path, INTERNAL_SEALED_CHILD_INFO_PATH | INTERNAL_CHILD_INFO_RECEIPT_PATH)
+            || runtime::Route::from_path(path).is_some()
     }
 
     pub(super) fn authenticate(&self, request: &Request<Incoming>) -> Option<InternalPeerAdmission> {
@@ -189,6 +214,9 @@ impl Service {
     }
 
     pub(super) async fn receive(&self, request: Request<Incoming>) -> Response<NodeBody> {
+        if let Some(route) = runtime::Route::from_path(request.uri().path()) {
+            return self.receive_runtime(request, route).await;
+        }
         let receipt_request = request.uri().path() == INTERNAL_CHILD_INFO_RECEIPT_PATH;
         let Some(admission) = self.authenticate(&request) else {
             return child_info_reply(StatusCode::FORBIDDEN);

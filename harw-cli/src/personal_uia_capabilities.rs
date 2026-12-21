@@ -32,6 +32,7 @@ use crate::{
 };
 
 mod origin;
+mod routes;
 pub(crate) mod activity;
 #[cfg(test)]
 pub(crate) mod goal_fixture;
@@ -55,6 +56,11 @@ struct Projection<'a> {
     purpose: Purpose,
     surface: &'static str,
     configured_conversation: bool,
+    definition: &'a harw_protocol::uia::DefinitionRef,
+    config_revision: std::num::NonZeroU64,
+    coordinator: &'a harw_types::NodeId,
+    local_operator: routes::Operations,
+    work_policy: Option<routes::WorkPolicy>,
     capabilities: Vec<Capability>,
     work_driver: bool,
     last_work: Option<origin::WorkOrigin>,
@@ -65,11 +71,15 @@ pub(crate) fn list(
     device: &str,
     instance: Option<&str>,
     purpose: Purpose,
+    allow_reviewed_stop: bool,
 ) -> Result<(), String> {
+    if allow_reviewed_stop && (purpose != Purpose::Work || instance.is_none()) {
+        return Err("Für eine Stoppprüfung sind --purpose work und --instance erforderlich.".into());
+    }
     let (home, target) = open_target(global, device, instance)?;
     let target = Arc::new(target);
     let mounted = if purpose == Purpose::Work {
-        Some(assemble(global, &home, Arc::clone(&target))?)
+        Some(assemble(global, &home, Arc::clone(&target), allow_reviewed_stop)?)
     } else {
         None
     };
@@ -90,7 +100,12 @@ pub(crate) fn list(
         } else {
             "personal_conversation"
         },
-        configured_conversation: target.record().model_route.is_some(),
+        configured_conversation: target.record().is_active() && target.record().model_route.is_some(),
+        definition: &target.record().definition,
+        config_revision: target.record().config_revision,
+        coordinator: &target.record().coordinator_node,
+        local_operator: routes::inventory(&home, &target, mounted.is_some()).map_err(|error| error.to_string())?,
+        work_policy: mounted.is_some().then(|| routes::work_policy(&capabilities)),
         capabilities,
         work_driver: mounted
             .as_ref()
@@ -111,6 +126,7 @@ pub(crate) fn list(
             work.session.as_str()
         ));
     }
+    text.extend(projection.local_operator.summary());
     for capability in &projection.capabilities {
         text.push(format!("{capability:?}"));
     }
@@ -125,6 +141,7 @@ pub(crate) fn work(
     global: &GlobalArgs,
     device: &str,
     instance: Option<&str>,
+    allow_reviewed_stop: bool,
 ) -> Result<(), String> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return Err(
@@ -134,7 +151,7 @@ pub(crate) fn work(
     }
     let (home, target) = open_target(global, device, instance)?;
     let target = Arc::new(target);
-    let mounted = assemble(global, &home, Arc::clone(&target))?;
+    let mounted = assemble(global, &home, Arc::clone(&target), allow_reviewed_stop)?;
     let work = origin::WorkOrigin::new(
         target.record(),
         mounted.assembly.root_session_id().clone(),
@@ -533,7 +550,10 @@ fn open_target(
     Ok((home, target))
 }
 
-fn assemble(global: &GlobalArgs, home: &Path, target: Arc<Target>) -> Result<MountedWork, String> {
+fn assemble(
+    global: &GlobalArgs, home: &Path, target: Arc<Target>, allow_reviewed_stop: bool,
+) -> Result<MountedWork, String> {
+    target.record().require_active().map_err(|error| error.to_string())?;
     if global.agent.is_some()
         || global.model.is_some()
         || !global.add_dir.is_empty()
@@ -559,14 +579,15 @@ fn assemble(global: &GlobalArgs, home: &Path, target: Arc<Target>) -> Result<Mou
     let (reviewed, _) = harw_runtime::load_config(&spec).map_err(|error| error.to_string())?;
     let endpoint = approved_endpoint(home, &target, &reviewed, &route)?;
     let workspace = Arc::new(OnceLock::<(PathBuf, ContentDigest)>::new());
-    let admission = {
+    let admission: harw_runtime::model::PersonalWorkAdmission = {
         let workspace = Arc::clone(&workspace);
         let target = Arc::clone(&target);
         let trusted_home = home.to_path_buf();
         let spec = spec.clone();
         let approved_route = route.clone();
         Arc::new(move || {
-            target.with_current_catalog(|_, _| Ok(())).is_ok()
+            crate::personal_uia_lifecycle::hosted_here(&trusted_home, target.record())
+                && target.with_current_catalog(|_, record| record.require_active()).is_ok()
                 && workspace.get().is_some_and(|(root, expected)| {
                     origin::workspace_fingerprint(&trusted_home, root)
                         .is_ok_and(|actual| actual == *expected)
@@ -587,6 +608,10 @@ fn assemble(global: &GlobalArgs, home: &Path, target: Arc<Target>) -> Result<Mou
     if session == record.canonical_session {
         session = SessionId::new();
     }
+    let driver = activity::control::bind(
+        &session, home, Arc::clone(&target), Arc::clone(&admission),
+        Arc::clone(&workspace), endpoint, allow_reviewed_stop,
+    )?;
     let (assembly, wiring) = assemble_personal_uia_work(
         spec,
         startup,
@@ -594,6 +619,7 @@ fn assemble(global: &GlobalArgs, home: &Path, target: Arc<Target>) -> Result<Mou
         record.definition.clone(),
         route.clone(),
         admission,
+        driver,
     )?;
     if !assembly.root_is_uia()
         || assembly.root_session_id() == &record.canonical_session
@@ -654,7 +680,12 @@ fn inventory(mount: &MountedWork) -> Result<Vec<Capability>, String> {
     let mut capabilities = tool_inventory(&root.session).map_err(|error| error.to_string())?;
     capabilities.retain(|capability| match capability {
         Capability::Direct { tool } | Capability::Delegated { tool } => {
-            harw_runtime::model::personal_work_model_tool_allowed(tool.canonical_name.as_str())
+            let name = tool.canonical_name.as_str();
+            (harw_runtime::model::personal_work_model_tool_allowed(name)
+                && harw_runtime::model::personal_work_model_tool_allowed(tool.name.as_str()))
+                || (tool.name.as_str() == name
+                    && matches!(name, "work_driver.status" | "work_driver.stop")
+                    && assembly.operations().find_by_name(name).is_some())
         }
         _ => true,
     });

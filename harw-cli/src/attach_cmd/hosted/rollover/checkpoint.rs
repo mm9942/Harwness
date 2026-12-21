@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use harw_fsutil::{
     AtomicWriteOptions, AtomicWriteOutcome, OpenMode, open_beneath, write_atomic_at_with_outcome,
 };
-use harw_protocol::onion_rollover::{Digest, RouteScope, VERSION};
+use harw_protocol::onion_rollover::{Digest, RolloverPlane, RouteScope, VERSION};
 use harw_session_remote::rollover::{CheckpointOwner, PinCheckpoint, PinMount, RolloverError};
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +17,13 @@ use crate::onion_rollover::PrivateDirectory;
 const CHECKPOINT_LIMIT: u64 = 2048;
 const LOCK_NAME: &str = "client-checkpoint.lock";
 const RECORD_NAME: &str = "client-checkpoint-v1.json";
+
+fn files(scope: &RouteScope) -> (&'static str,&'static str) {
+    match scope.plane {
+        RolloverPlane::Client => (LOCK_NAME, RECORD_NAME),
+        RolloverPlane::Internal => ("internal-checkpoint.lock","internal-checkpoint-v1.json"),
+    }
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -74,9 +81,10 @@ impl FileCheckpointOwner {
         current: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<Self, RolloverError> {
         let directory = PrivateDirectory::open(path).map_err(|_| RolloverError::Checkpoint)?;
+        let (lock,_) = files(scope);
         let writer = match open_beneath(
             directory.dir.as_fd(),
-            Path::new(LOCK_NAME),
+            Path::new(lock),
             OpenMode::read_write(),
         ) {
             Ok(file) => file,
@@ -86,7 +94,7 @@ impl FileCheckpointOwner {
             {
                 open_beneath(
                     directory.dir.as_fd(),
-                    Path::new(LOCK_NAME),
+                    Path::new(lock),
                     OpenMode {
                         read: true,
                         ..OpenMode::write_create_new(0o600)
@@ -124,7 +132,7 @@ impl FileCheckpointOwner {
         if scope.commitment()? != self.scope
             || !self
                 .directory
-                .same_file(LOCK_NAME, &self.writer)
+                .same_file(files(scope).0, &self.writer)
                 .map_err(|_| RolloverError::Checkpoint)?
         {
             return Err(RolloverError::Checkpoint);
@@ -138,7 +146,7 @@ impl CheckpointOwner for FileCheckpointOwner {
         self.authorize(scope)?;
         let Some(file) = self
             .directory
-            .file(RECORD_NAME)
+            .file(files(scope).1)
             .map_err(|_| RolloverError::Checkpoint)?
         else {
             return Ok(None);
@@ -150,7 +158,7 @@ impl CheckpointOwner for FileCheckpointOwner {
             || record.version != VERSION
             || !self
                 .directory
-                .same_file(RECORD_NAME, &file)
+                .same_file(files(scope).1, &file)
                 .map_err(|_| RolloverError::Checkpoint)?
         {
             return Err(RolloverError::Checkpoint);
@@ -183,7 +191,7 @@ impl CheckpointOwner for FileCheckpointOwner {
         let bytes = serde_json::to_vec(&record).map_err(|_| RolloverError::Checkpoint)?;
         match write_atomic_at_with_outcome(
             self.directory.dir.as_fd(),
-            OsStr::new(RECORD_NAME),
+            OsStr::new(files(scope).1),
             &bytes,
             AtomicWriteOptions::private(),
         ) {

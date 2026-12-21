@@ -3,9 +3,15 @@ package dev.harw.mobile
 import uniffi.harw_mobile_ffi.MobilePersonalUiaActivityReference
 import uniffi.harw_mobile_ffi.MobilePersonalUiaAvailability
 import uniffi.harw_mobile_ffi.MobilePersonalUiaMessage
+import uniffi.harw_mobile_ffi.MobilePersonalUiaLifecycleReview
 import uniffi.harw_mobile_ffi.MobilePersonalUiaPendingSend
 import uniffi.harw_mobile_ffi.MobilePersonalUiaReceipt
+import uniffi.harw_mobile_ffi.MobilePersonalUiaSettingsReview
+import uniffi.harw_mobile_ffi.MobilePersonalUiaSettingsStatus
 import uniffi.harw_mobile_ffi.MobilePersonalUiaVisit
+import uniffi.harw_mobile_ffi.MobilePersonalUiaWorkbench
+import uniffi.harw_mobile_ffi.MobilePersonalUiaWorkbenchCommand
+import uniffi.harw_mobile_ffi.MobilePersonalUiaWorkbenchReview
 
 internal class PersonalUiaAccess(
     private val visit: MobilePersonalUiaVisit,
@@ -19,6 +25,63 @@ internal class PersonalUiaAccess(
 
     fun reference() = if (current()) visit.selection() else null
 
+    private fun matchesSelection(entry: PersonalUiaEntry) = current() &&
+        reference()?.use { it.sameReference(entry.reference) } == true
+
+    fun presents(source: PersonalUiaSource?, entry: PersonalUiaEntry?): Boolean =
+        entry != null && entry.nameFor(source) != null && matchesSelection(entry)
+
+    suspend fun inbox(
+        entry: PersonalUiaEntry, mark: uniffi.harw_mobile_ffi.MobilePersonalUiaInboxReview? = null,
+    ): uniffi.harw_mobile_ffi.MobilePersonalUiaInbox? {
+        if (!matchesSelection(entry)) return null
+        val reply = if (mark == null) visit.inbox() else visit.markInboxRead(mark)
+        if (matchesSelection(entry)) return reply
+        reply.review?.close()
+        return null
+    }
+
+    suspend fun workbench(
+        entry: PersonalUiaEntry, command: MobilePersonalUiaWorkbenchCommand,
+        review: MobilePersonalUiaWorkbenchReview?,
+    ): MobilePersonalUiaWorkbench? {
+        if (!matchesSelection(entry)) return null
+        val reply = visit.workbench(command, review)
+        if (matchesSelection(entry)) return reply
+        reply.review?.close()
+        return null
+    }
+
+    suspend fun setup(entry: PersonalUiaEntry) =
+        if (matchesSelection(entry)) visit.setup().takeIf { matchesSelection(entry) } else null
+
+    suspend fun permissions(entry: PersonalUiaEntry) =
+        if (matchesSelection(entry)) visit.permissions().takeIf { matchesSelection(entry) } else null
+
+    suspend fun lifecycle(entry: PersonalUiaEntry) =
+        if (matchesSelection(entry)) visit.lifecycle().let {
+            if (matchesSelection(entry)) it else {
+                it.review?.close()
+                null
+            }
+        } else null
+
+    suspend fun applyLifecycle(entry: PersonalUiaEntry, review: MobilePersonalUiaLifecycleReview, pause: Boolean) =
+        if (matchesSelection(entry)) visit.applyLifecycle(review, pause)
+        else MobilePersonalUiaSettingsStatus.REFRESH_REQUIRED
+
+    suspend fun modelSettings(entry: PersonalUiaEntry) =
+        if (matchesSelection(entry)) visit.modelSettings().let {
+            if (matchesSelection(entry)) it else {
+                it.review?.close()
+                null
+            }
+        } else null
+
+    suspend fun applyModelSettings(entry: PersonalUiaEntry, review: MobilePersonalUiaSettingsReview, index: UInt) =
+        if (matchesSelection(entry)) visit.applyModelSettings(review, index)
+        else MobilePersonalUiaSettingsStatus.REFRESH_REQUIRED
+
     suspend fun personaRevision(entry: PersonalUiaEntry): ULong? {
         fun matches() = presentation()?.availability == MobilePersonalUiaAvailability.AVAILABLE &&
             reference()?.use { it.sameReference(entry.reference) } == true
@@ -31,12 +94,15 @@ internal class PersonalUiaAccess(
     suspend fun activity(reference: MobilePersonalUiaActivityReference) =
         if (current()) visit.readActivity(reference).takeIf { current() } else null
 
-    suspend fun history(older: Boolean, interactive: Boolean, slot: Any): PersonalUiaHistoryView? {
+    suspend fun history(
+        older: Boolean, interactive: Boolean, slot: Any, alertEvent: String? = null,
+    ): PersonalUiaHistoryView? {
         var succeeded = false
         try {
             if (!current()) return null
+            if (alertEvent != null && (interactive || older)) return null
             if (!interactive) {
-                val page = visit.history(older)
+                val page = if (alertEvent != null) visit.alertHistory(alertEvent) else visit.history(older)
                 if (!current() || visit.presentation() == null) return null
                 succeeded = true
                 return PersonalUiaHistoryView(page, interactive, null, slot)

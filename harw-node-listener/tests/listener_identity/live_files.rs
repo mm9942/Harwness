@@ -37,6 +37,19 @@ struct EnrolledPhone {
 }
 
 impl IdentityMapper for EnrolledPhone {
+    fn client_domain_identity_current(&self, id: &harw_session_host::ClientIdentity) -> bool {
+        id.authenticated_key_fingerprint == Some(self.fingerprint)
+            && self.registry.enrolled_human_identity(id)
+    }
+
+    fn with_human_policy(
+        &self,
+        write: &mut dyn FnMut() -> Result<(), harw_protocol::PortError>,
+    ) -> Result<(), harw_protocol::PortError> {
+        let _policy = self.registry.try_lock_human_policy()?;
+        write()
+    }
+
     fn files_current(&self, id: &harw_session_host::ClientIdentity) -> bool {
         self.registry.enrolled_for_files(id)
             && id.authenticated_key_fingerprint == Some(self.fingerprint)

@@ -26,6 +26,13 @@ use harw_session_remote::endpoint_credentials::{
 };
 use harw_types::{ContentDigest, NodeId, SessionId};
 
+#[path = "child_info_recipient/channels.rs"]
+mod channels;
+pub(super) use channels::Channels;
+#[path = "child_info_recipient/direct.rs"]
+mod direct;
+pub(super) use direct::{DirectKeys, register as register_direct};
+
 #[cfg(test)]
 #[path = "child_info_recipient/authorized_read.rs"]
 mod authorized_read;
@@ -48,6 +55,10 @@ const RECEIPT_GRACE_MS: u64 = 10 * 60 * 1000;
 /// Implementations hold the durable attempt and owner epoch through
 /// `with_live_attempt` and check the active controller lease during enqueue.
 pub(super) trait ChildInfoOwner: Send + Sync + 'static {
+    fn channels(&self) -> Option<&Channels> {
+        None
+    }
+
     /// Fast revocation snapshot used on the listener's async accept path.
     fn is_current(&self, grant: &Grant) -> bool;
 
@@ -75,11 +86,11 @@ pub(super) struct RecipientKeys {
     pub(super) signer: SealedMessageSigner,
 }
 
-struct Recipient<O> {
+struct Recipient<O, Keys = RecipientKeys, Ledger = SealedDeliveryLedger> {
     grant: Grant,
-    keys: RecipientKeys,
+    keys: Keys,
     owner: O,
-    ledger: SealedDeliveryLedger,
+    ledger: Ledger,
     deadline: GrantDeadline,
     io: Mutex<()>,
 }
@@ -95,6 +106,11 @@ pub(super) fn register<O: ChildInfoOwner>(
     receipt_only: Option<ContentDigest>,
 ) -> Result<ChildInfoAttemptRegistration, String> {
     let access = DirectAccess::new(receipt_only)?;
+    if owner.channels().is_some() || grant.journal.as_os_str().is_empty()
+        || grant.checkpoint_floor.as_os_str().is_empty()
+    {
+        return Err("sealed receipt custody is unavailable".into());
+    }
     validate_grant(intake, &grant, &sender_transport_key)?;
     let context = grant.context().commitment()
         .map_err(|_| "invalid child information context")?;
@@ -125,11 +141,22 @@ fn resolve_credentials<'a>(
     keys: &'a RecipientKeys,
     time: u64,
 ) -> Result<(VerifiedEndpointCredential<'a>, VerifiedEndpointCredential<'a>), String> {
+    credentials_for(grant, &keys.issuer, &keys.sender_credential, &keys.recipient_credential, time, EndpointUse::SealedControl)
+}
+
+pub(super) fn credentials_for<'a>(
+    grant: &Grant,
+    public_key: &[u8; MESSAGE_PUBLIC_KEY_BYTES],
+    sender_wire: &'a [u8],
+    recipient_wire: &'a [u8],
+    time: u64,
+    purpose: EndpointUse,
+) -> Result<(VerifiedEndpointCredential<'a>, VerifiedEndpointCredential<'a>), String> {
     let issuer = EndpointIssuerPin::from_public_key(
-        grant.scope(), &grant.issuer, grant.issuer_version, &keys.issuer,
+        grant.scope(), &grant.issuer, grant.issuer_version, public_key,
     ).map_err(|error| error.to_string())?;
-    let sender = grant.sender.verify(grant, &issuer, &keys.sender_credential, time)?;
-    let recipient = grant.recipient.verify(grant, &issuer, &keys.recipient_credential, time)?;
+    let sender = grant.sender.verify_for(grant, &issuer, sender_wire, time, purpose)?;
+    let recipient = grant.recipient.verify_for(grant, &issuer, recipient_wire, time, purpose)?;
     Ok((sender, recipient))
 }
 
@@ -150,7 +177,7 @@ fn validate_grant(
     Ok(())
 }
 
-impl<O: ChildInfoOwner> Recipient<O> {
+impl<O: ChildInfoOwner, Keys, Ledger> Recipient<O, Keys, Ledger> {
     fn time(&self) -> Option<u64> {
         self.deadline.effective_time()
             .filter(|now| *now < self.grant.valid_until_ms.get() && self.deadline.is_live())
@@ -164,6 +191,9 @@ impl<O: ChildInfoOwner> Recipient<O> {
             && peer.local_key_fingerprint() == *self.grant.recipient.transport_key.as_bytes()
     }
 
+}
+
+impl<O: ChildInfoOwner> Recipient<O> {
     fn resolve_credentials(
         &self,
         time: u64,
@@ -430,7 +460,9 @@ pub(super) struct Grant {
     pub(super) attempt: NonZeroU32,
     pub(super) owner_epoch: NonZeroU64,
     pub(super) valid_until_ms: NonZeroU64,
+    #[serde(default)]
     pub(super) journal: PathBuf,
+    #[serde(default)]
     pub(super) checkpoint_floor: PathBuf,
     pub(super) sender: Enrollment,
     pub(super) recipient: Enrollment,
@@ -461,12 +493,13 @@ pub(super) enum Role {
 }
 
 impl Enrollment {
-    fn verify<'wire>(
+    fn verify_for<'wire>(
         &self,
         grant: &Grant,
         issuer: &EndpointIssuerPin<'_>,
         wire: &'wire [u8],
         time: u64,
+        purpose: EndpointUse,
     ) -> Result<VerifiedEndpointCredential<'wire>, String> {
         let epoch = grant.owner_epoch.get();
         let role = match &self.role {
@@ -496,13 +529,13 @@ impl Enrollment {
             valid_until_ms: grant.valid_until_ms.get(),
         };
         issuer
-            .verify(wire, &enrollment, EndpointUse::SealedControl, time)
+            .verify(wire, &enrollment, purpose, time)
             .map_err(|error| error.to_string())
     }
 }
 
 impl Grant {
-    fn matches_work(&self) -> bool {
+    pub(super) fn matches_work(&self) -> bool {
         let work = match &self.recipient.role {
             Role::Owner => &self.sender.role,
             role @ Role::Runtime { .. } => role,
@@ -519,7 +552,7 @@ impl Grant {
         }
     }
 
-    fn context(&self) -> SealedControlContext<'_> {
+    pub(super) fn context(&self) -> SealedControlContext<'_> {
         SealedControlContext {
             context_id: *self.context_id.as_bytes(),
             plane: SealedControlPlane::AgentInternal,

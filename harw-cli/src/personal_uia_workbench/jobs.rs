@@ -1,0 +1,529 @@
+//! One occurrence = one existing trigger outbox and one private JobStore job.
+//! The runtime directory belongs to the mounted instance. Ordinary profile
+//! workers cannot accidentally take a personal job or read its result.
+//! Job metadata contains opaque commitments only. A terminal result is
+//! sealed before JobStore completion and can be replayed after a lost ACK.
+
+use std::{fs::File, num::NonZeroU64, os::unix::fs::MetadataExt as _, path::Path};
+
+use data_encoding::BASE64URL_NOPAD;
+use harw_job_runtime::{
+    Budget, BudgetUsage, Job, JobKind, JobOutcome, JobScope, JobState, LeaseToken, RetryPolicy,
+    StoredJob,
+};
+use harw_ops::workbench::agenda::{Action, Entry, Gap, Observation, Reservation};
+use harw_session_host::HostError;
+use harw_session_store::{
+    CancelRequest, ClaimRequest, CompleteRequest, JobStore, SessionStoreError,
+    TriggerAdmissionStore, TriggerFence, TriggerSchedule,
+};
+use harw_types::{ApprovalActor, ContentDigest, WorkId, WorkspaceId};
+use jiff::{SignedDuration, Timestamp};
+use serde_json::json;
+use zeroize::Zeroizing;
+
+use crate::{
+    personal_uia_cycle::trigger_key,
+    personal_uia_memory::custody,
+    personal_uia_provision::{open_private, private_child},
+};
+
+use super::{Owner, digest, research, unavailable};
+
+mod cancellation;
+#[cfg(test)]
+pub(crate) use cancellation::reserve_for_restart;
+const ROOT: &str = "notebook-runtime";
+const LEASE: SignedDuration = SignedDuration::from_secs(45);
+const RESULT_PURPOSE: &str = "workbench-result";
+
+pub(super) struct Attempt {
+    pub(super) reservation: Reservation,
+    epoch: NonZeroU64,
+    token: LeaseToken,
+    started_at: Timestamp,
+    previous_wall: SignedDuration,
+}
+
+pub(super) struct Receipt {
+    pub(super) work_id: WorkId,
+    pub(super) completed_at: Timestamp,
+    pub(super) observation: Observation,
+}
+
+pub(super) enum Step {
+    Fetch(Attempt, research::Started),
+    Committed(Receipt),
+    Waiting,
+    Cancelled,
+}
+
+struct Occurrence {
+    triggers: TriggerAdmissionStore,
+    jobs: JobStore,
+    schedule: TriggerSchedule,
+    draft: StoredJob,
+}
+
+fn runtime_root(owner: &Owner<'_>) -> Result<std::path::PathBuf, HostError> {
+    let dir = private_child(owner.dir, ROOT)?;
+    let path = owner.target.instance_dir().join(ROOT);
+    let from_path = open_private(&path)?;
+    if (dir.metadata()?.dev(), dir.metadata()?.ino())
+        != (from_path.metadata()?.dev(), from_path.metadata()?.ino())
+    {
+        return Err(HostError::Revoked);
+    }
+    Ok(path)
+}
+
+fn schedule(owner: &Owner<'_>, row: &Entry) -> Result<TriggerSchedule, HostError> {
+    let reserved = row.reservation.ok_or_else(unavailable)?;
+    // The trigger outbox owns one approved occurrence. A new anchor gets
+    // its own one-shot key, so prior outbox receipts remain independently
+    // reconcilable and the same intent cannot move when the clock advances.
+    let key = digest(&(
+        "harw.personal-uia.notebook.occurrence/v1",
+        owner.scope,
+        &row.plan.id,
+        reserved.revision,
+        reserved.due_at,
+    ))?;
+    let key = trigger_key(owner.record, WorkId::from_str(format!("notebook-{key}")))?;
+    Ok(TriggerSchedule {
+        key,
+        fence: TriggerFence {
+            owner_epoch: owner.epoch.get(),
+            grant_revision: row.binding.grant_revision.get(),
+            trigger_revision: 1,
+        },
+        source: row.plan.source.receipt,
+        source_revision: row.plan.source.revision,
+        approval: row.approval,
+        due_at: Some(reserved.due_at),
+    })
+}
+
+fn job(
+    schedule: &TriggerSchedule,
+    scope: ContentDigest,
+    actor: ContentDigest,
+    reserved: Reservation,
+    action: &Action,
+) -> Result<StoredJob, HostError> {
+    let research = matches!(action, Action::Research { .. });
+    let mut job = Job::new(
+        schedule.occurrence_id().ok_or_else(unavailable)?,
+        JobKind::Custom(
+            match action {
+                Action::Research { .. } => "personal-uia.researcher-web",
+                Action::Reminder | Action::PersonaAnniversary { .. } => "personal-uia.reminder",
+                Action::SetupHealth { .. } => "personal-uia.setup-health",
+            }
+            .into(),
+        ),
+        Budget {
+            max_tokens: Some(0),
+            max_wall: Some(if research {
+                LEASE
+            } else {
+                LEASE.saturating_add(LEASE)
+            }),
+            max_tool_calls: Some(u32::from(research)),
+        },
+        RetryPolicy::try_new(
+            if research { 1 } else { 2 },
+            SignedDuration::from_secs(1),
+            2.0,
+            SignedDuration::from_secs(5),
+        )
+        .map_err(|_| unavailable())?,
+        reserved.reserved_at,
+    );
+    job.mark_ready(reserved.reserved_at)
+        .map_err(|_| unavailable())?;
+    Ok(StoredJob {
+        job,
+        scope: JobScope::new(
+            schedule.key.tenant.clone(),
+            WorkspaceId::from_str(format!("notebook-{scope}")),
+            ApprovalActor::Operator {
+                id: format!("notebook-{actor}"),
+            },
+        ),
+        input: json!({
+            "version": 1,
+            "effect": digest(&("harw.personal-uia.notebook.job/v1", schedule, reserved, scope, actor))?,
+        }),
+        submitted_at: reserved.reserved_at,
+        not_before: reserved.due_at,
+        lease: None,
+        lease_epoch: 0,
+        completion: None,
+        cancellation: None,
+        revision: 0,
+        trace: None,
+    })
+}
+
+fn current_schedule(
+    root: &Path,
+    expected: TriggerSchedule,
+) -> Result<(TriggerAdmissionStore, JobStore, TriggerSchedule), HostError> {
+    let triggers = TriggerAdmissionStore::new(root);
+    let jobs = JobStore::new(root);
+    let previous = triggers.get(&expected.key).map_err(|_| unavailable())?;
+    let Some(previous) = previous else {
+        return Ok((triggers, jobs, expected));
+    };
+    let mut restored = expected.clone();
+    restored.fence.owner_epoch = previous.fence.owner_epoch;
+    restored.fence.trigger_revision = previous.fence.trigger_revision;
+    if previous != restored || previous.fence.owner_epoch > expected.fence.owner_epoch {
+        return Err(HostError::Revoked);
+    }
+    // A previous owner may have durably admitted this exact job before a
+    // restart. Preserve its WorkId and immutable request. Only an unadmitted
+    // old intent may be fenced and reissued under the live owner epoch.
+    if previous.fence.owner_epoch < expected.fence.owner_epoch {
+        let work = previous.occurrence_id().ok_or_else(unavailable)?;
+        match jobs.get(&work) {
+            Ok(_) => {}
+            Err(SessionStoreError::JobNotFound { .. }) => {
+                let mut next = expected;
+                next.fence.trigger_revision = previous
+                    .fence
+                    .trigger_revision
+                    .checked_add(1)
+                    .ok_or_else(unavailable)?;
+                triggers
+                    .replace(&previous.fence, &next)
+                    .map_err(|_| unavailable())?;
+                restored = next;
+            }
+            Err(_) => return Err(unavailable()),
+        }
+    }
+    Ok((triggers, jobs, restored))
+}
+
+impl Occurrence {
+    fn open(owner: &Owner<'_>, row: &Entry) -> Result<Self, HostError> {
+        let root = runtime_root(owner)?;
+        let (triggers, jobs, schedule) = current_schedule(&root, schedule(owner, row)?)?;
+        let draft = job(
+            &schedule,
+            owner.scope,
+            row.binding.digest,
+            row.reservation.ok_or_else(unavailable)?,
+            &row.plan.action,
+        )?;
+        Ok(Self {
+            triggers,
+            jobs,
+            schedule,
+            draft,
+        })
+    }
+
+    fn admit(&self, now: Timestamp) -> Result<StoredJob, HostError> {
+        self.triggers
+            .create_or_verify(&self.schedule)
+            .map_err(|_| unavailable())?;
+        // Also clears an interrupted replacement's old, unadmitted intent.
+        self.triggers
+            .reconcile(&self.schedule.key, &self.jobs)
+            .map_err(|_| unavailable())?;
+        let occurrence = self
+            .triggers
+            .commit_due(&self.schedule, &self.draft, now)
+            .map_err(|_| unavailable())?;
+        if let Some(claim) = self
+            .triggers
+            .claim(&self.schedule, &occurrence)
+            .map_err(|_| unavailable())?
+        {
+            claim
+                .admit_or_reconcile(&self.jobs, &self.draft)
+                .map_err(|_| unavailable())?;
+        }
+        let stored = self
+            .jobs
+            .get(occurrence.work_id())
+            .map_err(|_| unavailable())?;
+        self.validate(&stored)?;
+        Ok(stored)
+    }
+
+    fn validate(&self, stored: &StoredJob) -> Result<(), HostError> {
+        if stored.job.id != self.draft.job.id
+            || stored.scope != self.draft.scope
+            || stored.job.kind != self.draft.job.kind
+            || stored.job.budget != self.draft.job.budget
+            || stored.job.retry != self.draft.job.retry
+            || stored.submitted_at != self.draft.submitted_at
+            || stored.job.created_at != self.draft.job.created_at
+            || stored.input != self.draft.input
+        {
+            return Err(HostError::Revoked);
+        }
+        Ok(())
+    }
+
+    fn context(&self, completed_at: Timestamp) -> Result<Vec<u8>, HostError> {
+        serde_json::to_vec(&(
+            "harw.personal-uia.notebook.receipt/v1",
+            &self.draft.job.id,
+            &self.draft.input,
+            &self.draft.scope,
+            completed_at,
+        ))
+        .map_err(|_| unavailable())
+    }
+
+    fn complete(
+        &self,
+        dir: &File,
+        attempt: &Attempt,
+        observation: Observation,
+        deadline: Timestamp,
+    ) -> Result<Receipt, HostError> {
+        let now = Timestamp::now();
+        if now < attempt.started_at || now >= deadline || self.draft.job.id != attempt.token.work_id
+        {
+            return Err(HostError::Revoked);
+        }
+        let usage = BudgetUsage {
+            tokens: 0,
+            wall: attempt
+                .previous_wall
+                .saturating_add(now.duration_since(attempt.started_at)),
+            tool_calls: self
+                .draft
+                .job
+                .budget
+                .max_tool_calls
+                .ok_or_else(unavailable)?,
+        };
+        if self
+            .draft
+            .job
+            .budget
+            .max_wall
+            .is_some_and(|max| usage.wall > max)
+        {
+            return Err(HostError::Revoked);
+        }
+        self.jobs
+            .record_usage(&self.draft.job.id, &attempt.token, &usage)
+            .map_err(|_| unavailable())?;
+        let body = Zeroizing::new(serde_json::to_vec(&observation).map_err(|_| unavailable())?);
+        let sealed = custody::seal(dir, RESULT_PURPOSE, &self.context(now)?, &body)?;
+        let encoded = BASE64URL_NOPAD.encode(&sealed);
+        let outcome = if matches!(observation, Observation::Unavailable(_)) {
+            JobOutcome::Failed { reason: encoded }
+        } else {
+            JobOutcome::Succeeded {
+                result: json!(encoded),
+            }
+        };
+        self.jobs
+            .complete_checked(
+                &self.draft.job.id,
+                &CompleteRequest {
+                    token: attempt.token.clone(),
+                    completed_at: now,
+                    outcome,
+                },
+                |lease| Timestamp::now() < deadline.min(lease),
+            )
+            .map_err(|_| unavailable())?;
+        let committed = self
+            .jobs
+            .get(&self.draft.job.id)
+            .map_err(|_| unavailable())?;
+        self.receipt(dir, &committed)
+    }
+
+    fn receipt(&self, dir: &File, stored: &StoredJob) -> Result<Receipt, HostError> {
+        self.validate(stored)?;
+        let completion = stored.completion.as_ref().ok_or_else(unavailable)?;
+        let completed_at = completion.completed_at;
+        let work_id = stored.job.id.clone();
+        let encoded = match (&stored.job.state, &completion.outcome) {
+            (JobState::Completed, JobOutcome::Succeeded { result }) => {
+                result.as_str().ok_or_else(unavailable)?
+            }
+            (JobState::Failed, JobOutcome::Failed { .. })
+                if stored.job.attempts >= stored.job.retry.max_attempts =>
+            {
+                return Ok(Receipt {
+                    work_id,
+                    completed_at,
+                    observation: Observation::Unavailable(Gap::Interrupted),
+                });
+            }
+            (JobState::Failed, JobOutcome::Failed { reason }) => reason,
+            _ => return Err(unavailable()),
+        };
+        if encoded.len() > 64 * 1024 {
+            return Err(unavailable());
+        }
+        let sealed = BASE64URL_NOPAD
+            .decode(encoded.as_bytes())
+            .map_err(|_| unavailable())?;
+        let bytes = custody::open(dir, RESULT_PURPOSE, &self.context(completed_at)?, &sealed)?;
+        let observation: Observation = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
+        if (stored.job.state == JobState::Failed)
+            != matches!(observation, Observation::Unavailable(_))
+        {
+            return Err(unavailable());
+        }
+        Ok(Receipt {
+            work_id,
+            completed_at,
+            observation,
+        })
+    }
+}
+
+/// Caller holds exact current membership, enrollment, source and calendar.
+pub(super) fn begin(owner: &Owner<'_>, row: &Entry) -> Result<Step, HostError> {
+    if cancellation::resume(owner, row)? {
+        return Ok(Step::Cancelled);
+    }
+    let occurrence = Occurrence::open(owner, row)?;
+    owner.require_live(row.plan.expires_at)?;
+    let now = Timestamp::now();
+    let mut stored = occurrence.admit(now)?;
+    let work = &occurrence.draft.job.id;
+    if stored.job.state == JobState::Running {
+        let lease = stored.lease.as_ref().ok_or_else(unavailable)?;
+        if !lease.is_expired(now) {
+            return Ok(Step::Waiting);
+        }
+        occurrence
+            .jobs
+            .reclaim(work, now, occurrence.draft.scope.submitter().clone())
+            .map_err(|_| unavailable())?;
+        stored = occurrence.jobs.get(work).map_err(|_| unavailable())?;
+        occurrence.validate(&stored)?;
+    }
+    match stored.job.state {
+        JobState::Failed | JobState::Completed => {
+            return occurrence.receipt(owner.dir, &stored).map(Step::Committed);
+        }
+        JobState::Cancelled => return Ok(Step::Cancelled),
+        JobState::Ready if stored.not_before > now => return Ok(Step::Waiting),
+        JobState::Ready
+            if stored.job.attempts < stored.job.retry.max_attempts
+                && (!row.plan.research()
+                    || (stored.lease_epoch == 0 && stored.job.usage == BudgetUsage::default())) => {
+        }
+        _ => return Err(HostError::Revoked),
+    }
+    let claim = occurrence
+        .jobs
+        .claim_exact(
+            &stored,
+            &ClaimRequest {
+                worker_id: format!("notebook-{}", owner.epoch),
+                lease_ttl: LEASE,
+                now,
+            },
+        )
+        .map_err(|_| unavailable())?;
+    let attempt = Attempt {
+        token: claim.token,
+        epoch: owner.epoch,
+        reservation: row.reservation.ok_or_else(unavailable)?,
+        started_at: now,
+        previous_wall: stored.job.usage.wall,
+    };
+    let observed = match &row.plan.action {
+        Action::Reminder | Action::PersonaAnniversary { .. } => Observation::Reminder,
+        Action::SetupHealth { receipt, .. } => {
+            owner.require_live(row.plan.expires_at)?;
+            match crate::setup_cmd::scheduled_health(
+                owner.home,
+                owner.target.profile_name(),
+                *receipt,
+            ) {
+                Ok(snapshot) => Observation::Setup(snapshot),
+                Err(_) => Observation::Unavailable(Gap::Refused),
+            }
+        }
+        Action::Research { url, term, .. } => {
+            occurrence
+                .jobs
+                .record_usage(
+                    work,
+                    &attempt.token,
+                    &BudgetUsage {
+                        tool_calls: 1,
+                        ..BudgetUsage::default()
+                    },
+                )
+                .map_err(|_| unavailable())?;
+            let started = occurrence
+                .jobs
+                .with_admitted_endpoint_attempt(
+                    work,
+                    1,
+                    attempt.token.epoch,
+                    attempt.token.endpoint_commitment(),
+                    |live| {
+                        occurrence.validate(live)?;
+                        owner.require_live(row.plan.expires_at)?;
+                        Ok::<_, HostError>(research::begin(
+                            owner.home,
+                            owner.target.profile_name(),
+                            url,
+                            term,
+                        ))
+                    },
+                )
+                .map_err(|_| unavailable())?
+                .ok_or(HostError::Revoked)??;
+            match started {
+                Ok(request) => return Ok(Step::Fetch(attempt, request)),
+                Err(gap) => Observation::Unavailable(gap),
+            }
+        }
+    };
+    occurrence
+        .complete(
+            owner.dir,
+            &attempt,
+            observed,
+            row.plan.expires_at.min(owner.grant.expires_at),
+        )
+        .map(Step::Committed)
+}
+
+pub(super) fn complete(
+    owner: &Owner<'_>,
+    row: &Entry,
+    attempt: &Attempt,
+    observation: Observation,
+) -> Result<Receipt, HostError> {
+    if owner.epoch != attempt.epoch || row.reservation != Some(attempt.reservation) {
+        return Err(HostError::Revoked);
+    }
+    owner.require_live(row.plan.expires_at)?;
+    let occurrence = Occurrence::open(owner, row)?;
+    occurrence.complete(
+        owner.dir,
+        attempt,
+        observation,
+        row.plan.expires_at.min(owner.grant.expires_at),
+    )
+}
+
+/// Fence a reserved handoff before the encrypted calendar drops its reservation.
+pub(super) fn cancel(owner: &Owner<'_>, row: &Entry) -> Result<(), HostError> {
+    cancellation::stop(owner, row)
+}
+
+#[cfg(test)]
+mod tests;

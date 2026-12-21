@@ -6,13 +6,19 @@ mod work_driver_activity;
 pub use work_driver_activity::{AssistantWorkDriverOrigin, AssistantWorkDriverStatusProvider};
 mod delivery;
 mod history;
+mod interaction;
+pub use interaction::{AssistantInteractionCheck, AssistantInteractionHorizon, AssistantInteractionReceipt};
 mod receipt;
 pub use receipt::{AssistantSubmitStatus, canonical_persistent_uia_user_message_id};
 pub use receipt::{
     CompletedPersonalUiaReceipt, PersonalUiaReceiptRequest, read_persistent_uia_completed_receipt,
 };
-pub use delivery::{AssistantDeliveryGuard, AssistantDeliveryScope};
+pub use delivery::{AssistantDeliveryGuard, AssistantDeliveryScope, AssistantInboxDeliveryGuard};
+pub use delivery::{
+    AssistantNotebookDeliveryGuard, AssistantSetupProjection, AssistantSetupProvider, AssistantNotebookWitness,
+};
 pub use activity::AssistantJobStatusProvider;
+pub use delivery::{AssistantWorkbenchProjection, AssistantWorkbenchProvider};
 mod submit_horizon;
 pub use submit_horizon::AssistantSubmitHorizon;
 pub use history::{
@@ -92,6 +98,34 @@ impl MountedAssistantAuthority {
 }
 
 impl WriterMount {
+    pub(super) fn unread_count(
+        &self, instance: &AssistantInstanceRef, config_revision: NonZeroU64, definition: &DefinitionRef,
+    ) -> Result<u32, HostError> {
+        let _slot = history::reader_permit()?;
+        let binding = self.catalog.read_for_coordinator(instance)?.ok_or(HostError::NotFound)?;
+        if binding.config_revision != config_revision || &binding.definition != definition {
+            return Err(HostError::Revoked);
+        }
+        Ok(history::inbox_scan(self, &binding, None)?.unread)
+    }
+
+    // Both foreground turns and a short assistant-origin publication use
+    // this same in-process exclusion and the same cross-process lease.
+    fn claim(&self, session: &SessionId) -> Result<(Arc<()>, SessionLease), HostError> {
+        let mut active = self.claimed.lock().map_err(|_| unavailable())?;
+        active.retain(|_, claim| claim.strong_count() != 0);
+        let root = self.transcripts.root();
+        if active.contains_key(session) || SessionLease::held_here(root, session).is_some() {
+            return Err(HostError::Busy(
+                "personal UIA transcript already has a writer".into(),
+            ));
+        }
+        let session_lock = SessionLease::acquire(root, session, HolderKind::Gateway)?;
+        let claim = Arc::new(());
+        active.insert(session.clone(), Arc::downgrade(&claim));
+        Ok((claim, session_lock))
+    }
+
     fn new(
         catalog: Arc<PersonalUiaCatalog>,
         transcripts: Arc<TranscriptStore>,
@@ -163,7 +197,7 @@ impl SessionHost {
         if (self.inner.profile.is_some() && self.inner.profile_journals.is_none())
             || self.is_draining()
             || instances.is_empty()
-            || instances.len() > usize::from(harw_protocol::uia::MAX_DISCOVERY_LIMIT)
+            || instances.len() > harw_protocol::uia::MAX_PROFILE_ASSISTANTS
         {
             return Err(unavailable());
         }
@@ -254,15 +288,7 @@ impl HostConnection {
             .ok_or_else(unavailable)?;
         let session = &target.canonical_session;
         let (claim, session_lock) = self.with_personal_send(&admission, &target, &mount, || {
-            let mut active = mount.claimed.lock().map_err(|_| unavailable())?;
-            active.retain(|_, claim| claim.strong_count() != 0);
-            let root = mount.transcripts.root();
-            if active.contains_key(session) || SessionLease::held_here(root, session).is_some() {
-                return Err(HostError::Busy(
-                    "personal UIA transcript already has a writer".into(),
-                ));
-            }
-            let session_lock = SessionLease::acquire(root, session, HolderKind::Gateway)?;
+            let claim = mount.claim(session)?;
             match &horizon {
                 WriterHorizon::ExpectedHead => {
                     mount.horizon(
@@ -281,9 +307,7 @@ impl HostConnection {
                     }
                 }
             }
-            let claim = Arc::new(());
-            active.insert(session.clone(), Arc::downgrade(&claim));
-            Ok((claim, session_lock))
+            Ok(claim)
         })?;
         let head = Mutex::new(Some(WriterHead {
             sequence: target.expected_head.durable,

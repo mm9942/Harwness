@@ -90,7 +90,9 @@ impl HostConnection {
     ) -> Result<(T, AssistantDeliveryGuard), HostError> {
         if !matches!(
             scope,
-            AssistantDeliveryScope::Activity | AssistantDeliveryScope::PersonaRevision
+            AssistantDeliveryScope::Activity
+                | AssistantDeliveryScope::PersonaRevision
+                | AssistantDeliveryScope::History
         ) {
             return Err(HostError::Revoked);
         }

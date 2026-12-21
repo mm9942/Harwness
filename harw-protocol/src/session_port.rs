@@ -248,6 +248,11 @@ pub trait SessionPort: Send + Sync {
         unsupported(crate::methods::METHOD_FILE_READ)
     }
 
+    /// One pinned, untrusted attachment chunk with a fresh session check.
+    fn attachment_read(&self, _params: crate::channel::AttachmentRead) -> PortFuture<'_, crate::channel::AttachmentChunk> {
+        unsupported(crate::channel::METHOD_ATTACHMENT_READ)
+    }
+
     /// Read bounded parts from one exact, authorized session attachment.
     fn session_media_preview(
         &self,
@@ -344,6 +349,39 @@ pub trait SessionPort: Send + Sync {
     /// `jobs.get` (observe): detail of one job.
     fn jobs_get(&self, _params: JobTargetParams) -> PortFuture<'_, JobDetail> {
         unsupported(METHOD_JOBS_GET)
+    }
+    /// Bounded overview together with the exact positions underlying its rows.
+    fn job_table(&self, _params: JobsListParams) -> PortFuture<'_, crate::channel::JobTable> {
+        unsupported(crate::channel::METHOD_JOB_TABLE)
+    }
+    /// Read the current job snapshot and report any gap since the prior cursor.
+    fn job_events(&self, _params: crate::channel::JobEvents) -> PortFuture<'_, crate::channel::JobObservation> {
+        unsupported(crate::channel::METHOD_JOB_EVENTS)
+    }
+    /// Apply a single control request to the exact observed attempt.
+    fn job_control(&self, _params: crate::channel::JobControl) -> PortFuture<'_, CommandRunResult> {
+        unsupported(crate::channel::METHOD_JOB_CONTROL)
+    }
+    /// Fetch details for display. A split client pins the selected cursor
+    /// independently of any later table or detail refresh.
+    fn job_view(&self, params: JobTargetParams) -> PortFuture<'_, crate::channel::JobView> {
+        Box::pin(async move { self.jobs_get(params).await.map(Into::into) })
+    }
+    /// Apply a decision made against the displayed selection. An observation
+    /// from a different transport cannot silently become an unscoped action.
+    fn job_view_control(
+        &self,
+        params: JobTargetParams,
+        action: crate::channel::JobAction,
+        selection: Option<String>,
+    ) -> PortFuture<'_, CommandRunResult> {
+        if selection.is_some() {
+            return unsupported(crate::channel::METHOD_JOB_CONTROL);
+        }
+        match action {
+            crate::channel::JobAction::Cancel => self.jobs_cancel(params),
+            crate::channel::JobAction::Retry => self.jobs_retry(params),
+        }
     }
     /// `jobs.cancel` (steer): cancels a pending, ready or running job.
     fn jobs_cancel(&self, _params: JobTargetParams) -> PortFuture<'_, CommandRunResult> {

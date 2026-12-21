@@ -163,6 +163,8 @@ impl AssistantGrantAuthority for Directory {
             return Ok(None);
         }
         Ok(Some(AssistantDeviceGrant {
+            settings_scope: None,
+            lifecycle_scope: None,
             instance: instance.clone(),
             member: member.clone(),
             revision: NonZeroU64::MIN,

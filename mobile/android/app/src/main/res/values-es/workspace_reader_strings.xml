@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="workspace_reader_title">Espacio de trabajo remoto</string>
+    <string name="workspace_reader_summary">Verificar un agente registrado y leer un archivo o directorio por Onion.</string>
+    <string name="workspace_reader_changed">La fuente cambió. Vuelve a abrir esta vista.</string>
+    <string name="workspace_reader_invalid">Destino no válido o en conflicto. Verifica la clave y la dirección de la puerta de enlace.</string>
+    <string name="workspace_reader_agent">Este permiso corresponde a otro agente.</string>
+    <string name="workspace_reader_denied">El espacio de trabajo denegó o revocó el acceso.</string>
+    <string name="workspace_reader_invalid_path">Indica una ruta relativa sin subir al directorio superior.</string>
+    <string name="workspace_reader_failed">El espacio de trabajo no pudo leer esta ruta.</string>
+    <string name="workspace_reader_unavailable">Espacio de trabajo no disponible. No se volverá a intentar automáticamente.</string>
+    <string name="workspace_reader_storage">No se pudo abrir la identidad protegida o el archivo elegido.</string>
+    <string name="workspace_reader_close">Cerrar</string>
+    <string name="workspace_reader_onion">Conecta primero un perfil Onion verificado.</string>
+    <string name="workspace_reader_enrollment">Registra este agente independiente de solo lectura con el propietario por un canal de confianza.</string>
+    <string name="workspace_reader_pin">Agente %1$s\nHuella %2$s</string>
+    <string name="workspace_reader_export">Guardar clave pública del agente</string>
+    <string name="workspace_reader_select">Elegir archivo TOML de destino</string>
+    <string name="workspace_reader_saved">Clave pública guardada.</string>
+    <string name="workspace_reader_source">Puerta de enlace %1$s\nHuella %2$s\nSesión %3$s</string>
+    <string name="workspace_reader_check">Confirma la clave y la sesión con el propietario antes de conectar.</string>
+    <string name="workspace_reader_connect">Conectar y verificar permisos</string>
+    <string name="workspace_reader_once">Elige una lectura autorizada. Cada intento cierra esta conexión.</string>
+    <string name="workspace_reader_path">Ruta relativa</string>
+    <string name="workspace_reader_read">Leer archivo</string>
+    <string name="workspace_reader_list">Listar directorio</string>
+    <string name="workspace_reader_wait">Procesando…</string>
+    <string name="workspace_reader_untrusted">Datos no fiables. Esta vista privada se cierra al salir.</string>
+    <string name="workspace_reader_truncated">Solo se muestran los primeros 64 KiB.</string>
+</resources>

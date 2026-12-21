@@ -1,0 +1,280 @@
+//! Server-side producer for a single, explicitly exposed creator session.
+//! The grant is independent of the listener's signed membership and route
+//! proof. Both are checked on each observation and each response.
+
+mod grant;
+mod projection;
+pub(crate) use grant::allow;
+
+use std::{
+    collections::HashMap,
+    fs::File,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, Weak},
+    time::{Duration, Instant},
+};
+
+use harw_node_listener::ServerDiagnostics;
+use harw_protocol::{
+    PortError, PortFuture,
+    endpoint::{
+        DiagnosticDomain, DiagnosticOperation as Op, DiagnosticResult, EndpointDescriptor,
+        EndpointKind, EndpointRef, MAX_ENDPOINTS,
+    },
+};
+use harw_session_host::{SessionHost, membership::VerifiedUserMembership as Member};
+use harw_types::{DeviceId, NodeId};
+
+use crate::personal_uia_provision::open_private;
+use grant::Grant;
+use projection::{Current, Projection, seconds};
+
+struct Record {
+    grant: Grant,
+    route: u64,
+    deadline: Instant,
+    projection: Projection,
+    sampling: bool,
+}
+
+struct Core {
+    host: Arc<SessionHost>,
+    dir: File,
+    remote: PathBuf,
+    node: NodeId,
+    pin: [u8; 32],
+    records: Mutex<HashMap<DeviceId, Record>>,
+}
+
+struct Server(Arc<Core>);
+
+pub(crate) fn mount(
+    host: Arc<SessionHost>,
+    remote: &Path,
+    node: &NodeId,
+    public_key: &[u8],
+) -> Option<Arc<dyn ServerDiagnostics>> {
+    Some(Arc::new(Server(Arc::new(Core {
+        host,
+        dir: open_private(remote).ok()?,
+        remote: remote.to_owned(),
+        node: node.clone(),
+        pin: harw_node_transport::node_key_fingerprint(public_key)?,
+        records: Mutex::default(),
+    }))))
+}
+
+impl Record {
+    /// Keep a tombstone until the monotonic deadline. A temporarily missing
+    /// policy file must never let this same revision move to another launch.
+    fn retire(&mut self, now: Instant) {
+        self.route = 0;
+        self.projection = Projection::new(now);
+        self.sampling = false;
+    }
+
+    fn descriptor(&self, now: Instant) -> Option<EndpointDescriptor> {
+        let duration = self
+            .deadline
+            .checked_duration_since(now)?
+            .min(self.grant.remaining()?);
+        let descriptor = EndpointDescriptor {
+            target: EndpointRef {
+                node: self.grant.server.clone(),
+                runtime_epoch: self.grant.runtime_epoch,
+                grant_revision: self.grant.revision,
+                route_epoch: self.route,
+            },
+            kind: EndpointKind::Server,
+            domain: DiagnosticDomain::Chat,
+            allow_capture: self.grant.capture,
+            remaining_secs: seconds(duration),
+        };
+        descriptor.valid().then_some(descriptor)
+    }
+}
+
+impl Core {
+    fn authorized(&self, viewer: &Member) -> Option<Grant> {
+        let pinned = self.dir.metadata().ok()?;
+        let current = open_private(&self.remote).ok()?.metadata().ok()?;
+        if (pinned.dev(), pinned.ino()) != (current.dev(), current.ino()) {
+            return None;
+        }
+        let grant = Grant::read(&self.dir, viewer)?;
+        if grant.server != self.node
+            || grant.pin != self.pin
+            || !self
+                .host
+                .admits_owner_epoch(grant.runtime_epoch.try_into().ok()?)
+        {
+            return None;
+        }
+        Some(grant)
+    }
+
+    fn descriptor(&self, viewer: &Member, route_epoch: u64) -> Option<EndpointDescriptor> {
+        if route_epoch == 0 {
+            return None;
+        }
+        let grant = self.authorized(viewer)?;
+        self.host
+            .endpoint_session_sample(viewer, &grant.session, false)?;
+        let now = Instant::now();
+        let mut records = self.records.try_lock().ok()?;
+        records.retain(|_, record| now < record.deadline);
+        if let Some(record) = records.get_mut(&viewer.device)
+            && record.grant.revision == grant.revision
+        {
+            // A signed cutover must not silently renew another publication's grant.
+            if record.grant != grant || record.route != route_epoch {
+                record.retire(now);
+                return None;
+            }
+            return record.descriptor(now);
+        }
+        if records.len() >= MAX_ENDPOINTS && !records.contains_key(&viewer.device) {
+            return None;
+        }
+        let record = Record {
+            route: route_epoch,
+            deadline: now + grant.remaining()?,
+            grant,
+            projection: Projection::new(now),
+            sampling: false,
+        };
+        let row = record.descriptor(now)?;
+        records.insert(viewer.device.clone(), record);
+        Some(row)
+    }
+
+    fn query(
+        self: &Arc<Self>,
+        viewer: &Member,
+        target: &EndpointRef,
+        operation: Op,
+        current: Current,
+    ) -> Result<DiagnosticResult, PortError> {
+        if !current() {
+            return Err(PortError::Revoked);
+        }
+        let grant = self.authorized(viewer).ok_or(PortError::NotFound)?;
+        let mut records = self
+            .records
+            .try_lock()
+            .map_err(|_| PortError::Busy("diagnostics".into()))?;
+        let record = records.get_mut(&viewer.device).ok_or(PortError::NotFound)?;
+        let now = Instant::now();
+        let descriptor = record.descriptor(now).ok_or(PortError::NotFound)?;
+        if record.grant != grant
+            || descriptor.target != *target
+            || !descriptor.allows(&operation)
+            || matches!(&operation, Op::Inspect { session } if session != &grant.session)
+        {
+            return Err(PortError::NotFound);
+        }
+        if !record.projection.admit(now) {
+            return Ok(DiagnosticResult::Busy);
+        }
+        record.projection.active(now);
+        let sample = self
+            .host
+            .endpoint_session_sample(viewer, &grant.session, record.projection.tracing())
+            .ok_or(PortError::NotFound)?;
+        if !current() {
+            return Err(PortError::Revoked);
+        }
+        if self.authorized(viewer).as_ref() != Some(&grant)
+            || record.descriptor(Instant::now()).is_none()
+        {
+            record.retire(now);
+            return Err(PortError::Revoked);
+        }
+        record.projection.observe(now, sample);
+        let response = record.projection.query(now, operation, current);
+        if record.projection.active(now) && !record.sampling {
+            record.sampling = true;
+            let source = Arc::downgrade(self);
+            let viewer = viewer.clone();
+            tokio::spawn(sample_loop(source, viewer, grant));
+        }
+        Ok(response)
+    }
+
+    fn tick(&self, viewer: &Member, grant: &Grant) -> bool {
+        let authorized = self.authorized(viewer);
+        let Ok(mut records) = self.records.try_lock() else {
+            return true;
+        };
+        let Some(record) = records.get_mut(&viewer.device) else {
+            return false;
+        };
+        if record.grant != *grant {
+            return false;
+        }
+        let now = Instant::now();
+        if now >= record.deadline {
+            records.remove(&viewer.device);
+            return false;
+        }
+        if authorized.as_ref() != Some(grant) || record.route == 0 {
+            record.retire(now);
+            return false;
+        }
+        if !record.projection.active(now) {
+            record.sampling = false;
+            return false;
+        }
+        if let Some(sample) =
+            self.host
+                .endpoint_session_sample(viewer, &grant.session, record.projection.tracing())
+        {
+            if !record.projection.active(Instant::now()) {
+                record.sampling = false;
+                return false;
+            }
+            record.projection.observe(now, sample);
+        } else {
+            record.retire(now);
+            return false;
+        }
+        true
+    }
+}
+
+async fn sample_loop(source: Weak<Core>, viewer: Member, grant: Grant) {
+    loop {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let (weak, member, binding) = (source.clone(), viewer.clone(), grant.clone());
+        let running = tokio::task::spawn_blocking(move || {
+            weak.upgrade()
+                .is_some_and(|core| core.tick(&member, &binding))
+        })
+        .await;
+        if !matches!(running, Ok(true)) {
+            return;
+        }
+    }
+}
+
+impl ServerDiagnostics for Server {
+    fn descriptor(&self, viewer: &Member, route_epoch: u64) -> Option<EndpointDescriptor> {
+        self.0.descriptor(viewer, route_epoch)
+    }
+
+    fn query<'a>(
+        &'a self,
+        viewer: &'a Member,
+        target: &'a EndpointRef,
+        operation: Op,
+        current: Current,
+    ) -> PortFuture<'a, DiagnosticResult> {
+        let (server, viewer, target) = (self.0.clone(), viewer.clone(), target.clone());
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || server.query(&viewer, &target, operation, current))
+                .await
+                .map_err(|_| PortError::NotFound)?
+        })
+    }
+}

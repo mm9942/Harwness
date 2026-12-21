@@ -218,14 +218,18 @@ async fn local_dod_uses_only_the_explicit_kernel_uid_and_separate_answer_opt_in(
                     warden: wire::WardenState::Unknown,
                     health: wire::ReadState::Readable,
                     health_schema_version: Some(1),
+                    assignments: Vec::new(),
                     health_written_unix: Some(1),
                     health_stale: Some(false),
                     sensors: Vec::new(),
+                    expected_sensors: None,
                     sensors_truncated: false,
                     probes: None,
                     coverage: None,
                     findings_state: wire::ReadState::Missing,
                     findings_complete: false,
+                    findings_retained_total: None,
+                    application: None,
                     verified_empty: true,
                     owner_status: None,
                     findings: Vec::new(),
@@ -291,6 +295,8 @@ async fn local_dod_uses_only_the_explicit_kernel_uid_and_separate_answer_opt_in(
             let snapshot: Snapshot = serde_json::from_value(result)?;
             assert_eq!(snapshot.health_schema_version, Some(1));
             assert_eq!(snapshot.health, wire::ReadState::Readable);
+            assert!(snapshot.application.is_some_and(|window| window.host_epoch > 0
+                && window.dropped == 0 && window.rows.is_empty()));
         }
         let request = AnswerRequest {
             request_id: "a1b2c3d4-e5f6-4a7b-9c8d-0e1f2a3b4c5d".into(),

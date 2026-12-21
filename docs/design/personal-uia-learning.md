@@ -1,0 +1,89 @@
+# Review personal UIA preferences and verified work
+
+Use the coordinator’s Linux profile. Replace `DEVICE` and `UIA` with the exact enrolled device and instance. The owner can inspect a Persona and its recorded changes independently of any model disclosure.
+
+```sh
+harw uia persona --device DEVICE --instance UIA show
+harw --json uia persona --device DEVICE --instance UIA learning status
+harw uia persona --device DEVICE --instance UIA learning resolve --scope explain --once concise
+```
+
+The status lists field ownership, pins, remaining budgets, pending events, active sources and check receipts. Treat it as private. `resolve` previews a communication style for a purpose. `--once` changes the answer to that query only. The stored Persona stays unchanged.
+
+Explicit owner fields take precedence over learning. For learned values, explicit preferences precede inferred observations and a matching purpose precedes a broader instance default at the same priority. Equal conflicting evidence yields no learned choice. A missing choice inherits the compiled baseline. User facts, private notes, model instructions and tool permissions have separate stores and grants.
+
+## Enable one field and purpose
+
+The default is no learning grant. The installed definition may disable learning or individual fields. Use an active UIA, its local writer and a device with live read and send access. A policy requires an expiry within 24 hours and the device grant. The budget permits 1 to 64 checks. The minimum interval between checks can be set from 1 to 86400 seconds.
+
+```sh
+harw uia persona --device DEVICE --instance UIA learning configure \
+  --scope explain --field communication-style --learning-mode propose \
+  --budget 4 --interval-seconds 60 --expires-at RFC3339_TIME
+```
+
+Inspect the previous and proposed policy. Repeat with the same arguments and `--confirm TOKEN` using the preview’s `confirmation` value. The stored policy returns a fresh directive tag. Earlier chat messages cannot fill a newly granted slot. A replaced policy needs its new tag. A device, coordinator, grant or configuration change can invalidate the policy.
+
+| Field | Scope | Eligible input |
+|---|---|---|
+| `communication-style` | `instance`, `converse`, `explain`, `explore-idea`, `draft`, `plan` | `concise`, `detailed`, `conversational`, `formal` |
+| `interests` | `instance` | `art`, `music`, `science`, `literature` as an assistant interest |
+| `working-style` | `draft`, `plan` | Owner evaluation of a verified read-only Intent Cycle |
+| `self-description` | `instance` | A verified checkpoint can support a bounded description if the field is empty |
+
+Only `communication-style` and `interests` are eligible for `--learning-mode automatic`. It also requires an approving Owner device and a compiled `allowlisted-automatic` evolution policy naming the exact field. In automatic mode an eligible due directive can be applied immediately upon a completed turn or explicit receipt replay. There is no further preview for that check. Work always requires review. A checked duplicate, rejection or unchanged projection does not increment the Persona revision.
+
+## Record a preference
+
+Send a single exact message using the tag returned by the committed policy. The tag is a public correlation value. Sender authorization comes from the authenticated completed turn. The message and the model’s reply are part of the shared conversation, so include no private notes or credentials.
+
+```text
+/prefer CODE explain communication-style concise
+```
+
+Use one space between words and no trailing newline. For CLI delivery, use `printf '%s'` as in the [chat guide](../setup/personal-uia-chat.md). The coordinator checks the exact completed message pair from the selected device. Ordinary conversation, quoted directives, other senders and replies do not supply evidence. To correct a conflicting explicit preference, copy its exact active `source` from status.
+
+```text
+/correct-preference SOURCE CODE explain communication-style detailed
+```
+
+In proposal mode, review the event ID in `learning.pending` and inspect the proposed effective values. To reject, add `--reject` to both calls. To accept, run the following command twice, adding the resulting `--confirm TOKEN` on the second call.
+
+```sh
+harw uia persona --device DEVICE --instance UIA learning review --event EVENT
+```
+
+The queue holds up to 16 events. A check before the interval can remain queued until the owner reviews it. `incomplete` indicates unqueued coverage. A process interruption can also leave a committed chat message without an observation. Replay the private reference from the original live `send --export PATH` without resending the message. Use `--replaces SOURCE` for a correction. The same review and automatic rules apply.
+
+```sh
+harw uia persona --device DEVICE --instance UIA learning observe \
+  --scope explain --field communication-style --value concise --source PATH
+```
+
+## Evaluate a work checkpoint
+
+Grant the exact work field as above with `--learning-mode propose`. This additionally needs the device’s activity permission. Select the authorized trigger and work ID. The owner supplies one of `useful`, `needs-review` or `uncertain`. Review the evidence and repeat with the preview token. A reflection cannot accept the work, change the job or authorize another operation.
+
+```sh
+harw uia persona --device DEVICE --instance UIA learning evaluate \
+  --scope plan --field working-style --trigger TRIGGER --work WORK --outcome useful
+```
+
+By default the check is local. For a separate, tool-free model check, include `--allow-model` when granting this work field and `--use-model` when evaluating it. The approving Owner previews the processor route and bounded input before confirming. The model receives the displayed structured evidence and proposed choice. It cannot supply free-form Persona text. An uncertain model call remains reserved. Repeating the same evaluation checks an existing result without launching a second call.
+
+## Stop, undo or forget
+
+Preview and then repeat each control with its confirmation token.
+
+```sh
+harw uia persona --device DEVICE --instance UIA learning pause
+harw uia persona --device DEVICE --instance UIA learning resume
+harw uia persona --device DEVICE --instance UIA learning pin --field communication-style
+harw uia persona --device DEVICE --instance UIA learning unpin --field communication-style
+harw uia persona --device DEVICE --instance UIA learning revoke --field communication-style --scope explain
+harw uia persona --device DEVICE --instance UIA learning forget --field communication-style --scope explain
+```
+
+A pause keeps current values. A pin protects every scope of that field against learning. Revocation ends the selected policy and clears pending events for it. To undo a change while retaining the history, use the [reviewed Persona restore](personal-uia-persona-disclosure.md#review-and-restore-a-revision). To remove learned values for a field and scope from all restorable revisions, use `forget`. It also removes that policy. Check receipts and per-source replay protection remain. The operation cannot erase past disclosures, canonical messages, external backups or data still present in an older journal image.
+
+A Persona change invalidates prior disclosure approvals. Use a fresh [purpose-specific grant](personal-uia-persona-disclosure.md) before sending the reviewed projection to a processor.

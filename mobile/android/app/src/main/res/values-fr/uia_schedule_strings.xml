@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_schedule_reminder">Rappel</string>
+    <string name="uia_schedule_research">Recherche</string>
+    <string name="uia_schedule_setup">Vérification de la configuration</string>
+    <string name="uia_schedule_anniversary">Anniversaire de l’assistant</string>
+    <string name="uia_schedule_planned">Planifié</string>
+    <string name="uia_schedule_paused">En pause</string>
+    <string name="uia_schedule_cancelled">Annulé</string>
+    <string name="uia_schedule_finished">Terminé</string>
+    <string name="uia_schedule_expired">Expiré</string>
+    <string name="uia_schedule_source_changed">Source modifiée</string>
+    <string name="uia_schedule_revoked">Accès révoqué</string>
+    <string name="uia_schedule_zone">Fuseau du calendrier %1$s · exécutions %2$s</string>
+    <string name="uia_schedule_until">Expire le %1$s</string>
+    <string name="uia_schedule_next">Prochaine échéance le %1$s</string>
+    <string name="uia_schedule_previous">Dernière exécution le %1$s</string>
+    <string name="uia_schedule_unknown">Aucune comparaison disponible</string>
+    <string name="uia_schedule_changed">Dernière comparaison avec modification</string>
+    <string name="uia_schedule_unchanged">Dernière comparaison sans modification</string>
+    <string name="uia_schedule_fetch">Charger les calendriers</string>
+    <string name="uia_schedule_empty">Aucun calendrier partagé.</string>
+    <string name="uia_schedule_read_only">Les calendriers sont en lecture seule. Les heures sont affichées dans le fuseau de cet appareil.</string>
+</resources>

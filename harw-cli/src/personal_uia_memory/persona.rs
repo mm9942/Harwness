@@ -3,7 +3,11 @@
 use std::path::PathBuf;
 
 use clap::{Args, Subcommand};
-use harw_runtime::{EntryKind, personal_persona::PersonalPersonaProjection};
+use harw_core::turn_loop::PersonalTurnPurpose;
+use harw_runtime::{
+    EntryKind,
+    personal_persona::{PersonalPersonaProjection, PreferenceScope},
+};
 use harw_types::{IngressSurface, PermissionTier, Principal, PrincipalKind};
 use serde_json::{Value, json};
 
@@ -25,6 +29,8 @@ pub(crate) struct PersonaArgs {
 enum PersonaAction {
     /// Show the installed definition and its effective Persona revision.
     Show,
+    /// Review preferences, approved work evidence and per-field learning policy.
+    Learning(personal_uia_persona::learning::LearningArgs),
     /// Preview or confirm a bounded JSON edit to the current Persona.
     Edit {
         #[arg(long)]
@@ -46,6 +52,9 @@ enum PersonaAction {
     },
     /// Preview or grant the exact compiled Persona fields for a named processor.
     Grant {
+        /// converse, explain, explore-idea, draft or plan. Fact combinations use converse only.
+        #[arg(long, default_value = "converse", value_parser = personal_uia_persona::learning::parse::<PreferenceScope>)]
+        purpose: PreferenceScope,
         #[arg(long)]
         expires_at: String,
         /// The provider may receive the fields and repeat them in canonical replies.
@@ -87,7 +96,18 @@ pub(crate) fn run_json(global: &GlobalArgs, args: PersonaArgs) -> Result<Value, 
         return Err("Das aktive Gateway-Profil hat sich geändert.".into());
     }
     use crate::personal_uia_persona::{Edit, apply};
-    let (expiry, confirmation) = match &args.action {
+    let (expiry, confirmation, purpose) = match &args.action {
+        PersonaAction::Learning(learning) => {
+            if args.instance.is_none() {
+                return Err("Für Lernen ist eine genaue --instance erforderlich.".into());
+            }
+            return personal_uia_persona::learning::run(
+                &home,
+                std::sync::Arc::new(target),
+                learning,
+                &runtime,
+            );
+        }
         PersonaAction::Show => return apply(&home, &target, Edit::Show, false, None),
         PersonaAction::Edit {
             patch,
@@ -117,6 +137,7 @@ pub(crate) fn run_json(global: &GlobalArgs, args: PersonaArgs) -> Result<Value, 
             );
         }
         PersonaAction::Grant {
+            purpose,
             expires_at,
             allow_canonical_readership,
             confirm,
@@ -127,18 +148,30 @@ pub(crate) fn run_json(global: &GlobalArgs, args: PersonaArgs) -> Result<Value, 
             let expiry = expires_at
                 .parse::<Timestamp>()
                 .map_err(|_| "Gib einen absoluten RFC-3339-Ablaufzeitpunkt mit Zeitzone an.")?;
-            (Some(expiry), confirm.as_deref())
+            let purpose = match purpose {
+                PreferenceScope::Converse => PersonalTurnPurpose::Converse,
+                PreferenceScope::Plan => PersonalTurnPurpose::Plan,
+                PreferenceScope::Explain => PersonalTurnPurpose::Explain,
+                PreferenceScope::ExploreIdea => PersonalTurnPurpose::ExploreIdea,
+                PreferenceScope::Draft => PersonalTurnPurpose::Draft,
+                PreferenceScope::Instance => {
+                    return Err("Wähle einen konkreten Gesprächszweck.".into());
+                }
+            };
+            (Some(expiry), confirm.as_deref(), purpose)
         }
-        PersonaAction::Revoke { confirm } => (None, confirm.as_deref()),
+        PersonaAction::Revoke { confirm } => {
+            (None, confirm.as_deref(), PersonalTurnPurpose::Converse)
+        }
     };
     target.with_current_work_directory(|directory, catalog| {
-        let projection = expiry.map(|_| installed_projection(&home, &target, directory, catalog)).transpose()?;
+        let projection = expiry.map(|_| installed_projection(&home, &target, directory, catalog, purpose)).transpose()?;
         let grant = expiry.zip(projection.as_ref()).map(|(expires_at, (projection, processor, snapshot))| {
             Ok::<_, HostError>(GrantInput {
                 body: None,
                 processor_route: Some(processor.clone()),
-                digest: personal_uia_persona::disclosure_digest(
-                    snapshot.revision, projection.digest().map_err(|_| HostError::NotFound)?,
+                digest: personal_uia_persona::purpose_disclosure_digest(
+                    purpose, snapshot.revision, projection.digest().map_err(|_| HostError::NotFound)?,
                 ),
                 expires_at,
                 result_source: None,
@@ -167,7 +200,13 @@ pub(crate) fn run_json(global: &GlobalArgs, args: PersonaArgs) -> Result<Value, 
             "allow_canonical_readership": report.allow_canonical_readership,
             "model_route": report.model_route,
             "confirmation": report.confirmation,
-            "request": "/persona <Nachricht>",
+            "purpose": PreferenceScope::from(purpose), "request": match purpose {
+                PersonalTurnPurpose::Converse => "/persona <Nachricht>",
+                PersonalTurnPurpose::Plan => "/persona --purpose=plan <Nachricht>",
+                PersonalTurnPurpose::Draft => "/persona --purpose=draft <Nachricht>",
+                PersonalTurnPurpose::Explain => "/persona --purpose=explain <Nachricht>",
+                PersonalTurnPurpose::ExploreIdea => "/persona --purpose=explore-idea <Nachricht>",
+            },
         }))
     }).map_err(|error| error.to_string())
 }
@@ -204,6 +243,7 @@ fn installed_projection(
     target: &Target,
     directory: &std::fs::File,
     record: &PersonalUiaRecord,
+    purpose: PersonalTurnPurpose,
 ) -> Result<
     (
         PersonalPersonaProjection,
@@ -212,10 +252,11 @@ fn installed_projection(
     ),
     HostError,
 > {
+    record.require_active()?;
     let (base, config) = installed_base(home, target, record)?;
     let current = personal_uia_persona::current(directory, record)?;
     let fields = base
-        .with_owner_overrides(&current.fields)
+        .at(&current.fields, purpose.into(), Timestamp::now())
         .map_err(|_| HostError::NotFound)?;
     let route = record.model_route.as_ref().ok_or(HostError::NotFound)?;
     let processor = processor_route_for_config(

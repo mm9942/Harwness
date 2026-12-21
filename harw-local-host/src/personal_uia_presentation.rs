@@ -162,7 +162,11 @@ impl AssistantPresentationProvider for CatalogPersonalUiaPresentation {
             .ok_or_else(|| {
                 HostError::Storage("personal UIA presentation time unavailable".into())
             })?;
-        let availability = (self.availability)(instance, record.config_revision);
+        let availability = if record.is_active() {
+            (self.availability)(instance, record.config_revision)
+        } else {
+            AssistantAvailability::Offline
+        };
         let mut capabilities = vec![AssistantCapability::Discover];
         if self.history_available && include_history {
             capabilities.push(AssistantCapability::ReadConversation);

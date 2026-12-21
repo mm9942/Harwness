@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="review_request">Anfrage prüfen</string>
+    <string name="review_risk">Risiko · %1$s</string>
+    <string name="review_low">Niedrig</string>
+    <string name="review_medium">Mittel</string>
+    <string name="review_high">Hoch</string>
+    <string name="review_critical">Kritisch</string>
+    <string name="review_allow_once">Einmal erlauben</string>
+    <string name="review_approve">Genehmigen</string>
+    <string name="review_reject">Ablehnen</string>
+    <string name="review_expired">Abgelaufen</string>
+    <string name="review_expires">Läuft ab in %1$s</string>
+    <string name="review_confirming">Wird bestätigt…</string>
+    <string name="review_confirm">Entscheidung bestätigen</string>
+    <string name="review_close">Schließen</string>
+    <string name="review_gone">Diese Freigabe ist nicht mehr verfügbar.</string>
+    <string name="review_done">Über diese Freigabe wurde bereits entschieden.</string>
+    <string name="review_timeout">Diese Freigabe ist abgelaufen.</string>
+    <string name="review_refused">Der Server hat diese Entscheidung abgelehnt.</string>
+    <string name="review_auth_title">Entscheidung für Harw bestätigen</string>
+    <string name="review_auth_cancelled">Geräteauthentifizierung abgebrochen.</string>
+    <string name="review_auth_start">Android konnte die Geräteauthentifizierung nicht starten.</string>
+    <string name="review_auth_setup">Richte Biometrie oder eine sichere Displaysperre ein, um Freigaben zu bestätigen.</string>
+    <string name="review_auth_lock">Richte eine sichere Displaysperre ein, um Freigaben zu bestätigen.</string>
+    <string name="review_auth_error">Geräteauthentifizierung · %1$s</string>
+    <string name="dod_live_warden">Warden-Markierung vorhanden · %1$s. Daraus allein geht nicht hervor, wer das Ziel eingefroren hat.</string>
+</resources>

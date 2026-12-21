@@ -27,9 +27,11 @@ internal class DeviceStore(private val context: Context) : PersonalUiaRecoveryDi
     // selector to fall back to after the catalog has been written.
     private val profileFile = AtomicFile(File(context.noBackupFilesDir, "server-profile.json"))
     private val fleetOriginFile = AtomicFile(File(context.noBackupFilesDir, "fleet-origin-v1.json"))
+    private val workspaceAgentFile = AtomicFile(File(context.noBackupFilesDir, "workspace-agent-v1.aes"))
     private val personalUiaRecoveryFile = AtomicFile(File(context.noBackupFilesDir, "personal-uia-recovery-v1.aes"))
     private val personalUiaNoticesFile = AtomicFile(File(context.noBackupFilesDir, "personal-uia-notices-v1.aes"))
     private val dodAnswerFile = AtomicFile(File(context.noBackupFilesDir, "dod-answer-v1.aes"))
+    private val dodPolicyFile = AtomicFile(File(context.noBackupFilesDir, "dod-alert-policies-v1.aes"))
     private val dodCheckpointFile = AtomicFile(File(context.noBackupFilesDir, "dod-reconnect-v1.aes"))
     private val resetMarker = AtomicFile(File(context.noBackupFilesDir, "setup-reset.pending"))
     private val siwcHostFile = AtomicFile(File(context.noBackupFilesDir, "chatgpt-host-id"))
@@ -127,6 +129,27 @@ internal class DeviceStore(private val context: Context) : PersonalUiaRecoveryDi
         }
     }
 
+    // Called with SharedStorageLock. Never replace a damaged enrollment or
+    // reuse the human device key as an R18 agent.
+    fun workspaceAgentSeed(): ByteArray {
+        check(!hasPendingReset())
+        val existing = readProtectedState(workspaceAgentFile, 32, WorkspaceAgentData)
+        if (existing != null) {
+            if (existing.size == 32) return existing
+            existing.fill(0)
+            throw MalformedProtectedState()
+        }
+        val fresh = ByteArray(32)
+        try {
+            java.security.SecureRandom().nextBytes(fresh)
+            writeProtectedState(workspaceAgentFile, fresh, 32, WorkspaceAgentData)
+            return fresh
+        } catch (error: Exception) {
+            fresh.fill(0)
+            throw error
+        }
+    }
+
     fun readDodAnswer(): ByteArray? = readProtectedState(dodAnswerFile, MaxDodAnswerBytes, DodAssociatedData)
 
     private class MalformedProtectedState : IllegalArgumentException("Invalid protected connection state.")
@@ -189,6 +212,32 @@ internal class DeviceStore(private val context: Context) : PersonalUiaRecoveryDi
         } catch (_: IllegalArgumentException) {
             null
         }
+    }
+
+    private fun dodPolicies(): DodAlertPolicies {
+        val plain = readProtectedState(dodPolicyFile, MaxDodPolicyBytes, DodPolicyData) ?: return DodAlertPolicies()
+        return try { DodAlertPolicies.decode(plain) } finally { plain.fill(0) }
+    }
+
+    fun readDodPolicy(scope: DodCheckpointScope): DodAlertPolicy = synchronized(DodCheckpointStorageLock) {
+        check(!hasPendingReset())
+        dodPolicies().get(scope)
+    }
+
+    fun saveDodPolicy(
+        scope: DodCheckpointScope, expected: DodAlertPolicy, next: DodAlertPolicy, current: () -> Boolean,
+    ): Boolean = synchronized(DodCheckpointStorageLock) {
+        if (!current() || hasPendingReset()) return@synchronized false
+        val policies = dodPolicies()
+        if (policies.get(scope) != expected || !current() || hasPendingReset()) return@synchronized false
+        val encoded = policies.replace(scope, next).encode()
+        try {
+            writeProtectedState(dodPolicyFile, encoded, MaxDodPolicyBytes, DodPolicyData)
+            dodAlertPolicyRevision.value++
+        } finally {
+            encoded.fill(0)
+        }
+        true
     }
 
     fun readDodCheckpoint(scope: DodCheckpointScope): DodReconnectCheckpoint? =
@@ -278,6 +327,7 @@ internal class DeviceStore(private val context: Context) : PersonalUiaRecoveryDi
         // deletion independently so either removal of the seed or of its key fences it.
         val markerFailure = runCatching(::markResetPending).exceptionOrNull()
         val failures = listOf(
+            runCatching { workspaceAgentFile.deleteChecked() }.exceptionOrNull(),
             runCatching { identityFile.deleteChecked() }.exceptionOrNull(),
             runCatching { deleteWrappingKey() }.exceptionOrNull(),
             runCatching { profileFile.deleteChecked() }.exceptionOrNull(),
@@ -286,6 +336,7 @@ internal class DeviceStore(private val context: Context) : PersonalUiaRecoveryDi
             runCatching { clearPersonalUiaRecovery() }.exceptionOrNull(),
             runCatching { personalUiaNoticesFile.deleteChecked() }.exceptionOrNull(),
             runCatching { synchronized(DodCheckpointStorageLock) { dodCheckpointFile.deleteChecked() } }.exceptionOrNull(),
+            runCatching { synchronized(DodCheckpointStorageLock) { dodPolicyFile.deleteChecked() } }.exceptionOrNull(),
             runCatching { siwcHostFile.deleteChecked() }.exceptionOrNull(),
             runCatching { siwcRegistrationFile.deleteChecked() }.exceptionOrNull(),
             runCatching { filePins.deleteChecked() }.exceptionOrNull(),
@@ -402,7 +453,9 @@ internal class DeviceStore(private val context: Context) : PersonalUiaRecoveryDi
         val AssociatedData = KeyAlias.toByteArray(Charsets.UTF_8)
         val PersonalUiaRecoveryAssociatedData = "$KeyAlias:personal-uia-recovery-v1".encodeToByteArray()
         val PersonalUiaNoticesData = "$KeyAlias:personal-uia-notices-v1".encodeToByteArray()
+        val WorkspaceAgentData = "$KeyAlias:workspace-agent-v1".encodeToByteArray()
         val DodAssociatedData = "$KeyAlias:exact-dod-answer-v1".encodeToByteArray()
+        val DodPolicyData = "$KeyAlias:dod-alert-policies-v1".encodeToByteArray()
         val DodCheckpointAssociatedData = "$KeyAlias:dod-reconnect-v1".encodeToByteArray()
     }
 }

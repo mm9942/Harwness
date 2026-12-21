@@ -1,0 +1,298 @@
+use super::super::store::tests::{fixture, private_fixture_dir};
+use super::*;
+use crate::personal_uia_provision::open_private;
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+fn policy() -> Policy {
+    Policy {
+        slot: Slot {
+            field: PreferenceField::CommunicationStyle,
+            scope: PreferenceScope::Converse,
+        },
+        code: ContentDigest::of(b"grant"),
+        binding: ContentDigest::of(b"owner and current send policy"),
+        mode: Mode::Automatic,
+        expires_at: Timestamp::MAX,
+        remaining: 3,
+        interval_seconds: 1,
+        allow_model: false,
+        processor: None,
+    }
+}
+
+fn message(sequence: u64) -> Observation {
+    let message = ContentDigest::of(&sequence.to_be_bytes());
+    Observation {
+        id: message,
+        witness: ContentDigest::of(b"verified source"),
+        slot: policy().slot,
+        evidence: Evidence::OwnerMessage { sequence, message },
+        value: Some(PreferenceValue::Concise),
+        replaces: None,
+    }
+}
+
+fn check(event: Observation, before: u64, now: Timestamp, verdict: Verdict) -> Check {
+    Check {
+        id: event.id,
+        witness: event.witness,
+        evidence: event.evidence,
+        slot: event.slot,
+        policy: policy().code,
+        checked_at: now,
+        before,
+        after: before + u64::from(verdict == Verdict::Applied),
+        verdict,
+        receipt: ContentDigest::of(b"verified observation"),
+        processor: None,
+        reservation: None,
+    }
+}
+
+#[test]
+fn cursor_receipt_and_fields_survive_reopen_without_churn_or_cross_instance_replay() -> TestResult {
+    let directory = private_fixture_dir()?;
+    let instance = open_private(directory.path())?;
+    let record = fixture()?;
+    let (initial, mut state) = store::load_learning(&instance, &record)?;
+    let policy = policy();
+    state.policies.push(policy);
+    let first = message(3);
+    let checked = check(first, 0, Timestamp::UNIX_EPOCH, Verdict::Applied);
+    let fields = state.record(&initial, first, policy, checked.clone(), false)?;
+    let active = store::commit_learning(
+        &instance,
+        directory.path(),
+        &record,
+        &initial,
+        state,
+        fields,
+        checked.receipt,
+    )?;
+    assert_eq!(active.revision, 1);
+    let reopened = open_private(directory.path())?;
+    let (before, mut state) = store::load_learning(&reopened, &record)?;
+    assert!(active == before);
+    assert_eq!(
+        before.fields.preferences()[0].value,
+        PreferenceValue::Concise
+    );
+    assert!(before.fields.owner().communication_style.is_none());
+    let mut sibling = record.clone();
+    sibling.instance.instance_id = harw_protocol::uia::AssistantInstanceId::parse("second")?;
+    let (other, isolated) = store::load_learning(&reopened, &sibling)?;
+    assert!(isolated.is_empty() && other.fields.preferences().is_empty());
+    let now = Timestamp::UNIX_EPOCH.checked_add(SignedDuration::from_secs(2))?;
+    let grant = state.policy(policy.slot, policy.binding, now)?;
+    assert_eq!(grant.remaining, 2);
+    assert_eq!(state.preflight(first, grant, now)?, Some(&checked));
+    let mut changed = first;
+    changed.witness = ContentDigest::of(b"other receipt");
+    assert!(state.preflight(changed, grant, now).is_err());
+    assert!(state.preflight(message(2), grant, now).is_err());
+    let second = message(7);
+    assert!(
+        state
+            .preflight(second, grant, Timestamp::UNIX_EPOCH)
+            .is_err()
+    );
+    assert!(state.preflight(second, grant, now)?.is_none());
+    let stale = state.clone();
+    let same = check(second, before.revision, now, Verdict::Unchanged);
+    let fields = state.record(&before, second, grant, same.clone(), false)?;
+    let unchanged = store::commit_learning(
+        &reopened,
+        directory.path(),
+        &record,
+        &before,
+        state,
+        fields,
+        same.receipt,
+    )?;
+    assert!(unchanged == active);
+    assert!(
+        store::commit_learning(
+            &reopened,
+            directory.path(),
+            &record,
+            &before,
+            stale,
+            before.fields.clone(),
+            same.receipt
+        )
+        .is_err()
+    );
+    let (latest, mut state) = store::load_learning(&reopened, &record)?;
+    assert_eq!(state.checks.len(), 2);
+    assert_eq!(state.preflight(second, grant, now)?, Some(&same));
+    let baseline = state.forget(&latest, policy.slot);
+    let forgotten = store::commit_learning(
+        &reopened,
+        directory.path(),
+        &record,
+        &latest,
+        state,
+        baseline,
+        ContentDigest::of(b"forget"),
+    )?;
+    assert_eq!(forgotten.revision, 2);
+    assert!(forgotten.fields.preferences().is_empty());
+    assert!(
+        store::fields_at(&reopened, &record, 1)?
+            .preferences()
+            .is_empty()
+    );
+    let (_, state) = store::load_learning(&reopened, &record)?;
+    assert!(state.policies.is_empty());
+    assert_eq!(state.preflight(first, grant, now)?, Some(&checked));
+    assert!(!serde_json::to_string(&state)?.contains("concise"));
+    Ok(())
+}
+
+#[test]
+fn learning_never_changes_owner_fields_and_cannot_self_grant() -> TestResult {
+    let mut state = State::default();
+    let mut grant = policy();
+    let now = Timestamp::UNIX_EPOCH;
+    state.policies.push(grant);
+    assert!(
+        state
+            .policy(grant.slot, ContentDigest::of(b"other device"), now)
+            .is_err()
+    );
+    assert!(
+        state
+            .policy(grant.slot, grant.binding, Timestamp::MAX)
+            .is_err()
+    );
+    state.paused = true;
+    assert!(state.policy(grant.slot, grant.binding, now).is_err());
+    state.paused = false;
+    state.pins.insert(grant.slot.field);
+    assert!(state.policy(grant.slot, grant.binding, now).is_err());
+    state.pins.clear();
+    let before = Snapshot {
+        revision: 0,
+        fields: PersonalPersonaOverrides::new(None, None, Some("owner".into()))?,
+    };
+    let event = message(1);
+    assert!(
+        state
+            .record(
+                &before,
+                event,
+                grant,
+                check(event, 0, now, Verdict::Applied),
+                false
+            )
+            .is_err()
+    );
+    grant.remaining = 0;
+    assert!(state.preflight(event, grant, now).is_err());
+    grant.slot = Slot {
+        field: PreferenceField::SelfDescription,
+        scope: PreferenceScope::Instance,
+    };
+    state.policies.push(grant);
+    assert!(state.validate(0).is_err());
+    Ok(())
+}
+
+#[test]
+fn purpose_and_revision_each_bind_an_independent_disclosure() {
+    use crate::personal_uia_persona::{disclosure_digest, purpose, purpose_disclosure_digest};
+    use harw_core::turn_loop::PersonalTurnPurpose::{Converse, Plan};
+    let fields = ContentDigest::of(b"same visible data");
+    use crate::personal_uia_persona::checked_purpose;
+    assert_eq!(
+        checked_purpose("/persona --purpose=converse hi"),
+        Some(Converse)
+    );
+    assert_eq!(checked_purpose("/persona --purpose=plan"), None);
+    assert_eq!(checked_purpose("/persona --purpose=shutdown hi"), None);
+    assert_eq!(purpose("/persona --purpose=plan draft it"), Plan);
+    assert_eq!(purpose("/persona please quote --purpose=plan"), Converse);
+    assert_eq!(
+        purpose("/recall+persona tea --purpose=plan draft"),
+        Converse
+    );
+    assert_eq!(purpose_disclosure_digest(Converse, 0, fields), fields);
+    assert_ne!(
+        purpose_disclosure_digest(Plan, 0, fields),
+        disclosure_digest(0, fields)
+    );
+    assert_ne!(
+        purpose_disclosure_digest(Plan, 1, fields),
+        purpose_disclosure_digest(Plan, 2, fields)
+    );
+}
+
+#[test]
+fn operator_flags_cannot_turn_into_session_overrides() -> TestResult {
+    use crate::cli::Cli;
+    use clap::Parser as _;
+    let parse = |arguments: &[&str]| {
+        Cli::try_parse_from(
+            [
+                "harw",
+                "uia",
+                "persona",
+                "--device",
+                "first",
+                "--instance",
+                "assistant",
+                "learning",
+            ]
+            .into_iter()
+            .chain(arguments.iter().copied()),
+        )
+    };
+    let configure = [
+        "configure",
+        "--scope",
+        "explain",
+        "--field",
+        "communication-style",
+        "--expires-at",
+        "2030-01-01T10:00:00Z",
+        "--learning-mode",
+        "propose",
+    ];
+    let configure = parse(&configure)?;
+    assert!(configure.global.model.is_none() && configure.global.mode.is_none());
+    let eval = [
+        "evaluate",
+        "--scope",
+        "plan",
+        "--field",
+        "working-style",
+        "--trigger",
+        "work-source",
+        "--work",
+        "approved-work",
+        "--outcome",
+        "useful",
+        "--use-model",
+    ];
+    let evaluated = parse(&eval)?;
+    assert!(evaluated.global.model.is_none() && evaluated.global.mode.is_none());
+    assert!(parse(&[eval.as_slice(), &["--reject"]].concat()).is_err());
+    assert!(
+        parse(&[
+            "configure",
+            "--scope",
+            "explain",
+            "--field",
+            "communication-style",
+            "--expires-at",
+            "2030-01-01T10:00:00Z",
+            "--mode",
+            "explore"
+        ])
+        .is_err()
+    );
+    assert!(parse(&["pin", "--field", "initiative"]).is_err());
+    assert!(parse(&["resolve", "--scope", "plan", "--once", "launch-a-tool"]).is_err());
+    assert!(parse(&["status", "--source", "private.json"]).is_err());
+    Ok(())
+}

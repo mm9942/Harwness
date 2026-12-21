@@ -1140,6 +1140,11 @@ fn run(cli: Cli, settings: DodSettings) -> SentinelBinResult<()> {
     // damit ein Konfigurationsfehler sofort im Log steht; das Verzeichnis
     // bleibt danach für Rotation/Neuanlage beschreibbar (Regel unten).
     let mut exporter = build_findings_exporter(&cli, sink.as_ref());
+    if let (Some(exporter), Some(profile)) = (&mut exporter, &settings.profile)
+        && let Ok(digest) = profile.config_digest().to_string().parse()
+    {
+        exporter.bind_config(digest);
+    }
     // Optionaler Gesundheitsexport (`--health-export`, Vorgabe: `health.json`
     // neben dem Befundexport); sein Verzeichnis braucht dieselbe Regel.
     let mut health = build_health_exporter(&cli, &settings);
@@ -1216,6 +1221,9 @@ fn run(cli: Cli, settings: DodSettings) -> SentinelBinResult<()> {
     // (`with_lookback`); sobald `harw-dod-authlog` o. Ä. hier gebaut wird,
     // erhält er `timing.lookback_for(<Vorgabe>)` — siehe `PollTiming`.
     let sensor_list = sensors::build_sensors(&sensor_roots);
+    if let Some(health) = health.as_mut() {
+        health.register_sensors(sensor_list.iter().map(|sensor| sensor.handle().id().as_str()));
+    }
     tracing::info!(
         sensor_count = sensor_list.len(),
         all_unprivileged = sensors::all_unprivileged(&sensor_list),
@@ -4156,6 +4164,7 @@ egress_allow_cidrs = []
             None,
         )?;
         assert_eq!(first.written(), 0, "the first start only learns");
+        let prior = stored_listener_history(home.path())?.to_json().map_err(ctx("prior listener history"))?;
         assert!(
             listener_state_path(home.path()).is_file(),
             "the learning cycle is persisted at once"
@@ -4205,6 +4214,10 @@ egress_allow_cidrs = []
         assert!(reloaded.contains(&key_4444), "a reload keeps 4444 known");
 
         let lines = client_lines(&findings)?;
+        assert_eq!(
+            lines.first().and_then(|line| line.listener_history_digest),
+            Some(harw_types::ContentDigest::of(&prior)),
+        );
         assert_eq!(
             lines
                 .iter()

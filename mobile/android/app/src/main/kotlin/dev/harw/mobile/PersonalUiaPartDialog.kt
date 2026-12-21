@@ -38,6 +38,9 @@ internal fun PersonalUiaPartDialog(
                     Modifier.verticalScroll(remember(section) { ScrollState(0) }),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    row.recordedAt?.let {
+                        Text(personalUiaTimestamp(it), style = MaterialTheme.typography.labelSmall)
+                    }
                     if (row.failed) Text(stringResource(R.string.personal_uia_history_part_failed))
                     Text(
                         stringResource(R.string.personal_uia_history_section, section.number),

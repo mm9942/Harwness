@@ -22,6 +22,7 @@ use harw_protocol::onion_rollover::hub_observer::{HubObserverCheckpoint, HubObse
 use serde::{Deserialize, Serialize};
 
 use super::*;
+use super::archive::DecisionArchive;
 
 const STATE: &str = "routes-v1.json";
 const WRITE_AHEAD: &str = "transition-v1.pending";
@@ -78,10 +79,16 @@ impl PinCheckpoint {
 struct Document {
     version: u16,
     root: Digest,
+    #[serde(default, skip_serializing_if = "DecisionArchive::is_empty")]
+    archive: DecisionArchive,
     history: Vec<Completed>,
     pending: Option<SignedOffer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    internal_stage: Option<harw_protocol::onion_rollover::CandidateResponse>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     recovery: Option<Vec<Completed>>,
+    #[serde(default, skip_serializing_if = "DecisionArchive::is_empty")]
+    recovery_archive: DecisionArchive,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -103,7 +110,7 @@ impl RoutePinStore {
     /// A new role directory is created exclusively. Existing state, including
     /// incomplete provisioning, is never initialized again by this operation.
     pub fn provision(root: &Path, enrollment: RolloverEnrollment) -> Result<Self> {
-        if !root.is_absolute() || enrollment.minimum_observed != LocatorGeneration::FIRST {
+        if !root.is_absolute() || enrollment.minimum_observed.get() != enrollment.root.generation {
             return Err(RolloverError::Scope);
         }
         let parent = Path::new(root.parent().ok_or(RolloverError::Storage)?);
@@ -125,9 +132,12 @@ impl RoutePinStore {
             let initial = Document {
                 version: 1,
                 root: store.enrollment.root_digest,
+                archive: DecisionArchive::default(),
                 history: Vec::new(),
                 pending: None,
+                internal_stage: None,
                 recovery: None,
+                recovery_archive: DecisionArchive::default(),
             };
             store.write(STATE, &encode(&initial)?)?;
             parent
@@ -310,6 +320,7 @@ impl RoutePinStore {
                         self.enrollment.verify_offer(offer)?;
                     }
                     let offer = document.pending.take().unwrap_or_else(|| offer.clone());
+                    document.internal_stage = None;
                     document.history.push(Completed {
                         offer,
                         decision: decision.clone(),
@@ -375,6 +386,7 @@ impl RoutePinStore {
         } else {
             for (offer, decision) in suffix {
                 let pending = document.pending.take();
+                document.internal_stage = None;
                 if pending.as_ref().is_some_and(|known| known.offer != offer.offer) {
                     return Err(RolloverError::Conflict);
                 }
@@ -384,8 +396,9 @@ impl RoutePinStore {
                 });
             }
         }
-        let encoded = encode(&document)?;
-        self.verify(&document, &encoded)?;
+        // Validate the full plan without publishing pages during preview.
+        // The revision of this temporary in-memory image is never exposed.
+        self.verify(&document, &[])?;
         Ok(suffix)
     }
 
@@ -458,6 +471,56 @@ impl RoutePinStore {
         })
     }
 
+    /// Internal routes require a fresh ServiceHandshake and a live proof
+    /// on the verified final candidate. The signed journal alone is not a
+    /// route grant, even when it contains a completed recovery plan.
+    pub(crate) fn finish_internal_recovery(
+        &self,
+        expected: PinRevision,
+        proof: crate::internal_probe::rollover::InternalCommitProof<'_>,
+        check_checkpoint: impl FnOnce(PinCheckpoint) -> Result<()>,
+    ) -> Result<PinSnapshot> {
+        if self.enrollment.scope().plane != harw_protocol::onion_rollover::RolloverPlane::Internal {
+            return Err(RolloverError::Scope);
+        }
+        let (offer, decision) = self.recovery_transition(expected)?;
+        let offer = offer.offer.commitment()?;
+        let decision = decision.decision.commitment()?;
+        self.finish_recovery_plan(expected, |previous| {
+            check_checkpoint(previous.checkpoint())?;
+            proof.require_live(self.enrollment.root_digest, expected, offer, decision)
+        })
+    }
+
+    pub(crate) fn last_internal_commit(
+        &self, expected: PinRevision,
+    ) -> Result<(SignedOffer,SignedDecision)> {
+        let _guard = self.lock()?;
+        self.require_clean()?;
+        let (doc,_,snapshot) = self.load()?;
+        if snapshot.revision != expected || snapshot.is_recovering() || snapshot.pending.is_some() {
+            return Err(RolloverError::Stale);
+        }
+        doc.history.into_iter().rev()
+            .find(|row| matches!(row.decision.decision.kind, DecisionKind::Commit { .. }))
+            .map(|row| (row.offer,row.decision))
+            .ok_or(RolloverError::Stale)
+    }
+
+    /// Preserve the original stage challenge before posting. Recovery may
+    /// read that receipt or the signed Commit, never post a different proof.
+    pub(crate) fn retain_internal_probe(
+        &self,
+        expected: PinRevision,
+        response: harw_protocol::onion_rollover::CandidateResponse,
+    ) -> Result<PinSnapshot> {
+        self.edit(expected, |doc,_| {
+            if doc.internal_stage.is_some() { return Err(RolloverError::Conflict); }
+            doc.internal_stage = Some(response);
+            Ok(())
+        }, |_| Ok(()))
+    }
+
     #[cfg(feature = "onion")]
     fn finish_recovery_plan(
         &self,
@@ -526,6 +589,7 @@ impl RoutePinStore {
             expected,
             |document, _| {
                 let offer = document.pending.take().ok_or(RolloverError::Stale)?;
+                document.internal_stage = None;
                 self.enrollment.verify_decision(&offer, &decision)?;
                 check_decision_time(&decision, now_ms)?;
                 document.history.push(Completed { offer, decision });
@@ -561,8 +625,13 @@ impl RoutePinStore {
             return Err(RolloverError::RecoveryPending);
         }
         change(&mut document, &previous)?;
+        let mut snapshot = self.verify(&document, &[])?;
+        document.archive = DecisionArchive::seal(&self.dir, document.root, &mut document.history)?;
+        if let Some(recovery) = document.recovery.as_mut() {
+            document.recovery_archive = DecisionArchive::seal(&self.dir, document.root, recovery)?;
+        }
         let after = encode(&document)?;
-        let snapshot = self.verify(&document, &after)?;
+        snapshot.revision = PinRevision(digest(&after));
         if before == after {
             return Ok(snapshot);
         }
@@ -623,9 +692,15 @@ impl RoutePinStore {
     fn load(&self) -> Result<(Document, Vec<u8>, PinSnapshot)> {
         let file = self.file(STATE)?.ok_or(RolloverError::Storage)?;
         let contents = read_bounded(file, MAX_STATE)?;
-        let document: Document =
+        let mut document: Document =
             serde_json::from_slice(&contents).map_err(|_| RolloverError::Invalid)?;
-        if encode(&document)? != contents {
+        if encode(&document)? != contents || document.root != self.enrollment.root_digest {
+            return Err(RolloverError::Invalid);
+        }
+        std::mem::take(&mut document.archive).restore(&self.dir, document.root, &mut document.history)?;
+        if let Some(recovery) = document.recovery.as_mut() {
+            std::mem::take(&mut document.recovery_archive).restore(&self.dir, document.root, recovery)?;
+        } else if !document.recovery_archive.is_empty() {
             return Err(RolloverError::Invalid);
         }
         let view = self.verify(&document, &contents)?;
@@ -675,6 +750,21 @@ impl RoutePinStore {
         if let Some(pending) = &doc.pending {
             replay.reserve(enrollment, pending)?;
         }
+        if let Some(proof) = &doc.internal_stage {
+            let offer = &doc.pending.as_ref().ok_or(RolloverError::Invalid)?.offer;
+            let challenge = &proof.challenge;
+            if enrollment.scope.plane != harw_protocol::onion_rollover::RolloverPlane::Internal
+                || challenge.version != harw_protocol::onion_rollover::VERSION
+                || challenge.scope != enrollment.scope
+                || challenge.offer_digest != offer.commitment()?
+                || challenge.candidate != offer.candidate
+                || challenge.rotation_id != offer.rotation_id
+                || challenge.probe_nonce != offer.probe_nonce
+                || challenge.staged_checkpoint != offer.staged_checkpoint(enrollment.root_digest)?
+                || challenge.challenge == [0;32]
+                || proof.publication_generation == 0
+            { return Err(RolloverError::Invalid); }
+        }
         retains |= retained.is_some_and(|value| value == replay.checkpoint());
         if !retains && let Some(floor) = retained {
             retains = retains_installed_recovery(&completed, floor);
@@ -719,6 +809,7 @@ impl RoutePinStore {
             lineage: replay.lineage,
             high_water,
             pending: doc.pending.clone(),
+            internal_stage: doc.internal_stage.clone(),
             recovering: doc.recovery.is_some(),
             #[cfg(feature = "onion")]
             committed,
@@ -846,6 +937,7 @@ fn recovery_rows(chain: &[(SignedOffer, SignedDecision)]) -> Vec<Completed> {
 
 #[cfg(feature = "onion")]
 fn install_recovery(document: &mut Document) -> Result<()> {
+    document.internal_stage = None;
     let recovery = document.recovery.take().ok_or(RolloverError::Stale)?;
     document.pending = None;
     document.history.extend(recovery);
@@ -895,7 +987,7 @@ impl Replay {
             root,
             record: root,
             lineage: root,
-            high_water: active.generation(),
+            high_water: enrollment.genesis_high_water,
             decision_epoch: 0,
             reservations: HashSet::new(),
             hosts: HashSet::from([active.locator().host().to_owned()]),
@@ -1016,6 +1108,31 @@ impl VerifiedHubClientHistory {
 }
 
 impl RolloverEnrollment {
+    /// Verify a bounded controller journal, including a possible reservation,
+    /// without installing any pins or accepting an uncommitted locator. The
+    /// active record stays on the last Commit across any number of Aborts.
+    pub fn verify_client_publication<'a>(
+        &self,
+        history: impl IntoIterator<Item=(&'a SignedOffer,&'a SignedDecision)>,
+        pending: Option<&SignedOffer>,
+    ) -> Result<(Digest,RouteVersion)> {
+        let now=now_ms()?;
+        let mut replay=Replay::new(self)?;
+        let mut active=self.root.clone();
+        for (index,(offer,decision)) in history.into_iter().enumerate() {
+            if index>=HISTORY_LIMIT { return Err(RolloverError::Capacity); }
+            check_decision_time(decision,now)?;
+            replay.reserve(self,offer)?;
+            replay.decide(self,offer,decision)?;
+            if matches!(decision.decision.kind, DecisionKind::Commit { .. }) {
+                active.clone_from(&offer.offer.candidate);
+            }
+        }
+        if let Some(offer)=pending { replay.reserve(self,offer)?; }
+        if replay.active.generation()<self.minimum_observed {return Err(RolloverError::Stale);}
+        Ok((replay.record,active))
+    }
+
     /// Read-only signed replay for a separate Hub observer. The Client
     /// enrollment contributes public trust only. No recipient carrier,
     /// durable Client writes, receipts or candidate dials are used.
@@ -1097,6 +1214,76 @@ mod recovery_tests {
             signature: sign(signer, &decision.transcript()?)?,
             decision,
         })
+    }
+
+    #[test]
+    fn archived_recipient_history_and_pending_recovery_survive_restart() -> TestResult {
+        use crate::rollover::{RecoveryBundle, tests::signed_abort};
+        let (enrollment, signer) = fixture()?;
+        let parent = tempfile::tempdir()?;
+        let mut chain = Vec::new();
+        let path = parent.path().join("history");
+        let recipient = RoutePinStore::provision(&path, enrollment.clone())?;
+        let genesis = recipient.current()?;
+        let mut prior = genesis.clone();
+        for generation in 2u8..=36 {
+            let mut address = vec![generation; 32];
+            let material = [b".onion checksum".as_slice(), address.as_slice(), &[3]].concat();
+            let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA3_256, &material);
+            address.extend_from_slice(&hash.as_ref()[..2]);
+            address.push(3);
+            let host = data_encoding::BASE32_NOPAD.encode(&address).to_ascii_lowercase();
+            let offer = signed_offer(
+                &enrollment,
+                &prior,
+                u64::from(generation),
+                &format!("{host}.onion:443"),
+                &signer,
+            )?;
+            let decision = if generation == 36 {
+                signed_commit(&offer, &signer)?
+            } else {
+                signed_abort(&offer, &signer)?
+            };
+            prior.lineage = decision.decision.commitment()?;
+            chain.push((offer, decision));
+        }
+        let bundle = RecoveryBundle::from_json(&RecoveryBundle::to_json(&chain)?)?;
+        let rows = bundle.transitions();
+        let history = recipient.replay_aborted(genesis.revision(), &rows[..34])?;
+        let floor = history.checkpoint();
+        drop(recipient);
+        let restarted = RoutePinStore::open(&path, enrollment.clone(), floor)?;
+        let current = restarted.current()?;
+        assert_eq!(current.high_water().get(), 35);
+        assert_eq!(current.active(), genesis.active());
+        assert!(restarted.recovery_suffix(current.revision(), rows)? == &rows[34..]);
+        let hot: Document = serde_json::from_slice(&std::fs::read(path.join(STATE))?)?;
+        assert!(!hot.archive.is_empty() && hot.history.len() < 16);
+
+        // The entire chain can also arrive at an offline genesis recipient.
+        // Persisting this plan alone must never switch its route.
+        let path = parent.path().join("recovering");
+        let offline = RoutePinStore::provision(&path, enrollment.clone())?;
+        let plan = offline.stage_recovery(offline.current()?.revision(), rows, || {})?;
+        let floor = plan.checkpoint();
+        drop(offline);
+        let recovered = RoutePinStore::open(&path, enrollment.clone(), floor)?;
+        let pending = recovered.current()?;
+        assert!(pending.is_recovering() && pending.committed.is_none());
+        assert_eq!(pending.active(), genesis.active());
+        assert_eq!(pending.high_water().get(), 36);
+        assert!(recovered.recovery_transition(pending.revision())? == rows[34]);
+        let hot: Document = serde_json::from_slice(&std::fs::read(path.join(STATE))?)?;
+        assert!(!hot.recovery_archive.is_empty());
+        drop(recovered);
+        let page = std::fs::read_dir(&path)?
+            .filter_map(std::result::Result::ok)
+            .find(|file| file.file_name().to_string_lossy().starts_with("signed-history-v1-"))
+            .ok_or("missing signed page")?;
+        std::fs::rename(page.path(), path.join("withheld"))?;
+        assert!(RoutePinStore::open(&path, enrollment, floor).is_err());
+        Ok(())
     }
 
     #[cfg(feature = "terminal")]

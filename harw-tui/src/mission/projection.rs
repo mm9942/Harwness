@@ -587,6 +587,8 @@ pub(crate) fn acknowledge(monitor: &mut AgentMonitor, category: &TerminalCategor
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod panels;
+
     use super::*;
     use crate::jobs_panel::ChildRunLink;
     use crate::mission::tests::{thinking, turn_event};
@@ -610,6 +612,7 @@ pub(crate) mod tests {
             reason_source: None,
             origin: None,
             cgroup: None,
+            cgroup_observation: None,
             ended_at: None,
             child_link: ChildRunLink::NotAChild,
         }

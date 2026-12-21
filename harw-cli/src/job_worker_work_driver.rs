@@ -117,6 +117,9 @@ mod effects;
 #[path = "job_worker_work_driver_plan.rs"]
 mod plan_only;
 
+#[path = "job_worker_work_driver_revision.rs"]
+mod revision;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::num::NonZeroUsize;
@@ -201,8 +204,7 @@ const RESERVED_PROVIDER_SLOTS: usize = 1;
 const MAX_RATE_LIMIT_RETRIES: u32 = 4;
 
 /// Höchstzahl erneuter Abfragen von [`ProviderPacing::pacing_wait`] vor
-/// einem Block. Deckelt **nicht** die gemeldete Wartezeit selbst (die wird
-/// ungekappt abgewartet), sondern nur die Zahl der Wiederholungen: bricht
+/// einem Block. Der Lauf wartet höchstens bis zur Jobfrist. Bricht
 /// `Pacer::pause` durch einen Abbruch vorzeitig ab (`CancellablePacer`),
 /// meldet der Provider ohne echten Zeitablauf oft weiter eine Wartezeit,
 /// sonst würde die Welle spinnen, statt den Abbruch beim nächsten
@@ -216,7 +218,7 @@ const RATE_LIMIT_BASE_BACKOFF_SECS: u64 = 5;
 
 /// Obergrenze eines einzelnen Backoffs nach HTTP 429 (`rate_limit_backoff`).
 /// Gilt **nicht** für die proaktive Provider-Taktung ([`ProviderPacing`]):
-/// deren gemeldete Wartezeit wird in `execute_wave` ungekappt abgewartet.
+/// deren Wartezeit gilt in `execute_wave` bis zur Jobfrist.
 const RATE_LIMIT_MAX_BACKOFF_SECS: u64 = 300;
 
 /// Grund, mit dem der Verifier ohne Sandbox-Backend jeden Befehl ablehnt.
@@ -565,6 +567,15 @@ impl RunMemory {
         self.current = (self.current / 2).max(1);
     }
 
+    /// Keep a reduced wave width across a paused claim or process restart.
+    /// A newly configured provider can only narrow it. Later clean waves
+    /// still increase the width one worker at a time.
+    fn restore_parallel(&mut self, checkpoint: &WorkDriverState) {
+        if let Some(previous) = checkpoint.effective_parallel {
+            self.current = self.current.min(usize::try_from(previous).unwrap_or(1).max(1));
+        }
+    }
+
     /// Wertet den Stand zu Rundenbeginn aus (`met` = erfüllte Kriterien).
     ///
     /// # Returns
@@ -872,6 +883,11 @@ pub(super) trait WriteScopeGuard: Send + Sync {
 pub(super) trait Pacer: Send + Sync {
     /// Wartet `wait`.
     fn pause<'a>(&'a self, wait: Duration) -> BoxFuture<'a, ()>;
+
+    /// Abort a waiting wave before dispatch if its execution ended.
+    fn interrupted(&self) -> Option<JobOutcome> {
+        None
+    }
 }
 
 /// Fragt den Provider, wie lange vor der nächsten Anfrage zu warten ist
@@ -1073,6 +1089,9 @@ async fn run_target_rounds(
             reason: "work-driver state belongs to another target kind".into(),
         });
     }
+    if resumed {
+        memory.restore_parallel(&state);
+    }
     if plan_only {
         state.plan_progress.get_or_insert_with(Default::default);
     }
@@ -1108,6 +1127,7 @@ async fn run_target_rounds(
                 plan_only::drive_round(input, &mut state, memory, ports, Timestamp::now()).await
             }
         };
+        state.effective_parallel = memory.published_parallel(spec_parallel(target.spec()));
         state.updated_at = Timestamp::now();
         // Preserve the exact request before the public completion is clipped.
         // Include non-worker questions such as failed central verification.
@@ -1644,10 +1664,16 @@ async fn execute_wave(
             let mut pacing_polls = 0_u32;
             while let Some(wait) = ports.pacing.pacing_wait().filter(|wait| !wait.is_zero()) {
                 ports.pacer.pause(wait).await;
+                if let Some(outcome) = ports.pacer.interrupted() {
+                    return Some(RoundEnd::Finish(outcome));
+                }
                 pacing_polls = pacing_polls.saturating_add(1);
                 if pacing_polls >= MAX_PACING_POLLS {
                     break;
                 }
+            }
+            if let Some(outcome) = ports.pacer.interrupted() {
+                return Some(RoundEnd::Finish(outcome));
             }
             let end = chunk_end(&pending, index, width);
             let chunk = &pending[index..end];
@@ -2622,7 +2648,9 @@ pub(super) async fn execute_work_driver_claim(
     // Ledger gebucht und festgeschrieben (Review P1-b zu #151).
     let tool_meter = super::ledger_tool_meter(&ledger);
     let run_wall = claim.job.budget.max_wall.unwrap_or(DEFAULT_RUN_WALL);
-    let elapsed = Timestamp::now().duration_since(record.submitted_at);
+    let elapsed = Timestamp::now()
+        .duration_since(record.submitted_at)
+        .max(claim.job.usage.wall);
     let remaining =
         std::time::Duration::try_from(run_wall.saturating_sub(elapsed)).unwrap_or_default();
     let started = tokio::time::Instant::now();
@@ -2689,6 +2717,18 @@ pub(super) async fn execute_work_driver_claim(
             claim.scope.clone(),
             Arc::clone(&control),
         );
+    let goal_access = Arc::new(goal_access);
+    let gate = revision::Gate::new(
+        Arc::clone(&goal_access),
+        &record,
+        &runtime_root.cwd,
+        driver_model_route == WorkDriverModelRoute::PersonalCatalog,
+    );
+    if let Err(reason) = gate.validate().await {
+        return blocked_before_round(&reason);
+    }
+    let budgeted = gate.provider(budgeted);
+    let tool_meter = gate.meter(tool_meter);
     let spawner = JobTurnSpawner {
         context,
         runtime_root,
@@ -2747,13 +2787,15 @@ pub(super) async fn execute_work_driver_claim(
     };
     let pacer = CancellablePacer {
         control: Arc::clone(&control),
+        deadline,
     };
     // Derselbe Provider wie die Worker (die Budget-Hülle reicht durch).
     let pacing = ModelPacing(Arc::clone(&budgeted));
+    let guarded_verifier = gate.verifier(verifier);
     let ports = DrivePorts {
-        goals: &goal_access,
+        goals: goal_access.as_ref(),
         workers: &spawner,
-        verifier,
+        verifier: &guarded_verifier,
         judge: &judge,
         scope_guard: &guard,
         pacer: &pacer,
@@ -2778,6 +2820,13 @@ pub(super) async fn execute_work_driver_claim(
         },
     };
     // Nicht festschreibbare Usage macht auch einen Erfolg zum Fehlschlag.
+    let outcome = if matches!(outcome, JobOutcome::Succeeded { .. })
+        && let Err(reason) = gate.validate().await
+    {
+        needs_input(&reason)
+    } else {
+        outcome
+    };
     ledger.finish(outcome).await
 }
 
@@ -2981,8 +3030,9 @@ fn open_goal_store(
 ) -> Result<Arc<dyn GoalStore>, String> {
     let prepared = has_admitted_launch(record);
     let root = worker_goal_root(&project_goals_directory(cwd)?, goal_id, prepared);
-    let store =
-        FileGoalStore::new(&root).map_err(|error| format!("goal store unusable: {error}"))?;
+    let store = FileGoalStore::new(&root)
+        .map_err(|error| format!("goal store unusable: {error}"))?
+        .with_live_reads();
     if prepared && !prepared_goal_is_current(record, &store) {
         return Err(
             "The approved goal changed or is unavailable. Stop and review it again.".into(),
@@ -3028,6 +3078,8 @@ struct ParentClaimAccess {
     token: LeaseToken,
     scope: harw_job_runtime::JobScope,
     control: Arc<WorkerExecutionControl>,
+    /// Only this claim's own successful evidence writes move this pin.
+    goal_revision: Mutex<Option<u64>>,
 }
 
 fn collection_artifact_root(jobs: &JobStore) -> PathBuf {
@@ -3070,6 +3122,7 @@ impl StoreGoalAccess {
             token,
             scope,
             control,
+            goal_revision: Mutex::new(None),
         });
         self
     }
@@ -3129,6 +3182,9 @@ impl GoalAccess for StoreGoalAccess {
                 "work-driver: the goal store holds goal '{}', not '{goal_id}'",
                 goal.id
             ));
+        }
+        if let Some(parent) = self.parent.as_ref() {
+            parent.check_goal_revision(&goal, goals)?;
         }
         Ok(goal)
     }
@@ -3278,18 +3334,36 @@ impl GoalAccess for StoreGoalAccess {
         Ok(context)
     }
 
-    fn attach_evidence(&self, _goal_id: &str, evidence: &[EvidenceRef]) -> Result<(), String> {
+    fn attach_evidence(&self, goal_id: &str, evidence: &[EvidenceRef]) -> Result<(), String> {
         let goals = self.bound_goals()?;
         let scoped = ScopedGoalStore::new(goals, self.tenant.clone());
         for item in evidence {
-            scoped
-                .apply(
+            let current = self.goal(goal_id)?;
+            let held = self.parent.as_ref()
+                .map(|parent| parent.jobs.hold_live_lease(&parent.token))
+                .transpose().map_err(|_| "WorkDriver lease lost before evidence publication.")?;
+            let event = scoped
+                .apply_guarded(
                     GoalAction::AttachEvidence {
                         evidence: item.clone(),
                     },
                     DRIVER_ACTOR,
+                    &|goal| {
+                        if !goal.is_some_and(|goal| goal.id == current.id
+                            && goal.revision == current.revision && goal.tenant == current.tenant)
+                            || held.as_ref().is_some_and(|lease| lease.still_live().is_err())
+                            || self.parent.as_ref().is_some_and(|parent| *parent.control.cancellation().borrow())
+                        {
+                            return Err(harw_plan::PlanError::StoreContended);
+                        }
+                        Ok(())
+                    },
                 )
                 .map_err(|error| format!("evidence not attached: {error}"))?;
+            if let Some(parent) = self.parent.as_ref() {
+                *parent.goal_revision.lock().map_err(|_| "Goal revision lock unavailable.")? =
+                    Some(event.revision);
+            }
         }
         Ok(())
     }
@@ -4066,15 +4140,28 @@ impl ProviderPacing for ModelPacing {
 /// [`Pacer`] mit `tokio::time::sleep`, vorzeitig beendet durch einen Abbruch.
 struct CancellablePacer {
     control: Arc<WorkerExecutionControl>,
+    deadline: tokio::time::Instant,
 }
 
 impl Pacer for CancellablePacer {
     fn pause<'a>(&'a self, wait: Duration) -> BoxFuture<'a, ()> {
         Box::pin(async move {
+            let remaining = self.deadline.saturating_duration_since(tokio::time::Instant::now());
             tokio::select! {
-                () = tokio::time::sleep(wait) => {}
+                () = tokio::time::sleep(wait.min(remaining)) => {}
                 () = cancellation_requested(self.control.cancellation()) => {}
             }
+        })
+    }
+
+    fn interrupted(&self) -> Option<JobOutcome> {
+        if *self.control.cancellation().borrow() {
+            return Some(JobOutcome::Cancelled {
+                reason: "cancelled by trusted supervisor".to_owned(),
+            });
+        }
+        (tokio::time::Instant::now() >= self.deadline).then(|| JobOutcome::Failed {
+            reason: "approved WorkDriver wall budget elapsed while awaiting capacity".into(),
         })
     }
 }
@@ -6648,6 +6735,48 @@ mod tests {
         // Die Evidenz selbst wurde nicht angehängt.
         let goal = fakes.goals.snapshot()?;
         assert!(goal.evidence.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn resumed_cycle_preserves_throttling_and_obeys_a_lower_provider_limit() {
+        let input = input(10);
+        let mut state = new_state(&WorkId::from_str("resume-throttle"), Timestamp::now());
+        let mut first = memory_for(&input, None);
+        first.on_rate_limited();
+        state.effective_parallel = first.published_parallel(spec_parallel(&input.spec));
+        let mut reopened = memory_for(&input, None);
+        reopened.restore_parallel(&state);
+        assert_eq!(reopened.parallel_now(), 2);
+        reopened.on_clean_wave();
+        assert_eq!(reopened.parallel_now(), 3);
+        let mut reduced = memory_for(&input, Some(2));
+        reduced.restore_parallel(&state);
+        assert_eq!(reduced.parallel_now(), 1);
+        state.effective_parallel = Some(u32::MAX);
+        reduced.restore_parallel(&state);
+        assert_eq!(reduced.parallel_now(), 1);
+    }
+
+    #[tokio::test]
+    async fn cooldown_cannot_outlive_the_approved_wall_or_cancellation() -> TestResult {
+        let control = WorkerExecutionControl::new();
+        let mut pacer = CancellablePacer {
+            control: Arc::clone(&control),
+            deadline: tokio::time::Instant::now(),
+        };
+        let long = Duration::from_secs(3_600);
+        tokio::time::timeout(Duration::from_secs(2), pacer.pause(long))
+            .await
+            .map_err(ctx("job deadline"))?;
+        assert!(matches!(pacer.interrupted(), Some(JobOutcome::Failed { .. })));
+        pacer.deadline = tokio::time::Instant::now() + long;
+        assert!(pacer.interrupted().is_none());
+        control.cancelled.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(2), pacer.pause(long))
+            .await
+            .map_err(ctx("cancelled cooldown"))?;
+        assert!(matches!(pacer.interrupted(), Some(JobOutcome::Cancelled { .. })));
         Ok(())
     }
 

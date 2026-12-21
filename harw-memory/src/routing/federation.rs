@@ -1,0 +1,185 @@
+//! Bounded selectors and the final data-only projection for federated recall.
+//! This layer cannot open a store. Authority must be evaluated before a hit
+//! is loaded, including for repeated or equal-valued records.
+
+use std::{collections::BTreeSet, num::NonZeroU64};
+
+use harw_types::ContentDigest;
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
+
+use super::MemoryStorageScope;
+use crate::FactStore;
+
+pub const MAX_SELECTION: usize = 8;
+
+/// These two components are scoped to a trusted mount. Neither is a path.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordSelector {
+    pub space: String,
+    pub fact: String,
+}
+
+impl RecordSelector {
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        FactStore::is_valid_name(&self.space) && FactStore::is_valid_name(&self.fact)
+    }
+
+    /// Parse only exact selectors. Duplicates are removed stably, after
+    /// checking the raw count so repetition cannot evade the request limit.
+    #[must_use]
+    pub fn selection(request: &str) -> Option<Vec<Self>> {
+        let mut selected = Vec::new();
+        for (index, item) in request.split(',').enumerate() {
+            if index >= MAX_SELECTION {
+                return None;
+            }
+            let (space, fact) = item.split_once(':')?;
+            let selector = Self {
+                space: space.to_owned(),
+                fact: fact.to_owned(),
+            };
+            if !selector.valid() {
+                return None;
+            }
+            if !selected.contains(&selector) {
+                selected.push(selector);
+            }
+        }
+        Some(selected)
+    }
+}
+
+/// A verified hit retains local identity and source digest. Only the
+/// explicitly disclosable label, revision, time and text reach the model.
+pub struct AuthorizedEvidence {
+    pub scope: MemoryStorageScope,
+    pub namespace: String,
+    pub storage_node: String,
+    pub selector: RecordSelector,
+    pub revision: NonZeroU64,
+    pub updated: Timestamp,
+    pub digest: ContentDigest,
+    pub body: String,
+}
+
+/// Create one complete evidence set. No source is silently dropped to fit
+/// the budget. Equal text from distinct sources retains both attributions.
+/// Device-only and private spaces never enter the hosted transcript path.
+#[must_use]
+pub fn hosted_projection(
+    namespace: &str,
+    storage_node: &str,
+    evidence: &[AuthorizedEvidence],
+    max_bytes: usize,
+) -> Option<String> {
+    if namespace.trim().is_empty()
+        || storage_node.trim().is_empty()
+        || !(1..=MAX_SELECTION).contains(&evidence.len())
+    {
+        return None;
+    }
+    let mut seen = BTreeSet::new();
+    let mut records = Vec::with_capacity(evidence.len());
+    for hit in evidence {
+        let source = match hit.scope {
+            MemoryStorageScope::PersonalCloud => "personal",
+            MemoryStorageScope::Shared => "shared",
+            MemoryStorageScope::LegacyFacts(crate::FactScope::Project) => "project",
+            MemoryStorageScope::LegacyFacts(crate::FactScope::Global) => "profile",
+            _ => return None,
+        };
+        if hit.namespace != namespace
+            || hit.storage_node != storage_node
+            || !hit.selector.valid()
+            || !seen.insert(&hit.selector)
+            || hit.body.trim().is_empty()
+            || hit.body.len() > max_bytes
+            || hit.digest != ContentDigest::of(hit.body.as_bytes())
+        {
+            return None;
+        }
+        records.push(serde_json::json!({
+            "source": source,
+            "space": hit.selector.space,
+            "fact": hit.selector.fact,
+            "revision": hit.revision,
+            "updated": hit.updated,
+            "text": hit.body,
+        }));
+    }
+    let rendered = serde_json::to_string(&records).ok()?;
+    (rendered.len() <= max_bytes).then_some(rendered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hit(space: &str, body: &str) -> AuthorizedEvidence {
+        AuthorizedEvidence {
+            scope: MemoryStorageScope::PersonalCloud,
+            namespace: "one-instance".into(),
+            storage_node: "node".into(),
+            selector: RecordSelector {
+                space: space.into(),
+                fact: "coffee".into(),
+            },
+            revision: NonZeroU64::MIN,
+            updated: Timestamp::UNIX_EPOCH,
+            digest: ContentDigest::of(body.as_bytes()),
+            body: body.into(),
+        }
+    }
+
+    #[test]
+    fn exact_selectors_deduplicate_without_aliases_or_unbounded_input() {
+        let valid = RecordSelector::selection("a:x,b:x,a:x");
+        assert!(valid.is_some_and(|s| s.len() == 2 && s[0].space == "a" && s[1].space == "b"));
+        for invalid in [
+            "",
+            "a",
+            "a:",
+            "a:../x",
+            ":x",
+            "a:x,",
+            "a:x:1",
+            "a:x, b:y",
+            "a:*",
+            "A:x",
+            "a:x,a:x,a:x,a:x,a:x,a:x,a:x,a:x,a:x",
+        ] {
+            assert!(RecordSelector::selection(invalid).is_none());
+        }
+    }
+
+    #[test]
+    fn hosted_projection_preserves_provenance_and_refuses_partial_or_private_input() {
+        let mut hits = [hit("a", "yes"), hit("b", "no")];
+        let render =
+            |hits: &[AuthorizedEvidence], cap| hosted_projection("one-instance", "node", hits, cap);
+        assert!(
+            render(&hits, 4096).is_some_and(|s| s.contains(r#""space":"a""#)
+                && s.contains(r#""space":"b""#)
+                && !s.contains("one-instance"))
+        );
+        assert!(render(&hits, 10).is_none());
+        hits[1].namespace = "other".into();
+        assert!(render(&hits, 4096).is_none());
+        hits[1] = hit("a", "other revision");
+        assert!(render(&hits, 4096).is_none());
+        for scope in [
+            MemoryStorageScope::DeviceLocal,
+            MemoryStorageScope::PrivateLocal,
+        ] {
+            hits[1] = hit("b", "no");
+            hits[1].scope = scope;
+            assert!(render(&hits, 4096).is_none());
+        }
+        hits[1] = hit("b", "yes");
+        hits[1].body.push('!');
+        assert!(render(&hits, 4096).is_none());
+    }
+}

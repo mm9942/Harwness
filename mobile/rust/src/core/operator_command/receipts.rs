@@ -3,10 +3,12 @@
 use std::{
     fs::{self, File},
     io::{Read, Write},
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    os::{fd::AsFd, unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt}},
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
+use harw_fsutil::{OpenMode, ensure_owned_directory, open_beneath, open_dir_nofollow, read_dir_names, same_file_at};
 use harw_protocol::operator_command::{valid_profile_cwd, valid_selector};
 use harwness_sdk::{OperatorCommandClient, OperatorCommandReceipt, OperatorCommandStatus};
 use serde::{Deserialize, Serialize};
@@ -86,24 +88,26 @@ impl ReceiptStore {
         self.dir.join(format!("{id}.json"))
     }
 
-    fn ensure_dir(&self) -> Result<()> {
+    fn ensure_dir(&self) -> Result<File> {
         let parent = self.dir.parent().ok_or(Error::Storage)?;
         match fs::DirBuilder::new().mode(0o700).create(&self.dir) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(_) => return Err(Error::Storage),
         }
-        self.check_dir()?;
+        let directory = self.open_directory().map_err(|_| Error::Storage)?;
         // Flush the parent even if another run created the directory concurrently.
-        sync_dir(parent)
+        sync_dir(parent)?;
+        Ok(directory)
     }
 
-    fn check_dir(&self) -> Result<()> {
-        let metadata = fs::symlink_metadata(&self.dir).map_err(|_| Error::Storage)?;
-        if !metadata.is_dir() || metadata.permissions().mode() & 0o777 != 0o700 {
-            return Err(Error::Storage);
+    fn open_directory(&self) -> std::io::Result<File> {
+        let directory = File::from(open_dir_nofollow(&self.dir)?);
+        ensure_owned_directory(&directory)?;
+        if directory.metadata()?.permissions().mode() & 0o777 != 0o700 {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
         }
-        Ok(())
+        Ok(directory)
     }
 
     pub(super) fn save(&self, receipt: &StoredReceipt) -> Result<()> {
@@ -111,16 +115,20 @@ impl ReceiptStore {
         if contents.len() as u64 > MAX_RECORD_BYTES {
             return Err(Error::Storage);
         }
-        self.ensure_dir()?;
+        let directory = self.ensure_dir()?;
         let mut file = tempfile::NamedTempFile::new_in(&self.dir).map_err(|_| Error::Storage)?;
         file.as_file()
             .set_permissions(fs::Permissions::from_mode(0o600))
             .map_err(|_| Error::Storage)?;
         file.write_all(&contents).map_err(|_| Error::Storage)?;
         file.as_file().sync_all().map_err(|_| Error::Storage)?;
-        file.persist_noclobber(self.path(&receipt.id()))
+        let name = format!("{}.json", receipt.id());
+        let saved = file.persist_noclobber(self.path(&receipt.id()))
             .map_err(|_| Error::Storage)?;
-        sync_dir(&self.dir)
+        if !same_file_at(directory.as_fd(), Path::new(&name), &saved).map_err(|_| Error::Storage)? {
+            return Err(Error::Storage);
+        }
+        directory.sync_all().map_err(|_| Error::Storage)
     }
 
     pub(super) fn save_before<T>(
@@ -136,26 +144,30 @@ impl ReceiptStore {
         if !valid_id(id) {
             return Err(Error::Invalid);
         }
-        self.check_dir()?;
-        self.read(client, id)
+        let directory = self.open_directory().map_err(|_| Error::Storage)?;
+        Self::read(&directory, client, id).map(|(entry, _)| entry)
     }
 
-    fn read(&self, client: &OperatorCommandClient, id: &str) -> Result<StoredReceipt> {
-        let path = self.path(id);
-        let metadata = fs::symlink_metadata(&path).map_err(|_| Error::Storage)?;
+    fn read(directory: &File, client: &OperatorCommandClient, id: &str) -> Result<(StoredReceipt, Option<SystemTime>)> {
+        let name = format!("{id}.json");
+        let file = open_beneath(directory.as_fd(), Path::new(&name), OpenMode::read_only())
+            .map_err(|_| Error::Storage)?;
+        let metadata = file.metadata().map_err(|_| Error::Storage)?;
         if !metadata.is_file()
+            || metadata.uid() != directory.metadata().map_err(|_| Error::Storage)?.uid()
+            || metadata.nlink() != 1
             || metadata.permissions().mode() & 0o777 != 0o600
             || metadata.len() > MAX_RECORD_BYTES
         {
             return Err(Error::Storage);
         }
         let mut bytes = Vec::new();
-        File::open(path)
-            .map_err(|_| Error::Storage)?
-            .take(MAX_RECORD_BYTES + 1)
+        (&file).take(MAX_RECORD_BYTES + 1)
             .read_to_end(&mut bytes)
             .map_err(|_| Error::Storage)?;
-        if bytes.len() as u64 > MAX_RECORD_BYTES {
+        if bytes.len() as u64 > MAX_RECORD_BYTES || bytes.len() as u64 != metadata.len()
+            || !same_file_at(directory.as_fd(), Path::new(&name), &file).map_err(|_| Error::Storage)?
+        {
             return Err(Error::Storage);
         }
         let entry: StoredReceipt = serde_json::from_slice(&bytes).map_err(|_| Error::Storage)?;
@@ -166,23 +178,21 @@ impl ReceiptStore {
             return Err(Error::Storage);
         }
         client.validate_receipt(&entry.receipt()?)?;
-        Ok(entry)
+        Ok((entry, metadata.modified().ok()))
     }
 
     pub(super) fn entries(
         &self,
         client: &OperatorCommandClient,
     ) -> Result<Vec<MobileCommandReceipt>> {
-        let paths = match fs::read_dir(&self.dir) {
-            Ok(paths) => paths,
+        let directory = match self.open_directory() {
+            Ok(directory) => directory,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(_) => return Err(Error::Storage),
         };
-        self.check_dir()?;
         let mut entries = Vec::new();
-        for path in paths {
-            let path = path.map_err(|_| Error::Storage)?;
-            let name = path.file_name();
+        let mut unreadable = false;
+        for name in read_dir_names(directory.as_fd()).map_err(|_| Error::Storage)? {
             let Some(id) = name
                 .to_str()
                 .and_then(|name| name.strip_suffix(".json"))
@@ -190,14 +200,15 @@ impl ReceiptStore {
             else {
                 continue;
             };
-            match self.read(client, id) {
-                Ok(entry) => entries.push((
-                    path.metadata().ok().and_then(|m| m.modified().ok()),
-                    entry.summary(),
-                )),
+            match Self::read(&directory, client, id) {
+                Ok((entry, modified)) => entries.push((modified, entry.summary())),
                 Err(Error::ForeignSource) => {}
+                Err(Error::Storage) => unreadable = true,
                 Err(error) => return Err(error),
             }
+        }
+        if unreadable && entries.is_empty() {
+            return Err(Error::Storage);
         }
         entries
             .sort_by(|(time_a, a), (time_b, b)| time_b.cmp(time_a).then_with(|| a.id.cmp(&b.id)));

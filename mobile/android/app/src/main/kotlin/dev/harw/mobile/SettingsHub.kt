@@ -225,6 +225,9 @@ internal fun SettingsHub(
     onOpen: (SettingsRoute) -> Unit,
     diagnosticsConnection: HarwConnection = connection,
     diagnosticsLocal: Boolean = false,
+    protectDiagnostics: () -> Unit = {},
+    workspacePick: WorkspaceDocumentPick,
+    chooseWorkspaceFile: (WorkspaceDocument) -> Unit,
     localDisconnected: Boolean,
     disconnectLocal: () -> Unit,
 ) {
@@ -235,6 +238,14 @@ internal fun SettingsHub(
     }
     var modelsFolderOpen by remember { mutableStateOf(false) }
     var diagnosticsOpen by remember(diagnosticsConnection) { mutableStateOf(false) }
+    var workspaceOpen by remember(diagnosticsConnection) { mutableStateOf(false) }
+    LaunchedEffect(workspacePick.selected) {
+        if (workspacePick.selected != null && !diagnosticsLocal) {
+            protectDiagnostics()
+            workspaceOpen = true
+        }
+    }
+    var endpointOpen by remember(diagnosticsConnection) { mutableStateOf(false) }
     var modelsFolderRevision by remember { mutableStateOf(0) }
 
     Column(Modifier.fillMaxSize()) {
@@ -251,6 +262,9 @@ internal fun SettingsHub(
                 }
             }
             HubSection(stringResource(R.string.settings_hub_models_section)) {
+                HubRow(stringResource(R.string.personal_uia_title), stringResource(R.string.personal_uia_settings_hub), null) {
+                    onOpen(SettingsRoute.PersonalUia)
+                }
                 HubRow(stringResource(R.string.settings_hub_cloud_models), stringResource(R.string.settings_hub_cloud_models_detail), cloudBlock) {
                     onOpen(SettingsRoute.Models)
                 }
@@ -289,6 +303,12 @@ internal fun SettingsHub(
                 HubRow(stringResource(R.string.settings_hub_device_agents), stringResource(R.string.settings_hub_device_agents_detail), null) {
                     onOpen(SettingsRoute.Uias)
                 }
+                if (!diagnosticsLocal) HubRow(
+                    stringResource(R.string.workspace_reader_title), stringResource(R.string.workspace_reader_summary), null,
+                ) {
+                    protectDiagnostics()
+                    workspaceOpen = true
+                }
                 HubRow(stringResource(R.string.settings_hub_commands), stringResource(R.string.settings_hub_commands_detail), cloudBlock) {
                     onOpen(SettingsRoute.Commands)
                 }
@@ -314,6 +334,13 @@ internal fun SettingsHub(
                 HubRow(stringResource(R.string.settings_hub_share_diagnostics), stringResource(R.string.settings_hub_share_diagnostics_detail), null) {
                     shareDiagnostic(context, diagnosticReport(state, appVersionOf(context)))
                 }
+                if (!diagnosticsLocal) HubRow(
+                    stringResource(R.string.endpoint_title),
+                    stringResource(R.string.endpoint_summary), null,
+                ) {
+                    protectDiagnostics()
+                    endpointOpen = true
+                }
                 HubRow(stringResource(R.string.settings_hub_debug_log), stringResource(R.string.settings_hub_debug_log_detail), null) {
                     diagnosticsOpen = true
                 }
@@ -330,6 +357,12 @@ internal fun SettingsHub(
             onDismiss = { modelsFolderOpen = false },
             onChanged = { modelsFolderRevision++ },
         )
+    }
+    if (workspaceOpen && !diagnosticsLocal) {
+        WorkspaceReaderDialog(diagnosticsConnection, workspacePick, chooseWorkspaceFile) { workspaceOpen = false }
+    }
+    if (endpointOpen && !diagnosticsLocal) {
+        EndpointDialog(diagnosticsConnection) { endpointOpen = false }
     }
     if (diagnosticsOpen) {
         DiagnosticsPanel(diagnosticsConnection, diagnosticsLocal, onClose = { diagnosticsOpen = false })

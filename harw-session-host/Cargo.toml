@@ -24,7 +24,9 @@ harw-media = { path = "../harw-media" }
 base64 = "0.23.1"
 blake3 = { version = "1.8.7", features = ["zeroize"] }
 chacha20poly1305 = "0.11.0"
+crc32fast = "1.5.2"
 crypt_guard = { workspace = true }
+flate2 = { version = "1.1.10", default-features = false, features = ["rust_backend"] }
 zeroize = "1.9.0"
 # R18 D-A: gateway tool host. Executors and their vocabulary (`harw-tools`),
 # the gateway-side sandbox authority (`harw-authority`: `SandboxSpec`,

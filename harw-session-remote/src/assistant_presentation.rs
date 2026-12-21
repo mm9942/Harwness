@@ -8,7 +8,8 @@ use std::time::Duration;
 use harw_protocol::PortError;
 use harw_protocol::channel::{
     ASSISTANT_ACTIVITY_FEATURE, ASSISTANT_DISCOVERY_FEATURE, ASSISTANT_HISTORICAL_RECEIPT_FEATURE,
-    ASSISTANT_HISTORY_FEATURE, ASSISTANT_HISTORY_PART_FEATURE, ASSISTANT_PERSONA_REVISION_FEATURE,
+    ASSISTANT_HISTORY_FEATURE, ASSISTANT_HISTORY_OBSERVATION_FEATURE,
+    ASSISTANT_HISTORY_PART_FEATURE, ASSISTANT_PERSONA_REVISION_FEATURE,
     ASSISTANT_PRESENTATION_FEATURE, ASSISTANT_SUBMIT_FEATURE,
     ASSISTANT_SUBMIT_STATUS_FEATURE, ASSISTANT_WORK_DRIVER_ACTIVITY_FEATURE,
     AssistantPresentationRequest, MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES,
@@ -180,7 +181,7 @@ impl AssistantPresentationConnection {
             .await
     }
 
-    async fn call_channel<Q: Serialize, R: DeserializeOwned>(
+    pub(crate) async fn call_channel<Q: Serialize, R: DeserializeOwned>(
         &self,
         method: &'static str,
         query: &Q,
@@ -311,14 +312,24 @@ pub(crate) fn negotiated_connection(
 
 pub(crate) fn negotiated(ack: &HelloAck, offered: &ConnectOptions) -> bool {
     let mut legacy_features = None;
+    let mut without_observations = None;
     let required = match offered.features.as_slice() {
+        [feature] if feature == harw_protocol::channel::ASSISTANT_SETTINGS_FEATURE
+            || feature == harw_protocol::channel::ASSISTANT_WORKBENCH_FEATURE
+            || feature == harw_protocol::channel::ASSISTANT_LIFECYCLE_FEATURE => {
+            crate::assistant_conversation::SUBMIT_CAPS
+        }
         [feature] if feature == harw_protocol::channel::ASSISTANT_CYCLE_START_FEATURE => {
             crate::assistant_cycle_start::START_CAPS
         }
         [feature]
             if feature == ASSISTANT_PRESENTATION_FEATURE
+                || feature == harw_protocol::endpoint::FEATURE
                 || feature == ASSISTANT_ACTIVITY_FEATURE
                 || feature == ASSISTANT_WORK_DRIVER_ACTIVITY_FEATURE
+                || feature == harw_protocol::channel::ASSISTANT_INBOX_FEATURE
+                || feature == harw_protocol::channel::ASSISTANT_PERMISSIONS_FEATURE
+                || feature == harw_protocol::channel::ASSISTANT_SETUP_FEATURE
                 || feature == ASSISTANT_PERSONA_REVISION_FEATURE
                 || feature == ASSISTANT_HISTORY_FEATURE
                 || feature == ASSISTANT_SUBMIT_STATUS_FEATURE =>
@@ -339,6 +350,25 @@ pub(crate) fn negotiated(ack: &HelloAck, offered: &ConnectOptions) -> bool {
         [history, submit] if history == ASSISTANT_HISTORY_FEATURE && submit == ASSISTANT_SUBMIT_FEATURE => {
             crate::assistant_conversation::SUBMIT_CAPS
         }
+        [history, part, observed]
+            if history == ASSISTANT_HISTORY_FEATURE
+                && part == ASSISTANT_HISTORY_PART_FEATURE
+                && observed == ASSISTANT_HISTORY_OBSERVATION_FEATURE =>
+        {
+            legacy_features = Some(&offered.features[..1]);
+            without_observations = Some(&offered.features[..2]);
+            ClientCaps::OBSERVE
+        }
+        [history, submit, part, observed]
+            if history == ASSISTANT_HISTORY_FEATURE
+                && submit == ASSISTANT_SUBMIT_FEATURE
+                && part == ASSISTANT_HISTORY_PART_FEATURE
+                && observed == ASSISTANT_HISTORY_OBSERVATION_FEATURE =>
+        {
+            legacy_features = Some(&offered.features[..2]);
+            without_observations = Some(&offered.features[..3]);
+            crate::assistant_conversation::SUBMIT_CAPS
+        }
         [history, submit, part]
             if history == ASSISTANT_HISTORY_FEATURE
                 && submit == ASSISTANT_SUBMIT_FEATURE
@@ -354,7 +384,9 @@ pub(crate) fn negotiated(ack: &HelloAck, offered: &ConnectOptions) -> bool {
     ack.host_epoch != 0
         && offered.requested_caps == Some(required)
         && ack.granted == required
-        && (ack.features == offered.features || Some(ack.features.as_slice()) == legacy_features)
+        && (ack.features == offered.features
+            || Some(ack.features.as_slice()) == legacy_features
+            || Some(ack.features.as_slice()) == without_observations)
 }
 
 fn require_target(
@@ -429,6 +461,7 @@ fn validate_reply(
 mod tests {
     mod discovery;
     mod persona_revision;
+    mod setup;
 
     use futures_util::{SinkExt, StreamExt};
     use harw_protocol::session_wire::{HelloParams, SESSION_WIRE_MINOR};

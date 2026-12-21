@@ -1,0 +1,264 @@
+//! Single-use researcher-web executor for an exact, previously approved
+//! public URL. No browser, discovery, cookies, proxy, redirects, process cache
+//! or model context. The search term stays local.
+
+use std::{
+    future::{Future, ready},
+    path::Path,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll, Waker},
+    time::Duration,
+};
+
+use harw_egress::{EgressPolicy, EgressUrl, build_client};
+use harw_memory::facts::redact;
+use harw_ops::workbench::agenda::{
+    Gap, MAX_WEB_BYTES, Measurement, Observation, WEB_TIMEOUT_SECS, measure,
+};
+use harw_tool_web::fetch::{OutputFormat, check_content_type, render};
+use harw_types::ContentDigest;
+use jiff::Timestamp;
+use reqwest::{Response, StatusCode, header};
+
+fn approved_url(role: &EgressPolicy, raw: &str) -> Result<EgressUrl, Gap> {
+    let checked = role.check_url(raw).map_err(|_| Gap::Refused)?;
+    let url = checked.as_url();
+    if !checked.is_https()
+        || checked.port() != 443
+        || !harw_authority::is_public_dns_name(&checked.host_str())
+        || raw.len() > 2048
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || raw.contains('\\')
+        || raw.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        || (url.as_str() != raw && url.as_str().strip_suffix('/') != Some(raw))
+        || redact(raw) != raw
+    {
+        return Err(Gap::Refused);
+    }
+    Ok(checked)
+}
+
+/// Trusted profile layers only. Never infer unattended egress from a general
+/// allow-list, a model approval mode, session approvals or user note contents.
+pub(super) fn authorize(home: &Path, profile_name: &str, raw: &str) -> Result<EgressUrl, Gap> {
+    let profile = harw_home::profile_dir(home, profile_name).map_err(|_| Gap::Refused)?;
+    let config =
+        harw_config::discover_config(&[home.to_path_buf(), profile]).map_err(|_| Gap::Refused)?;
+    let role =
+        harw_registry_defaults::researcher_web_policy(&config.network).map_err(|_| Gap::Refused)?;
+    approved_url(&role, raw)
+}
+
+type ResponseFuture = Pin<Box<dyn Future<Output = reqwest::Result<Response>> + Send>>;
+
+pub(super) struct Started {
+    response: ResponseFuture,
+    url: String,
+    host: String,
+    term: String,
+}
+
+/// Admit exactly one request under the live owner, source and JobStore lease
+/// fences. Poll once here so dispatch is inside the guards. The caller drops
+/// them before awaiting DNS/TLS/response work and rechecks at publication.
+pub(super) fn begin(home: &Path, profile: &str, url: &str, term: &str) -> Result<Started, Gap> {
+    let approved = authorize(home, profile, url)?;
+    if approved.as_url().as_str() != url {
+        return Err(Gap::Refused);
+    }
+    let host = approved.host_str();
+    let policy = Arc::new(EgressPolicy::new(vec![host.clone()], false).map_err(|_| Gap::Refused)?);
+    let target = policy.check_url(url).map_err(|_| Gap::Refused)?;
+    let client = build_client(policy).map_err(|_| Gap::Unreachable)?;
+    let mut response: ResponseFuture = Box::pin(
+        client
+            .get(target.as_url().clone())
+            .header(header::CACHE_CONTROL, "no-cache, no-store")
+            .header(header::PRAGMA, "no-cache")
+            .header(header::ACCEPT_ENCODING, "identity")
+            .header(
+                header::ACCEPT,
+                "text/html, text/plain, text/markdown, application/json",
+            )
+            .timeout(Duration::from_secs(WEB_TIMEOUT_SECS))
+            .send(),
+    );
+    if let Poll::Ready(result) = response
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+    {
+        response = Box::pin(ready(result));
+    }
+    Ok(Started {
+        response,
+        url: url.to_owned(),
+        host,
+        term: term.to_owned(),
+    })
+}
+
+impl Started {
+    pub(super) async fn observe(self) -> Observation {
+        match tokio::time::timeout(Duration::from_secs(WEB_TIMEOUT_SECS), self.read()).await {
+            Ok(Ok(evidence)) => Observation::Measured(evidence),
+            Ok(Err(reason)) => Observation::Unavailable(reason),
+            Err(_) => Observation::Unavailable(Gap::Timeout),
+        }
+    }
+
+    async fn read(self) -> Result<Measurement, Gap> {
+        let mut response = self.response.await.map_err(request_error)?;
+        if response.url().as_str() != self.url {
+            return Err(Gap::Redirect);
+        }
+        let media = check_response(response.status(), response.headers(), &self.host)?;
+        let last_modified = response
+            .headers()
+            .get(header::LAST_MODIFIED)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(request_error)? {
+            if bytes.len().saturating_add(chunk.len()) > MAX_WEB_BYTES {
+                return Err(Gap::TooLarge);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let observed_at = Timestamp::now();
+        tokio::task::spawn_blocking(move || {
+            let text = std::str::from_utf8(&bytes).map_err(|_| Gap::Unsupported)?;
+            // Markdown keeps heading and paragraph boundaries for matching.
+            // Neither the links nor any text in the result are executed.
+            let rendered =
+                render(text, &media, OutputFormat::Markdown).map_err(|_| Gap::Unsupported)?;
+            measure(
+                &self.url,
+                &self.term,
+                observed_at,
+                &media,
+                last_modified.as_deref(),
+                ContentDigest::of(&bytes),
+                &rendered,
+            )
+        })
+        .await
+        .map_err(|_| Gap::Interrupted)?
+    }
+}
+
+fn request_error(error: reqwest::Error) -> Gap {
+    if error.is_timeout() {
+        Gap::Timeout
+    } else {
+        Gap::Unreachable
+    }
+}
+
+fn check_response(
+    status: StatusCode,
+    headers: &header::HeaderMap,
+    host: &str,
+) -> Result<String, Gap> {
+    match status {
+        StatusCode::OK => {}
+        StatusCode::NOT_MODIFIED => return Err(Gap::Stale),
+        StatusCode::NOT_FOUND | StatusCode::GONE => return Err(Gap::Gone),
+        status if status.is_redirection() => return Err(Gap::Redirect),
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return Err(Gap::Refused),
+        _ => return Err(Gap::Unreachable),
+    }
+    if headers.get("age").is_some_and(|age| age.as_bytes() != b"0")
+        || headers.contains_key("warning")
+    {
+        return Err(Gap::Stale);
+    }
+    if headers
+        .get(header::CONTENT_ENCODING)
+        .is_some_and(|v| v.as_bytes() != b"identity")
+        || headers.contains_key(header::CONTENT_DISPOSITION)
+    {
+        return Err(Gap::Unsupported);
+    }
+    if headers.get(header::CONTENT_LENGTH).is_some_and(|len| {
+        len.to_str()
+            .ok()
+            .and_then(|len| len.parse::<usize>().ok())
+            .is_none_or(|len| len > MAX_WEB_BYTES)
+    }) {
+        return Err(Gap::TooLarge);
+    }
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .ok_or(Gap::Unsupported)?;
+    let media = check_content_type(content_type, host).map_err(|_| Gap::Unsupported)?;
+    if !matches!(
+        media.as_str(),
+        "text/html" | "application/xhtml+xml" | "text/plain" | "text/markdown" | "application/json"
+    ) {
+        return Err(Gap::Unsupported);
+    }
+    Ok(media)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{TestResult, ctx};
+
+    #[test]
+    fn exact_public_https_only_even_when_general_egress_is_open() -> TestResult {
+        let restricted =
+            EgressPolicy::new(vec!["docs.rs".to_owned()], false).map_err(ctx("role"))?;
+        assert!(approved_url(&restricted, "https://docs.rs/example/").is_ok());
+        assert!(approved_url(&restricted, "https://docs.rs.evil.com/").is_err());
+        let open = restricted.with_open_public(true);
+        for raw in [
+            "http://docs.rs/",
+            "https://localhost/",
+            "https://127.0.0.1/",
+            "https://[::1]/",
+            "https://intranet/",
+            "https://docs.rs:8443/",
+            "https://u:pass@docs.rs/",
+            "https://docs.rs/page?token=abc",
+            "https://docs.rs/page#secret",
+            "https://docs.rs/a/../b",
+        ] {
+            assert_eq!(approved_url(&open, raw).err(), Some(Gap::Refused));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn redirected_oversized_and_stale_answers_are_never_evidence() {
+        let mut headers = header::HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("text/html"),
+        );
+        let check =
+            |status, headers: &header::HeaderMap| check_response(status, headers, "docs.rs");
+        assert!(check(StatusCode::OK, &headers).is_ok());
+        assert_eq!(
+            check(StatusCode::TEMPORARY_REDIRECT, &headers),
+            Err(Gap::Redirect)
+        );
+        assert_eq!(
+            check(StatusCode::PARTIAL_CONTENT, &headers),
+            Err(Gap::Unreachable)
+        );
+        assert_eq!(check(StatusCode::NOT_MODIFIED, &headers), Err(Gap::Stale));
+        headers.insert(
+            header::CONTENT_LENGTH,
+            header::HeaderValue::from_static("262145"),
+        );
+        assert_eq!(check(StatusCode::OK, &headers), Err(Gap::TooLarge));
+        headers.insert("age", header::HeaderValue::from_static("375"));
+        assert_eq!(check(StatusCode::OK, &headers), Err(Gap::Stale));
+    }
+}

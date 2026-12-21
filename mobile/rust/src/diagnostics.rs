@@ -9,6 +9,9 @@ use std::{
 use harw_protocol::TurnEvent;
 use harw_types::TurnId;
 
+#[cfg(feature = "onion")]
+mod remote;
+
 pub const MAX_EVENTS: usize = 256;
 pub const MAX_EXPORT_BYTES: usize = 64 * 1024;
 pub const MAX_TRACE_DURATION: Duration = Duration::from_secs(10 * 60);
@@ -439,6 +442,8 @@ impl Entry {
 /// Synchronization and the explicit policy for when to reveal/share an export
 /// belong to its owner; this type never writes files, logs, or emits I/O.
 pub struct DiagnosticRing {
+    #[cfg(feature = "onion")]
+    remote: Option<remote::Window>,
     entries: VecDeque<Entry>,
     max_events: usize,
     max_event_bytes: usize,
@@ -460,6 +465,8 @@ impl DiagnosticRing {
     /// the header alone; zero event capacity is allowed.
     pub fn with_limits(events: usize, export_bytes: usize) -> Self {
         Self {
+            #[cfg(feature = "onion")]
+            remote: None,
             entries: VecDeque::new(),
             max_events: events.min(MAX_EVENTS),
             max_event_bytes: export_bytes.clamp(EXPORT_HEADER_MAX_BYTES, MAX_EXPORT_BYTES)
@@ -487,6 +494,10 @@ impl DiagnosticRing {
 
     pub fn level(&mut self, domain: Domain, elapsed: Duration) -> Level {
         let now = self.advance_clock(elapsed);
+        #[cfg(feature = "onion")]
+        if self.remote.as_ref().is_some_and(|window| window.tracing(domain, now)) {
+            return Level::Trace;
+        }
         let setting = &mut self.settings[domain.index()];
         if setting.trace_until.is_some_and(|until| now < until) {
             return Level::Trace;
@@ -508,6 +519,10 @@ impl DiagnosticRing {
     ) -> RecordResult {
         if !self.level(event.domain(), elapsed).accepts(severity) {
             return RecordResult::Filtered;
+        }
+        #[cfg(feature = "onion")]
+        if let Some(window) = self.remote.as_mut() {
+            window.record(self.last_elapsed, event);
         }
         let Some(number) = self.last_number.checked_add(1) else {
             self.count_drop();
@@ -559,6 +574,10 @@ impl DiagnosticRing {
     /// Remove retained events and reset the drop count, without reusing event
     /// numbers or changing the user's selected levels.
     pub fn clear(&mut self) {
+        #[cfg(feature = "onion")]
+        if let Some(window) = self.remote.as_mut() {
+            window.clear();
+        }
         self.entries.clear();
         self.event_bytes = 0;
         self.dropped = 0;

@@ -165,6 +165,15 @@ pub struct IsolatedOnionPair {
 }
 
 impl IsolatedOnionPair {
+    /// Read-only watches for owners which must fence work to both launches.
+    #[must_use]
+    pub fn initial_statuses(&self) -> (
+        tokio::sync::watch::Receiver<super::OnionPublisherStatus>,
+        tokio::sync::watch::Receiver<super::OnionPublisherStatus>,
+    ) {
+        (self.client.status(), self.internal.status())
+    }
+
     /// Stop dispatching new streams, request both shutdowns and await them.
     pub async fn shutdown(self) {
         self.accepting.store(false, Ordering::Release);

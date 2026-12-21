@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_notes_entry">Notes et planification</string>
+    <string name="uia_notes_uncertain">La modification est incertaine. Rechargez la note et vérifiez sa version avant de la modifier.</string>
+    <string name="uia_notes_expired">Vérification expirée. Rechargez une version à jour.</string>
+    <string name="uia_notes_writing">En attente de confirmation…</string>
+    <string name="uia_notes_policy">Autorisation %1$s · partage %2$s</string>
+    <string name="uia_notes_write">Vous pouvez modifier vos notes non protégées.</string>
+    <string name="uia_notes_read">Accès en lecture seule</string>
+    <string name="uia_notes_lifetime">La vérification expire dans %1$s s. Le texte non enregistré est alors effacé, comme au verrouillage.</string>
+    <string name="uia_notes_discard_prompt">Abandonner le texte non enregistré ?</string>
+    <string name="uia_notes_confirm_new">Créer la note %1$s ?</string>
+    <string name="uia_notes_confirm_change">Remplacer le texte de %1$s en version %2$s ?</string>
+    <string name="uia_notes_confirm_delete">Supprimer la note %1$s en version %2$s ? Son identifiant ne pourra plus être réutilisé.</string>
+    <string name="uia_notes_id">Identifiant de la note</string>
+    <string name="uia_notes_id_rule">Utilisez 1 à 80 caractères parmi A–Z, a–z, chiffres, tirets ou tirets bas. Commencez par une lettre ou un chiffre.</string>
+    <string name="uia_notes_text_rule">Saisissez jusqu’à 16 Kio en UTF-8. Seuls les tabulations et retours à la ligne sont acceptés comme caractères de contrôle.</string>
+    <string name="uia_notes_save">Vérifier avant enregistrement</string>
+    <string name="uia_notes_delete">Vérifier avant suppression</string>
+    <string name="uia_notes_back">Retour aux notes</string>
+    <string name="uia_notes_discard">Abandonner</string>
+    <string name="uia_notes_confirm">Confirmer la modification</string>
+    <string name="uia_notes_content">Contenu de la note</string>
+    <string name="uia_notes_revision">%1$s · version %2$s</string>
+    <string name="uia_notes_by_assistant">Assistant · %1$s</string>
+    <string name="uia_notes_by_owner">Propriétaire · %1$s</string>
+    <string name="uia_notes_archived">Archivée</string>
+    <string name="uia_notes_pinned">Épinglée</string>
+    <string name="uia_notes_locked">Protégée · lecture seule</string>
+    <string name="uia_notes_conflict_unavailable">La note %1$s a changé ou n’est plus disponible. Rechargez la liste.</string>
+    <string name="uia_notes_conflict">La note %1$s est maintenant en version %2$s. Rechargez-la pour vérifier la modification.</string>
+    <string name="uia_notes_deleted">Note %1$s supprimée · version %2$s</string>
+    <string name="uia_notes_saved">Note %1$s enregistrée · version %2$s</string>
+    <string name="uia_notes_replay">Le serveur a confirmé une modification antérieure.</string>
+    <string name="uia_notes_later">La version actuelle est %1$s. Rechargez-la pour la vérifier.</string>
+    <string name="uia_notes_protected">La note %1$s est protégée contre les modifications à distance.</string>
+    <string name="uia_notes_search">Rechercher des notes</string>
+    <string name="uia_notes_search_rule">Utilisez une seule ligne de 256 octets UTF-8 au maximum.</string>
+    <string name="uia_notes_include_archived">Inclure les notes archivées</string>
+    <string name="uia_notes_fetch">Charger les notes</string>
+    <string name="uia_notes_new">Nouvelle note</string>
+    <string name="uia_notes_filter_pending">Chargez les notes pour appliquer ces filtres.</string>
+    <string name="uia_notes_empty">Aucune note correspondante.</string>
+    <string name="uia_notes_open">Ouvrir %1$s</string>
+    <string name="uia_notes_next_page">Page suivante</string>
+</resources>

@@ -422,6 +422,8 @@ pub struct AttemptCgroup {
     /// The delegated cgroup root, hierarchy-relative (e.g. `/harw.slice`),
     /// the direct parent of the attempt cgroup.
     pub delegated_root: String,
+    /// Optional boot, scope and kernel-id equality key captured at launch.
+    pub observation: Option<harw_types::ContentDigest>,
 }
 
 /// Most attested attempt cgroups the host port holds at once (attempts
@@ -448,16 +450,16 @@ struct AttemptCgroups {
 #[derive(Debug, Default)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct AttestedLedger {
-    roots: HashMap<String, String>,
+    roots: HashMap<String, (String, Option<harw_types::ContentDigest>)>,
     order: VecDeque<String>,
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl AttemptCgroups {
     /// Records that `attempt_id` runs in its own cgroup below `root`.
-    fn record(&self, attempt_id: &str, root: String) {
+    fn record(&self, attempt_id: &str, root: String, observation: Option<harw_types::ContentDigest>) {
         let mut ledger = self.attested.lock().unwrap_or_else(PoisonError::into_inner);
-        if ledger.roots.insert(attempt_id.to_owned(), root).is_some() {
+        if ledger.roots.insert(attempt_id.to_owned(), (root, observation)).is_some() {
             return;
         }
         ledger.order.push_back(attempt_id.to_owned());
@@ -477,11 +479,12 @@ impl AttemptCgroups {
     /// Takes the attestation of `attempt_id`, if any.
     fn take(&self, attempt_id: &str) -> Option<AttemptCgroup> {
         let mut ledger = self.attested.lock().unwrap_or_else(PoisonError::into_inner);
-        let delegated_root = ledger.roots.remove(attempt_id)?;
+        let (delegated_root, observation) = ledger.roots.remove(attempt_id)?;
         ledger.order.retain(|id| id != attempt_id);
         Some(AttemptCgroup {
             attempt_id: attempt_id.to_owned(),
             delegated_root,
+            observation,
         })
     }
 
@@ -1256,7 +1259,9 @@ impl HostCommandExecutor {
             ctx.attempt_id.as_str(),
             observed,
         ) {
-            self.cgroups.record(ctx.attempt_id.as_str(), root);
+            let observation = started.identity.as_ref()
+                .and_then(|identity| executor.observed_cgroup(ctx, identity));
+            self.cgroups.record(ctx.attempt_id.as_str(), root, observation);
         }
     }
 
@@ -2283,13 +2288,15 @@ mod cgroup_attestation_tests {
     #[test]
     fn an_attestation_is_collected_once_and_only_for_its_attempt() {
         let ledger = AttemptCgroups::default();
-        ledger.record("a-e1", "/harw.slice".to_owned());
+        let observation = Some(harw_types::ContentDigest::of(b"launch"));
+        ledger.record("a-e1", "/harw.slice".to_owned(), observation);
         assert_eq!(ledger.take("b-e1"), None);
         assert_eq!(
             ledger.take("a-e1"),
             Some(AttemptCgroup {
                 attempt_id: "a-e1".to_owned(),
                 delegated_root: "/harw.slice".to_owned(),
+                observation,
             })
         );
         assert_eq!(ledger.take("a-e1"), None, "never handed out twice");
@@ -2299,7 +2306,7 @@ mod cgroup_attestation_tests {
     fn a_full_ledger_evicts_the_oldest_attestation() {
         let ledger = AttemptCgroups::default();
         for index in 0..=MAX_ATTESTED_CGROUPS {
-            ledger.record(&format!("a{index}-e1"), "/harw.slice".to_owned());
+            ledger.record(&format!("a{index}-e1"), "/harw.slice".to_owned(), None);
         }
         assert_eq!(ledger.len(), MAX_ATTESTED_CGROUPS);
         assert_eq!(ledger.take("a0-e1"), None, "the oldest went first");

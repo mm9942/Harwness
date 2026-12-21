@@ -340,7 +340,19 @@ impl GatewayCoreFactory {
                 .map(|admission| admission.principal_with_ceiling(self.tier))
                 .unwrap_or_else(|| crate::runtime_entry::local_principal(IngressSurface::Tui)),
         );
-        let assembly = RuntimeAssembly::builder(spec)
+        #[cfg(all(target_os = "linux", feature = "eop-dual-plane"))]
+        let spec = crate::gateway::attach_remote_child(spec, session_id, admission, self.tier)
+            .map_err(runtime)?;
+        // A hosted embedded UIA may have a narrower tool surface than
+        // ordinary SessionHost. Its manifest remains an upper bound.
+        let registry_profile = spec.embedded.as_ref().map_or(
+            harw_registry_defaults::RegistryProfile::Full,
+            |agent| harw_runtime::EntryProfile::for_embedded(agent.rights()).registry_profile,
+        );
+        let builder = RuntimeAssembly::builder(spec);
+        #[cfg(all(target_os = "linux", any(feature = "eop-client-gateway", feature = "eop-dual-plane")))]
+        let builder = builder.embedded_transport(crate::embedded_uia::profiled::gateway_profile());
+        let assembly = builder
             .model(ModelSource::Override(Arc::clone(&self.model)))
             .stores(RuntimeStores {
                 state_store: Arc::clone(&self.store),
@@ -353,7 +365,7 @@ impl GatewayCoreFactory {
             // ceiling is cut, never widened.
             .narrowing(RuntimeNarrowing {
                 write_scope: harw_authority::FileWriteScope::workspace(),
-                registry_profile: harw_registry_defaults::RegistryProfile::Full,
+                registry_profile,
                 identity: harw_registry_defaults::IdentityOverrides::default(),
                 permissions: permissions_for_tier(admission.map_or(self.tier, |admission| {
                     self.tier.min(admission.maximum_tier())

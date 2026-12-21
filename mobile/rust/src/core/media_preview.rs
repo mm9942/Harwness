@@ -178,7 +178,7 @@ impl MobileCore {
                     if !shared.state().same_link(&link) {
                         return Ok(MobileMediaPreview::Offline);
                     }
-                    let reply = link.request(
+                    let reply = link.domain_request(
                         link.backend.port().session_media_preview(params.clone()),
                     ).await?;
                     if !shared.state().same_link(&link) {

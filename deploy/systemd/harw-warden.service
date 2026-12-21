@@ -42,7 +42,9 @@
 # are --cgroup-root and the StateDirectory (nonce ledger, action ledger, hold
 # timers, containment records; PL-100 WP 3.1, threat B24). In the
 # containment index /run/harw-warden/holds the warden may only list, create
-# and remove marker files (no symlinks, no directories).
+# and remove marker files. A separate setgid readback/ directory created
+# by tmpfiles receives bounded redacted native rule observations under the
+# same file operations. No symlinks or directory creation are permitted.
 #
 # Containment markers (owner review 4505015305): every freeze creates an
 # empty file /run/harw-warden/holds/<kernel id of the cgroup> before it

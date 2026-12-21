@@ -215,6 +215,8 @@ impl Fixture {
         }
         let catalog = Arc::new(PersonalUiaCatalog::open(&catalog_path)?);
         catalog.compare_and_set(None, &PersonalUiaRecord {
+            created_at: None,
+            lifecycle: Default::default(),
             instance: instance.key.clone(),
             coordinator_node: instance.coordinator.node.clone(),
             coordinator_key: instance.coordinator.key_fingerprint,

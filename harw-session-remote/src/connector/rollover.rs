@@ -546,6 +546,10 @@ impl ManagedOnionRollover {
             ClientChannel::Files => b"files".as_slice(),
             ClientChannel::Dod => b"dod".as_slice(),
             ClientChannel::Assistant => b"assistant-presentation".as_slice(),
+            ClientChannel::Endpoint => b"endpoint-diagnostics".as_slice(),
+            domain if domain.domain_route().is_some() => {
+                domain.domain_route().ok_or(RolloverError::Unsupported)?.1.as_bytes()
+            }
             _ => return Err(RolloverError::Unsupported),
         };
         let enrollment = self.store.enrollment();

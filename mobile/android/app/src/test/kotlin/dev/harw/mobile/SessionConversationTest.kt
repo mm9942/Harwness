@@ -26,11 +26,11 @@ class SessionConversationTest {
     @Test
     fun asyncReplyStatusNeverInventsThinkingOrStreaming() {
         assertNull(chatReplyStatus(attached = true, running = false, hasReplyText = false, reloading = false, approval = false))
-        assertEquals("Antwort wird erstellt … Noch kein Antworttext empfangen.", chatReplyStatus(true, true, false, false, false))
-        assertEquals("Antwort wird gestreamt …", chatReplyStatus(true, true, true, false, false))
-        assertEquals("Wartet auf Freigabe.", chatReplyStatus(true, true, false, false, true))
-        assertEquals("Antwortstatus wird abgeglichen …", chatReplyStatus(false, true, true, false, false))
-        assertEquals("Antwort wird nachgeladen …", chatReplyStatus(false, false, false, true, false))
+        assertEquals(R.string.live_chat_generating, chatReplyStatus(true, true, false, false, false))
+        assertEquals(R.string.live_chat_streaming, chatReplyStatus(true, true, true, false, false))
+        assertEquals(R.string.live_chat_pending, chatReplyStatus(true, true, false, false, true))
+        assertEquals(R.string.live_chat_sync, chatReplyStatus(false, true, true, false, false))
+        assertEquals(R.string.live_chat_reloading, chatReplyStatus(false, false, false, true, false))
     }
 
     @Test
@@ -151,7 +151,7 @@ class SessionConversationTest {
             assertNotNull(holderBannerText(result, holder(kind)))
             assertNotNull(holderBadge(holder(kind)))
         }
-        assertTrue(holderBannerText(ConversationAccess.HeldElsewhere, holder(MobileHolderKind.TUI))!!.contains("Terminal"))
+        assertEquals(R.string.live_chat_terminal_lock, holderBannerText(ConversationAccess.HeldElsewhere, holder(MobileHolderKind.TUI)))
     }
 
     @Test
@@ -159,15 +159,15 @@ class SessionConversationTest {
         val gateway = holder(MobileHolderKind.GATEWAY)
         assertEquals(ConversationAccess.RunningOnGateway, access(holder = gateway, turnRunning = false))
         assertEquals(ConversationAccess.Writable, access(holder = gateway, turnRunning = true))
-        assertEquals("Läuft auf Gateway", holderBadge(gateway))
+        assertEquals(R.string.live_chat_on_gateway, holderBadge(gateway))
     }
 
     @Test
     fun serverReadOnlyIsReadOnlyState() {
         val result = access(canSubmit = false)
         assertEquals(ConversationAccess.ReadOnly, result)
-        assertTrue(composerHint(result).startsWith("Nur lesen"))
-        assertEquals("Nachricht an Harw", composerHint(ConversationAccess.Writable))
+        assertEquals(R.string.live_chat_readonly, composerHint(result))
+        assertEquals(R.string.live_chat_compose, composerHint(ConversationAccess.Writable))
     }
 
     @Test
@@ -210,15 +210,15 @@ class SessionConversationTest {
     fun modelChipLabelPrefersLive() {
         assertEquals("l", modelChipLabel("s", "l"))
         assertEquals("s", modelChipLabel("s", null))
-        assertEquals("Modell", modelChipLabel(null, null))
+        assertNull(modelChipLabel(null, null))
     }
 
     @Test
     fun modelChipBlockReasons() {
-        assertEquals("Session nicht live", modelChipBlock(support(), active = false))
-        assertEquals(NO_MANAGE_TEXT, modelChipBlock(null, active = true))
-        assertEquals(NO_MANAGE_TEXT, modelChipBlock(support(manage = false), active = true))
-        assertEquals("Modellwechsel braucht Profil Voll", modelChipBlock(support(control = false), active = true))
+        assertEquals(R.string.live_chat_not_active, modelChipBlock(support(), active = false))
+        assertEquals(R.string.live_chat_no_manage, modelChipBlock(null, active = true))
+        assertEquals(R.string.live_chat_no_manage, modelChipBlock(support(manage = false), active = true))
+        assertEquals(R.string.live_chat_no_control, modelChipBlock(support(control = false), active = true))
         assertNull(modelChipBlock(support(control = true), active = true))
     }
 

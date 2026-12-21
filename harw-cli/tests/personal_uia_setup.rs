@@ -590,6 +590,9 @@ fn messaging_grant(instance: &str) -> [&str; 7] {
     ]
 }
 
+#[path = "personal_uia_setup/lifecycle.rs"]
+mod lifecycle;
+
 #[tokio::test]
 async fn owner_messaging_until_revoked_binds_lifetime_and_revision_to_review() -> TestResult {
     let temp = tempfile::tempdir()?;

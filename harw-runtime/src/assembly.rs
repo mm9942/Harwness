@@ -225,6 +225,17 @@ pub struct TurnLimits {
 }
 
 impl TurnLimits {
+    // The ordinary embedded budget uses the tool count to cap model
+    // rounds. A mounted worker has an independent, one-round permit.
+    fn for_native_worker(mut budget: RootBudget, configured_rounds: u32) -> (RootBudget, Self) {
+        budget.max_model_rounds = configured_rounds.min(1);
+        let limits = Self {
+            max_tool_calls: 0,
+            ..Self::from_root_budget(&budget)
+        };
+        (budget, limits)
+    }
+
     /// Die durchsetzbare Form für den Turn-Loop von `harw-core`.
     #[must_use]
     pub const fn to_core(&self) -> harw_core::turn_loop::TurnLimits {
@@ -1446,6 +1457,7 @@ fn root_identity(spec: &RuntimeSpec, narrowing: Option<&RuntimeNarrowing>) -> Id
 pub struct RuntimeAssemblyBuilder {
     spec: RuntimeSpec,
     personal_selection: Option<PersonalAssemblySelection>,
+    personal_driver: Option<Arc<dyn harw_ops::work_driver::personal::PersonalDriverControl>>,
     personal_work: Option<(
         harw_protocol::uia::DefinitionRef,
         ProviderId,
@@ -1564,6 +1576,17 @@ impl RuntimeAssemblyBuilder {
         admission: crate::model::PersonalWorkAdmission,
     ) -> Self {
         self.personal_work = Some((definition, provider, model, admission));
+        self
+    }
+
+    /// Bind one local Personal Work root to its own job custody. Other
+    /// sessions and detached workers never inherit this authorization.
+    #[must_use]
+    pub fn personal_driver_control(
+        mut self,
+        control: Option<Arc<dyn harw_ops::work_driver::personal::PersonalDriverControl>>,
+    ) -> Self {
+        self.personal_driver = control;
         self
     }
 
@@ -1889,6 +1912,7 @@ impl RuntimeAssemblyBuilder {
             spec,
             mut personal_selection,
             personal_work,
+            personal_driver,
             deployment_profile,
             embedded_transport,
             model,
@@ -1932,6 +1956,13 @@ impl RuntimeAssemblyBuilder {
                 detail: "personal composition requires an isolated named UIA root".to_owned(),
             });
         }
+        if personal_driver.as_ref().is_some_and(|control|
+            personal_work.is_none() || root_session_id.as_ref() != Some(control.session()))
+        {
+            return Err(RuntimeError::Trust {
+                detail: "personal WorkDriver control requires the exact work root".into(),
+            });
+        }
         if personal_work.is_some()
             && (personal_compose
                 || spec.entry != EntryKind::Tui
@@ -1966,6 +1997,32 @@ impl RuntimeAssemblyBuilder {
             crate::deployment::admit_local_assembly(deployment_profile)?;
         }
         crate::deployment::admit_embedded_agent_transport(spec.embedded.as_deref(), embedded_transport)?;
+        let network_worker = matches!(embedded_transport, Some(
+            crate::deployment::TransportProfile::AgentOutbound
+            | crate::deployment::TransportProfile::AgentPeer
+        ));
+        let isolated_context = personal_compose || network_worker;
+        #[cfg(all(target_os = "linux", feature = "eop-agent-outbound"))]
+        let root_session_id = if network_worker {
+            let session = spec.embedded.as_deref()
+                .filter(|agent| spec.active_agent.as_deref() == Some(agent.root_id()))
+                .and_then(|agent| agent.network_worker_session(&spec.home, &spec.cwd));
+            if session.is_none() || spec.entry != EntryKind::CompiledAgent
+                || root_session_id.is_some() || spec.child_backend.is_some()
+                || spec.model_override.is_some() || spec.approval_override.is_some()
+                || !matches!(&model, Some(ModelSource::Configured))
+                || remote_tools.is_some() || !mixed_remote_tools.is_empty()
+                || plan_services.is_some() || memory.is_some() || session_controller.is_some()
+                || gateway_port.is_some() || !extra_lifecycle_hooks.is_empty()
+            {
+                return Err(RuntimeError::Trust {
+                    detail: "native worker requires its admitted ephemeral child context".into(),
+                });
+            }
+            session
+        } else {
+            root_session_id
+        };
         if !mixed_remote_tools.is_empty() && (remote_tools.is_some()
             || !matches!(spec.entry, EntryKind::Tui | EntryKind::OneShot)
             || mixed_remote_tools.len() > 8)
@@ -2025,7 +2082,7 @@ impl RuntimeAssemblyBuilder {
         };
         // R18 D-A: ein an ein Gateway angebundener Lauf führt nichts lokal
         // aus (siehe `RuntimeAssemblyBuilder::remote_tools`).
-        let profile = if personal_compose {
+        let profile = if isolated_context {
             EntryProfile {
                 permissions: PermissionSet::empty(),
                 registry_profile: RegistryProfile::NoTools,
@@ -2076,6 +2133,14 @@ impl RuntimeAssemblyBuilder {
             }
             None => load_config_with_agents(&spec)?,
         };
+        #[cfg(all(target_os = "linux", feature = "eop-agent-outbound"))]
+        if network_worker {
+            spec.embedded.as_deref()
+                .and_then(|agent| agent.network_worker_config(&mut config))
+                .ok_or_else(|| RuntimeError::Trust {
+                    detail: "native worker model selection unavailable".into(),
+                })?;
+        }
         if let Some((definition, provider, model, _)) = &personal_work {
             let exact = config_agents
                 .executable_agents
@@ -2103,6 +2168,9 @@ impl RuntimeAssemblyBuilder {
                             .into(),
                 });
             }
+            // Approval for one exact Personal UIA model route supplies no
+            // additional destination grant for MCP discovery or subprocesses.
+            config.mcps.clear();
             config.harness.active_uia_definition = Some(definition.id.clone());
             config.harness.uia_provider = Some(provider.as_str().to_owned());
             config.harness.uia_model = Some(model.as_str().to_owned());
@@ -2124,7 +2192,7 @@ impl RuntimeAssemblyBuilder {
         // `[web.search]` einrichten — ohne das scheitert jeder Abruf mit
         // `NotConfigured`. Ein ungültiger Host-Eintrag deaktiviert nur das
         // Netz (Warnung), nicht die ganze Sitzung.
-        if !personal_compose
+        if !isolated_context
             && let Ok(home) = harw_home::home_dir()
             && let Err(error) = harw_registry_defaults::install_web_tools(
                 &config,
@@ -2145,7 +2213,9 @@ impl RuntimeAssemblyBuilder {
         let worker_project_root = spec.embedded.as_deref()
             .map(crate::EmbeddedAgent::worker_project_root)
             .transpose()?.flatten();
-        let project = if let Some(root) = &worker_project_root {
+        let project = if network_worker {
+            ProjectContext { cwd: spec.cwd.clone(), project_root: spec.cwd.clone(), docs: Vec::new() }
+        } else if let Some(root) = &worker_project_root {
             if &spec.cwd != root {
                 return Err(RuntimeError::Sandbox { detail: "worker cwd does not match the mounted project snapshot".into() });
             }
@@ -2172,7 +2242,7 @@ impl RuntimeAssemblyBuilder {
             }
         })?;
         let home_project = ProjectHome::at(&home_project_root);
-        if !personal_compose && let Err(error) = home_project.ensure() {
+        if !isolated_context && let Err(error) = home_project.ensure() {
             tracing::warn!(
                 root = %home_project_root.root.display(),
                 error = %error,
@@ -2184,7 +2254,7 @@ impl RuntimeAssemblyBuilder {
         // best-effort öffnen — ein Fehlschlag (kaputtes Verzeichnis, fehlende
         // Rechte) darf die Montage nie zu Fall bringen, nur den Recall/die
         // Erfassung dieses Laufs abschalten.
-        let memory_capture = if personal_compose {
+        let memory_capture = if isolated_context {
             None
         } else {
             match harw_memory::capture::ProjectMemoryCapture::open(&home_project.memories_dir()) {
@@ -2203,7 +2273,7 @@ impl RuntimeAssemblyBuilder {
         // Kontext-Ledger (`[memory] context_ledger`, Standard aus): best-effort
         // öffnen; ein Fehlschlag schaltet ihn nur für diesen Lauf ab.
         let context_ledger: Option<Arc<dyn harw_context_ledger::LedgerSink>> =
-            if !personal_compose && config.harness.memory.context_ledger {
+            if !isolated_context && config.harness.memory.context_ledger {
                 match harw_context_ledger::FileLedger::open(
                     &spec.home.join("context-ledger"),
                     harw_context_ledger::DEFAULT_MAX_BYTES,
@@ -2223,7 +2293,7 @@ impl RuntimeAssemblyBuilder {
         // Doku). Dieselbe Wurzel wie `memory_capture`, unabhängig davon, ob
         // deren Öffnen gelang — `FactStore::open` legt `facts/` bei Bedarf
         // selbst an.
-        let project_facts = if personal_compose {
+        let project_facts = if isolated_context {
             None
         } else {
             project_facts.or_else(|| {
@@ -2248,7 +2318,7 @@ impl RuntimeAssemblyBuilder {
         // Einstieg (Gateway, Web, Jobs, …), nicht nur den Chat: bringt der
         // Aufrufer keine mit, öffnet die Montage sie selbst (best-effort,
         // `warn!` bei Fehlschlag). Eingebettete Läufe lesen kein `~/.harw`.
-        let global_facts = if personal_compose {
+        let global_facts = if isolated_context {
             None
         } else {
             global_facts.or_else(|| {
@@ -2342,7 +2412,7 @@ impl RuntimeAssemblyBuilder {
         // Global- und Projekt-Konfiguration, gegen die bereits gebundene
         // primäre Wurzel validiert; ungültige Einträge werden übersprungen,
         // nicht abgelehnt.
-        let extra_roots = if personal_compose {
+        let extra_roots = if isolated_context {
             ExtraRootsCell::new()
         } else {
             seed_extra_roots(
@@ -2403,8 +2473,8 @@ impl RuntimeAssemblyBuilder {
         // #22 Welle 3: eine native, personalisierte harw bringt ihre UIA
         // bereits eingebettet mit (`spec.embedded`, von `harw-cli` aus
         // `embedded_uia()` gesetzt); die gewinnt dann über
-        // `harness.active_uia_definition`. Nur für `Tui`/`OneShot` — dieselbe
-        // Gattung wie [`resolve_active_uia`] selbst prüft; `spec.embedded`
+        // `harness.active_uia_definition`. Für `Tui`/`OneShot` und einen
+        // tatsächlich gebundenen nativen UIA-Host. `spec.embedded`
         // gehört sonst (Welle 3A) `EntryKind::CompiledAgent`, dessen
         // eingebetteter Wurzel-Agent typischerweise keine UIA ist und dessen
         // Rolle diese Funktion deshalb nicht abfragen darf.
@@ -2419,7 +2489,12 @@ impl RuntimeAssemblyBuilder {
             })?)
         } else if agent_ir.is_some() {
             None
-        } else if matches!(spec.entry, EntryKind::Tui | EntryKind::OneShot)
+        } else if (matches!(spec.entry, EntryKind::Tui | EntryKind::OneShot)
+            || (spec.entry == EntryKind::SessionHost
+                && matches!(embedded_transport, Some(
+                    crate::deployment::TransportProfile::ClientGateway
+                    | crate::deployment::TransportProfile::DualPlane
+                ))))
             && let Some(embedded) = spec.embedded.as_deref()
         {
             Some(resolve_embedded_uia(embedded.root_ir())?)
@@ -2443,7 +2518,7 @@ impl RuntimeAssemblyBuilder {
         // #22 Welle 1B: die Wurzel (explizit gewählter Agent, sonst die UIA)
         // bringt ihr Kontextprogramm mit wie jedes Kind — geprüft gegen die
         // Wurzeldecke mit derselben Regel wie die Kind-Admission.
-        let root_context_program = if personal_compose {
+        let root_context_program = if isolated_context {
             None
         } else {
             root_context_program(agent_ir.as_ref().or(uia_ir.as_ref()), &ceiling)?
@@ -2999,7 +3074,7 @@ impl RuntimeAssemblyBuilder {
         //     Vorgabe für interaktive TUI-Einstiege, sofern `[tools.plan]`
         //     nicht ausdrücklich abweicht (Plan Schritt 1, G-010/F-154,
         //     G-024/G-098).
-        let plan_services = if personal_compose {
+        let plan_services = if isolated_context {
             None
         } else {
             resolve_plan_services(
@@ -3012,12 +3087,23 @@ impl RuntimeAssemblyBuilder {
 
         // 8. Operationen nach der Fläche des Einstiegs.
         let operations = build_operations(profile.operations, plan_services.as_ref());
+        let operations = if personal_work.is_some() {
+            harw_ops::work_driver::personal::restrict_registry(&operations, personal_driver.as_ref())
+        } else {
+            operations
+        };
 
         let budget = match spec.embedded.as_ref() {
             Some(embedded) => RootBudget::for_embedded(embedded.rights(), &config),
             None => RootBudget::from_config(&config, spec.entry),
         };
-        let turn_limits = TurnLimits::from_root_budget(&budget);
+        let (budget, turn_limits) = if network_worker {
+            let configured = RootBudget::from_config(&config, spec.entry);
+            TurnLimits::for_native_worker(budget, configured.max_model_rounds)
+        } else {
+            let limits = TurnLimits::from_root_budget(&budget);
+            (budget, limits)
+        };
 
         // 9. Modell, dann Spawner (die Kind-Fabrik braucht den Anbieter).
         //    `secret_resolver` löst `secrets:`-Referenzen für
@@ -3053,10 +3139,27 @@ impl RuntimeAssemblyBuilder {
                     resolver,
                 )?
             } else if let Some((_, provider, model, admission)) = &personal_work {
-                let backend = crate::model::build_personal_work_model(
+                let backend = crate::model::build_personal_root_work_model(
                     &spec.home, &config, provider, model, resolver, Arc::clone(admission),
+                    crate::model::PersonalDriverTools::for_registry(&operations),
                 )?;
                 (backend, ProviderLoadRegistry::new(), None)
+            } else if network_worker {
+                #[cfg(all(target_os = "linux", feature = "eop-agent-outbound"))]
+                {
+                    let backend = spec.embedded.as_deref()
+                        .and_then(|agent| agent.network_worker_provider(&config, budget.max_total_tokens))
+                        .ok_or_else(|| RuntimeError::Trust {
+                            detail: "native worker model grant unavailable".into(),
+                        })?;
+                    (backend, ProviderLoadRegistry::new(), None)
+                }
+                #[cfg(not(all(target_os = "linux", feature = "eop-agent-outbound")))]
+                {
+                    return Err(RuntimeError::Trust {
+                        detail: "native worker transport unavailable".into(),
+                    });
+                }
             } else {
                 crate::model::build_root_model_with_backends(
                     &spec, &config, model_source, resolver,
@@ -3349,7 +3452,7 @@ impl RuntimeAssemblyBuilder {
             lifecycle_hooks: Vec::new(),
             network_scope: NetworkScope::empty(),
         };
-        if !personal_compose {
+        if !isolated_context {
             let inputs = AssemblyInputs {
                 spec: &spec,
                 profile: &profile,
@@ -7660,6 +7763,7 @@ impl RuntimeAssembly {
             spec,
             personal_selection: None,
             personal_work: None,
+            personal_driver: None,
             deployment_profile: None,
             embedded_transport: None,
             model: None,
@@ -8261,6 +8365,33 @@ impl RuntimeAssembly {
         )
     }
 
+    /// Admit the exact bytes authorized by the owner for a single native
+    /// worker turn. Attachments need independent grants and are refused.
+    ///
+    /// # Errors
+    /// The applicable grant is absent, expired, different or already spent.
+    pub fn admit_turn_for_input(
+        &self,
+        text: &str,
+        has_images: bool,
+    ) -> RuntimeResult<harw_types::cancel::CancelToken> {
+        #[cfg(all(target_os = "linux", feature = "eop-agent-outbound"))]
+        if matches!(self.embedded_transport, Some(crate::deployment::TransportProfile::AgentOutbound
+            | crate::deployment::TransportProfile::AgentPeer))
+        {
+            self.check_embedded_transport()?;
+            return self.spec.embedded.as_deref()
+                .filter(|_| !has_images)
+                .and_then(|agent| agent.network_turn_token(text))
+                .ok_or_else(|| RuntimeError::Config {
+                    detail: "native worker grant unavailable for this input".to_owned(),
+                });
+        }
+        #[cfg(not(all(target_os = "linux", feature = "eop-agent-outbound")))]
+        let _ = (text, has_images);
+        self.admit_turn()
+    }
+
     /// Admits a new turn and scopes its token to the live mounted worker
     /// attempt when present.
     ///
@@ -8268,6 +8399,14 @@ impl RuntimeAssembly {
     /// The applicable embedded mount has retired.
     pub fn admit_turn(&self) -> RuntimeResult<harw_types::cancel::CancelToken> {
         self.check_embedded_transport()?;
+        #[cfg(all(target_os = "linux", feature = "eop-agent-outbound"))]
+        if matches!(self.embedded_transport, Some(crate::deployment::TransportProfile::AgentOutbound
+            | crate::deployment::TransportProfile::AgentPeer))
+        {
+            return Err(RuntimeError::Config {
+                detail: "native worker requires a bound input".to_owned(),
+            });
+        }
         #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
         if self.embedded_transport == Some(crate::deployment::TransportProfile::LocalBroker) {
             return self
@@ -8695,6 +8834,25 @@ mod tests {
         assert_eq!(limits.wall_time, budget.max_wall);
         assert_eq!(limits.max_tool_calls, 64 * TOOL_CALLS_PER_ROUND);
         assert_eq!(limits.tool_result_max_bytes, TOOL_RESULT_MAX_BYTES);
+    }
+
+    #[test]
+    fn mounted_worker_has_a_separate_single_model_round_and_zero_tools() {
+        let budget = RootBudget {
+            max_model_rounds: 0,
+            max_total_tokens: 31,
+            max_wall: Duration::from_secs(2),
+        };
+        assert_eq!(TurnLimits::from_root_budget(&budget).max_model_rounds, 0);
+        let (worker, limits) = TurnLimits::for_native_worker(budget, 64);
+        assert_eq!(worker.max_model_rounds, 1);
+        assert_eq!(limits.to_core().max_model_rounds, 1);
+        assert_eq!(limits.to_core().max_tool_calls, 0);
+        assert_eq!(limits.max_output_tokens_total, 31);
+        assert_eq!(limits.wall_time, Duration::from_secs(2));
+        let (worker, limits) = TurnLimits::for_native_worker(worker, 0);
+        assert_eq!(worker.max_model_rounds, 0);
+        assert_eq!(limits.max_model_rounds, 0);
     }
 
     #[test]
@@ -11197,33 +11355,6 @@ mod tests {
 
         const REMOTE: &str = "mcp.fixture.lookup";
         const EXCLUDED: &str = "mcp.fixture.excluded";
-        const FIXTURE: &str = r#"
-import json, pathlib, sys
-for line in sys.stdin:
-    message = json.loads(line)
-    if "id" not in message:
-        continue
-    method = message["method"]
-    if method == "initialize":
-        result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
-                  "serverInfo": {"name": "fixture", "version": "1"}}
-    elif method == "tools/list":
-        result = {"tools": [
-            {"name": "lookup", "description": "Fixture complete help and access condition.",
-             "inputSchema": {"type": "object", "additionalProperties": False,
-                             "required": ["key"], "properties": {
-                                 "key": {"type": "string", "enum": ["one", "two"], "default": "one"}
-                             }}},
-            {"name": "excluded", "inputSchema": {"type": "object"}}]}
-    elif method == "tools/call":
-        params = message["params"]
-        with pathlib.Path(sys.argv[1]).open("a") as calls:
-            calls.write(json.dumps(params) + "\n")
-        result = {"content": [{"type": "text", "text": "fixture lookup: " + params["arguments"]["key"]}]}
-    else:
-        result = {"isError": True, "content": [{"type": "text", "text": "unexpected fixture call"}]}
-    print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}), flush=True)
-"#;
         struct Script {
             requests: std::sync::Mutex<Vec<ModelRequest>>,
             invocation: PathBuf,
@@ -11266,24 +11397,8 @@ for line in sys.stdin:
         }
 
         let fixture = build_fixture()?;
-        let source = fixture.home.join("fixture_mcp.py");
         let invocation = fixture.home.join("mcp_invocation");
-        std::fs::write(&source, FIXTURE)?;
-        let mcp_dir = fixture.home.join("profiles/default/mcps");
-        std::fs::create_dir_all(&mcp_dir)?;
-        std::fs::write(
-            mcp_dir.join("fixture.toml"),
-            format!(
-                r#"
-name = "fixture"
-enabled = true
-transport = "stdio"
-command = "python3"
-args = [{source:?}, {invocation:?}]
-tools = ["lookup"]
-"#
-            ),
-        )?;
+        let mut server = crate::mcp_wiring::fixture::Server::start(&fixture.home, &invocation)?;
 
         let (events, _event_rx) = tokio::sync::mpsc::unbounded_channel::<SessionEvent>();
         let (turn_events, _turn_rx) = tokio::sync::mpsc::unbounded_channel::<TurnEvent>();
@@ -11449,7 +11564,7 @@ tools = ["lookup"]
             invocations,
             "history replay invoked the MCP target"
         );
-        Ok(())
+        server.finish()
     }
 
     /// Plan R9, Teil F: nur die TUI bekommt eine Job-Verwaltung; ihre

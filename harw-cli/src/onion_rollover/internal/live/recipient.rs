@@ -11,10 +11,11 @@ use harw_onion::{IsolationScope, OnionLocator};
 use harw_protocol::{
     internal_probe::{INTERNAL_PROBE_PATH, InternalProbeReply},
     onion_rollover::{
-        COMMITTED_PATH, CandidateChallenge, CandidateResponse, DecisionKind, INTERNAL_STAGE_QUERY,
-        INTERNAL_STAGED_QUERY, MAX_ROLLOVER_MESSAGE, PROBE_PATH, SignedOffer, VERSION,
+        CandidateResponse, DecisionKind, INTERNAL_STAGE_QUERY, INTERNAL_STAGED_QUERY,
+        MAX_ROLLOVER_MESSAGE, PROBE_PATH, SignedOffer,
     },
 };
+use harw_session_remote::{ConnectCancellation, internal_probe::InternalProbeDialer};
 use http::{Request, StatusCode};
 use http_body_util::{BodyExt as _, Limited};
 
@@ -102,44 +103,20 @@ async fn stage(
     let old = prior
         .owner_process_channel_binding()
         .ok_or("missing predecessor binding")?;
-    let mut candidate = open(setup, dial, &setup.next).await?;
-    exchange(
-        &mut candidate,
-        INTERNAL_PROBE_PATH,
-        None,
-        StatusCode::NOT_FOUND,
-    )
-    .await?;
-    let mut nonce = [0; 32];
-    aws_lc_rs::rand::fill(&mut nonce)?;
-    let challenge = CandidateChallenge {
-        version: VERSION,
-        scope: offer.scope.clone(),
-        candidate: offer.candidate.clone(),
-        offer_digest: offer.commitment()?,
-        rotation_id: offer.rotation_id,
-        probe_nonce: offer.probe_nonce,
-        staged_checkpoint: offer.staged_checkpoint(setup.anchor)?,
-        challenge: nonce,
-    };
-    let proof = exchange(
-        &mut candidate,
-        PROBE_PATH,
-        Some(serde_json::to_vec(&challenge)?),
-        StatusCode::OK,
-    )
-    .await?;
-    CandidateResponse::verify_wire(&proof, &challenge)?;
-    let response: CandidateResponse = serde_json::from_slice(&proof)?;
     assert!(old.is_live() && primary.is_live());
-    exchange(
-        &mut candidate,
-        &format!("{PROBE_PATH}?{INTERNAL_STAGE_QUERY}"),
-        Some(proof),
-        StatusCode::NO_CONTENT,
-    )
-    .await?;
-    drop(candidate);
+    let staged = setup
+        .recipient()?
+        .synchronize(
+            &InternalProbeDialer::Onion(dial),
+            &setup.peer,
+            Duration::from_secs(120),
+            &ConnectCancellation::new(),
+        )
+        .await?;
+    assert!(staged.stage_confirmed && staged.confirmed_commit.is_none());
+    assert_eq!(staged.snapshot.active().generation().get(), 1);
+    let response = setup.retained_stage()?;
+    assert_eq!(response.challenge.offer_digest, offer.commitment()?);
 
     let installed = setup.decision(signed).await?;
     let signed = installed
@@ -214,14 +191,23 @@ pub(super) async fn cutover(
     .await?;
     let lookup = ack.read_path()?;
     exchange(&mut active, &lookup, None, StatusCode::NOT_FOUND).await?;
-    exchange(
-        &mut active,
-        COMMITTED_PATH,
-        Some(serde_json::to_vec(&ack)?),
-        StatusCode::NO_CONTENT,
-    )
-    .await?;
     drop(active);
+    // Drop the stage owner and deliberately withhold the exchange file.
+    // A fresh recipient must discover the exact signed decision on the
+    // successor and advance its independent floor before posting the ACK.
+    let confirmed = setup
+        .recipient()?
+        .synchronize(
+            &InternalProbeDialer::Onion(dial),
+            &setup.peer,
+            Duration::from_secs(120),
+            &ConnectCancellation::new(),
+        )
+        .await?;
+    assert!(confirmed.confirmed_commit.as_ref() == Some(&ack));
+    let committed = setup.recipient()?.current()?;
+    assert!(committed.checkpoint() == confirmed.snapshot.checkpoint());
+    assert_eq!(committed.active_record(), ack.decision_digest);
 
     // Reacquiring the shared turn requires physical promotion or teardown.
     // A fresh authenticated lookup on the exact same successor distinguishes them.
@@ -239,6 +225,18 @@ pub(super) async fn cutover(
     )
     .await?;
     exchange(&mut reopened, &lookup, None, StatusCode::NO_CONTENT).await?;
+    drop(reopened);
+    let replay = setup
+        .recipient()?
+        .synchronize(
+            &InternalProbeDialer::Onion(dial),
+            &setup.peer,
+            Duration::from_secs(120),
+            &ConnectCancellation::new(),
+        )
+        .await?;
+    assert!(replay.confirmed_commit.as_ref() == Some(&ack));
+    assert!(replay.snapshot.revision() == committed.revision());
     let path = setup.receipt.clone();
     let bytes = serde_json::to_vec(&ack)?;
     tokio::task::spawn_blocking(move || write_atomic(&path, &bytes, AtomicWriteOptions::private()))

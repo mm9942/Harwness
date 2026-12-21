@@ -1013,6 +1013,22 @@ fn api_for(kind: ProviderKind) -> String {
     provider_defaults(kind).api
 }
 
+/// Classify the actual route with the same URL parser and protocol rules
+/// used for the outgoing foreground request, independent of the route name.
+#[uniffi::export]
+pub fn provider_is_direct_xai(kind: ProviderKind, base_url: String) -> bool {
+    #[cfg(feature = "local-host")]
+    {
+        check_base_url(&base_url, kind)
+            .is_ok_and(|url| harw_provider_http::is_direct_xai(&api_for(kind), &url))
+    }
+    #[cfg(not(feature = "local-host"))]
+    {
+        let _ = (kind, base_url);
+        false
+    }
+}
+
 fn render_route(clean: &CleanRoute, with_auth: bool) -> Result<(String, ProviderToml), String> {
     let mut table = toml::Table::new();
     table.insert("name".to_owned(), toml::Value::String(clean.id.clone()));
@@ -1302,20 +1318,31 @@ fn xai_reply_policy_follows_the_route_including_user_named_destinations() {
             assert!(check_base_url(url, ProviderKind::OpenAiCompatible).is_ok());
             assert!(harw_provider_http::validate_endpoint(url).is_ok());
             assert!(is_direct_xai(api, url));
+            for kind in [ProviderKind::OpenAi, ProviderKind::OpenAiCompatible] {
+                assert!(provider_is_direct_xai(kind, url.to_owned()));
+            }
         }
         for url in [
             "https://api.x.ai:8443/v1",
             "https://api.x.ai/v2",
             "https://api.x.ai/v1?query",
+            "https://api.x.ai/v1#fragment",
+            "https://api.x.ai.example.org/v1",
+            "https://api.x.ai@127.0.0.1/v1",
+            "https://api.x.ai/other/v1",
+            "invalid URL",
             "https://user@api.x.ai/v1",
             "http://api.x.ai/v1",
         ] {
             assert!(!is_direct_xai(api, url));
+            assert!(!provider_is_direct_xai(ProviderKind::OpenAiCompatible, url.to_owned()));
         }
         assert!(!is_direct_xai(api, "https://api.x.ai.invalid/v1"));
         assert!(!is_direct_xai(api, "https://example.invalid/v1"));
     }
     assert!(!is_direct_xai("anthropic-messages", "https://api.x.ai/v1"));
+    assert!(!provider_is_direct_xai(ProviderKind::Anthropic, "https://api.x.ai/v1".into()));
+    assert!(provider_is_direct_xai(ProviderKind::OpenAi, "https://API.X.AI:443/V1/".into()));
 }
 
 /// Replace only the value of the top-level setting. Aliases, transport

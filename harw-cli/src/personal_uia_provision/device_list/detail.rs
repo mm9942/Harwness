@@ -14,6 +14,7 @@ enum ModelBinding {
     Unconfigured,
     Fixed,
     FollowProfile,
+    DeviceChoices,
 }
 
 #[derive(Serialize)]
@@ -30,7 +31,9 @@ impl Details {
         status: &Grant,
         delegate_owner: bool,
     ) -> Self {
-        let model_binding = if record.profile_policy.is_some() {
+        let model_binding = if record.profile_policy.as_ref().is_some_and(|p| p.device_choices.is_some()) {
+            ModelBinding::DeviceChoices
+        } else if record.profile_policy.is_some() {
             ModelBinding::FollowProfile
         } else if record.model_route.is_some() {
             ModelBinding::Fixed
@@ -80,6 +83,16 @@ impl GrantDetails {
             && exact_delegate_capabilities(&row.capabilities)
         {
             permissions.push(AssistantCapability::DelegateTasks);
+        }
+        if delegate_owner && matches!(status, Grant::Messages)
+            && row.capabilities.contains(&AssistantCapability::Configure)
+        {
+            permissions.push(AssistantCapability::Configure);
+        }
+        if delegate_owner && permissions.contains(&Discover)
+            && row.capabilities.contains(&AssistantCapability::ManageLifecycle)
+        {
+            permissions.push(AssistantCapability::ManageLifecycle);
         }
         if permissions.contains(&Discover)
             && row
@@ -139,6 +152,7 @@ impl InstanceView<'_> {
             ModelBinding::Unconfigured => "fehlt (configure-personal-model)",
             ModelBinding::Fixed => "fest",
             ModelBinding::FollowProfile => "folgt dem Profil",
+            ModelBinding::DeviceChoices => "bestätigte Geräteauswahl",
         };
         let current = if self.entry.definition_current {
             "aktuell"
@@ -151,6 +165,7 @@ impl InstanceView<'_> {
                 self.device.escape_default()
             ),
             format!("Instanz {}", self.entry.instance_id.escape_default()),
+            format!("Gespeicherter Zustand {}", self.entry.lifecycle),
             format!(
                 "Definition {} ({current})",
                 self.entry.definition_id.escape_default()

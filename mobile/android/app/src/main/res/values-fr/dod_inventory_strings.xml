@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_inventory_count">Rapports de capteurs attendus · %1$d sur %2$d présents</string>
+    <string name="dod_inventory_missing">Rapport manquant · %1$s</string>
+    <string name="session_query_upgrade">Le service Onion des listes de sessions est indisponible. Vérifiez la connexion et la prise en charge des requêtes de sessions isolées sur le serveur.</string>
+</resources>

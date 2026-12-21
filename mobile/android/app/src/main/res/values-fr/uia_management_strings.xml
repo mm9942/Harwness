@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_permissions">Autorisations de cet appareil</string>
+    <string name="uia_permissions_detail">Vérifiées pour cette sélection. Chaque action vérifie à nouveau les droits.</string>
+    <string name="uia_permission_revision">Révision de l’autorisation %1$s</string>
+    <string name="uia_cap_discover">Trouver cette UIA</string>
+    <string name="uia_cap_read">Lire la conversation</string>
+    <string name="uia_cap_send">Envoyer des messages</string>
+    <string name="uia_cap_configure">Modifier les paramètres de modèle autorisés</string>
+    <string name="uia_cap_activity">Consulter l’avancement</string>
+    <string name="uia_cap_delegate">Déléguer les tâches autorisées</string>
+    <string name="uia_cap_persona">Lire la révision du profil</string>
+    <string name="uia_cap_lifecycle">Suspendre ou reprendre l’UIA</string>
+    <string name="uia_management_title">Suspendre ou reprendre</string>
+    <string name="uia_management_unconfirmed">Modification non confirmée. Rouvrez cette UIA et vérifiez son état avant de continuer.</string>
+    <string name="uia_management_unavailable">Impossible de vérifier l’accès actuel.</string>
+    <string name="uia_management_unsupported">Ce coordinateur ne prend pas en charge cette action.</string>
+    <string name="uia_management_denied">Cet appareil n’a pas l’autorisation nécessaire.</string>
+    <string name="uia_management_check">Vérification des autorisations…</string>
+    <string name="uia_management_pending">Terminez le brouillon ou vérifiez l’accusé de réception en attente.</string>
+    <string name="uia_paused_confirmed">Suspension confirmée. Rouvrez cette UIA pour vérifier son nouvel état.</string>
+    <string name="uia_resumed_confirmed">Reprise confirmée. Rouvrez cette UIA pour vérifier son nouvel état.</string>
+    <string name="uia_review_pause">Cette UIA est active. La suspendre sur le coordinateur pour tous les appareils ? Vérifiez les tâches en cours séparément.</string>
+    <string name="uia_review_resume">Cette UIA est suspendue. La reprendre sur le coordinateur pour tous les appareils ? Aucun ancien message ne sera renvoyé.</string>
+    <string name="uia_pause">Suspendre l’UIA</string>
+    <string name="uia_resume">Reprendre l’UIA</string>
+</resources>

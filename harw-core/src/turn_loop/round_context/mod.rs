@@ -206,8 +206,12 @@ impl RoundBudget {
     }
 }
 
+mod inspector;
+
 pub(super) struct RoundContext {
     revisions: retrieval::ContextRevisions,
+    admitted_cost: Option<harw_types::AdmittedContextCost>,
+    skill_labels: Vec<String>,
     gathered_facts: Option<Vec<crate::context_ledger_hook::FragmentFacts>>,
     selected_facts: Option<Vec<crate::context_ledger_hook::FragmentFacts>>,
     omitted_facts: Option<Vec<crate::context_ledger_hook::OmittedFragment>>,
@@ -509,6 +513,8 @@ pub(super) async fn assemble_round_request(
     }
     let round_context = RoundContext {
         revisions,
+        admitted_cost: assembled.admitted_cost,
+        skill_labels,
         gathered_facts: ledger_facts,
         selected_facts: assembled.selected_facts,
         omitted_facts: assembled.omitted_facts,

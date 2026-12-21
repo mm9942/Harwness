@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_setup">Setup</string>
+    <string name="uia_setup_checked">Access checked %1$s</string>
+    <string name="uia_setup_empty">No setup has been shared.</string>
+    <string name="uia_setup_handoff">Handoff %1$s</string>
+    <string name="uia_setup_no_health">No observations shared.</string>
+    <string name="uia_setup_snapshot">Local snapshot · %1$s</string>
+    <string name="uia_setup_config">Local configuration valid</string>
+    <string name="uia_setup_auth">Authentication file private</string>
+    <string name="uia_setup_storage">Local storage ready</string>
+    <string name="uia_setup_model">Model available locally</string>
+    <string name="uia_setup_assistant">Assistant installed</string>
+    <string name="uia_setup_yes">%1$s · yes</string>
+    <string name="uia_setup_no">%1$s · no</string>
+    <string name="uia_setup_boundary">These checks describe the local setup at the recorded time. Provider and gateway connectivity are checked separately.</string>
+</resources>

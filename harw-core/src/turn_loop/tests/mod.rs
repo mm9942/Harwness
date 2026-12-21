@@ -944,6 +944,12 @@ async fn context_provider_skips_only_when_all_declared_labels_are_disabled() -> 
 }
 
 async fn workflow_request(session: &AgentSession) -> TestResult<ModelRequest> {
+    Ok(workflow_request_inspected(session).await?.0)
+}
+
+async fn workflow_request_inspected(
+    session: &AgentSession,
+) -> TestResult<(ModelRequest, harw_types::RequestInspector)> {
     let turn_id = harw_types::TurnId::new();
     let input = TurnInputContext {
         session_id: session.id().clone(),
@@ -962,8 +968,10 @@ async fn workflow_request(session: &AgentSession) -> TestResult<ModelRequest> {
     .await
     .map_err(ctx("assemble workflow request"))?
     .ok_or(TestError::Missing("uncancelled workflow request"))?;
+    let size = crate::context_budget::request_size_breakdown(&request);
+    let inspector = round.inspect(session, &request, size, 1, false);
     let _attempt = round.before_dispatch(session, &input, &request)?;
-    Ok(request)
+    Ok((request, inspector))
 }
 
 #[tokio::test]
@@ -1090,8 +1098,21 @@ async fn workflow_and_skills_preserve_trust_ledger_and_cache_prefix() -> TestRes
                 .any(|text| { text.contains("### Governed durable execution") })
         );
         session.history_mut().push_user_text("merge fixture");
-        let injected = workflow_request(&session).await?;
-        let repeated = workflow_request(&session).await?;
+        let (injected, inspected) = workflow_request_inspected(&session).await?;
+        let (repeated, repeated_inspector) = workflow_request_inspected(&session).await?;
+        assert_eq!(inspected, repeated_inspector);
+        assert!(inspected.valid_labels());
+        assert_eq!(inspected.skill_ids.len(), 2);
+        assert_eq!(inspected.skill_count, 2);
+        assert_eq!(inspected.tool_ids.len(), injected.tools.len());
+        let cost = inspected.ceiling.ok_or(TestError::Missing("admitted cost"))?;
+        assert_eq!(cost.granted, 1_000_000);
+        assert!(cost.spent > 0 && cost.spent <= cost.limit);
+        assert!(cost.limit <= cost.granted);
+        let public = serde_json::to_string(&inspected)?;
+        for secret in ["imported", "trusted", "MERGE_MARKER", "fs.read", "merge fixture"] {
+            assert!(!public.contains(secret));
+        }
         assert_eq!(before.system_prompt, injected.system_prompt);
         assert!(
             injected

@@ -27,6 +27,7 @@ struct Reader {
     history: AtomicBool,
     parts: AtomicBool,
     calls: AtomicUsize,
+    mismatch: AtomicBool,
     live: Arc<AtomicBool>,
     reply: Mutex<AssistantHistoryPart>,
 }
@@ -62,6 +63,7 @@ impl Reader {
             history: AtomicBool::new(true),
             parts: AtomicBool::new(true),
             calls: AtomicUsize::new(0),
+            mismatch: AtomicBool::new(false),
             live: Arc::new(AtomicBool::new(true)),
             reply: Mutex::new(reply),
         }))
@@ -78,6 +80,55 @@ impl AssistantPresentationPort for Reader {
 
     fn history_available(&self) -> bool {
         self.history.load(Ordering::Acquire)
+    }
+
+    fn observed_history_available(&self) -> bool {
+        true
+    }
+
+    fn observed_history(
+        &self,
+        _: AssistantHistoryRequest,
+        include_submit_proof: bool,
+    ) -> PortFuture<'_, PrivateResponse<AssistantObservedHistoryPage>> {
+        Box::pin(async move {
+            use harw_protocol::uia::{
+                AssistantHistoryMessage, AssistantHistoryRecordedAt, AssistantRecordedItem,
+            };
+            assert!(!include_submit_proof);
+            let part = self.reply.lock().map_err(|_| PortError::Revoked)?.clone();
+            let id = part.item_id;
+            let page = AssistantHistoryPage {
+                instance: part.instance,
+                config_revision: part.config_revision,
+                messages: vec![AssistantHistoryMessage {
+                    id: id.clone(),
+                    role: part.role,
+                    text: part.text,
+                    truncated: false,
+                }],
+                submit_proof: None,
+                next: None,
+            };
+            let observations = vec![AssistantRecordedItem {
+                id: if self.mismatch.load(Ordering::Acquire) {
+                    ItemId::from_str("another")
+                } else {
+                    id
+                },
+                recorded_at: AssistantHistoryRecordedAt::UNIX_EPOCH,
+            }];
+            let live = Arc::clone(&self.live);
+            Ok(PrivateResponse {
+                value: AssistantObservedHistoryPage { page, observations },
+                guard: PrivateResponseGuard::new(move |write| {
+                    if !live.load(Ordering::Acquire) {
+                        return Err(PortError::Revoked);
+                    }
+                    write()
+                }),
+            })
+        })
     }
 
     fn history_part_available(&self) -> bool {
@@ -175,6 +226,64 @@ async fn history_part_requires_both_offers_history_and_current_read_access() -> 
         Dispatched::GuardedResponse { response, .. } if response.error.is_none()
     ));
     assert_eq!(reader.calls.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn timestamps_require_the_extension_and_exact_guarded_message_ids() -> TestResult {
+    let reader = Reader::new()?;
+    let ports =
+        Ports::assistant_with_carrier_gate(Arc::new(FakePort::new(false)?), reader.clone(), |_| {});
+    let offered = [
+        ASSISTANT_HISTORY_FEATURE,
+        ASSISTANT_HISTORY_PART_FEATURE,
+        ASSISTANT_HISTORY_OBSERVATION_FEATURE,
+    ];
+    let reply = hello(&ports, &offered, ClientCaps::OBSERVE).await?;
+    let ack: HelloAck = ctx(serde_json::from_value(reply.result.ok_or("hello")?), "ack")?;
+    assert_eq!(ack.features, offered);
+    let read = || {
+        dispatch_ports(
+            &ports,
+            ack.granted,
+            request(
+                METHOD_ASSISTANT_HISTORY,
+                json!({"instance_id":"uia-1", "config_revision":1, "limit":1}),
+            ),
+        )
+    };
+    let Dispatched::GuardedResponse { response, guard } = read().await else {
+        return Err("unguarded or missing observations".into());
+    };
+    let value = response.result.ok_or("missing history")?;
+    assert_eq!(
+        value["observations"][0]["id"],
+        value["page"]["messages"][0]["id"]
+    );
+    assert_eq!(
+        value["observations"][0]["recorded_at"],
+        "1970-01-01T00:00:00Z"
+    );
+    reader.live.store(false, Ordering::Release);
+    assert!(matches!(
+        guard.poll(|| Poll::Ready(())),
+        Err(PortError::Revoked)
+    ));
+    reader.live.store(true, Ordering::Release);
+    reader.mismatch.store(true, Ordering::Release);
+    let rejected = plain(read().await)?;
+    assert!(rejected.error.is_some() && rejected.result.is_none());
+
+    let incompatible =
+        Ports::assistant_with_carrier_gate(Arc::new(FakePort::new(false)?), reader, |_| {});
+    let reply = hello(
+        &incompatible,
+        &[offered[0], offered[2]],
+        ClientCaps::OBSERVE,
+    )
+    .await?;
+    let ack: HelloAck = ctx(serde_json::from_value(reply.result.ok_or("hello")?), "ack")?;
+    assert_eq!(ack.features, [ASSISTANT_HISTORY_FEATURE]);
     Ok(())
 }
 

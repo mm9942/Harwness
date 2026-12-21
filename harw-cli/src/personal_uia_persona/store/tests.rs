@@ -8,8 +8,11 @@ use harw_types::{NodeId, SessionId, TenantId};
 use super::*;
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-fn fixture() -> Result<PersonalUiaRecord, Box<dyn std::error::Error>> {
+pub(in crate::personal_uia_persona) fn fixture()
+-> Result<PersonalUiaRecord, Box<dyn std::error::Error>> {
     Ok(PersonalUiaRecord {
+        created_at: None,
+        lifecycle: Default::default(),
         profile_policy: None,
         instance: AssistantInstanceKey {
             scope: AssistantScope {
@@ -284,7 +287,8 @@ fn approved_snapshot_excludes_edit_and_never_runs_publication_after_replacement(
     Ok(())
 }
 
-fn private_fixture_dir() -> Result<tempfile::TempDir, Box<dyn std::error::Error>> {
+pub(in crate::personal_uia_persona) fn private_fixture_dir()
+-> Result<tempfile::TempDir, Box<dyn std::error::Error>> {
     let folder = tempfile::tempdir()?;
     std::fs::set_permissions(folder.path(), std::fs::Permissions::from_mode(0o700))?;
     Ok(folder)

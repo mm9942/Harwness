@@ -59,6 +59,9 @@ use crate::store::{KnowledgeStore, parse_frontmatter};
 use crate::visibility::{AgentId, VisibilityScope};
 use harw_types::ContentDigest;
 
+/// Private, encrypted instance notebooks use a separate typed owner scope.
+pub mod assistant;
+
 /// Serialisiert die Read-Modify-Write-Zyklen dieses Moduls prozessweit.
 static WORKBENCH_LOCK: Mutex<()> = Mutex::new(());
 

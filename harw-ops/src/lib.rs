@@ -14,7 +14,7 @@
 //!   registriert (z. B. via `inventory::submit!` durch Extension-Crate).
 //!
 //! # Op-Set
-//! **Grundausstattung** ([`register_all`], 57 Ops): `help`, `status`, `settings`, `proactive`, `quit`,
+//! **Grundausstattung** ([`register_all`], 58 Ops): `help`, `status`, `settings`, `proactive`, `quit`,
 //! `new`, `work`, `work.result`, `ps`, `attach`, `stop`, `diff`, `agent`, `skills`, `plugins`,
 //! `model`, `provider`, `uia-model`, `uia-provider`, `permissions`, `compact`,
 //! `memory`, `effort`, `mode`, `context-proposal`, `approval.pending`,
@@ -202,6 +202,7 @@ pub mod add_workdir;
 pub mod agent;
 pub mod analyze;
 pub mod approval;
+mod assistant;
 pub mod approve;
 pub mod attach;
 pub mod bug_report;
@@ -397,7 +398,7 @@ macro_rules! register_ops {
 ///
 /// let mut registry = OperationRegistry::new();
 /// harw_ops::register_all(&mut registry);
-/// assert_eq!(registry.len(), 57);
+/// assert_eq!(registry.len(), 58);
 /// assert!(registry.find_by_name("settings").is_some());
 /// assert!(registry.find_by_name("proactive").is_some());
 /// assert!(registry.find_by_name("tool.describe").is_some());
@@ -489,6 +490,7 @@ register_ops! {
         // demselben Grund wie `mode`/`context-proposal` oben.
         Arc::new(approval::ApprovalPendingOperation),
         Arc::new(approval::ApprovalResolveOperation),
+        Arc::new(assistant::AssistantClientOperation),
         // Slice B4 (Contract §2 A8): Sitzungs-/Oberflächen-Steuerung wie
         // `mode`/`context-proposal` oben — Grundausstattung, nicht hinter
         // dem `[tools.plan]`-Gate.
@@ -792,6 +794,7 @@ mod tests {
     /// und `approval`. Die genehmigende Begründung für jede Zeile steht am
     /// jeweiligen `#[operation(...)]`-Aufruf in der Op-Datei (siehe dort).
     const EXPECTED_WEB_SURFACES: &[(&str, &str, WebMethod, ApprovalPolicy)] = &[
+        ("assistant.client", "/api/assistant", WebMethod::Post, ApprovalPolicy::None),
         ("help", "/api/help", WebMethod::Get, ApprovalPolicy::None),
         (
             "status",
@@ -963,6 +966,7 @@ mod tests {
                     | "plan"
                     | "goal"
                     | "approval.resolve"
+                    | "assistant.client"
                     | "permissions"
                     | "analyze"
                     | "work_driver.enqueue"
@@ -1006,6 +1010,7 @@ mod tests {
             ("goal", PermissionTier::Operator),
             ("approval.pending", PermissionTier::Observer),
             ("approval.resolve", PermissionTier::Operator),
+            ("assistant.client", PermissionTier::Operator),
             ("work_driver.enqueue", PermissionTier::Operator),
             ("work_driver.status", PermissionTier::Observer),
             ("work_driver.stop", PermissionTier::Operator),
@@ -1082,7 +1087,7 @@ mod tests {
         let mut reg = OperationRegistry::new();
         register_all(&mut reg);
         assert_eq!(reg.len(), super::BASE_OP_COUNT);
-        assert_eq!(reg.len(), 57);
+        assert_eq!(reg.len(), 58);
         for name in [
             "settings",
             "proactive",

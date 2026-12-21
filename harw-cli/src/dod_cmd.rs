@@ -128,6 +128,9 @@ use crate::cli::{
 };
 use crate::output::Printer;
 
+#[cfg(feature = "onion-dod-client")]
+mod assigned;
+
 /// Exit code: success.
 pub(crate) const EXIT_OK: i32 = 0;
 /// Exit code: the action failed.
@@ -277,6 +280,18 @@ pub fn run(global: &GlobalArgs, action: DodAction) -> Result<(), String> {
     let outcome = match action {
         DodAction::Inbox(args) => crate::dod_operator_cmd::inbox(global, args),
         DodAction::Answer(args) => crate::dod_operator_cmd::answer(global, args),
+        #[cfg(feature = "onion-dod-client")]
+        DodAction::Assigned { hosts } => {
+            // Hold the original authenticated visits through the single
+            // publication. Retire all of them before returning or exiting.
+            let code = assigned::run(global, &hosts, printer)?;
+            if code != EXIT_OK {
+                std::process::exit(code);
+            }
+            return Ok(());
+        }
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        DodAction::Assistant(args) => crate::personal_uia_defense::run(global, args),
         other => {
             let env = host_env(global.home.clone());
             execute(other, &env, &mut HostSystem)
@@ -414,6 +429,18 @@ fn service_root_candidates(uid: u32) -> Vec<PathBuf> {
 /// Executes one action against `env` and `system`.
 pub(crate) fn execute(action: DodAction, env: &DodEnv, system: &mut dyn System) -> Outcome {
     match action {
+        #[cfg(feature = "onion-dod-client")]
+        DodAction::Assigned { .. } => Outcome::new(
+            EXIT_REFUSED,
+            "Die Hostübersicht erfordert authentifizierte Onion-Verbindungen.",
+            json!({"state": "authenticated_hosts_required"}),
+        ),
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        DodAction::Assistant(_) => Outcome::new(
+            EXIT_REFUSED,
+            "Die DoD-Zuweisung benötigt den authentifizierten Owner und das aktuelle Profil.",
+            json!({"state": "authenticated_owner_required"}),
+        ),
         DodAction::Inbox(_) | DodAction::Answer(_) => Outcome::new(
             EXIT_REFUSED,
             "Operator-Inbox und Antworten benötigen den authentifizierten Gateway-Port.",

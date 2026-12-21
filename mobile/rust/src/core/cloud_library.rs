@@ -301,7 +301,7 @@ impl MobileCore {
                     return Err(MobileError::Disconnected);
                 }
             }
-            let reply = link.request(link.backend.port().cloud_library(input)).await;
+            let reply = link.domain_request(link.backend.port().cloud_library(input)).await;
             let current = {
                 let state = shared.state();
                 state.same_link(&link) && scope_for(&state, &link).as_ref() == Some(&scope)

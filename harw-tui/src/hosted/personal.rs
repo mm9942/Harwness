@@ -1,0 +1,526 @@
+//! Terminal for one remote personal Assistant. This renderer has no session
+//! port, slash-command parser, shell completion or private-room fallback.
+
+use std::{
+    io::{self, IsTerminal},
+    time::{Duration, Instant},
+};
+
+use crate::i18n::{tr, tr_args};
+use crossterm::event::{
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
+};
+use harw_protocol::uia::MAX_ASSISTANT_SUBMIT_TEXT_BYTES;
+use tokio::sync::mpsc::{Receiver, Sender, error::TryRecvError};
+use unicode_segmentation::UnicodeSegmentation;
+use zeroize::Zeroizing;
+
+mod notebook;
+mod render;
+pub use notebook::{NoteEditor, NotebookCommand};
+
+/// Typed inputs only. The driver validates every request against the live
+/// selection and the exact reviewed snapshot or offer. No transport authority
+/// is carried by a menu item.
+#[derive(Clone)]
+pub enum Command {
+    Open,
+    Inbox,
+    MarkRead {
+        review: String,
+    },
+    Directory,
+    Select {
+        instance: String,
+        review: String,
+    },
+    Latest,
+    Older,
+    Continue(usize),
+    Submit {
+        text: Zeroizing<String>,
+        review: String,
+    },
+    Settings,
+    Setup,
+    Notebook(NotebookCommand),
+    EditNote(NoteEditor),
+    Apply {
+        index: usize,
+        review: String,
+    },
+    Capabilities,
+    Persona,
+    Lifecycle,
+    Transition {
+        pause: bool,
+        review: String,
+    },
+    Receipt,
+    Acknowledge {
+        review: String,
+    },
+    Activity,
+    FollowActivity {
+        review: String,
+        enable: bool,
+    },
+    Preview,
+    Confirm {
+        review: String,
+    },
+    WithdrawSelection {
+        review: String,
+    },
+}
+
+/// One visible, selectable row.
+pub struct OptionRow {
+    pub label: String,
+    pub command: Command,
+    /// Require a separate, deliberate keypress after showing the exact target.
+    pub confirmation: Option<String>,
+}
+
+/// One stream per foreground view. Dropping that view drops its receiver.
+/// No activity update is allowed to replace a message, prompt or draft.
+#[derive(Clone)]
+pub enum ActivityUpdate {
+    Checking,
+    Status { line: String, valid_until: Instant },
+    Unavailable,
+    Revoked,
+}
+
+/// A replace-only projection. No previous assistant's messages survive an
+/// authority failure, a directory change or a failed refresh.
+#[derive(Default)]
+pub struct View {
+    pub title: String,
+    pub subtitle: String,
+    pub rows: Vec<String>,
+    pub options: Vec<OptionRow>,
+    pub status: String,
+    pub older: bool,
+    /// Exact local state a user can choose to remove.
+    pub removal_review: Option<String>,
+    /// Present only on the latest page of a currently writable conversation.
+    pub submit_review: Option<String>,
+    /// Allows background refresh of this page while the composer is empty.
+    pub latest: bool,
+    /// Optional, independent live status for the selected private job.
+    pub activity: Option<tokio::sync::watch::Receiver<ActivityUpdate>>,
+    /// Conservative deadline measured before the authenticated request.
+    pub valid_until: Option<Instant>,
+}
+
+impl View {
+    #[must_use]
+    pub fn expired(&self) -> bool {
+        self.valid_until
+            .is_some_and(|until| Instant::now() >= until)
+    }
+
+    /// Human-readable equivalent for the CLI. Escape control characters in
+    /// every field, including message bodies supplied by authorized peers.
+    #[must_use]
+    pub fn text(&self) -> String {
+        let options = self.options.iter().map(|row| row.label.as_str());
+        [self.title.as_str(), self.subtitle.as_str()]
+            .into_iter()
+            .chain(self.rows.iter().map(String::as_str))
+            .chain(options)
+            .chain([self.status.as_str()])
+            .filter(|value| !value.is_empty())
+            .map(clean)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+fn clean(value: &str) -> String {
+    value
+        .chars()
+        .map(|ch| match ch {
+            '\n' => '\n',
+            '\t' => ' ',
+            '\u{061c}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}' => '�',
+            other if other.is_control() => '�',
+            other => other,
+        })
+        .collect()
+}
+
+#[derive(Default)]
+struct Screen {
+    view: View,
+    waiting: bool,
+    selected: usize,
+    focus_changed: bool,
+    confirmation: Option<(String, Command)>,
+    scroll: usize,
+    maximum: usize,
+    page_step: usize,
+    activity: Option<ActivityUpdate>,
+    draft: Zeroizing<String>,
+    editor: Option<NoteEditor>,
+    cursor: usize,
+    hint: String,
+}
+
+impl Screen {
+    fn request(&mut self, command: Command, sender: &Sender<Command>) -> Result<(), String> {
+        sender
+            .try_send(command)
+            .map_err(|_| tr("personal.disconnected", "The connection closed."))?;
+        *self = Self {
+            waiting: true,
+            ..Self::default()
+        };
+        Ok(())
+    }
+
+    fn show(&mut self, result: Result<View, String>) {
+        let view = result.unwrap_or_else(|error| View {
+            title: tr("personal.closed", "Personal UIA · View closed").into(),
+            rows: vec![error],
+            status: tr(
+                "personal.retry",
+                "F2 Choose · F5 Reload history · Ctrl+Q Quit",
+            )
+            .into(),
+            ..View::default()
+        });
+        let scroll = if view.latest { usize::MAX } else { 0 };
+        *self = Self {
+            view,
+            scroll,
+            ..Self::default()
+        };
+    }
+
+    fn read_activity(&mut self) -> bool {
+        let Some(channel) = &mut self.view.activity else {
+            return false;
+        };
+        let expired = matches!(&self.activity, Some(ActivityUpdate::Status { valid_until, .. }) if Instant::now() >= *valid_until);
+        let closed = match channel.has_changed() {
+            Ok(false) if !expired && self.activity.is_some() => return false,
+            Ok(_) => false,
+            Err(_) => true,
+        };
+        let update = channel.borrow_and_update().clone();
+        if matches!(update, ActivityUpdate::Revoked) {
+            self.show(Err(
+                tr("personal.expired", "View expired. Open it again.").into()
+            ));
+            return true;
+        }
+        let expired = matches!(&update, ActivityUpdate::Status { valid_until, .. } if Instant::now() >= *valid_until);
+        if closed {
+            self.view.activity = None;
+        }
+        self.activity = Some(if closed || expired {
+            ActivityUpdate::Unavailable
+        } else {
+            update
+        });
+        true
+    }
+
+    fn insert(&mut self, value: &str) {
+        if (self.view.submit_review.is_none() && self.editor.is_none())
+            || self.confirmation.is_some()
+        {
+            return;
+        }
+        let limit = self
+            .editor
+            .as_ref()
+            .map_or(MAX_ASSISTANT_SUBMIT_TEXT_BYTES, NoteEditor::limit);
+        if value.len() > limit.saturating_sub(self.draft.len())
+            || value
+                .chars()
+                .any(|ch| ch.is_control() && !matches!(ch, '\r' | '\n' | '\t'))
+        {
+            self.hint = tr_args(
+                "personal.limit",
+                "Up to {max} bytes · No control characters",
+                &[("max", &limit.to_string())],
+            );
+            return;
+        }
+        let value = Zeroizing::new(value.replace("\r\n", "\n").replace('\r', "\n"));
+        self.draft.insert_str(self.cursor, &value);
+        self.cursor += value.len();
+        self.hint.clear();
+    }
+
+    fn before(&self) -> usize {
+        self.draft[..self.cursor]
+            .grapheme_indices(true)
+            .next_back()
+            .map_or(0, |(at, _)| at)
+    }
+
+    fn after(&self) -> usize {
+        self.cursor
+            + self.draft[self.cursor..]
+                .graphemes(true)
+                .next()
+                .map_or(0, str::len)
+    }
+
+    fn confirm(&mut self, prompt: String, command: Command) {
+        self.confirmation = Some((prompt, command));
+        self.scroll = 0;
+        // The renderer must measure the actual prompt and viewport before
+        // a confirmation key can authorize this action.
+        self.maximum = usize::MAX;
+    }
+
+    fn key(&mut self, key: KeyEvent) -> Option<Command> {
+        if self.waiting || self.view.expired() || key.kind == KeyEventKind::Release {
+            return None;
+        }
+        let page_step = self.page_step.max(1);
+        if self.confirmation.is_some() {
+            let step = if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+                page_step
+            } else {
+                1
+            };
+            match key.code {
+                KeyCode::PageUp | KeyCode::Up => {
+                    self.scroll = self.scroll.saturating_sub(step);
+                    return None;
+                }
+                KeyCode::PageDown | KeyCode::Down => {
+                    self.scroll = self.scroll.saturating_add(step).min(self.maximum);
+                    return None;
+                }
+                KeyCode::Char('y' | 'Y') if self.scroll < self.maximum => return None,
+                _ => {}
+            }
+            if key.kind == KeyEventKind::Press {
+                let (_, command) = self.confirmation.take()?;
+                if matches!(key.code, KeyCode::Char('y' | 'Y'))
+                    && (key.modifiers - KeyModifiers::SHIFT).is_empty()
+                {
+                    return Some(command);
+                }
+            }
+            return None;
+        }
+        let count = self.view.options.len();
+        self.focus_changed = matches!(key.code, KeyCode::Up | KeyCode::Down);
+        let plain = (key.modifiers - KeyModifiers::SHIFT).is_empty();
+        match key.code {
+            KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(page_step),
+            KeyCode::PageDown => {
+                self.scroll = self.scroll.saturating_add(page_step).min(self.maximum)
+            }
+            KeyCode::Up if count > 0 => self.selected = (self.selected + count - 1) % count,
+            KeyCode::Down if count > 0 => self.selected = (self.selected + 1) % count,
+            KeyCode::Up => self.scroll = self.scroll.saturating_sub(1),
+            KeyCode::Down => self.scroll = self.scroll.saturating_add(1).min(self.maximum),
+            KeyCode::Left => self.cursor = self.before(),
+            KeyCode::Right => self.cursor = self.after(),
+            KeyCode::Backspace => {
+                let from = self.before();
+                self.draft.replace_range(from..self.cursor, "");
+                self.cursor = from;
+            }
+            KeyCode::Delete => {
+                let to = self.after();
+                self.draft.replace_range(self.cursor..to, "");
+            }
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End => self.cursor = self.draft.len(),
+            KeyCode::Enter if key.modifiers == KeyModifiers::SHIFT => self.insert("\n"),
+            KeyCode::Char('j') if key.modifiers == KeyModifiers::CONTROL => self.insert("\n"),
+            KeyCode::Enter if self.editor.is_some() && key.kind == KeyEventKind::Press => {
+                return self.review_note();
+            }
+            KeyCode::Enter if !self.draft.trim().is_empty() && key.kind == KeyEventKind::Press => {
+                return Some(Command::Submit {
+                    review: self.view.submit_review.clone()?,
+                    text: std::mem::take(&mut self.draft),
+                });
+            }
+            KeyCode::Enter if count > 0 && key.kind == KeyEventKind::Press => {
+                let option = self.view.options.get(self.selected)?;
+                if let Command::EditNote(editor) = &option.command {
+                    self.edit_note(editor.clone());
+                } else if let Some(question) = &option.confirmation {
+                    self.confirm(question.clone(), option.command.clone());
+                } else {
+                    return Some(option.command.clone());
+                }
+            }
+            KeyCode::Char(ch) if plain => self.insert(ch.encode_utf8(&mut [0; 4])),
+            code if key.kind == KeyEventKind::Press => {
+                let next = match code {
+                    KeyCode::Char('e') if key.modifiers == KeyModifiers::CONTROL => Command::Setup,
+                    KeyCode::Char('n') if key.modifiers == KeyModifiers::CONTROL => {
+                        Command::Notebook(NotebookCommand::first_page())
+                    }
+                    KeyCode::Char('t') if key.modifiers == KeyModifiers::CONTROL => {
+                        Command::Notebook(NotebookCommand::Scheduled {
+                            offset: 0,
+                            review: None,
+                        })
+                    }
+                    KeyCode::F(1) => Command::Inbox,
+                    KeyCode::F(2) => Command::Directory,
+                    KeyCode::F(3) => Command::Settings,
+                    KeyCode::F(4) => Command::Capabilities,
+                    KeyCode::F(5) | KeyCode::Esc => Command::Latest,
+                    KeyCode::F(6) if self.view.older => Command::Older,
+                    KeyCode::F(7) => Command::Receipt,
+                    KeyCode::F(8) => Command::Activity,
+                    KeyCode::F(9) => Command::Persona,
+                    KeyCode::F(10) => Command::Preview,
+                    KeyCode::F(11) => Command::Lifecycle,
+                    KeyCode::F(12) => {
+                        self.confirm(
+                            tr(
+                                "personal.remove",
+                                "Remove this selection and its local recovery data?",
+                            )
+                            .into(),
+                            Command::WithdrawSelection {
+                                review: self.view.removal_review.clone()?,
+                            },
+                        );
+                        return None;
+                    }
+                    _ => return None,
+                };
+                if !self.draft.is_empty() {
+                    self.confirm(
+                        tr("personal.discard", "Discard the draft and switch views?").into(),
+                        next,
+                    );
+                } else {
+                    return Some(next);
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
+/// Render in the foreground while a single independent driver handles SDK
+/// calls. Closing cancels the caller's outstanding future. The driver stores
+/// any uncertain send identity *before* dispatch.
+///
+/// # Errors
+/// Returns a terminal or channel failure without leaking the previous frame.
+pub fn run(
+    language: harw_config::UiLanguage,
+    sender: Sender<Command>,
+    replies: Receiver<Result<View, String>>,
+) -> Result<(), String> {
+    crate::i18n::with_language(language, || run_terminal(sender, replies))
+}
+
+fn run_terminal(
+    sender: Sender<Command>,
+    mut replies: Receiver<Result<View, String>>,
+) -> Result<(), String> {
+    let terminal_error = tr(
+        "personal.terminal",
+        "An interactive terminal is required. You can also use ‘chat … history’.",
+    );
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err(terminal_error.into());
+    }
+    let mut guard = crate::setup::TerminalGuard::enter().map_err(|_| terminal_error)?;
+    let terminal = guard.terminal();
+    let mut screen = Screen::default();
+    screen.request(Command::Open, &sender)?;
+    let mut loaded = Instant::now();
+    let mut dirty = true;
+    loop {
+        match replies.try_recv() {
+            Ok(view) => {
+                screen.show(view);
+                loaded = Instant::now();
+                dirty = true;
+            }
+            Err(TryRecvError::Disconnected) => {
+                return Err(tr("personal.disconnected", "The connection closed.").into());
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+        dirty |= screen.read_activity();
+        // Never keep a stale private transcript or a pending confirmation
+        // visible indefinitely. The next send still rechecks the exact page.
+        if screen.view.expired() {
+            screen.show(Err(
+                tr("personal.expired", "View expired. Open it again.").into()
+            ));
+            loaded = Instant::now();
+            dirty = true;
+        }
+        if !screen.waiting && loaded.elapsed() >= Duration::from_secs(60) {
+            if screen.view.latest && screen.draft.is_empty() && screen.confirmation.is_none() {
+                screen.request(Command::Latest, &sender)?;
+                dirty = true;
+            } else if loaded.elapsed() >= Duration::from_secs(5 * 60) {
+                screen.show(Err(
+                    tr("personal.expired", "View expired. Open it again.").into()
+                ));
+                loaded = Instant::now();
+                dirty = true;
+            }
+        }
+        if dirty {
+            terminal
+                .draw(|frame| render::draw(frame, &mut screen))
+                .map_err(|_| terminal_error)?;
+            dirty = false;
+        }
+        if !event::poll(Duration::from_millis(100)).map_err(|_| terminal_error)? {
+            continue;
+        }
+        match event::read().map_err(|_| terminal_error)? {
+            Event::Key(key)
+                if key.kind != KeyEventKind::Release
+                    && key.modifiers == KeyModifiers::CONTROL
+                    && matches!(key.code, KeyCode::Char('c' | 'q')) =>
+            {
+                return Ok(());
+            }
+            Event::Key(key) => {
+                let size = terminal.size().map_err(|_| terminal_error)?;
+                if size.width < 18 || size.height < 10 {
+                    continue;
+                }
+                if let Some(command) = screen.key(key) {
+                    screen.request(command, &sender)?;
+                }
+            }
+            Event::Paste(value) if !screen.waiting => screen.insert(&value),
+            Event::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::ScrollUp => screen.scroll = screen.scroll.saturating_sub(3),
+                MouseEventKind::ScrollDown => {
+                    screen.scroll = screen.scroll.saturating_add(3).min(screen.maximum)
+                }
+                _ => continue,
+            },
+            Event::Resize(_, _) => {}
+            _ => continue,
+        }
+        dirty = true;
+    }
+}
+
+#[cfg(test)]
+mod tests;

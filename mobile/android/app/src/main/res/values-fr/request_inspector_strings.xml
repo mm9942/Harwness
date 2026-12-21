@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="usage_residual">Entrée mesurée moins estimation · %1$s jetons non attribués.</string>
+    <string name="usage_inspector_unavailable">Aucun autre détail de la requête n’est disponible.</string>
+    <string name="usage_mode_chat">Discussion</string>
+    <string name="usage_mode_plan">Planification</string>
+    <string name="usage_mode_explore">Exploration</string>
+    <string name="usage_mode_work">Travail</string>
+    <string name="usage_mode_shell">Terminal</string>
+    <string name="usage_role_user">Utilisateur</string>
+    <string name="usage_role_assistant">Assistant</string>
+    <string name="usage_role_system">Système</string>
+    <string name="usage_role_tool">Outil</string>
+    <string name="usage_role_agent">Agent</string>
+    <string name="usage_round">Tour %1$s · mode %2$s · rôle %3$s</string>
+    <string name="usage_estimated_tokens">Jetons estimés · système %1$s, instructions %2$s, données %3$s, historique %4$s, médias %5$s, schémas des outils %6$s.</string>
+    <string name="usage_ceiling">Unités de coût du contexte · utilisées %1$s, limite %2$s, accordées %3$s.</string>
+    <string name="usage_ceiling_unknown">Plafond du coût du contexte indisponible.</string>
+    <string name="usage_omitted">Omissions · budget dépassé %1$s, sous le plafond %2$s, exclues par le programme %3$s, remplacées %4$s, autres %5$s.</string>
+    <string name="usage_preflight_yes">Compression avant la requête · oui</string>
+    <string name="usage_preflight_no">Compression avant la requête · non</string>
+    <string name="usage_skill_count">Compétences · %1$s</string>
+    <string name="usage_hide">Masquer les alias de session</string>
+    <string name="usage_show">Afficher les alias de session</string>
+    <string name="usage_identifiers">Modèle %1$s · version du contexte %2$s</string>
+    <string name="usage_tools">Alias d’outils affichés · %1$s</string>
+    <string name="usage_skills">Alias de compétences affichés · %1$s</string>
+</resources>

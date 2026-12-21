@@ -2301,6 +2301,12 @@ mod tests {
                 ..Default::default()
             },
             estimated_prompt_tokens: 29,
+            inspector: Some(Box::new(harw_types::RequestInspector {
+                round: 2, mode: "chat".into(), role: "user".into(),
+                revision: Some("fedcba9876543210".into()),
+                estimated: harw_types::RequestTokenBreakdown { system: 29, ..Default::default() },
+                ..Default::default()
+            })),
             observed_usage: Some(harw_types::TokenUsage {
                 cached_tokens: Some(0),
                 cache_separate: true,
@@ -2326,6 +2332,11 @@ mod tests {
         assert_eq!(round.used_tokens, Some(0));
         let diagnostics = round.diagnostics.ok_or("diagnostics missing")?;
         assert_eq!(diagnostics.estimated_prompt_tokens, 29);
+        assert_eq!(diagnostics.residual_tokens.as_deref(), Some("-29"));
+        let inspector = diagnostics.inspector.as_ref().ok_or("missing request inspector")?;
+        assert_eq!(inspector.revision.as_deref(), Some("fedcba9876543210"));
+        assert_eq!(inspector.round, 2);
+        assert_eq!(inspector.system_tokens, 29);
         assert_eq!(diagnostics.estimated_payload_bytes, 64);
         assert_eq!(diagnostics.legacy_context_bytes, 8192);
         assert_eq!(diagnostics.observed_input_tokens, Some(0));

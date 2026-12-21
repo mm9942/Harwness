@@ -6,25 +6,21 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.res.stringResource
-import java.net.URI
+import uniffi.harw_mobile_ffi.ProviderRoute
 import uniffi.harw_mobile_ffi.ValidationOutcome
+import uniffi.harw_mobile_ffi.providerIsDirectXai
 
-internal fun isPublicXaiEndpoint(baseUrl: String): Boolean {
-    val uri = runCatching { URI(baseUrl.trim()) }.getOrNull() ?: return false
-    return uri.scheme.equals("https", ignoreCase = true) &&
-        uri.host.equals("api.x.ai", ignoreCase = true) &&
-        (uri.port == -1 || uri.port == 443) &&
-        uri.rawPath?.trimEnd('/') == "/v1" &&
-        uri.rawUserInfo == null && uri.rawQuery == null && uri.rawFragment == null
-}
+internal fun showXaiVpnHint(apiLevel: Int, outcome: ValidationOutcome, direct: Boolean, appliedBlock: Boolean) =
+    apiLevel >= 29 && outcome == ValidationOutcome.UNREACHABLE && direct && appliedBlock
 
 @Composable
-internal fun XaiVpnHint(outcome: ValidationOutcome, baseUrl: String) {
-    if (Build.VERSION.SDK_INT < 29) return
-    if (outcome != ValidationOutcome.UNREACHABLE || !isPublicXaiEndpoint(baseUrl)) return
+internal fun XaiVpnHint(outcome: ValidationOutcome, route: ProviderRoute) {
+    if (Build.VERSION.SDK_INT < 29 || outcome != ValidationOutcome.UNREACHABLE) return
+    val direct = remember(route.kind, route.baseUrl) { providerIsDirectXai(route.kind, route.baseUrl) }
     val blocked by HarwVpnService.publicInternetBlocked.collectAsState()
-    if (blocked) {
+    if (showXaiVpnHint(Build.VERSION.SDK_INT, outcome, direct, blocked)) {
         Text(stringResource(R.string.provider_xai_vpn_onion_only), style = MaterialTheme.typography.bodySmall)
     }
 }

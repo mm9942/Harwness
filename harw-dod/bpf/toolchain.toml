@@ -3,7 +3,7 @@
 schema_version = 1
 bpf_target = "bpfel"
 vmlinux_btf = "/sys/kernel/btf/vmlinux"
-wire_abi_version = 1
+wire_abi_version = 2
 
 [objects]
 exec = { source = "src/exec.bpf.c", program = "dod_sched_process_exec", attach = "sched:sched_process_exec" }

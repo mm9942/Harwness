@@ -4,7 +4,9 @@ mod activity;
 mod cycle;
 mod history_bound;
 mod history_parts;
+mod interaction;
 mod persona_revision;
+mod setup;
 
 use std::{
     fs::DirBuilder,
@@ -171,6 +173,8 @@ fn create_record(root: &Path) -> TestResult<PersonalUiaRecord> {
             .create(root.join(name))?;
     }
     Ok(PersonalUiaRecord {
+        created_at: None,
+        lifecycle: Default::default(),
         profile_policy: None,
         instance: AssistantInstanceKey {
             scope: AssistantScope {

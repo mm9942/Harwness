@@ -20,6 +20,9 @@ use std::fmt;
 use crate::{RuntimeError, RuntimeResult};
 pub use harw_agent_artifact::{TransportManifest, TransportProfile};
 
+#[cfg(all(target_os = "linux", any(feature = "eop-client", feature = "eop-agent-outbound")))]
+pub mod network;
+
 #[cfg(feature = "cloud-workload-placement")]
 pub mod cloud_compile_handoff;
 #[cfg(feature = "cloud-workload-placement")]
@@ -342,6 +345,18 @@ pub fn admit_embedded_agent_transport(
     configured: Option<TransportProfile>,
 ) -> RuntimeResult<()> {
     let selected = selected_transport(agent.and_then(crate::EmbeddedAgent::transport), configured)?;
+    #[cfg(all(target_os = "linux", feature = "eop-client-gateway"))]
+    if matches!(selected, Some(TransportProfile::ClientGateway | TransportProfile::DualPlane))
+        && agent.is_some_and(crate::EmbeddedAgent::has_gateway_mount)
+    {
+        return Ok(());
+    }
+    #[cfg(all(target_os = "linux", feature = "eop-agent-outbound"))]
+    if matches!(selected, Some(TransportProfile::AgentOutbound | TransportProfile::AgentPeer))
+        && agent.is_some_and(crate::EmbeddedAgent::has_network_mount)
+    {
+        return Ok(());
+    }
     #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
     if selected == Some(TransportProfile::LocalBroker)
         && agent.is_some_and(crate::EmbeddedAgent::has_worker_mount)

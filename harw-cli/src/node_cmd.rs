@@ -29,6 +29,8 @@ const REGISTRY_FILE: &str = harw_node_listener::identity::REGISTRY_FILE;
 /// sondern ein gemeldetes Problem.
 pub(crate) fn run(g: &GlobalArgs, action: NodeAction) -> Result<(), String> {
     match action {
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        NodeAction::RolloverRecipient(args) => crate::onion_rollover::recipients::run(g, args),
         NodeAction::Status => {
             let home = crate::home::resolve_home(g.home.clone())?;
             let dir = crate::session_serve_remote::remote_state_dir(&home)?;

@@ -1,5 +1,5 @@
-//! Authenticated readiness and explicitly granted ChildInfo on an internal Onion service.
-//! There is no session, tool, job or upgrade handler on this inlet.
+//! Authenticated readiness, explicitly granted ChildInfo and opt-in peer
+//! review. There is no generic job, session, tool or upgrade endpoint.
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::future::Future;
@@ -26,6 +26,11 @@ use crate::{ListenerError, box_response, status};
 
 mod attempt_child_info;
 mod child_info;
+mod memory;
+pub use memory::InternalMemoryHandler;
+mod peer_work;
+pub use peer_work::InternalPeerWorkAdmission as InternalMemoryAdmission;
+pub use peer_work::{InternalPeerWorkAdmission, InternalPeerWorkHandler};
 #[cfg(feature = "onion-child-info-broker")]
 pub mod child_info_broker;
 #[cfg(feature = "onion-child-info-broker")]
@@ -37,7 +42,7 @@ pub use child_info::{
     SealedChildInfoReceiptOutcome,
 };
 use attempt_child_info::Attempts;
-pub use rollover::{InternalCandidateOwner, InternalCandidateRoute, InternalCommitRequest, InternalStageRequest};
+pub use rollover::{InternalCandidateOwner, InternalCandidateRoute, InternalCommitRequest, InternalStageObservation, InternalStageRequest};
 
 /// The authenticated readiness path.
 pub use harw_protocol::internal_probe::INTERNAL_PROBE_PATH;
@@ -67,6 +72,8 @@ pub struct InternalProbeIntake {
     peers: Arc<PeerPolicy>,
     transport: NodeTransportServer,
     attempts: Arc<Attempts>,
+    peer_work: Option<Arc<dyn InternalPeerWorkHandler>>,
+    memory: Option<Arc<dyn InternalMemoryHandler>>,
     #[cfg(feature = "onion-child-info-broker")]
     child_info_broker: Arc<child_info_broker::Routes>,
     client_node: NodeId,
@@ -128,6 +135,8 @@ impl InternalProbeIntake {
             peers: Arc::new(PeerPolicy { pinned, current: Arc::new(current) }),
             transport,
             attempts,
+            peer_work: None,
+            memory: None,
             #[cfg(feature = "onion-child-info-broker")]
             child_info_broker: Arc::default(),
             client_node: client.node_id.clone(),
@@ -146,6 +155,19 @@ impl InternalProbeIntake {
 
     pub fn admits_peer_pin(&self, node: &NodeId, key: [u8; 32]) -> bool {
         self.peers.admits(node, key)
+    }
+
+    /// Install only for an explicitly enabled, owner-operated read service.
+    pub fn with_memory(mut self, handler: Arc<dyn InternalMemoryHandler>) -> Self {
+        self.memory = Some(handler);
+        self
+    }
+
+    /// Application opt-in only. Readiness, ChildInfo attempts and rollover
+    /// candidates never acquire this permission as a side effect.
+    pub fn with_peer_work(mut self, handler: Arc<dyn InternalPeerWorkHandler>) -> Self {
+        self.peer_work = Some(handler);
+        self
     }
 
     /// Register a single ChildInfo operation context after the owner has
@@ -225,6 +247,16 @@ impl InternalProbeIntake {
             publication: publication.clone(),
             peers: self.peers.clone(),
             draining: draining.clone(),
+            memory: self.memory.as_ref().filter(|_| route.is_none()).map(|handler| {
+                memory::Connection::new(
+                    handler.clone(), self.local_node_id().clone(), self.local_key,
+                )
+            }),
+            peer_work: self.peer_work.as_ref().filter(|_| route.is_none()).map(|handler| {
+                peer_work::Connection::new(
+                    handler.clone(), self.local_node_id().clone(), self.local_key,
+                )
+            }),
             child_info: route.is_none().then(|| child_info::Service::new(
                 self.attempts.clone(),
                 publication.clone(),
@@ -261,6 +293,8 @@ struct Probe {
     peers: Arc<PeerPolicy>,
     draining: watch::Receiver<bool>,
     child_info: Option<child_info::Service>,
+    peer_work: Option<peer_work::Connection>,
+    memory: Option<memory::Connection>,
     #[cfg(feature = "onion-child-info-broker")]
     child_info_broker: Option<child_info_broker::Connection>,
     rollover: Option<rollover::CandidateService>,
@@ -310,6 +344,23 @@ impl Probe {
             http::header::CONTENT_TYPE,
             http::HeaderValue::from_static("application/json"),
         );
+        if request.headers().contains_key(harw_protocol::internal_probe::memory::CAPABILITY_HEADER) {
+            if let Some(route) = &self.memory {
+                route.negotiate(self, &request, &mut response);
+            }
+            return response;
+        }
+        if let Some(route) = &self.peer_work
+            && route.negotiate(self, &request, &mut response)
+        {
+            return response;
+        }
+        if request.headers().contains_key(harw_protocol::internal_probe::runtime::HEADER) {
+            if let (Some(route), Some(admission)) = (&self.child_info, child_admission.as_ref()) {
+                route.negotiate_runtime(admission, &request, &mut response);
+            }
+            return response;
+        }
         #[cfg(feature = "onion-child-info-broker")]
         if let Some(broker) = &self.child_info_broker {
             broker.record_probe(self, &request);
@@ -335,6 +386,18 @@ impl tower_service::Service<Request<Incoming>> for Probe {
     fn call(&mut self, request: Request<Incoming>) -> Self::Future {
         let service = self.clone();
         Box::pin(async move {
+            if request.uri().path() == harw_protocol::internal_probe::memory::PATH {
+                return Ok(match &service.memory {
+                    Some(route) => route.receive(&service, request).await,
+                    None => box_response(status(StatusCode::NOT_FOUND, "")),
+                });
+            }
+            if request.uri().path() == harw_protocol::internal_probe::peer_work::PATH {
+                return Ok(match &service.peer_work {
+                    Some(route) => route.receive(&service, request).await,
+                    None => box_response(status(StatusCode::NOT_FOUND, "")),
+                });
+            }
             #[cfg(feature = "onion-child-info-broker")]
             if let Some(operation) = child_info_broker::Operation::from_path(request.uri().path()) {
                 return Ok(match &service.child_info_broker {
@@ -348,7 +411,7 @@ impl tower_service::Service<Request<Incoming>> for Probe {
                     None => box_response(status(StatusCode::NOT_FOUND, "")),
                 });
             }
-            if matches!(request.uri().path(), harw_protocol::onion_rollover::PROBE_PATH | harw_protocol::onion_rollover::COMMITTED_PATH) {
+            if matches!(request.uri().path(), harw_protocol::onion_rollover::PROBE_PATH | harw_protocol::onion_rollover::COMMITTED_PATH | harw_protocol::onion_rollover::STATE_PATH) {
                 if let Some(rollover) = service.rollover.as_ref() {
                     return Ok(rollover.handle(request).await);
                 }

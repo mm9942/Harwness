@@ -169,7 +169,7 @@ fn run_terminal_setup_with(
 /// malformed provider before full discovery/validation in `persist_outcome`.
 /// Trusted layers match normal discovery; `tui.language` uses ProfileReplaces,
 /// so each explicit value replaces the previous one, and omission preserves it.
-fn setup_language(home: &Path) -> Result<harw_config::UiLanguage, String> {
+pub(crate) fn setup_language(home: &Path) -> Result<harw_config::UiLanguage, String> {
     #[derive(serde::Deserialize)]
     struct Preferences {
         tui: Option<LanguagePreference>,

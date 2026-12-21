@@ -15,8 +15,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::ConnectionProfile;
 
 mod store;
+pub mod archive;
 pub use store::{PinCheckpoint, RoutePinStore, VerifiedHubClientHistory};
-const HISTORY_LIMIT: usize = 32;
+const HISTORY_LIMIT: usize = harw_protocol::onion_rollover::MAX_RETAINED_DECISIONS;
 #[cfg(feature = "onion")]
 mod recovery_bundle;
 #[cfg(feature = "onion")]
@@ -176,6 +177,7 @@ pub struct RolloverEnrollment {
     authority: LocatorAuthority,
     root: RouteVersion,
     pub(crate) root_digest: Digest,
+    genesis_high_water: LocatorGeneration,
     minimum_observed: LocatorGeneration,
 }
 
@@ -196,9 +198,53 @@ impl RolloverEnrollment {
         authority: LocatorAuthority,
         minimum_observed: LocatorGeneration,
     ) -> Result<Self> {
+        Self::from_trusted_profile_at(
+            scope, profile, recipient, authority, LocatorGeneration::FIRST, minimum_observed,
+        )
+    }
+
+    /// Enroll a fresh recipient directly at an independently approved current
+    /// generation. Never infer a root from an offer, a recovery bundle or a
+    /// direct enrollment link. Existing recipients keep their original roots.
+    ///
+    /// # Errors
+    /// Refuses a foreign transport or authority, an unsupported plane for a
+    /// later genesis, or a retained observation floor below the trusted root.
+    pub fn from_trusted_profile_at(
+        scope: RouteScope,
+        profile: &ConnectionProfile,
+        recipient: &harw_node_transport::NodeIdentity,
+        authority: LocatorAuthority,
+        genesis_generation: LocatorGeneration,
+        minimum_observed: LocatorGeneration,
+    ) -> Result<Self> {
+        Self::from_trusted_profile_at_floor(
+            scope,profile,recipient,authority,genesis_generation,genesis_generation,minimum_observed,
+        )
+    }
+
+    /// Mount the original active generation and an independently reviewed
+    /// reservation floor. Never derive either value from an untrusted offer.
+    ///
+    /// # Errors
+    /// Rejects a floor below the active generation or a foreign service.
+    pub fn from_trusted_profile_at_floor(
+        scope: RouteScope,
+        profile: &ConnectionProfile,
+        recipient: &harw_node_transport::NodeIdentity,
+        authority: LocatorAuthority,
+        genesis_generation: LocatorGeneration,
+        genesis_high_water: LocatorGeneration,
+        minimum_observed: LocatorGeneration,
+    ) -> Result<Self> {
         scope.commitment()?;
+        if genesis_high_water < genesis_generation || minimum_observed < genesis_generation
+            || genesis_generation != LocatorGeneration::FIRST
+                && (scope.plane != harw_protocol::onion_rollover::RolloverPlane::Client
+                    || scope.service != harw_protocol::channel::CLIENT_ONION_SERVICE)
+        { return Err(RolloverError::Scope); }
         let root = RouteVersion {
-            generation: LocatorGeneration::FIRST.get(),
+            generation: genesis_generation.get(),
             locator: profile
                 .onion()
                 .ok_or(RolloverError::Unsupported)?
@@ -214,7 +260,7 @@ impl RolloverEnrollment {
         {
             return Err(RolloverError::Scope);
         }
-        let root_digest = root.anchor(&scope, authority.fingerprint)?;
+        let root_digest = root.anchor_at_floor(&scope, authority.fingerprint, genesis_high_water.get())?;
         Ok(Self {
             scope,
             peer: profile.node_id().clone(),
@@ -223,6 +269,7 @@ impl RolloverEnrollment {
             authority,
             root,
             root_digest,
+            genesis_high_water,
             minimum_observed,
         })
     }
@@ -288,6 +335,7 @@ pub struct PinSnapshot {
     pub(crate) lineage: Digest,
     pub(crate) high_water: LocatorGeneration,
     pub(crate) pending: Option<SignedOffer>,
+    pub(crate) internal_stage: Option<harw_protocol::onion_rollover::CandidateResponse>,
     recovering: bool,
     #[cfg(feature = "onion")]
     pub(crate) committed: Option<harw_protocol::onion_rollover::CommittedAck>,

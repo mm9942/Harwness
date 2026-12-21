@@ -19,10 +19,11 @@ impl ManagedOnionRollover {
                 lifetime,
                 _permit,
             } = Box::pin(self.dedicated(b"operator-command", deadline, cancellation)).await?;
-            let connection =
+            let mut connection =
                 super::super::finish_operator_command(client, peer, Some(generation), cancellation)
                     .await?;
             require_live(&lifetime)?;
+            connection.retain_route(lifetime);
             Ok(connection)
         })
         .await

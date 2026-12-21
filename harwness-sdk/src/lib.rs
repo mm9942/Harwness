@@ -129,7 +129,7 @@ pub use assistant_activity::{
 };
 #[cfg(feature = "onion")]
 pub use assistant_conversation::{
-    AssistantConversation, AssistantConversationPage, AssistantConversationPageWithParts, AssistantSubmissionError, AssistantSubmitOutcome,
+    AssistantConversation, AssistantConversationObservation, AssistantConversationPage, AssistantConversationPageWithParts, AssistantSubmissionError, AssistantSubmitOutcome,
     MAX_ASSISTANT_SUBMIT_TEXT_BYTES,
 };
 #[cfg(feature = "onion")]
@@ -138,14 +138,27 @@ pub use assistant_cycle_start::AssistantCycleConfirmation;
 pub use harw_protocol::uia::{AssistantCycleOffer, AssistantCycleStartReply, AssistantCycleStartState};
 #[cfg(feature = "onion")]
 pub use assistant_history::{
-    AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryPageWithParts, AssistantHistoryPart,
-    AssistantHistoryPartCursor, AssistantHistoryReader, AssistantHistoryRole,
+    AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryObservation, AssistantHistoryPage, AssistantHistoryPageWithParts, AssistantHistoryPart,
+    AssistantHistoryPartCursor, AssistantHistoryReader, AssistantHistoryRole, AssistantHistoryVisit,
     MAX_ASSISTANT_HISTORY_PAGE_MESSAGES,
 };
 #[cfg(feature = "onion")]
-pub use assistant_presentation::AssistantPresentationClient;
+pub use assistant_presentation::{AssistantPresentationClient, DodReader, EndpointVisit};
 #[cfg(feature = "onion")]
-pub use harw_protocol::uia::AssistantPersonaRevisionReply;
+pub use harw_protocol::endpoint::{
+    CaptureState, DiagnosticDomain, DiagnosticEvent, DiagnosticOperation, DiagnosticResult, DiagnosticStage,
+    DiagnosticViewer, EndpointDescriptor, EndpointKind, EndpointRef,
+};
+#[cfg(feature = "onion")]
+pub use harw_protocol::uia::{
+    AssistantOperatorRoute, AssistantRouteInput, AssistantRouteStatus,
+    AssistantModelChoice, AssistantInboxReply, AssistantPermissionsReply, AssistantPersonaRevisionReply, AssistantSettingsReply,
+    AssistantSetupHandoff, AssistantSetupHealth, AssistantSetupReply,
+    ASSISTANT_NOTE_BYTES, ASSISTANT_WORKBENCH_PAGE, AssistantNoteAuthor, AssistantNoteRow,
+    AssistantScheduleKind, AssistantScheduleRow, AssistantScheduleStatus,
+    AssistantWorkbenchAction, AssistantWorkbenchReply, AssistantWorkbenchRequest, AssistantWorkbenchResult,
+    AssistantLifecycleAction, AssistantLifecycleChange, AssistantLifecycleReply, AssistantLifecycleRequest,
+};
 #[cfg(feature = "onion")]
 pub use assistant_submit_receipt::{AssistantSubmitIntent, AssistantSubmitReceipt, AssistantSubmitStatus};
 pub use harw_protocol::uia::{
@@ -164,6 +177,7 @@ pub use cloud_files::{
 pub use deployment::{DeploymentProfile, TransportProfile};
 #[cfg(feature = "onion")]
 pub use dod::{
+    AssignedIncident, AssignmentAdvice, DodAssignmentOverview,
     DodAnswerIntent, DodChoice, DodClient, DodCoverage, DodDefenseAuditState, DodDisposition, DodError, DodFinding,
     DodInbox, DodPageCursor, DodProbeCounters, DodQuestion, DodReceipt, DodRecovery, DodSensor,
     DodSnapshot, DodSourceIdentity, DodVerdict,

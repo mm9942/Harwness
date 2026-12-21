@@ -28,6 +28,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -206,13 +207,15 @@ internal fun JobsOverviewScreen(
         val picked = selected
         when {
             offline != null -> OfflineNotice(offline, target, state, local)
-            picked != null -> JobDetailView(
-                connection = connection,
-                workId = picked,
-                isLocal = target == OverviewTarget.Local,
-                onChanged = { refreshKey++ },
-                onOpenSession = onOpenSession,
-            )
+            picked != null -> key(target, state.generation, picked) {
+                JobDetailView(
+                    connection = connection,
+                    workId = picked,
+                    isLocal = target == OverviewTarget.Local,
+                    onChanged = { refreshKey++ },
+                    onOpenSession = onOpenSession,
+                )
+            }
             else -> {
                 FlowRow(
                     Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
@@ -291,6 +294,8 @@ private fun JobCard(job: OverviewJob, nowMs: Long, onClick: () -> Unit) {
     }
 }
 
+private data class PendingJobControl(val retry: Boolean, val attempts: UInt, val selection: String?)
+
 @Composable
 private fun JobDetailView(
     connection: HarwConnection,
@@ -304,13 +309,15 @@ private fun JobDetailView(
     var notice by remember(workId) { mutableStateOf<String?>(null) }
     var busy by remember(workId) { mutableStateOf(false) }
     var reload by remember(workId) { mutableIntStateOf(0) }
-    var confirm by remember(workId) { mutableStateOf<String?>(null) }
+    var confirm by remember(workId) { mutableStateOf<PendingJobControl?>(null) }
+    var observedGap by remember(workId) { mutableStateOf(false) }
     val scope = androidx.compose.runtime.rememberCoroutineScope()
 
     LaunchedEffect(workId, reload) {
         while (true) {
             connection.overviewCall { it.overviewJob(workId) }
                 .onSuccess {
+                    if (it.observedGap) observedGap = true
                     detail = it
                     error = null
                 }
@@ -319,13 +326,13 @@ private fun JobDetailView(
         }
     }
 
-    fun act(retry: Boolean) {
+    fun act(choice: PendingJobControl) {
         busy = true
         notice = null
         scope.launch {
             val msg = connection.overviewMsgId()
             val result = connection.overviewCall {
-                if (retry) it.overviewJobRetry(workId, msg) else it.overviewJobCancel(workId, msg)
+                it.overviewJobDecide(workId, msg, choice.retry, choice.selection)
             }
             busy = false
             result.onSuccess { run ->
@@ -337,22 +344,27 @@ private fun JobDetailView(
         }
     }
 
-    confirm?.let { which ->
-        val retry = which == "retry"
+    confirm?.let { choice ->
+        val retry = choice.retry
+        val changed = detail?.let {
+            it.controlObservation != choice.selection || it.job.attempts != choice.attempts ||
+                !(if (retry) it.job.canRetry else it.job.canCancel)
+        } != false
         AlertDialog(
             onDismissRequest = { confirm = null },
             title = { Text(if (retry) "Job erneut starten?" else "Job abbrechen?") },
             text = {
                 Text(
-                    if (retry) "Der Job wird erneut zur Ausführung eingereiht (Retry-Regeln des Hosts gelten)."
+                    if (changed) "Der Job hat sich geändert. Prüfe den neuen Stand, bevor du erneut entscheidest."
+                    else if (retry) "Der Job wird erneut zur Ausführung eingereiht (Retry-Regeln des Hosts gelten)."
                     else "Der Job wird beendet. Bereits getane Arbeit bleibt erhalten.",
                 )
             },
             dismissButton = { TextButton(onClick = { confirm = null }) { Text("Zurück") } },
             confirmButton = {
-                TextButton(onClick = {
+                TextButton(enabled = !changed && !busy, onClick = {
                     confirm = null
-                    act(retry)
+                    act(choice)
                 }) { Text(if (retry) "Erneut starten" else "Abbrechen") }
             },
         )
@@ -370,6 +382,9 @@ private fun JobDetailView(
         Text(job.title, style = MaterialTheme.typography.titleMedium)
         Text(job.workId, style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace)
         StateText(job.state, "${jobStateLabel(job.state)} · ${job.kind}")
+        if (observedGap) {
+            StatusMessage("Seit dem letzten Abruf gab es mehrere Änderungen. Einzelne Zwischenschritte können fehlen.")
+        }
         val nowMs = System.currentTimeMillis()
         Text("Angelegt: ${formatStamp(job.submittedMs.toLong())}", style = MaterialTheme.typography.bodySmall)
         job.startedMs?.let { Text("Gestartet: ${formatStamp(it.toLong())}", style = MaterialTheme.typography.bodySmall) }
@@ -382,12 +397,12 @@ private fun JobDetailView(
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             if (job.canCancel) {
-                OutlinedButton(onClick = { confirm = "cancel" }, enabled = !busy) {
+                OutlinedButton(onClick = { confirm = PendingJobControl(false, job.attempts, d.controlObservation) }, enabled = !busy) {
                     Text(if (busy) "Bitte warten …" else "Job abbrechen", color = MaterialTheme.colorScheme.error)
                 }
             }
             if (job.canRetry) {
-                OutlinedButton(onClick = { confirm = "retry" }, enabled = !busy) { Text("Erneut starten") }
+                OutlinedButton(onClick = { confirm = PendingJobControl(true, job.attempts, d.controlObservation) }, enabled = !busy) { Text("Erneut starten") }
             }
         }
         if (d.specSummary.isNotBlank()) {

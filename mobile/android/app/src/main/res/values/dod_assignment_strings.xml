@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_assigned_title">Assigned assistant · %1$s</string>
+    <string name="dod_assigned_finding">Finding %1$s · %2$s</string>
+    <string name="dod_assigned_monitor">Keep monitoring this finding.</string>
+    <string name="dod_assigned_coverage">Check coverage for gaps.</string>
+    <string name="dod_assigned_controls">Inspect containment and control status.</string>
+    <string name="dod_assigned_owner">Waiting for the owner’s decision.</string>
+    <string name="dod_assigned_until">Valid until %1$s</string>
+    <string name="dod_assigned_open">Review original question</string>
+    <string name="dod_assigned_less">Hide assignment details</string>
+    <string name="dod_assigned_more">Show assignment details</string>
+    <string name="dod_assigned_instance">Assistant %1$s\nAssignment revision %2$s · grant revision %3$s</string>
+    <string name="dod_assigned_source">Source %1$s\nCoordinator epoch %2$s · Sentinel %3$s · sequence %4$s</string>
+    <string name="dod_assigned_rights">This assignment is advisory. Answering a question requires separate permission and your confirmation.</string>
+    <string name="dod_assigned_stale">The current assignment and original question could not be verified together.</string>
+</resources>

@@ -26,7 +26,7 @@ use serde::Deserialize;
 use crate::admin::membership::Registry;
 use crate::cli::CloudFleetAction;
 use crate::owner_hub::{
-    fixed_pin, plain_absolute, private_directory, read_exact_peers, read_private,
+    fixed_pin, plain_absolute, private_directory, read_exact_peers,
 };
 use crate::session_listener::{HubSign, NODE_IDENTITY_NAMESPACE, PEERS_FILE, decode_hex};
 
@@ -34,6 +34,9 @@ const CONFIG_LIMIT: u64 = 256 * 1024;
 const MAX_PEERS: usize = 64;
 const CONTROL_NICKNAME: &str = "harw-fleet-control";
 const HOSTED_CONTROL_LIMIT: usize = 24;
+
+#[path = "fleet_cmd/policy.rs"]
+mod policy;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -155,6 +158,7 @@ impl SurrenderSigner for AuthHubSurrender {
 }
 
 struct Trust {
+    role_policy: policy::RolePolicy,
     registry: Registry,
     peers_path: PathBuf,
     local: NodeIdentity,
@@ -166,14 +170,18 @@ struct Trust {
 }
 
 impl FleetTrust for Trust {
+    fn role_is_current(&self) -> bool {
+        self.role_policy.current()
+    }
+
     fn current_owner(&self, witness: &OwnerProcessChannelBinding) -> Option<Member> {
-        if witness.is_dialer() || !witness.is_live() {
+        if !self.role_is_current() || witness.is_dialer() || !witness.is_live() {
             return None;
         }
         self.registry.fleet_owner(
             &witness.peer().node_id,
             witness.verified_peer_key_fingerprint()?,
-        )
+        ).filter(|_| self.role_is_current() && witness.is_live())
     }
 
     fn owner_is_current(&self, member: &Member) -> bool {
@@ -181,7 +189,7 @@ impl FleetTrust for Trust {
             .ok()
             .and_then(|node| self.registry.fleet_owner(&node, member.fingerprint))
             .as_ref()
-            == Some(member)
+            == Some(member) && self.role_is_current()
     }
 
     fn command_owner(&self, origin: &harw_protocol::fleet_process::C1Origin) -> Option<Member> {
@@ -189,6 +197,7 @@ impl FleetTrust for Trust {
             .fleet_owner(&origin.node, origin.fingerprint)
             .filter(|member| {
                 member.tenant == origin.tenant.as_str() && member.device == origin.device.as_str()
+                    && self.role_is_current()
             })
     }
 
@@ -210,7 +219,7 @@ impl FleetTrust for Trust {
             key_fingerprint: member.fingerprint,
             issued_revision: member.issued_revision,
         };
-        self.registry.binding_is_current(&binding).unwrap_or(false)
+        self.registry.binding_is_current(&binding).unwrap_or(false) && self.role_is_current()
     }
 
     fn service(&self, node: &str, fingerprint: [u8; 32], role: Role) -> Option<PeerBinding> {
@@ -224,6 +233,7 @@ impl FleetTrust for Trust {
     }
 
     fn service_identity(&self, binding: &PeerBinding, role: Role) -> Option<NodeIdentity> {
+        if !self.role_is_current() { return None; }
         if binding == &self.local_binding && role == self.local_role {
             return Some(self.local.clone());
         }
@@ -238,7 +248,7 @@ impl FleetTrust for Trust {
         )
         .ok()?;
         let public_key = keys.remove(&binding.node)?;
-        if node_key_fingerprint(&public_key) != Some(binding.fingerprint) {
+        if node_key_fingerprint(&public_key) != Some(binding.fingerprint) || !self.role_is_current() {
             return None;
         }
         Some(NodeIdentity {
@@ -250,10 +260,11 @@ impl FleetTrust for Trust {
 
     fn worker_epoch(&self, binding: &PeerBinding) -> Option<NonZeroU64> {
         self.service_identity(binding, Role::Worker)?;
-        self.netsec.active_epoch(&binding.node)
+        self.netsec.active_epoch(&binding.node).filter(|_| self.role_is_current())
     }
 
     fn surrender_verifier(&self, binding: &PeerBinding) -> Option<SurrenderVerifier> {
+        if !self.role_is_current() { return None; }
         if binding == &self.local_binding {
             return self.local_surrender.clone();
         }
@@ -446,6 +457,7 @@ impl PreparedFleet {
     > {
         #[cfg(feature = "onion-fleet-compile")]
         let compile_registration = self.config.compile_registration.clone();
+        self.trust.role_policy.require_current()?;
         let tor = OnionClient::launch(&OnionClientConfig::new(
             self.config.outbound_state,
             self.config.outbound_cache,
@@ -497,9 +509,18 @@ fn read_service(
     path: &std::path::Path,
     static_client: bool,
 ) -> Result<(Config, PeerBinding, OnionServerConfig), String> {
-    let source = read_private(path, CONFIG_LIMIT)
+    let (policy, source) = policy::RolePolicy::load(path)
         .ok_or("select a bounded owner-private fleet configuration")?;
-    let config: Config = toml::from_str(&source).map_err(|_| "invalid fleet configuration")?;
+    let validated = parse_service(&source, static_client)?;
+    policy.require_current()?;
+    Ok(validated)
+}
+
+fn parse_service(
+    source: &str,
+    static_client: bool,
+) -> Result<(Config, PeerBinding, OnionServerConfig), String> {
+    let config: Config = toml::from_str(source).map_err(|_| "invalid fleet configuration")?;
     if config.version != 1
         || (config.hosted_session_instance.is_some() && config.local.role != Role::Worker)
         || (config.enable_fixed_processes
@@ -582,7 +603,10 @@ async fn prepare(
     path: &std::path::Path,
     static_client: bool,
 ) -> Result<PreparedFleet, String> {
-    let (config, local_binding, service_config) = read_service(path, static_client)?;
+    let (role_policy, source) = policy::RolePolicy::load(path)
+        .ok_or("select a bounded owner-private fleet configuration")?;
+    let (config, local_binding, service_config) = parse_service(&source, static_client)?;
+    role_policy.require_current()?;
     let local_surrender = config.local.surrender_verifier()?;
     let local_id =
         NodeId::try_from_str(&local_binding.node).map_err(|_| "invalid local fleet identity")?;
@@ -704,7 +728,9 @@ async fn prepare(
     } else {
         None
     };
+    role_policy.require_current()?;
     let trust = Arc::new(Trust {
+        role_policy,
         registry,
         peers_path,
         local: identity,
@@ -759,6 +785,8 @@ pub(crate) async fn mount_hosted_worker(
     dispatch: crate::session_listener::InitialOnionDispatch,
 ) -> Result<MountedFleetWorker, String> {
     let prepared = prepare(home, config, !managed_rollover).await?;
+    let role = prepared.trust.clone();
+    let live: harw_session_host::FleetTurnCurrent = Arc::new(move || live() && role.role_is_current());
     let expected = prepared
         .service_config
         .expected_locator
@@ -851,6 +879,7 @@ fn provision_journal(
     binding: PeerBinding,
     previous: Option<HubBinding>,
 ) -> Result<(), String> {
+    trust.role_policy.require_current()?;
     match (
         config.local.role,
         config.genesis_owner_device.as_deref(),
@@ -863,6 +892,7 @@ fn provision_journal(
             let owner = trust
                 .registry
                 .fleet_owner_for_device(&device)
+                .filter(|member| trust.owner_is_current(member))
                 .ok_or("fleet genesis requires a current enrolled Owner device")?;
             let state = HubJournal::genesis(config.fleet.clone(), binding, owner)
                 .map_err(|error| error.to_string())?;

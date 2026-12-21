@@ -25,13 +25,20 @@ path = "src/main.rs"
 [features]
 onion-child-info-broker = ["onion-internal-probe", "harw-node-listener/onion-child-info-broker"]
 onion-internal-probe = ["onion", "harw-node-listener/onion-internal-probe", "harw-session-remote/endpoint-credentials"]
+uia-local-llama = ["onion", "dep:harw-llama", "harw-llama/engine"]
 default = []
 # Linux release/source-install profile. The listener and launcher policies
 # still require explicit provisioning. Other EOP roles are separate builds.
 linux-product = ["onion-terminal", "onion-fleet-process", "eop-client"]
 # Tor onion ingress of the session listener (embedded arti =0.48.0 via harw-onion/service).
 # Build the gateway with: cargo build -p harw-cli --features onion --bin harw
-onion = ["onion-dod-client", "onion-files-client", "dep:harw-tool-remote", "dep:aws-lc-rs", "harw-session-remote/onion", "harw-node-listener/onion-rollover", "harw-node-listener/onion-files", "harw-node-listener/onion-internal", "dep:harw-onion", "harw-onion/service", "harw-cloud-gateway?/hub-owner-onion"]
+onion = [
+    "onion-dod-client", "onion-files-client", "dep:harw-tool-remote",
+    "dep:harw-egress", "dep:harw-tool-web", "dep:aws-lc-rs",
+    "harw-session-remote/onion", "harw-node-listener/onion-rollover",
+    "harw-node-listener/onion-files", "harw-node-listener/onion-internal",
+    "dep:harw-onion", "harw-onion/service", "harw-cloud-gateway?/hub-owner-onion",
+]
 # The authenticated Onion terminal additionally needs an explicit fixed launcher policy.
 onion-terminal = ["onion", "onion-terminal-client", "dep:harw-terminal", "harw-node-listener/onion-terminal"]
 # Terminal client over a separate pinned Tor circuit, without gateway ingress.
@@ -75,7 +82,7 @@ eop-client = ["harw-runtime/eop-client", "dep:harw-onion", "harw-onion/client", 
 eop-agent-outbound = ["harw-runtime/eop-agent-outbound"]
 eop-agent-peer = ["harw-runtime/eop-agent-peer", "onion"]
 eop-client-gateway = ["harw-runtime/eop-client-gateway", "onion"]
-eop-dual-plane = ["harw-runtime/eop-dual-plane", "onion"]
+eop-dual-plane = ["harw-runtime/eop-dual-plane", "onion-internal-probe"]
 eop-local-broker = ["harw-runtime/eop-local-broker"]
 
 [dependencies]
@@ -223,6 +230,7 @@ harw-session-remote = { path = "../harw-session-remote" }
 harw-session-daemon = { path = "../harw-session-daemon" }
 harw-session-driver = { path = "../harw-session-driver" }
 harw-local-host = { path = "../harw-local-host" }
+harw-llama = { path = "../harw-llama", optional = true }
 harw-session-host = { path = "../harw-session-host" }
 # Remote ingress composition (`src/session_serve_remote.rs`): node transport
 # + own-cloud listener on a TCP socket, separate host and tier.
@@ -253,6 +261,8 @@ harw-session-ws = { path = "../harw-session-ws" }
 harw-cloud-gateway = { path = "../harw-cloud/harw-cloud-gateway", optional = true, features = ["hub-owner-process-proof", "hub-owner-local-host"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+harw-egress = { path = "../harw-egress", optional = true }
+harw-tool-web = { path = "../harw-tool-web", optional = true }
 harw-terminal = { path = "../harw-terminal", optional = true }
 aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"], optional = true }
 harw-killer = { path = "../harw-killer" }

@@ -1,5 +1,7 @@
 package dev.harw.mobile
 
+import androidx.compose.foundation.layout.size
+
 import android.os.SystemClock
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -38,6 +40,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import uniffi.harw_mobile_ffi.ConnectionRoute
 import uniffi.harw_mobile_ffi.MobilePersonalUiaAvailability
@@ -65,17 +68,23 @@ internal fun personalUiaSource(state: WorkspaceState): PersonalUiaSource? {
     )
 }
 
-private class PersonalUiaRead(val source: PersonalUiaSource, val load: suspend () -> PersonalUiaAccess?)
+private class PersonalUiaRead(
+    val source: PersonalUiaSource,
+    val alert: PersonalUiaAlertVisit? = null,
+    val load: suspend () -> PersonalUiaAccess?,
+)
 private class PersonalUiaHistoryRead(
     val access: PersonalUiaAccess,
     val older: Boolean,
     val interactive: Boolean,
     val slot: Any,
+    val alert: PersonalUiaAlertVisit? = null,
 )
 private class PersonalUiaSend(
     val access: PersonalUiaAccess,
     val attempt: MobilePersonalUiaPendingSend,
     val receipt: PersonalUiaReceiptEntry,
+    val unsent: PersonalUiaRetainedDraft,
 )
 
 private class PersonalUiaStatusRead(val source: PersonalUiaSource, val receipt: PersonalUiaReceiptEntry) {
@@ -109,8 +118,10 @@ private class PersonalUiaScreenRequests {
 
 private class PersonalUiaScreenSelection {
     var access by mutableStateOf<PersonalUiaAccess?>(null)
+    var alert by mutableStateOf<PersonalUiaAlertVisit?>(null)
     var receiptRead by mutableStateOf<PersonalUiaStatusRead?>(null)
     var receiptNotice by mutableStateOf<Int?>(null)
+    var settingsNotice by mutableStateOf<Int?>(null)
     var unavailable by mutableStateOf(false)
     var unavailableHistory by mutableStateOf<Int?>(null)
 }
@@ -154,6 +165,8 @@ internal fun personalUiaSavedChoiceAllowed(
 @Composable
 internal fun PersonalUiaScreen(
     connection: HarwConnection,
+    alert: PersonalUiaAlertVisit?,
+    consumeAlert: (PersonalUiaAlertVisit) -> Unit,
     source: PersonalUiaSource?,
     localConnection: HarwConnection,
     onOpenLocalUia: (String) -> Unit,
@@ -171,10 +184,23 @@ internal fun PersonalUiaScreen(
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val requests = remember { PersonalUiaScreenRequests() }
     val selection = remember(source) { PersonalUiaScreenSelection() }
-    val selected = selection.access
+    val selections by connection.personalUiaSelections.collectAsState()
+    val openVisit = selection.access
+    val selected = openVisit?.takeIf { it.presents(source, selections.selected) }
+    // A second Activity can switch to a different instance with exactly
+    // the same name. Hide the old conversation in this very composition.
+    LaunchedEffect(openVisit, selections.selected) {
+        if (openVisit != null && selection.access === openVisit &&
+            !openVisit.presents(source, connection.personalUiaSelections.value.selected)
+        ) {
+            openVisit.retire()
+            selection.access = null
+            selection.alert = null
+            selection.settingsNotice = R.string.personal_uia_settings_stale
+        }
+    }
     val conversation = remember(selected) { PersonalUiaScreenConversation() }
     val state = PersonalUiaScreenState(requests, selection, conversation, rememberCoroutineScope())
-    val selections by connection.personalUiaSelections.collectAsState()
     val receipts by connection.personalUiaReceipts.collectAsState()
     val outstanding = selections.selectedSlot?.let(receipts::get)
     val recovery = rememberRecoveryState(connection, source, selections.entries.isEmpty(), requests.recoveryRevision)
@@ -188,6 +214,56 @@ internal fun PersonalUiaScreen(
         if (returning) showWork = true
     }
 
+    LaunchedEffect(alert) {
+        if (alert == null) return@LaunchedEffect
+        lifecycle.currentStateFlow.first { it == Lifecycle.State.RESUMED }
+        consumeAlert(alert)
+        val owner = workOwner
+        if (source == null || owner == null || returning || !workUnlocked() || !alert.current(connection) ||
+            !state.conversationIdle() || conversation.retainedDraft != null ||
+            !conversation.history?.permit?.draft.isNullOrEmpty() || connection.personalUiaSelections.value.selected !== owner
+        ) {
+            selection.settingsNotice = R.string.uia_alert_stale
+            return@LaunchedEffect
+        }
+        onProtectHistory()
+        showWork = false
+        requests.read = PersonalUiaRead(source, alert) {
+            if (!alert.current(connection)) return@PersonalUiaRead null
+            val access = connection.reopenPersonalUiaVisit(source, owner) ?: return@PersonalUiaRead null
+            if (alert.current(connection) && access.reference()?.use { it.sameReference(owner.reference) } == true) {
+                access
+            } else {
+                access.retire()
+                null
+            }
+        }
+    }
+    LaunchedEffect(selected) {
+        val destination = selection.alert ?: return@LaunchedEffect
+        selection.alert = null
+        if (selected == null || !destination.current(connection) || !workUnlocked() ||
+            lifecycle.currentState != Lifecycle.State.RESUMED || !state.conversationIdle()
+        ) return@LaunchedEffect
+        onProtectHistory()
+        conversation.historyRead = PersonalUiaHistoryRead(
+            selected, older = false, interactive = false, slot = destination.watch.slot, alert = destination,
+        )
+    }
+
+    // Only the named selection explicitly opened in this foreground session
+    // may be rechecked automatically. A sealed cold start still requires review.
+    LaunchedEffect(Unit) {
+        if (alert != null) return@LaunchedEffect
+        val owner = workOwner ?: return@LaunchedEffect
+        if (source != null && !returning && owner.nameFor(source) != null && selected == null &&
+            state.selectionIdle() && workUnlocked() && lifecycle.currentState == Lifecycle.State.RESUMED &&
+            connection.personalUiaSourceCurrent(source) && connection.personalUiaSelections.value.selected === owner
+        ) {
+            requests.read = PersonalUiaRead(source) { connection.reopenPersonalUiaVisit(source, owner) }
+        }
+    }
+
     PersonalUiaVisitLifecycle(connection, source, lifecycle, state, selected)
     PersonalUiaSelectionEffect(connection, source, lifecycle, state)
     PersonalUiaHistoryEffect(connection, source, lifecycle, state, selected)
@@ -198,7 +274,13 @@ internal fun PersonalUiaScreen(
     val scroll = rememberScrollState()
     LaunchedEffect(selected) { scroll.scrollTo(0) }
     Column(Modifier.fillMaxSize().imePadding()) {
-        HarwHeader(presentation?.displayName ?: stringResource(R.string.personal_uia_title), onBack) {}
+        HarwHeader(presentation?.displayName ?: stringResource(R.string.personal_uia_title), onBack) {
+            if (presentation != null && workOwner != null && workOwner.nameFor(source) == presentation.displayName) {
+                visiblePersonalUiaBadge(workOwner.inbox)?.let { badge ->
+                    PersonalUiaAvatar(badge, Modifier.size(32.dp))
+                }
+            }
+        }
         Column(
             Modifier.verticalScroll(scroll).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -243,6 +325,47 @@ internal fun PersonalUiaScreen(
             PersonalUiaReceiptControls(
                 connection, source, lifecycle, state, outstanding, selections.selected?.cycleDocument != null, onProtectHistory,
             )
+            selection.settingsNotice?.let { Text(stringResource(it)) }
+            if (source != null && selected != null && presentation != null && workOwner != null) {
+                PersonalUiaInbox(
+                    connection, source, workOwner, selected, presentation.displayName,
+                    page = conversation.history,
+                    loadingPage = selection.alert != null || conversation.historyRead != null || conversation.send != null,
+                    idle = state::conversationIdle,
+                    currentVisit = { selection.access === selected && workUnlocked() },
+                    onRetire = { notice ->
+                        if (selection.access === selected) {
+                            conversation.cycle?.close()
+                            conversation.history = null
+                            selected.retire()
+                            selection.access = null
+                            selection.settingsNotice = notice
+                            connection.retirePersonalUiaProjection(workOwner.slot)
+                        }
+                    },
+                )
+                PersonalUiaModelSettings(
+                    connection, source, workOwner, selected, presentation.displayName,
+                    idle = state::conversationIdle,
+                    currentVisit = { selection.access === selected && workUnlocked() },
+                    canChange = {
+                        connection.personalUiaReceipts.value.isEmpty() &&
+                            conversation.history?.permit?.draft.isNullOrEmpty() &&
+                            conversation.retainedDraft == null && conversation.cycle?.busy != true
+                    },
+                    onProtect = onProtectHistory,
+                    onRetire = { notice ->
+                        if (selection.access === selected) {
+                            conversation.cycle?.close()
+                            conversation.history = null
+                            selected.retire()
+                            selection.access = null
+                            selection.settingsNotice = notice
+                            connection.retirePersonalUiaProjection(workOwner.slot)
+                        }
+                    },
+                )
+            }
             if (presentation != null) {
                 PersonalUiaConversationControls(connection, source, lifecycle, state, outstanding, onProtectHistory)
             }
@@ -337,6 +460,7 @@ private fun PersonalUiaVisitLifecycle(
                 // Receipt lookup owns a separate reader. Cancel it before
                 // releasing a history slot, even if composition is suspended.
                 state.requests.read = null
+                state.selection.alert = null
                 state.selection.receiptRead?.check?.cancel()
                 state.selection.receiptRead = null
                 // A verified visit can arrive before Compose installs its next observer.
@@ -352,6 +476,7 @@ private fun PersonalUiaVisitLifecycle(
                 state.selection.receiptNotice = null
                 state.conversation.submitStatus = null
                 state.selection.unavailable = false
+                state.selection.settingsNotice = null
                 state.selection.unavailableHistory = null
             }
         }
@@ -384,9 +509,10 @@ private fun PersonalUiaSelectionEffect(
             state.selection.access?.retire()
             state.selection.access = null
             state.selection.unavailable = false
+            state.selection.settingsNotice = null
             state.selection.unavailableHistory = null
             fun current() = state.requests.read === pending && connection.personalUiaSourceCurrent(pending.source) &&
-                lifecycle.currentState == Lifecycle.State.RESUMED
+                pending.alert?.current(connection) != false && lifecycle.currentState == Lifecycle.State.RESUMED
             var opened: PersonalUiaAccess? = null
             try {
                 val result = pending.load()
@@ -395,6 +521,7 @@ private fun PersonalUiaSelectionEffect(
                 val accepted = result != null && connection.rememberPersonalUiaVisit(pending.source, result)
                 if (!current()) return@repeatOnLifecycle
                 if (accepted) {
+                    state.selection.alert = pending.alert
                     state.selection.access = result
                     opened = null
                 } else {
@@ -447,8 +574,13 @@ private fun PersonalUiaHistoryEffect(
             }
         }
         try {
-            val result = pending.access.history(pending.older, pending.interactive, pending.slot)
-            if (result == null) abandonRead()
+            val result = if (pending.alert?.current(connection) != false) {
+                pending.access.history(pending.older, pending.interactive, pending.slot, pending.alert?.event)
+            } else null
+            if (result == null || pending.alert?.current(connection) == false) {
+                pending.access.retire()
+                abandonRead()
+            }
             else if (ownsRead() && result.selected(connection.personalUiaSelections.value.selectedSlot) &&
                 lifecycle.currentState == Lifecycle.State.RESUMED &&
                 pending.access.presentation() != null
@@ -502,7 +634,9 @@ private fun PersonalUiaSendEffect(
             val ready = connection.persistPendingPersonalUiaReceipt(source, pending.receipt)
             if (!current()) return@LaunchedEffect
             if (!ready || !connection.personalUiaReceiptCurrent(source, pending.receipt)) {
-                state.selection.receiptNotice = R.string.personal_uia_submit_not_started
+                state.conversation.retainedDraft = pending.unsent
+                state.selection.receiptNotice = if (ready) R.string.personal_uia_submit_not_started
+                    else R.string.personal_uia_unsent_recovery
                 state.conversation.submitStatus = null
                 return@LaunchedEffect
             }
@@ -514,6 +648,15 @@ private fun PersonalUiaSendEffect(
             }
             if (current()) {
                 state.conversation.submitStatus = if (result == MobilePersonalUiaSubmitResult.CONFIRMED) {
+                    // A confirmed send consumes its proof. Fetch only the latest
+                    // authorized page. No retry on an uncertain or retired visit.
+                    if (connection.personalUiaSelections.value.selectedSlot === pending.receipt.selection &&
+                        connection.personalUiaReceipts.value.isEmpty() && connection.personalUiaSourceCurrent(source)
+                    ) {
+                        state.conversation.historyRead = PersonalUiaHistoryRead(
+                            pending.access, older = false, interactive = true, slot = pending.receipt.selection,
+                        )
+                    }
                     PersonalUiaSubmitState.Confirmed
                 } else PersonalUiaSubmitState.RefreshRequired
             }
@@ -892,7 +1035,7 @@ private fun requestPersonalUiaHistory(
         lifecycle.currentState != Lifecycle.State.RESUMED
     ) return
     onProtectHistory()
-    previous?.retainedDraft(slot)?.let { state.conversation.retainedDraft = it }
+    previous?.draftForReload(slot)?.let { state.conversation.retainedDraft = it }
     state.conversation.history = null
     state.selection.unavailableHistory = null
     state.conversation.historyRead = PersonalUiaHistoryRead(expected, older, interactive, slot)
@@ -936,7 +1079,7 @@ private fun submitPersonalUiaMessage(
     state.conversation.submitStatus = PersonalUiaSubmitState.Sending
     state.conversation.cycle?.close()
     state.conversation.cycle = PersonalUiaCycle(receipt, text, expected::discardCycle)
-    state.conversation.send = PersonalUiaSend(expected, attempt, receipt)
+    state.conversation.send = PersonalUiaSend(expected, attempt, receipt, PersonalUiaRetainedDraft(selectedEntry.slot, text))
 }
 
 @Composable
@@ -971,6 +1114,15 @@ private fun PersonalUiaHistory(
                     MobilePersonalUiaMessageRole.ASSISTANT -> R.string.personal_uia_history_assistant
                 }
                 Text(stringResource(label), style = MaterialTheme.typography.labelLarge)
+                message.recordedAt?.let {
+                    Text(personalUiaTimestamp(it), style = MaterialTheme.typography.labelSmall)
+                }
+                if (message.linkedAlert) {
+                    Text(stringResource(R.string.uia_alert_linked), style = MaterialTheme.typography.labelLarge)
+                }
+                if (message.assistantInitiated) {
+                    Text(stringResource(R.string.personal_uia_history_outreach), style = MaterialTheme.typography.labelSmall)
+                }
                 val section = message.section
                 val notice = if (message.failed) R.string.personal_uia_history_part_failed else message.notice
                 if (notice != null) {

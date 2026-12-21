@@ -9,6 +9,7 @@ use harw_types::{ModelId, ProviderId};
 use crate::FactScope;
 
 pub mod mounted_facts;
+pub mod federation;
 
 /// Residency and kind of the authoritative memory store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -1,4 +1,9 @@
-//! Explicit, bounded recall from one verified personal-instance fact mount.
+//! Explicit, bounded recall from the legacy mount or selected sealed spaces.
+
+mod federation;
+pub use federation::{
+    PersonalRecallSelection, PersonalSpaceAuthority, PersonalSpaceDisclosure,
+};
 
 use std::{num::NonZeroU64, sync::Arc};
 

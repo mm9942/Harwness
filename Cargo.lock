@@ -3202,6 +3202,7 @@ dependencies = [
  "harw-core",
  "harw-dod-client",
  "harw-dod-encrypt",
+ "harw-egress",
  "harw-extension-api",
  "harw-fsutil",
  "harw-home",
@@ -3214,6 +3215,7 @@ dependencies = [
  "harw-knowledge",
  "harw-lens",
  "harw-lens-types",
+ "harw-llama",
  "harw-local-host",
  "harw-macros",
  "harw-mcp-client",
@@ -3251,6 +3253,7 @@ dependencies = [
  "harw-tool-doc",
  "harw-tool-lens",
  "harw-tool-remote",
+ "harw-tool-web",
  "harw-tools",
  "harw-tui",
  "harw-types",
@@ -4674,6 +4677,7 @@ name = "harw-mcp-client"
 version = "0.10.0"
 dependencies = [
  "harw-extension-api",
+ "harw-provider-http",
  "harw-tools",
  "reqwest 0.12.28",
  "serde",
@@ -5307,6 +5311,7 @@ dependencies = [
 name = "harw-runtime"
 version = "0.10.0"
 dependencies = [
+ "aws-lc-rs",
  "blake3",
  "harw-agent-artifact",
  "harw-agent-dsl",
@@ -5336,6 +5341,7 @@ dependencies = [
  "harw-media",
  "harw-memory",
  "harw-model-catalog",
+ "harw-node-listener",
  "harw-node-transport",
  "harw-observe",
  "harw-observe-file",
@@ -5373,6 +5379,7 @@ dependencies = [
  "tokio",
  "toml 1.2.2+spec-1.1.0",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -5563,7 +5570,9 @@ dependencies = [
  "base64 0.23.1",
  "blake3",
  "chacha20poly1305 0.11.0",
+ "crc32fast",
  "crypt_guard",
+ "flate2",
  "fs4",
  "getrandom 0.4.3",
  "harw-authority",
@@ -5597,7 +5606,9 @@ version = "0.10.0"
 dependencies = [
  "aws-lc-rs",
  "bytes",
+ "chacha20poly1305 0.11.0",
  "crypt_guard",
+ "data-encoding",
  "futures-util",
  "getrandom 0.4.3",
  "harw-fsutil",

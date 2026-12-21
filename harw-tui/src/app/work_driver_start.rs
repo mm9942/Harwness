@@ -50,6 +50,7 @@ struct Submission {
 }
 
 struct Pending {
+    mode: InteractionMode,
     shown: Instant,
     deadline: Instant,
     prompt: ApprovalPrompt,
@@ -189,7 +190,7 @@ impl StartState {
             );
             return true;
         }
-        if session.mode() == InteractionMode::Plan {
+        if matches!(session.mode(), InteractionMode::Plan | InteractionMode::Explore) {
             return changed;
         }
         let Some(spawn) = session.spawn_context() else {
@@ -276,6 +277,7 @@ impl StartState {
             }
             self.seen.push_back(proposal.id.clone());
             self.pending = Some(Pending {
+                mode: session.mode(),
                 shown,
                 deadline,
                 prompt,
@@ -393,8 +395,14 @@ impl StartState {
         let session = gateway.session_mut();
         let ctx = pending.context;
         if !matches!(session.state(), SessionState::Idle)
+            || session.mode() != pending.mode
             || session.id() != ctx.session_id()
-            || !session.spawn_context().is_some_and(|spawn| &spawn.sandbox == ctx.sandbox())
+            || !session.spawn_context().is_some_and(|spawn| {
+                &spawn.sandbox == ctx.sandbox()
+                    && spawn.sandbox.permissions().contains(Permission::ExecuteProcess)
+                    && matches!(&spawn.approval_actor, Some(actor @ ApprovalActor::Operator { .. })
+                        if Some(actor) == pending.principal.approval_actor().as_ref())
+            })
         {
             return;
         }
@@ -408,7 +416,6 @@ impl StartState {
             ctx.sandbox().clone(),
         );
         let arguments = call.arguments.clone();
-        let scoped_launch = app.work_driver_activity_filter.is_some();
         let (send, receive) = oneshot::channel();
         self.result = Some(Submission {
             reply: receive,
@@ -433,11 +440,9 @@ impl StartState {
                 return;
             }
             let admission = executor.traced_execute_placed(&ctx, &call);
-            let result = if scoped_launch {
-                require_prepared_launch(pending.proposal_id.clone(), admission).await
-            } else {
-                admission.await
-            };
+            // Observation is optional, preparation is mandatory. A lost
+            // binding can never switch the launch to direct execution.
+            let result = require_prepared_launch(pending.proposal_id.clone(), admission).await;
             let (mut text, admitted) = match result.output {
                 Ok(ToolOutput::Text { content }) => (content, true),
                 Ok(ToolOutput::Json { .. }) => ("WorkDriver job submitted.".to_owned(), true),
@@ -450,6 +455,12 @@ impl StartState {
                     let record = pending.store.get(&pending.proposal_id)
                         .map_err(|error| error.to_string())?;
                     if !is_work_driver_job(&record)
+                        || !harw_ops::work_driver::has_admitted_launch(&record)
+                        || !harw_ops::work_driver::admitted_launch_matches(
+                            &record,
+                            pending.store.work_driver_launch_digest(&pending.proposal_id)
+                                .map_err(|error| error.to_string())?,
+                        )
                         || record.scope.tenant() != workspace.tenant()
                         || record.scope.workspace() != workspace.workspace()
                         || !matches!(record.scope.submitter(), ApprovalActor::Operator { id } if id == pending.principal.id())

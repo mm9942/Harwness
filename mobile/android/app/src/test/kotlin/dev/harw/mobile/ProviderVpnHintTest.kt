@@ -1,21 +1,21 @@
 package dev.harw.mobile
 
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
+import org.junit.Assert.assertEquals
 import org.junit.Test
+import uniffi.harw_mobile_ffi.ValidationOutcome
 
 class ProviderVpnHintTest {
     @Test
-    fun onlyMatchesTheDirectPublicXaiApi() {
-        assertTrue(isPublicXaiEndpoint("https://api.x.ai/v1"))
-        assertTrue(isPublicXaiEndpoint("https://API.X.AI:443/v1/"))
-        assertFalse(isPublicXaiEndpoint("https://api.x.ai.example.org/v1"))
-        assertFalse(isPublicXaiEndpoint("https://api.x.ai@127.0.0.1/v1"))
-        assertFalse(isPublicXaiEndpoint("https://proxy@api.x.ai/v1"))
-        assertFalse(isPublicXaiEndpoint("https://api.x.ai:8443/v1"))
-        assertFalse(isPublicXaiEndpoint("http://api.x.ai/v1"))
-        assertFalse(isPublicXaiEndpoint("https://api.x.ai/other/v1"))
-        assertFalse(isPublicXaiEndpoint("https://api.x.ai/v1?redirect=other"))
-        assertFalse(isPublicXaiEndpoint("invalid URL"))
+    fun onlyARealAppliedBlockOnAnUnreachableDirectXaiRouteExplainsTheFailure() {
+        for (api in listOf(28, 29, 35)) {
+            for (outcome in ValidationOutcome.values()) {
+                for (direct in listOf(true, false)) {
+                    for (applied in listOf(true, false)) {
+                        val expected = api >= 29 && outcome == ValidationOutcome.UNREACHABLE && direct && applied
+                        assertEquals(expected, showXaiVpnHint(api, outcome, direct, applied))
+                    }
+                }
+            }
+        }
     }
 }

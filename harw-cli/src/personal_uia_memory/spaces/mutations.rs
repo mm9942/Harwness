@@ -1,0 +1,525 @@
+//! An owner mutation is a reviewed CAS over exactly one namespace. Derived
+//! records retain the exact source versions and transfer grants. A correction,
+//! withdrawal or forget retires dependent data in the same commit.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroU64,
+};
+
+use harw_memory::{learning_gate::looks_like_instruction, routing::federation::MAX_SELECTION};
+
+use super::super::{GrantDetails, check_expiry, custody};
+use super::model::{Grant, Origin, Profile, Record, Space, ValueRecord};
+use super::*;
+
+pub(super) struct Outcome {
+    pub record_revision: Option<NonZeroU64>,
+    pub deadline: Timestamp,
+    pub details: Value,
+}
+
+impl Outcome {
+    fn new(details: Value) -> Self {
+        Self {
+            record_revision: None,
+            deadline: Timestamp::MAX,
+            details,
+        }
+    }
+}
+
+fn conflict() -> HostError {
+    HostError::Busy(
+        "Revisionskonflikt. Prüfe den aktuellen Datensatz vor einer neuen Änderung.".into(),
+    )
+}
+
+fn increment(current: u64) -> Result<NonZeroU64, HostError> {
+    current
+        .checked_add(1)
+        .and_then(NonZeroU64::new)
+        .ok_or_else(conflict)
+}
+
+impl State {
+    pub(super) fn apply(
+        &mut self,
+        context: &Context<'_>,
+        action: &Action,
+        body: Option<&str>,
+        next: NonZeroU64,
+        commit: bool,
+        mounted: Option<&mounts::Revision>,
+    ) -> Result<Outcome, HostError> {
+        match action {
+            Action::Remote(command) => self.remote_change(context, command, body, next),
+            Action::Mount(selection) => {
+                self.mount(context, selection, mounted.ok_or_else(unavailable)?, commit)
+            }
+            Action::Create { space, shared } => {
+                if !valid_fact_name(space)
+                    || self.spaces.contains_key(space)
+                    || self.spaces.len() >= model::MAX_SPACES
+                    || (*shared && self.namespace.mode != Mode::Hosted)
+                {
+                    return Err(unavailable());
+                }
+                self.spaces.insert(
+                    space.clone(),
+                    Space {
+                        external: None,
+                        shared: *shared,
+                        online: true,
+                        records: BTreeMap::new(),
+                    },
+                );
+                Ok(Outcome::new(
+                    json!({"read": false, "write": false, "disclosure": false}),
+                ))
+            }
+            Action::Select {
+                read,
+                write,
+                expected_revision,
+            } => {
+                if write
+                    .as_ref()
+                    .is_some_and(|name| self.spaces.get(name).is_some_and(|s| s.external.is_some()))
+                    || read.len() > MAX_SELECTION
+                    || read.iter().collect::<BTreeSet<_>>().len() != read.len()
+                    || read.iter().chain(write.iter()).any(|name| {
+                        self.spaces
+                            .get(name)
+                            .is_none_or(|space| !space.visible(context))
+                    })
+                {
+                    return Err(unavailable());
+                }
+                let slot = context.identity.slot()?;
+                let current = self.profiles.get(&slot);
+                if current.map_or(0, |p| p.revision.get()) != *expected_revision {
+                    return Err(conflict());
+                }
+                if current.is_some_and(|p| &p.read == read && &p.write == write) {
+                    return Err(HostError::Denied("Die Auswahl ist bereits aktiv.".into()));
+                }
+                let revision = increment(*expected_revision)?;
+                self.profiles.insert(
+                    slot,
+                    Profile {
+                        revision,
+                        read: read.clone(),
+                        write: write.clone(),
+                    },
+                );
+                Ok(Outcome::new(
+                    json!({"profile_revision": revision, "write_online": write.as_ref().map(|name| self.online(name).is_ok())}),
+                ))
+            }
+            Action::Availability { space, online } => {
+                let mount = self
+                    .spaces
+                    .get_mut(space)
+                    .filter(|target| target.visible(context))
+                    .ok_or_else(unavailable)?;
+                if mount.online == *online {
+                    return Err(conflict());
+                }
+                mount.online = *online;
+                Ok(Outcome::new(
+                    json!({"online": online, "queued_mutations": false}),
+                ))
+            }
+            Action::Forget {
+                selector,
+                expected_revision,
+            } => {
+                // Administrative deletion remains available after send grant
+                // expiry, profile changes, or an administrative suspension.
+                let selected = selector.checked()?;
+                let record = self
+                    .spaces
+                    .get(&selected.space)
+                    .filter(|space| space.visible(context))
+                    .and_then(|space| space.records.get(&selected.fact))
+                    .ok_or_else(unavailable)?;
+                if record.revision.get() != *expected_revision || record.value.is_none() {
+                    return Err(conflict());
+                }
+                let retired = self.retire_dependents(&selected, None, context.now)?;
+                let revision = self.tombstone(&selected, context.now)?;
+                Ok(Outcome {
+                    record_revision: Some(revision),
+                    deadline: Timestamp::MAX,
+                    details: json!({"retired_derived":retired, "previous_transcripts_and_exports_retained":true}),
+                })
+            }
+            Action::Write {
+                selector,
+                expected_revision,
+                derived_from,
+            } => {
+                let body = body.ok_or_else(unavailable)?;
+                if looks_like_instruction(body) || body.chars().any(|c| matches!(c,
+                    '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{206f}'))
+                {
+                    return Err(unavailable());
+                }
+                let selected = selector.checked()?;
+                let mut outcome = self.prepare_write(
+                    context,
+                    &selected,
+                    *expected_revision,
+                    derived_from.as_deref(),
+                )?;
+                let revision = increment(*expected_revision)?;
+                let fact_digest = ContentDigest::of(body.as_bytes());
+                let retired = self.retire_dependents(&selected, None, context.now)?;
+                let origins = &outcome.origins;
+                let details = json!({
+                    "origin_revisions": origins.iter().map(|o| json!({"source":o.selector, "revision":o.revision})).collect::<Vec<_>>(),
+                    "digest": fact_digest, "retired_derived": retired, "requires_new_read_grants": true,
+                });
+                if commit {
+                    let scope = self.namespace.record_scope(&selected, revision)?;
+                    let bytes = custody::seal(
+                        context.instance,
+                        &self.namespace.purpose(),
+                        scope.as_bytes(),
+                        body.as_bytes(),
+                    )?;
+                    let sealed = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
+                    self.clear_record_grants(&selected);
+                    let space = self
+                        .spaces
+                        .get_mut(&selected.space)
+                        .ok_or_else(unavailable)?;
+                    space.records.insert(
+                        selected.fact,
+                        Record {
+                            revision,
+                            updated: context.now,
+                            value: Some(ValueRecord {
+                                digest: fact_digest,
+                                sealed,
+                                origins: std::mem::take(&mut outcome.origins),
+                            }),
+                        },
+                    );
+                }
+                Ok(Outcome {
+                    record_revision: Some(revision),
+                    deadline: outcome.deadline,
+                    details,
+                })
+            }
+            Action::Grant {
+                scope,
+                expires_at,
+                allow_canonical_readership,
+                allow_background,
+            } => {
+                let key = scope.key(&context.identity)?;
+                if !self.grants.contains_key(&key) && self.grants.len() >= model::MAX_GRANTS {
+                    return Err(unavailable());
+                }
+                if *allow_canonical_readership != action.discloses()
+                    || *allow_background != (scope.right == Right::Outreach)
+                {
+                    return Err(HostError::Denied(
+                        "Bestätige die genaue Leserschaft und ggf. den Hintergrundkontakt.".into(),
+                    ));
+                }
+                let expiry = expires_at.parse::<Timestamp>().map_err(|_| {
+                    HostError::Protocol("RFC-3339-Ablaufzeitpunkt erforderlich.".into())
+                })?;
+                check_expiry(
+                    context.now,
+                    expiry,
+                    context.send.map_or(Timestamp::MAX, |send| send.expires_at),
+                )?;
+                let grant = self.review_grant(context, scope, next, expiry)?;
+                let revision = grant.record_revision;
+                let retired = self.withdraw(context, scope)?;
+                self.grants.insert(key, grant);
+                Ok(Outcome {
+                    record_revision: revision,
+                    deadline: expiry,
+                    details: json!({"grant_revision":next, "retired_derived":retired, "expires_at":expiry}),
+                })
+            }
+            Action::Revoke(scope) => {
+                if !self.grants.contains_key(&scope.key(&context.identity)?) {
+                    return Err(unavailable());
+                }
+                let retired = self.withdraw(context, scope)?;
+                Ok(Outcome::new(
+                    json!({"retired_derived": retired, "previous_transcripts_and_exports_retained": true}),
+                ))
+            }
+            Action::ForgetTurn { turn } => {
+                let count = self.forget_turn(turn)?;
+                Ok(Outcome::new(json!({"retired_turns": count})))
+            }
+            Action::Read(_)
+            | Action::Status
+            | Action::Inspect(_)
+            | Action::Search { .. }
+            | Action::Sources
+            | Action::ShowTurn { .. }
+            | Action::History { .. }
+            | Action::Ask(_) => Err(unavailable()),
+        }
+    }
+
+    fn review_grant(
+        &self,
+        context: &Context<'_>,
+        scope: &GrantScope,
+        revision: NonZeroU64,
+        expires_at: Timestamp,
+    ) -> Result<Grant, HostError> {
+        let space = self.online(&scope.space)?;
+        if let Some(source) = &space.external {
+            if !matches!(scope.right, Right::Read | Right::Inference) || !source.owned_by(context) {
+                return Err(unavailable());
+            }
+        }
+        let mut grant = Grant {
+            identity: context.identity.clone(),
+            scope: scope.clone(),
+            revision,
+            expires_at,
+            record_revision: None,
+            read_revision: None,
+            disclosure: None,
+        };
+        if scope.right == Right::Write {
+            return Ok(grant);
+        }
+        let selector = RecordSelector {
+            space: scope.space.clone(),
+            fact: scope.fact.clone().ok_or_else(unavailable)?,
+        };
+        let (record, value) = self.live_record(&selector)?;
+        grant.record_revision = Some(record.revision);
+        if scope.right == Right::Read {
+            if space.external.is_some() {
+                // Only the activating owner can issue an initial read grant.
+                // Further disclosures pass through read_right before opening
+                // the source, including while previewing an inference grant.
+                self.open_body(context, &selector)?;
+            }
+            for origin in &value.origins {
+                if origin.author != context.identity
+                    || self.origin_deadline(origin, &selector.space, context.now)? < expires_at
+                {
+                    return Err(unavailable());
+                }
+            }
+            return Ok(grant);
+        }
+        let (_, _, read, deadline) = self.read_right(context, &selector)?;
+        if expires_at > deadline {
+            return Err(unavailable());
+        }
+        grant.read_revision = Some(read.revision);
+        if scope.right == Right::Derive {
+            let destination = scope.destination.as_ref().ok_or_else(unavailable)?;
+            if self.online(destination)?.external.is_some() {
+                return Err(unavailable());
+            }
+            // No re-export of an existing derivative. In particular a chain
+            // cannot shed restrictions of its first contributing record.
+            if !value.origins.is_empty() || self.namespace.mode == Mode::Private {
+                return Err(unavailable());
+            }
+            return Ok(grant);
+        }
+        if self.namespace.mode != Mode::Hosted
+            || !matches!(scope.right, Right::Inference | Right::Outreach)
+            || (scope.right == Right::Outreach && !value.origins.is_empty())
+        {
+            return Err(unavailable());
+        }
+        let text = self.open_body(context, &selector)?;
+        if scope.right == Right::Outreach && !super::recall::eligible_for_outreach(&text) {
+            return Err(unavailable());
+        }
+        let send = context.send.ok_or_else(unavailable)?;
+        let processor = context.processor.ok_or_else(unavailable)?;
+        let approved = MemoryRecord::grant(
+            context.catalog,
+            context.member,
+            send,
+            GrantDetails {
+                fact_name: selector.fact,
+                fact_digest: value.digest,
+                processor_route: processor.to_owned(),
+                expires_at,
+            },
+            revision,
+        )?;
+        if !approved.permits(
+            context.catalog,
+            context.member,
+            send.revision,
+            send.expires_at,
+            processor,
+            context.now,
+        ) {
+            return Err(unavailable());
+        }
+        grant.disclosure = Some(approved);
+        Ok(grant)
+    }
+
+    fn prepare_write(
+        &self,
+        context: &Context<'_>,
+        selector: &RecordSelector,
+        expected: u64,
+        derived: Option<&str>,
+    ) -> Result<WritePlan, HostError> {
+        if self.profile(&context.identity)?.write.as_deref() != Some(selector.space.as_str()) {
+            return Err(unavailable());
+        }
+        let target = self.online(&selector.space)?;
+        if target.external.is_some() {
+            return Err(unavailable());
+        }
+        let previous = target.records.get(&selector.fact);
+        if previous.map_or(0, |record| record.revision.get()) != expected {
+            return Err(conflict());
+        }
+        if previous.is_none()
+            && self.spaces.values().map(|s| s.records.len()).sum::<usize>() >= model::MAX_RECORDS
+        {
+            return Err(unavailable());
+        }
+        let scope = GrantScope {
+            right: Right::Write,
+            space: selector.space.clone(),
+            fact: None,
+            destination: None,
+        };
+        let write = self.grant(&context.identity, &scope, context.now)?;
+        let mut plan = WritePlan {
+            deadline: write.expires_at,
+            origins: Vec::new(),
+        };
+        let Some(input) = derived else {
+            return Ok(plan);
+        };
+        if self.namespace.mode == Mode::Private {
+            return Err(unavailable());
+        }
+        for source in RecordSelector::selection(input).ok_or_else(unavailable)? {
+            let (record, value, read, deadline) = self.read_right(context, &source)?;
+            let mut derive = GrantScope::record(Right::Derive, &source);
+            derive.destination = Some(selector.space.clone());
+            let transfer = self.grant(&context.identity, &derive, context.now)?;
+            if !value.origins.is_empty() || transfer.read_revision != Some(read.revision) {
+                return Err(unavailable());
+            }
+            plan.deadline = plan.deadline.min(deadline).min(transfer.expires_at);
+            plan.origins.push(Origin {
+                selector: source,
+                revision: record.revision,
+                digest: value.digest,
+                author: context.identity.clone(),
+                read: read.revision,
+                transfer: transfer.revision,
+            });
+        }
+        // Confirm that every authorized input is actually available before
+        // committing the derived bytes or issuing a positive preview.
+        for origin in &plan.origins {
+            self.open_body(context, &origin.selector)?;
+        }
+        Ok(plan)
+    }
+
+    pub(super) fn clear_record_grants(&mut self, selector: &RecordSelector) {
+        self.remote.remove(selector, None);
+        self.retire_turns(selector);
+        self.grants.retain(|_, g| {
+            g.scope.space != selector.space || g.scope.fact.as_ref() != Some(&selector.fact)
+        });
+    }
+
+    fn tombstone(
+        &mut self,
+        selector: &RecordSelector,
+        now: Timestamp,
+    ) -> Result<NonZeroU64, HostError> {
+        self.clear_record_grants(selector);
+        let row = self
+            .spaces
+            .get_mut(&selector.space)
+            .and_then(|s| s.records.get_mut(&selector.fact))
+            .ok_or_else(unavailable)?;
+        row.revision = row.revision.checked_add(1).ok_or_else(conflict)?;
+        row.value = None;
+        row.updated = now;
+        Ok(row.revision)
+    }
+
+    fn retire_dependents(
+        &mut self,
+        selector: &RecordSelector,
+        grant: Option<&Grant>,
+        now: Timestamp,
+    ) -> Result<usize, HostError> {
+        let mut affected = Vec::new();
+        for (space, mount) in &self.spaces {
+            for (fact, record) in &mount.records {
+                let Some(value) = &record.value else { continue };
+                if value.origins.iter().any(|o| {
+                    &o.selector == selector
+                        && grant.is_none_or(|g| {
+                            g.identity == o.author
+                                && (g.revision == o.transfer || g.revision == o.read)
+                        })
+                }) {
+                    affected.push(RecordSelector {
+                        space: space.clone(),
+                        fact: fact.clone(),
+                    });
+                }
+            }
+        }
+        for derived in &affected {
+            self.tombstone(derived, now)?;
+        }
+        Ok(affected.len())
+    }
+
+    fn withdraw(&mut self, context: &Context<'_>, scope: &GrantScope) -> Result<usize, HostError> {
+        let Some(old) = self.grants.remove(&scope.key(&context.identity)?) else {
+            return Ok(0);
+        };
+        if !matches!(scope.right, Right::Read | Right::Derive) {
+            return Ok(0);
+        }
+        if scope.right == Right::Read {
+            self.grants
+                .retain(|_, g| g.read_revision != Some(old.revision));
+        }
+        let selector = RecordSelector {
+            space: scope.space.clone(),
+            fact: scope.fact.clone().ok_or_else(unavailable)?,
+        };
+        if scope.right == Right::Read {
+            self.remote.remove(&selector, Some(old.revision));
+            self.retire_turns(&selector);
+        }
+        self.retire_dependents(&selector, Some(&old), context.now)
+    }
+}
+
+struct WritePlan {
+    deadline: Timestamp,
+    origins: Vec<Origin>,
+}

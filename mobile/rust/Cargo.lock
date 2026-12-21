@@ -3464,6 +3464,7 @@ name = "harw-mcp-client"
 version = "0.10.0"
 dependencies = [
  "harw-extension-api",
+ "harw-provider-http",
  "harw-tools",
  "reqwest 0.12.28",
  "serde",
@@ -4063,7 +4064,9 @@ dependencies = [
  "base64 0.23.1",
  "blake3",
  "chacha20poly1305 0.11.0",
+ "crc32fast",
  "crypt_guard",
+ "flate2",
  "getrandom 0.4.3",
  "harw-authority",
  "harw-cloud-files",

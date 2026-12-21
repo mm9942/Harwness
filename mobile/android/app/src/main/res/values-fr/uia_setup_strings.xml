@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_setup">Configuration</string>
+    <string name="uia_setup_checked">Accès vérifié le %1$s</string>
+    <string name="uia_setup_empty">Aucune configuration partagée.</string>
+    <string name="uia_setup_handoff">Transmission le %1$s</string>
+    <string name="uia_setup_no_health">Aucune observation partagée.</string>
+    <string name="uia_setup_snapshot">État local · %1$s</string>
+    <string name="uia_setup_config">Configuration locale valide</string>
+    <string name="uia_setup_auth">Fichier d’authentification privé</string>
+    <string name="uia_setup_storage">Stockage local prêt</string>
+    <string name="uia_setup_model">Modèle disponible localement</string>
+    <string name="uia_setup_assistant">Assistant installé</string>
+    <string name="uia_setup_yes">%1$s · oui</string>
+    <string name="uia_setup_no">%1$s · non</string>
+    <string name="uia_setup_boundary">Ces vérifications décrivent la configuration locale au moment indiqué. La connexion au fournisseur et à la passerelle se vérifie séparément.</string>
+</resources>

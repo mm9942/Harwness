@@ -718,7 +718,17 @@ pub fn run_tui_with_sources(
     sources: TuiClientSources,
 ) -> Result<(), TuiError> {
     let mut work_driver_start = crate::app::WorkDriverStart::new(sources.work_driver.clone());
-    let work_driver_activity_filter = sources.work_driver_activity_filter.clone();
+    let work_driver_activity_filter = sources.work_driver_activity_filter.clone().or_else(|| {
+        // A launcher without a custom visibility filter must still bind
+        // exactly one ordinary local workspace. It can never inherit a
+        // Personal UIA route or authorize direct enqueue on sidecar loss.
+        sources.work_driver.as_ref()?;
+        let root = assembly.sandbox().workspace().canonical_root().to_owned();
+        let local: WorkDriverActivityFilter = Arc::new(move |jobs, id| {
+            jobs.prepared_local_work_driver(id, &root).unwrap_or(false)
+        });
+        Some(local)
+    });
     // Keep the original root paired with this host's filter on /new and
     // /resume too. Service maps are created for each model call.
     let launch_scope = work_driver_activity_filter.as_ref().map(|filter| {

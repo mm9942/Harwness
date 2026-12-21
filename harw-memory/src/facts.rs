@@ -1317,6 +1317,19 @@ impl FactStore {
         self.read_record(name, FactRead::Ordinary)
     }
 
+    /// Decode one bounded, already-authorized record opened through a
+    /// caller-held directory descriptor. Neither the file name nor its
+    /// embedded scope may redirect an existing mount.
+    #[must_use]
+    pub fn decode_mounted(scope: FactScope, name: &str, bytes: &[u8]) -> Option<Fact> {
+        if !Self::is_valid_name(name) || bytes.len() > 16 * 1024 {
+            return None;
+        }
+        let text = std::str::from_utf8(bytes).ok()?;
+        let fact = fact_from_markdown(text, name, scope).ok()?;
+        (fact.name == name && fact.scope == scope).then_some(fact)
+    }
+
     pub(crate) fn read_mounted(&self, name: &str, max_bytes: usize) -> MemoryResult<Option<Fact>> {
         self.read_record(name, FactRead::Mounted { max_bytes })
     }

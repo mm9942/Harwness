@@ -1,6 +1,6 @@
 use std::{num::NonZeroU64, path::Path, sync::Arc};
 
-use harw_core::{cancel::CancelToken, turn_loop::PersonalTurnPurpose};
+use harw_core::cancel::CancelToken;
 use harw_local_host::{
     build_personal_uia_composer,
     personal_uia::{
@@ -60,7 +60,7 @@ pub(super) struct Submission {
 
 impl Submission {
     pub(super) fn ready(&self, revision: NonZeroU64) -> bool {
-        self.record.config_revision == revision
+        self.record.is_active() && self.record.config_revision == revision
             && self.follow.as_ref().is_none_or(|guard| guard.current(&self.record))
     }
 
@@ -90,7 +90,7 @@ impl Submission {
         recall_directory: RecallDirectory,
         follow: Option<super::follow::RouteGuard>,
     ) -> Result<Option<Self>, String> {
-        if record.profile_policy.is_some() != follow.is_some() {
+        if !record.is_active() || record.profile_policy.is_some() != follow.is_some() {
             return Err("Personal UIA profile binding is unavailable".into());
         }
         let Some(route) = &record.model_route else {
@@ -161,13 +161,18 @@ impl PersonalUiaSubmitPort for Submission {
             {
                 return Err(PortError::Revoked);
             }
+            let purpose = crate::personal_uia_persona::checked_purpose(&request.text)
+                .ok_or_else(|| PortError::Protocol("invalid personal UIA purpose".into()))?;
             let message = PersonalForegroundMessage {
                 expected_head,
-                purpose: PersonalTurnPurpose::Converse,
+                purpose,
                 client_message_id: ItemId::try_from_str(request.request_id)
                     .map_err(|_| PortError::Protocol("invalid personal UIA message ID".into()))?,
                 text: request.text,
             };
+            let preference = crate::personal_uia_persona::learning::Signal::parse(
+                &message.text, &message.client_message_id,
+            );
             let recall = crate::personal_uia_recall::for_message(
                 &self.recall_directory,
                 &self.record,
@@ -258,11 +263,24 @@ impl PersonalUiaSubmitPort for Submission {
             if !self.ready(request.config_revision) {
                 return Ok(AssistantSubmitOutcome::RefreshRequired);
             }
+            drop(composer);
             Ok(match result {
-                Ok(Some(receipt)) => AssistantSubmitOutcome::Completed {
-                    user_message: receipt.user_message,
-                    assistant_message: receipt.assistant_message,
-                },
+                Ok(Some(receipt)) => {
+                    if let Some(preference) = preference {
+                        preference.after_commit(
+                            self.processor.spec().home.clone(),
+                            admission.clone(),
+                            request.config_revision,
+                            receipt.user_message.clone(),
+                            receipt.assistant_message.clone(),
+                        ).await;
+                        connection.revalidate_persistent_uia(&admission).await?;
+                    }
+                    AssistantSubmitOutcome::Completed {
+                        user_message: receipt.user_message,
+                        assistant_message: receipt.assistant_message,
+                    }
+                }
                 _ => AssistantSubmitOutcome::RefreshRequired,
             })
         })

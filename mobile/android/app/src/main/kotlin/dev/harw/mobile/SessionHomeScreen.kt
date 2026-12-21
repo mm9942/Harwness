@@ -102,7 +102,7 @@ internal fun SessionHomeScreen(
     var cursor by remember(scope, generation) { mutableStateOf<String?>(null) }
     var bounded by remember(scope, generation) { mutableStateOf(false) }
     var loading by remember(scope, generation) { mutableStateOf(true) }
-    var error by remember(scope, generation) { mutableStateOf(false) }
+    var error by remember(scope, generation) { mutableStateOf<Int?>(null) }
     var legacy by remember(scope, generation) { mutableStateOf(false) }
     var pinNotice by remember(scope, generation) { mutableStateOf<String?>(null) }
 
@@ -130,7 +130,7 @@ internal fun SessionHomeScreen(
         loading = true
         rows = emptyList()
         cursor = null
-        error = false
+        error = null
         try {
             val first = connection.sessionHomePage(scope, generation, null) ?: return@LaunchedEffect
             applyPage(first, replace = true, previousCursor = null)
@@ -144,8 +144,8 @@ internal fun SessionHomeScreen(
             }
         } catch (failure: CancellationException) {
             throw failure
-        } catch (_: Exception) {
-            if (connection.canUseSessionHome(scope, generation)) error = true
+        } catch (failure: Exception) {
+            if (connection.canUseSessionHome(scope, generation)) error = sessionQueryNotice(state.activeRoute, failure)
         } finally {
             loading = false
         }
@@ -217,7 +217,7 @@ internal fun SessionHomeScreen(
         val next = cursor ?: return
         if (loading || !connection.canUseSessionHome(scope, generation)) return
         loading = true
-        error = false
+        error = null
         uiScope.launch {
             try {
                 val page = connection.sessionHomePage(scope, generation, next) ?: return@launch
@@ -226,8 +226,8 @@ internal fun SessionHomeScreen(
                 }
             } catch (failure: CancellationException) {
                 throw failure
-            } catch (_: Exception) {
-                if (connection.canUseSessionHome(scope, generation)) error = true
+            } catch (failure: Exception) {
+                if (connection.canUseSessionHome(scope, generation)) error = sessionQueryNotice(state.activeRoute, failure)
             } finally {
                 loading = false
             }
@@ -297,9 +297,9 @@ internal fun SessionHomeScreen(
             contentPadding = PaddingValues(start = 14.dp, top = 5.dp, end = 14.dp, bottom = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (error) item(key = "refresh-error") {
-                StatusMessage(stringResource(R.string.unified_home_page_error), error = true)
-            }
+            error?.let { label -> item(key = "refresh-error") {
+                StatusMessage(stringResource(label), error = true)
+            } }
             pinNotice?.let { note -> item(key = "pin-notice") { StatusMessage(note, error = true) } }
             if (legacy) item(key = "legacy-note") {
                 Text(stringResource(R.string.unified_home_warning), style = MaterialTheme.typography.bodySmall)
@@ -359,7 +359,7 @@ internal fun SessionHomeScreen(
             } else {
                 homeHeading("all-sessions", R.string.unified_home_other)
                 items(ordinary, key = { "session_${it.id.sessionId}" }) { rowContent(it) }
-                if (!loading && !error && ordinary.isEmpty()) item(key = "empty-other-sessions") {
+                if (!loading && error == null && ordinary.isEmpty()) item(key = "empty-other-sessions") {
                     Text(stringResource(R.string.unified_home_no_other), style = MaterialTheme.typography.bodySmall)
                 }
             }
@@ -428,3 +428,8 @@ internal fun homeStateLabel(state: MobileSessionState): Int = when (state) {
     MobileSessionState.FAILED -> R.string.unified_home_failed
     MobileSessionState.CLOSED -> R.string.unified_home_closed
 }
+
+internal fun sessionQueryNotice(route: uniffi.harw_mobile_ffi.ConnectionRoute?, error: Throwable): Int =
+    if (route == uniffi.harw_mobile_ffi.ConnectionRoute.ONION && error is uniffi.harw_mobile_ffi.MobileException.Transport) {
+        R.string.session_query_upgrade
+    } else R.string.unified_home_page_error

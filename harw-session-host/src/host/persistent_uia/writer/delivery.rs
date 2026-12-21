@@ -1,6 +1,17 @@
 //! Held authority for releasing one already authorized personal response.
 
 mod cycle;
+mod settings;
+mod permissions;
+mod setup;
+mod workbench;
+pub use workbench::{AssistantWorkbenchProjection, AssistantWorkbenchProvider};
+pub use setup::{
+    AssistantNotebookDeliveryGuard, AssistantSetupProjection, AssistantSetupProvider, AssistantNotebookWitness,
+};
+mod inbox;
+pub use inbox::AssistantInboxDeliveryGuard;
+mod lifecycle;
 mod status;
 
 use std::{
@@ -202,6 +213,29 @@ impl HostConnection {
         carrier: &AssistantSendGate,
         action: impl FnOnce() -> Result<T, HostError>,
     ) -> Result<Poll<T>, HostError> {
+        self.try_with_ordered_catalog(admission, capability, carrier, |catalog| {
+            catalog.with_current_delivery(&admission.instance, binding, || {
+                if capability == AssistantCapability::DelegateTasks && !catalog.current_turn_route(binding) {
+                    return Err(HostError::Revoked);
+                }
+                if Timestamp::now() >= admission.expires_at {
+                    return Err(HostError::Revoked);
+                }
+                action()
+            })
+        })
+    }
+
+    // Only the last lock differs. Delivery holds a shared catalog snapshot.
+    // Settings CAS takes an exclusive, nonblocking catalog lock and verifies
+    // the entire snapshot before changing the approved choice.
+    fn try_with_ordered_catalog<T>(
+        &self,
+        admission: &AssistantAdmission,
+        capability: AssistantCapability,
+        carrier: &AssistantSendGate,
+        action: impl FnOnce(&crate::uia_catalog::PersonalUiaCatalog) -> Result<T, HostError>,
+    ) -> Result<Poll<T>, HostError> {
         let authority = self.persistent_uia_authority(capability)?;
         let mount = authority
             .writer_for(admission.instance())
@@ -221,48 +255,48 @@ impl HostConnection {
         carrier(&mut || {
             // Same lock order as a personal write: host human policy, carrier
             // and its device policy, membership, grant, owner epoch, catalog.
-            authority.grants.with_current_delivery(
-                &admission.instance,
-                &admission.member,
-                admission.grant_revision,
-                admission.expires_at,
-                capability,
-                &mut || {
-                    let _owner = match host.owner_epoch_effect.try_lock() {
-                        Ok(held) => held,
-                        Err(TryLockError::WouldBlock) if outcome.is_none() => {
-                            outcome = Some(Ok(Poll::Pending));
-                            return Ok(());
+            let mut deliver = || {
+                let _owner = match host.owner_epoch_effect.try_lock() {
+                    Ok(held) => held,
+                    Err(TryLockError::WouldBlock) if outcome.is_none() => {
+                        outcome = Some(Ok(Poll::Pending));
+                        return Ok(());
+                    }
+                    Err(_) => return Err(HostError::Revoked),
+                };
+                mount.confirm_directory()?;
+                host.records
+                    .with_stable_epoch(admission.instance.coordinator.epoch.get(), || {
+                        if outcome.is_some() || Timestamp::now() >= admission.expires_at {
+                            return Err(HostError::Revoked);
                         }
-                        Err(_) => return Err(HostError::Revoked),
-                    };
-                    mount.confirm_directory()?;
-                    host.records
-                        .with_stable_epoch(admission.instance.coordinator.epoch.get(), || {
-                            mount.catalog.with_current_delivery(
-                                &admission.instance,
-                                binding,
-                                || {
-                                    if capability == AssistantCapability::DelegateTasks
-                                        && !mount.catalog.current_turn_route(binding)
-                                    {
-                                        return Err(HostError::Revoked);
-                                    }
-                                    if Timestamp::now() >= admission.expires_at {
-                                        return Err(HostError::Revoked);
-                                    }
-                                    let action = action.take().ok_or(HostError::Revoked)?;
-                                    if outcome.is_some() {
-                                        return Err(HostError::Revoked);
-                                    }
-                                    outcome = Some(action().map(Poll::Ready));
-                                    Ok(())
-                                },
-                            )
-                        })
-                        .ok_or(HostError::Revoked)?
-                },
-            )
+                        let action = action.take().ok_or(HostError::Revoked)?;
+                        outcome = Some(action(&mount.catalog).map(Poll::Ready));
+                        Ok(())
+                    })
+                    .ok_or(HostError::Revoked)?
+            };
+            if admission.notebook_access {
+                if capability != AssistantCapability::ReadConversation {
+                    return Err(HostError::Revoked);
+                }
+                authority.grants.with_current_notebook_delivery(
+                    &admission.instance,
+                    &admission.member,
+                    admission.grant_revision,
+                    admission.expires_at,
+                    &mut deliver,
+                )
+            } else {
+                authority.grants.with_current_delivery(
+                    &admission.instance,
+                    &admission.member,
+                    admission.grant_revision,
+                    admission.expires_at,
+                    capability,
+                    &mut deliver,
+                )
+            }
         })?;
         outcome.ok_or(HostError::Revoked)?
     }

@@ -8,6 +8,25 @@ import uniffi.harw_mobile_ffi.MobileDodJournal
 import uniffi.harw_mobile_ffi.MobileDodSensor
 
 class DodHealthSummaryTest {
+    @Test
+    fun onlyACompleteCurrentRosterCanIdentifyMissingSensors() {
+        val degraded = MobileDodSensor("cpu", "degraded", null, null, null, null)
+        val rows = listOf(degraded, degraded.copy(id = "CPU"))
+        val expected = listOf("cpu", "auth")
+        assertEquals(
+            DodSensorInventory(2, 1, listOf("auth")),
+            dodSensorInventory("system", "readable", false, false, expected, rows),
+        )
+        assertEquals(DodSensorInventory(0, 0, emptyList()),
+            dodSensorInventory("system", "readable", false, false, emptyList(), emptyList()))
+        assertNull(dodSensorInventory("system", "readable", true, false, expected, rows))
+        assertNull(dodSensorInventory("system", "readable", null, false, expected, rows))
+        assertNull(dodSensorInventory("system", "readable", false, true, expected, rows))
+        assertNull(dodSensorInventory("system", "readable", false, false, null, rows))
+        assertNull(dodSensorInventory("system", "readable", false, false, expected, rows + degraded))
+        assertNull(dodSensorInventory("unverified", "readable", false, false, expected, rows))
+    }
+
     @Test fun sensorCountsOnlyUseReportedRowsAndKeepTruncation() {
         val rows = listOf(
             MobileDodSensor("a", "bound", null, null, null, null),

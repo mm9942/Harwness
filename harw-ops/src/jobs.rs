@@ -328,6 +328,24 @@ async fn wait_text(ctx: &OpContext, tokens: &[String]) -> Result<OpOutput, OpErr
 
 /// `/jobs permits [lane] [n]`.
 fn permits_text(ctx: &OpContext, args: &[String]) -> Result<OpOutput, OpError> {
+    let principal = crate::plan::require_principal(ctx)?;
+    if principal.kind() != harw_types::PrincipalKind::Human
+        || principal.tier() < harw_types::PermissionTier::Operator
+        || !matches!(
+            principal.surface(),
+            harw_types::IngressSurface::Tui | harw_types::IngressSurface::Cli
+        )
+        || ctx.service::<RemoteInvocation>().is_some()
+    {
+        return Err(OpError::NotAvailable(
+            "Nur lokale Bediener dürfen die Job-Limits verwalten.".into(),
+        ));
+    }
+    if !matches!(args.len(), 0 | 2) {
+        return Err(OpError::InvalidArguments(
+            "/jobs permits [<lane> <n>]".into(),
+        ));
+    }
     let manager = ctx.service::<Arc<JobManager>>();
     let store = ctx.service::<Arc<JobStore>>();
     if manager.is_none() && store.is_none() {
@@ -354,28 +372,42 @@ fn permits_text(ctx: &OpContext, args: &[String]) -> Result<OpOutput, OpError> {
         })?;
         let applied = harw_job_runtime::lanes::write_limit(store.root(), lane, wanted)
             .map_err(|error| OpError::InvalidArguments(error.to_string()))?;
-        return Ok(OpOutput::from(format!(
-            "{lane}: Limit {applied} vermerkt; der Job-Worker übernimmt es beim nächsten Poll \
-             (laufende Jobs bleiben, Erhöhen startet wartende sofort)"
-        )));
+        return Ok(OpOutput {
+            text: format!(
+                "{lane} hat jetzt profilweit ein Limit von {applied}. Laufende Jobs bleiben aktiv."
+            ),
+            data: Some(serde_json::json!({"lane":lane,"limit":applied})),
+        });
     }
     let mut lines = Vec::new();
+    let mut profile = None;
     if let Some(store) = store {
-        let published = harw_job_runtime::lanes::read_status(store.root());
-        let overrides = harw_job_runtime::lanes::read_limits(store.root());
+        let published = harw_job_runtime::lanes::profile::read_status_checked(store.root())
+            .map_err(|error| OpError::Execution(error.to_string()))?;
+        let overrides = harw_job_runtime::lanes::profile::read_limits_checked(store.root())
+            .map_err(|error| OpError::Execution(error.to_string()))?;
         if published.is_empty() {
             lines.push("work_driver, memory: kein laufender Job-Worker gemeldet".to_owned());
+            for (lane, wanted) in &overrides {
+                lines.push(format!("{lane} hat ein konfiguriertes Limit von {wanted}."));
+            }
         }
         for status in &published {
             let pending = overrides
                 .get(&status.lane)
                 .filter(|wanted| **wanted != status.limit)
                 .map_or(String::new(), |wanted| format!(" (angefordert {wanted})"));
+            let draining = if status.in_use > status.limit {
+                " (keine neuen Starts bis Plätze frei sind)"
+            } else {
+                ""
+            };
             lines.push(format!(
-                "{}: Limit {}{pending}, belegt {}, frei {}",
+                "{}: Limit {}{pending}, belegt {}, frei {}{draining}",
                 status.lane, status.limit, status.in_use, status.available
             ));
         }
+        profile = Some(serde_json::json!({"lanes":published,"overrides":overrides}));
     }
     if let Some(manager) = manager {
         lines.push(format!(
@@ -384,7 +416,10 @@ fn permits_text(ctx: &OpContext, args: &[String]) -> Result<OpOutput, OpError> {
             manager.running_count()
         ));
     }
-    Ok(OpOutput::from(lines.join("\n")))
+    Ok(OpOutput {
+        text: lines.join("\n"),
+        data: profile,
+    })
 }
 
 fn job_id_arg(tokens: &[String], sub: &str) -> Result<JobId, OpError> {
@@ -628,6 +663,12 @@ mod tests {
             .resolve(&TenantId::from_str("t"), &WorkspaceId::from_str("ws"))
             .map_err(ctx("resolve"))?;
         let mut services = ServiceMap::new();
+        services.insert(harw_types::Principal::trusted_ingress(
+            harw_types::PrincipalKind::Human,
+            "uid:1000",
+            harw_types::IngressSurface::Tui,
+            harw_types::PermissionTier::Operator,
+        ));
         if let Some(manager) = manager {
             services.insert(manager);
         }
@@ -993,6 +1034,24 @@ mod tests {
             Some(Arc::clone(&store)),
         )?;
 
+        let remote = op_context_full(
+            dir.path(),
+            Some(Arc::clone(&manager)),
+            Some(Arc::clone(&store)),
+            true,
+        )?;
+        for args in [
+            &["permits"][..],
+            &["permits", "process", "9"][..],
+            &["permits", "memory", "9"][..],
+        ] {
+            assert!(matches!(
+                run(&remote, args).await,
+                Err(OpError::NotAvailable(_))
+            ));
+        }
+        assert_eq!(manager.max_running(), 4);
+        assert!(!store.root().join("lane-limits.json").exists());
         let shown = run(&op_ctx, &["permits"]).await.map_err(ctx("permits"))?;
         assert!(
             shown.text.contains("kein laufender Job-Worker"),

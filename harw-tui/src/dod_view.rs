@@ -188,6 +188,10 @@ fn attention_scopes(data: &Value) -> Vec<ScopeCount> {
                 .iter()
                 .filter_map(|entry| {
                     Some(ScopeCount {
+                        observation: match entry.get("observation") {
+                            None => None,
+                            Some(value) => Some(serde_json::from_value(value.clone()).ok()?),
+                        },
                         scope: entry.get("scope")?.as_str()?.to_owned(),
                         count: u32::try_from(entry.get("count")?.as_u64()?).ok()?,
                     })

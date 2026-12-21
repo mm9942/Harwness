@@ -89,13 +89,26 @@ impl<'a> SealedChildInfo<'a> {
         child: &SessionId,
         parent: &SessionId,
     ) -> Result<ItemId, SealedChildInfoError> {
+        Self::delivery_id_for(child, parent, self.operation_id)
+    }
+
+    /// Recover the domain identity without reconstructing the plaintext.
+    /// Both sessions remain part of the idempotency boundary.
+    pub fn delivery_id_for(
+        child: &SessionId,
+        parent: &SessionId,
+        operation_id: [u8; 16],
+    ) -> Result<ItemId, SealedChildInfoError> {
+        if operation_id == [0; 16] {
+            return Err(SealedChildInfoError::Identity);
+        }
         let mut bytes = Vec::from(ID_DOMAIN);
         for id in [child.as_str(), parent.as_str()] {
             let len = u16::try_from(id.len()).map_err(|_| SealedChildInfoError::Identity)?;
             bytes.extend_from_slice(&len.to_be_bytes());
             bytes.extend_from_slice(id.as_bytes());
         }
-        bytes.extend_from_slice(&self.operation_id);
+        bytes.extend_from_slice(&operation_id);
         Ok(ItemId::from_str(format!(
             "{DELIVERY_ID_PREFIX}{}",
             ContentDigest::of(&bytes)

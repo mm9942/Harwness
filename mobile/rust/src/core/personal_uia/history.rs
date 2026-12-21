@@ -60,6 +60,7 @@ struct PendingPart<C> {
     local: SessionId,
     item: ItemId,
     role: AssistantHistoryRole,
+    recorded_at: Option<jiff::Timestamp>,
     cursor: C,
 }
 
@@ -69,12 +70,25 @@ struct PageParts<C> {
 }
 
 impl<C> PageParts<C> {
+    #[cfg(test)]
     fn project(
         interactive: bool,
         messages: Vec<AssistantHistoryMessage>,
         cursors: Vec<Option<C>>,
     ) -> Result<(Vec<MobilePersonalUiaMessage>, Self), MobileError> {
+        Self::observed(interactive, messages, cursors, None)
+    }
+
+    fn observed(
+        interactive: bool,
+        messages: Vec<AssistantHistoryMessage>,
+        cursors: Vec<Option<C>>,
+        recorded_at: Option<Vec<jiff::Timestamp>>,
+    ) -> Result<(Vec<MobilePersonalUiaMessage>, Self), MobileError> {
         if messages.len() != cursors.len()
+            || recorded_at
+                .as_ref()
+                .is_some_and(|times| times.len() != messages.len())
             || messages.len() > usize::from(MAX_ASSISTANT_HISTORY_PAGE_MESSAGES)
         {
             return Err(unavailable());
@@ -86,7 +100,14 @@ impl<C> PageParts<C> {
         let messages = messages
             .into_iter()
             .zip(cursors)
-            .map(|(message, next)| parts.push(message, next))
+            .enumerate()
+            .map(|(index, (message, next))| {
+                let timestamp = recorded_at
+                    .as_ref()
+                    .and_then(|times| times.get(index))
+                    .copied();
+                parts.push(message, next, timestamp)
+            })
             .collect::<Result<_, _>>()?;
         Ok((messages, parts))
     }
@@ -95,6 +116,7 @@ impl<C> PageParts<C> {
         &mut self,
         message: AssistantHistoryMessage,
         next: Option<C>,
+        recorded_at: Option<jiff::Timestamp>,
     ) -> Result<MobilePersonalUiaMessage, MobileError> {
         // Old peers may truncate without offering another part.
         if message.text.is_empty()
@@ -103,6 +125,8 @@ impl<C> PageParts<C> {
         {
             return Err(unavailable());
         }
+        let assistant_initiated = message.role == AssistantHistoryRole::Assistant
+            && harw_protocol::uia::is_personal_interaction_item_id(&message.id);
         let continuation = next.map(|cursor| {
             let local = SessionId::new();
             let handle = local.as_str().to_owned();
@@ -110,6 +134,7 @@ impl<C> PageParts<C> {
                 local,
                 item: message.id,
                 role: message.role,
+                recorded_at,
                 cursor,
             });
             handle
@@ -122,6 +147,9 @@ impl<C> PageParts<C> {
             text: message.text,
             truncated: message.truncated,
             continuation,
+            assistant_initiated,
+            linked_alert: false,
+            recorded_at: recorded_at.map(|timestamp| timestamp.to_string()),
         })
     }
 
@@ -150,7 +178,7 @@ impl<C> PageParts<C> {
         if message.id != previous.item || message.role != previous.role {
             return Err(unavailable());
         }
-        self.push(message, next)
+        self.push(message, next, previous.recorded_at)
     }
 }
 
@@ -170,6 +198,15 @@ fn publish<L>(
     Ok(())
 }
 
+fn alert_index(messages: &[AssistantHistoryMessage], id: &ItemId) -> Result<usize, MobileError> {
+    let mut matching = messages.iter().enumerate().filter(|(_, row)| &row.id == id);
+    let (index, row) = matching.next().ok_or_else(unavailable)?;
+    if row.role != AssistantHistoryRole::Assistant || matching.next().is_some() {
+        return Err(unavailable());
+    }
+    Ok(index)
+}
+
 impl MobilePersonalUiaVisit {
     fn publish_history(&self, lane: HistoryLane) -> Result<bool, MobileError> {
         let can_submit = lane.can_submit();
@@ -185,10 +222,20 @@ impl MobilePersonalUiaVisit {
         older: bool,
         interactive: bool,
     ) -> Result<MobilePersonalUiaConversationPage, MobileError> {
+        self.read_page_targeted(older, interactive, None).await
+    }
+
+    pub(super) async fn read_page_targeted(
+        &self,
+        older: bool,
+        interactive: bool,
+        target: Option<ItemId>,
+    ) -> Result<MobilePersonalUiaConversationPage, MobileError> {
         let history = Arc::clone(&self.history);
         let revision = self.config_revision;
         let cycle = Arc::clone(&self.cycle);
-        let ((history, lane), _slot) = self
+        self.invalidate_inbox_page();
+        let ((history, lane, through), _slot) = self
             .reader
             .run_exclusive(
                 PersonalUiaLane::Conversation,
@@ -238,10 +285,10 @@ impl MobilePersonalUiaVisit {
                     }
                     let limit = NonZeroU16::new(MAX_ASSISTANT_HISTORY_PAGE_MESSAGES)
                         .ok_or_else(unavailable)?;
-                    let (page, can_submit) = match &mut channel {
+                    let (page, can_submit, recorded_at) = match &mut channel {
                         Channel::History(connection) => {
                             let page = connection
-                                .history_with_parts(
+                                .history_with_observations(
                                     &reader.expected,
                                     revision,
                                     before.as_ref(),
@@ -250,11 +297,11 @@ impl MobilePersonalUiaVisit {
                                 )
                                 .await
                                 .map_err(|_| unavailable())?;
-                            (page, false)
+                            (page.page, false, page.recorded_at)
                         }
                         Channel::Conversation(connection) => {
                             let page = connection
-                                .history_with_parts(
+                                .history_with_observations(
                                     &reader.expected,
                                     revision,
                                     before.as_ref(),
@@ -264,20 +311,41 @@ impl MobilePersonalUiaVisit {
                                 .await
                                 .map_err(|_| unavailable())?;
                             (
-                                page.history,
-                                !older && page.can_submit && connection.can_submit(),
+                                page.page.history,
+                                !older && page.page.can_submit && connection.can_submit(),
+                                page.recorded_at,
                             )
                         }
                     };
                     if cancellation.is_cancelled() {
                         return Err(MobileError::Disconnected);
                     }
-                    cycle
-                        .lock()
-                        .map_err(|_| unavailable())?
-                        .observe_page(older, can_submit, &page.messages);
-                    let (messages, parts) =
-                        PageParts::project(interactive, page.messages, page.continuations)?;
+                    cycle.lock().map_err(|_| unavailable())?.observe_page(
+                        older,
+                        can_submit,
+                        &page.messages,
+                    );
+                    let through = page
+                        .messages
+                        .last()
+                        .filter(|_| !older)
+                        .map(|row| row.id.clone());
+                    let linked = target
+                        .as_ref()
+                        .map(|id| alert_index(&page.messages, id))
+                        .transpose()?;
+                    let (mut messages, parts) = PageParts::observed(
+                        interactive,
+                        page.messages,
+                        page.continuations,
+                        recorded_at,
+                    )?;
+                    if let Some(position) = linked {
+                        messages
+                            .get_mut(position)
+                            .ok_or_else(unavailable)?
+                            .linked_alert = true;
+                    }
                     let history = MobilePersonalUiaHistoryPage {
                         messages,
                         has_older: page.next.is_some(),
@@ -288,11 +356,12 @@ impl MobilePersonalUiaVisit {
                         parts,
                         submit_reviewed: can_submit,
                     };
-                    Ok((history, lane))
+                    Ok((history, lane, through))
                 },
             )
             .await?;
         let can_submit = self.publish_history(lane)?;
+        *self.inbox_page.lock().map_err(|_| unavailable())? = through.map(Arc::new);
         Ok(MobilePersonalUiaConversationPage {
             history,
             can_submit,
@@ -373,6 +442,70 @@ mod tests {
             text: "section".into(),
             truncated,
         }
+    }
+
+    #[test]
+    fn original_message_time_survives_parts_and_never_comes_from_the_phone()
+    -> Result<(), MobileError> {
+        let instant = jiff::Timestamp::UNIX_EPOCH;
+        let (rows, mut parts) = PageParts::observed(
+            false,
+            vec![message("a", true)],
+            vec![Some(1u8)],
+            Some(vec![instant]),
+        )?;
+        let first = rows.first().ok_or_else(unavailable)?;
+        assert_eq!(first.recorded_at, Some(instant.to_string()));
+        let handle = first.continuation.as_deref().ok_or_else(unavailable)?;
+        let pending = parts.take(handle, false)?;
+        let next = parts.advance(pending, message("a", false), None)?;
+        assert_eq!(next.recorded_at, first.recorded_at);
+        let (legacy, _) = PageParts::<u8>::project(false, vec![message("a", false)], vec![None])?;
+        assert!(legacy.first().is_some_and(|row| row.recorded_at.is_none()));
+        assert!(
+            PageParts::<u8>::observed(false, vec![message("a", false)], vec![None], Some(vec![]))
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn alert_links_require_one_exact_visible_assistant_message() {
+        let target = ItemId::from_str("reply");
+        let mut row = message("reply", false);
+        row.role = AssistantHistoryRole::Assistant;
+        assert_eq!(
+            alert_index(std::slice::from_ref(&row), &target).ok(),
+            Some(0)
+        );
+        assert!(alert_index(&[], &target).is_err());
+        assert!(alert_index(&[message("other", false)], &target).is_err());
+        row.role = AssistantHistoryRole::User;
+        assert!(alert_index(&[row], &target).is_err());
+        assert!(alert_index(&[message("reply", false), message("reply", false)], &target).is_err());
+    }
+
+    #[test]
+    fn only_a_canonical_assistant_item_is_marked_as_an_opening() -> Result<(), MobileError> {
+        let id = format!("uia-opening-v1-{}", "a".repeat(64));
+        let mut user = message(&id, false);
+        user.role = AssistantHistoryRole::User;
+        let (rows, _) = PageParts::<u8>::project(
+            false,
+            vec![
+                message(&id, false),
+                message("uia-opening-v1-invalid", false),
+                user,
+            ],
+            vec![None; 3],
+        )?;
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.assistant_initiated)
+                .collect::<Vec<_>>(),
+            [true, false, false]
+        );
+        Ok(())
     }
 
     #[test]

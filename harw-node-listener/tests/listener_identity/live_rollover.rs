@@ -32,6 +32,20 @@ struct MemberMapper {
 }
 
 impl IdentityMapper for MemberMapper {
+    fn client_domain_identity_current(&self, identity: &ClientIdentity) -> bool {
+        identity.authenticated_node.as_ref() == Some(&self.member.node)
+            && identity.authenticated_key_fingerprint == Some(self.member.key_fingerprint)
+            && self.registry.enrolled_human_identity(identity)
+    }
+
+    fn with_human_policy(
+        &self,
+        write: &mut dyn FnMut() -> Result<(), harw_protocol::PortError>,
+    ) -> Result<(), harw_protocol::PortError> {
+        let _policy = self.registry.try_lock_human_policy()?;
+        write()
+    }
+
     fn map(&self, peer: &AuthenticatedPeer, id: ConnectionId) -> harw_node_listener::MapFuture<'_> {
         let mapped = self.registry.map(peer, id);
         Box::pin(async move {

@@ -4425,6 +4425,23 @@ impl ManagedAgentSpawner {
             .is_ok_and(|active| self.admits_sealed_child_info_locked(&active, root, child, parent))
     }
 
+    /// Ask the actual direct parent using the role retained in the current
+    /// admission. Network data cannot select a role or create a child.
+    pub fn begin_attempt_question(
+        &self,
+        root: &SessionId,
+        child: &SessionId,
+        parent: &SessionId,
+        text: &str,
+    ) -> Option<crate::child_comms::AttemptQuestion> {
+        let active = self.active.lock().ok()?;
+        if !self.admits_sealed_child_info_locked(&active, root, child, parent) {
+            return None;
+        }
+        let record = active.get(child.as_str())?;
+        self.comms.begin_attempt_question(child, parent, &record.role, text)
+    }
+
     /// Identify the exact background transcript row before recording its
     /// association with the sealed frame.
     pub fn sealed_child_info_digest(

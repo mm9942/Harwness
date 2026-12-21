@@ -257,7 +257,7 @@ pub(super) fn review_json(
         .map_err(|error| error.to_string())
 }
 
-fn matches_source(
+pub(crate) fn matches_source(
     source: &AssistantOwnerWorkReference,
     record: &PersonalUiaRecord,
     epoch: NonZeroU64,

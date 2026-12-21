@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """harw Update-Dienst (upd.harw.dev): Manifest, SSE-Ereignisstrom und APK-Download."""
-import json, os, re, sys, time
+import json, os, re, stat, sys, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
@@ -8,14 +8,28 @@ ROOT = os.environ.get("HARW_UPD_ROOT", os.path.expanduser("~/harw-updates"))
 LATEST = {"stable": "latest.json", "beta": "latest-beta.json"}
 APK_DIR = os.path.join(ROOT, "apk")
 JSON_CONTENT_TYPE = "application/json"
-NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}\.apk$")
+NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}\.apk")
+
+
+def open_regular(directory, name):
+    parent = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    finally:
+        os.close(parent)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise OSError("Kein reguläres Update-Artefakt")
+    return os.fdopen(fd, "rb")
 
 
 def read_latest(channel):
     try:
-        with open(os.path.join(ROOT, LATEST[channel]), "rb") as f:
-            return f.read()
-    except OSError:
+        with open_regular(ROOT, LATEST[channel]) as f:
+            data = f.read(1048577)
+            if len(data) <= 1048576 and isinstance(json.loads(data), dict):
+                return data
+    except (OSError, ValueError, RecursionError):
         return None
 
 
@@ -89,15 +103,14 @@ class H(BaseHTTPRequestHandler):
         self.close_connection = True
 
     def _apk(self, name):
-        if not NAME_RE.match(name):
+        if not NAME_RE.fullmatch(name):
             return self._send(404, b"Nicht gefunden.\n")
-        p = os.path.join(APK_DIR, name)
         try:
-            size = os.path.getsize(p)
-            f = open(p, "rb")
+            f = open_regular(APK_DIR, name)
         except OSError:
             return self._send(404, b"Nicht gefunden.\n")
         with f:
+            size = os.fstat(f.fileno()).st_size
             self.send_response(200)
             self.send_header("Content-Type", "application/vnd.android.package-archive")
             self.send_header("Content-Length", str(size))

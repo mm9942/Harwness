@@ -1,0 +1,216 @@
+//! Wake only the in-memory roster of this ingress. The two consumers own
+//! separate durable cursors and recheck policy before each individual effect.
+//! Timers are hints: a delayed tick must never create a second occurrence.
+
+use std::{
+    os::{fd::AsFd as _, unix::fs::MetadataExt as _},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use harw_fsutil::open_dir_at;
+use harw_protocol::uia::AssistantInstanceRef;
+use harw_session_host::{HostError, SessionHost, uia_catalog::PersonalUiaCatalog};
+use tokio::{
+    sync::watch,
+    task::{AbortHandle, JoinHandle},
+};
+
+use super::{MountedInstance, STORE, load_profile};
+use crate::personal_uia_provision::open_private;
+
+const INTERVAL: Duration = Duration::from_secs(20);
+
+#[derive(Clone)]
+pub(in crate::session_serve_remote) struct EventMount {
+    home: PathBuf,
+    remote: PathBuf,
+    instances: Vec<MountedInstance>,
+    catalog: Arc<PersonalUiaCatalog>,
+}
+
+#[derive(Clone, Copy)]
+enum Consumer {
+    Notebook,
+    Outreach,
+}
+
+pub(in crate::session_serve_remote) struct EventDrivers {
+    notebook: JoinHandle<()>,
+    outreach: JoinHandle<()>,
+}
+
+impl EventMount {
+    pub(super) fn new(
+        home: &Path,
+        remote: &Path,
+        instances: &[MountedInstance],
+        catalog: Arc<PersonalUiaCatalog>,
+    ) -> Self {
+        Self {
+            home: home.into(),
+            remote: remote.into(),
+            instances: instances.into(),
+            catalog,
+        }
+    }
+
+    pub(in crate::session_serve_remote) fn start(
+        self,
+        host: Arc<SessionHost>,
+        shutdown: watch::Receiver<bool>,
+        listener: AbortHandle,
+    ) -> EventDrivers {
+        let mount = Arc::new(self);
+        let start = |consumer| {
+            tokio::spawn(Arc::clone(&mount).drive(
+                Arc::clone(&host),
+                shutdown.clone(),
+                listener.clone(),
+                consumer,
+            ))
+        };
+        EventDrivers {
+            notebook: start(Consumer::Notebook),
+            outreach: start(Consumer::Outreach),
+        }
+    }
+
+    // Reopening an active profile after an edit must not cause an old timer
+    // to start work in a different home, store, or host epoch.
+    pub(super) fn active(&self, host: &SessionHost) -> Result<Vec<AssistantInstanceRef>, HostError> {
+        let name = harw_home::active_profile_name(&self.home);
+        if super::super::remote_state_dir_for_profile(&self.home, &name)
+            .map_err(|_| HostError::Revoked)?
+            != self.remote
+        {
+            return Err(HostError::Revoked);
+        }
+        let remote = open_private(&self.remote)?;
+        let roster = load_profile(&remote)?;
+        let root = open_private(&self.remote.join(STORE))?;
+        let directory = open_dir_at(root.as_fd(), Path::new("catalog"))?;
+        if !self.catalog.same_directory(&directory)? {
+            return Err(HostError::Revoked);
+        }
+        let mut active = Vec::new();
+        for mounted in &self.instances {
+            let instance = &mounted.instance;
+            if !host.admits_owner_epoch(instance.coordinator.epoch) {
+                return Err(HostError::Revoked);
+            }
+            let Some(slot) = roster.slot(&instance.key) else {
+                continue;
+            };
+            let current = slot.open_root(&root, &instance.key)?.metadata()?;
+            let pinned = mounted.instance_state.metadata()?;
+            if (current.dev(), current.ino()) == (pinned.dev(), pinned.ino())
+                && self
+                    .catalog
+                    .read_for_coordinator(instance)?
+                    .is_some_and(|record| {
+                        record.is_active()
+                            && record.definition == mounted.record.definition
+                            && record.canonical_session == mounted.record.canonical_session
+                    })
+            {
+                active.push(instance.clone());
+            }
+        }
+        Ok(active)
+    }
+
+    async fn drive(
+        self: Arc<Self>,
+        host: Arc<SessionHost>,
+        mut shutdown: watch::Receiver<bool>,
+        listener: AbortHandle,
+        consumer: Consumer,
+    ) {
+        let mut failed = false;
+        while !*shutdown.borrow() && !host.is_draining() && !listener.is_finished() {
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => break,
+                () = tokio::time::sleep(INTERVAL) => {},
+            }
+            let current = Arc::clone(&self);
+            let owner = Arc::clone(&host);
+            let active = tokio::task::spawn_blocking(move || current.active(&owner)).await;
+            if *shutdown.borrow()
+                || shutdown.has_changed().is_err()
+                || host.is_draining()
+                || listener.is_finished()
+            {
+                return;
+            }
+            let ok = match active {
+                Ok(Ok(instances)) if instances.is_empty() => true,
+                Ok(Ok(instances)) => self.tick(&host, consumer, instances).await,
+                _ => false,
+            };
+            if !ok && !failed {
+                // Details may contain private notebook items or recipients.
+                tracing::warn!(
+                    component = consumer.name(),
+                    "Personal UIA event processing unavailable"
+                );
+            } else if ok && failed {
+                tracing::info!(
+                    component = consumer.name(),
+                    "Personal UIA event processing recovered"
+                );
+            }
+            failed = !ok;
+        }
+    }
+
+    async fn tick(
+        self: &Arc<Self>,
+        host: &Arc<SessionHost>,
+        consumer: Consumer,
+        instances: Vec<AssistantInstanceRef>,
+    ) -> bool {
+        match consumer {
+            Consumer::Notebook => {
+                crate::personal_uia_workbench::tick(&self.home, &self.remote, &instances)
+                    .await
+                    .is_ok()
+            }
+            Consumer::Outreach => {
+                let mount = Arc::clone(self);
+                let host = Arc::clone(host);
+                tokio::task::spawn_blocking(move || {
+                    crate::personal_uia_outreach::tick(
+                        &mount.home,
+                        &host,
+                        &mount.remote,
+                        &instances,
+                    )
+                })
+                .await
+                .is_ok_and(|result| result.is_ok())
+            }
+        }
+    }
+}
+
+impl Consumer {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Notebook => "notebook",
+            Self::Outreach => "outreach",
+        }
+    }
+}
+
+impl EventDrivers {
+    pub(in crate::session_serve_remote) async fn join(self) {
+        // Do not detach a started blocking write during listener shutdown.
+        let (notebook, outreach) = tokio::join!(self.notebook, self.outreach);
+        if notebook.is_err() || outreach.is_err() {
+            tracing::warn!("Personal UIA event task stopped unexpectedly");
+        }
+    }
+}

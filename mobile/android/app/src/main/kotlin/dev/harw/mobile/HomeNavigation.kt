@@ -35,6 +35,7 @@ internal data class HomeShortcut(
     val enabled: Boolean,
     val cloudState: CloudShortcutState? = null,
     val displayName: String? = null,
+    val badge: PersonalUiaBadge? = null,
 )
 
 private fun cloudShortcut(action: HomeAction, online: Boolean, supported: Boolean): HomeShortcut {
@@ -54,10 +55,14 @@ internal fun homeShortcuts(
     cloudFiles: Boolean = false, operatorCommands: Boolean = false, remoteTerminal: Boolean = false,
     localAssistant: Boolean = false, canPrepareLocalChat: Boolean = false,
     selectedPersonalUiaName: String? = null,
+    selectedPersonalUiaBadge: PersonalUiaBadge? = null,
 ): List<HomeShortcut> = buildList {
     if (viewingLocal) add(HomeShortcut(HomeAction.LocalAssistant, enabled = localAssistant))
     // Discovery also lists this phone's definitions, even without an enrolled server.
-    add(HomeShortcut(HomeAction.PersonalUia, enabled = true, displayName = selectedPersonalUiaName))
+    add(HomeShortcut(
+        HomeAction.PersonalUia, enabled = true, displayName = selectedPersonalUiaName,
+        badge = selectedPersonalUiaBadge.takeIf { selectedPersonalUiaName != null },
+    ))
     add(HomeShortcut(HomeAction.Settings, enabled = true))
     if (viewingLocal) add(HomeShortcut(HomeAction.Library, enabled = privateLibrary))
     else {

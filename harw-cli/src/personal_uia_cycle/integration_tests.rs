@@ -68,6 +68,10 @@ use crate::{
 
 #[path = "../personal_uia_memory/correction/integration.rs"]
 mod memory_corrections;
+#[path = "../personal_uia_workbench/integration.rs"]
+mod notebook;
+#[path = "../personal_uia_capabilities/activity/control_tests.rs"]
+mod personal_driver_control;
 #[path = "../personal_uia_model/integration.rs"]
 mod profile_model;
 #[path = "prepare_for_device_tests.rs"]
@@ -1815,6 +1819,8 @@ pub(super) fn publish_catalog(
     let node = NodeId::try_from_str(COORDINATOR)?;
     let fingerprint = node_key_fingerprint(key).ok_or("fixture coordinator pin unavailable")?;
     let record = PersonalUiaRecord {
+        created_at: None,
+        lifecycle: Default::default(),
         profile_policy: None,
         instance: AssistantInstanceKey {
             scope: AssistantScope {

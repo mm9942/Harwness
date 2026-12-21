@@ -1088,6 +1088,7 @@ mod wire_tests {
             ppid: 9,
             uid: 1_000,
             cgroup_id: 77,
+            start_boottime_ns: Some(19),
         }
     }
 
@@ -1158,6 +1159,7 @@ mod wire_tests {
                     ppid: Some(9),
                     comm: Some("sshd".to_owned()),
                     euid: None,
+                    start_boottime_ns: Some(19),
                 }),
             })
         );
@@ -1271,6 +1273,7 @@ mod wire_tests {
                 ppid: Some(9),
                 comm: None,
                 euid: None,
+                start_boottime_ns: Some(19),
             }),
             "a connect carries tgid and parent tgid, but no comm (PL-100 WP0.15)"
         );

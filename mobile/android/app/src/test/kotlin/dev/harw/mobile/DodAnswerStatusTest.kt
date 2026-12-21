@@ -2,6 +2,8 @@ package dev.harw.mobile
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import uniffi.harw_mobile_ffi.MobileDodAnswer
 import uniffi.harw_mobile_ffi.MobileDodAnswerReceipt
@@ -31,6 +33,24 @@ class DodAnswerStatusTest {
         assertNull(pending.receiptLookup("actor-b"))
         assertEquals(request.requestId, pending.receiptLookup("actor-a"))
         assertNull(pending.copy(sending = true).receiptLookup("actor-a"))
+    }
+
+    @Test
+    fun onlyACompleteUnambiguousSavedRequestCanBeRechecked() {
+        val other = request.copy(requestId = "second", ticket = request.ticket.copy(revision = 42uL))
+        val status = pending.copy(unresolved = listOf(request, other))
+        val third = request.ticket.copy(revision = 8uL)
+        assertTrue(status.mayAnswer(third))
+        assertFalse(status.copy(checking = other).mayAnswer(third))
+        assertEquals(other, status.copy(checking = other).receiptRequest("actor-a"))
+        assertEquals(other, status.receiptRequest("actor-a"))
+        assertEquals(request, status.receiptRequest("actor-a", request.requestId))
+        assertNull(status.receiptRequest("actor-a", "missing"))
+        assertNull(status.receiptRequest("actor-b", other.requestId))
+        assertNull(status.copy(sending = true).receiptRequest("actor-a"))
+        assertNull(status.copy(loaded = false).receiptRequest("actor-a"))
+        val duplicate = status.copy(unresolved = listOf(request, other.copy(requestId = request.requestId)))
+        assertNull(duplicate.receiptRequest("actor-a", request.requestId))
     }
 
     @Test

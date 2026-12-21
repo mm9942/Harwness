@@ -18,11 +18,8 @@
 //! 5. stores the agent ([`embedded_uia`]) and runs the normal harw
 //!    ([`crate::main_entry`]).
 //!
-//! # Not yet wired (wave 3)
-//! The runtime still selects the root through `active_uia_definition`. Wave
-//! 3 makes the root selection (`harw-runtime`, `resolve_active_uia`) prefer
-//! [`embedded_uia`] when it is set. Until then the embedded agent is
-//! verified and available, and the independent home is fully in effect.
+//! Network deployments have their own entry before any local fallback.
+//! A gateway installs its UIA only once the real publishers are ready.
 
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::Path;
@@ -32,6 +29,26 @@ use std::sync::OnceLock;
 use harw_agent_artifact::{Artifact, TransportProfile};
 use harw_agent_dsl::ir_v2::AgentIr;
 use harw_agent_dsl::roles::AgentRoleId;
+
+#[cfg(all(target_os = "linux", any(feature = "eop-client", feature = "eop-client-gateway", feature = "eop-dual-plane")))]
+pub(crate) mod profiled;
+
+/// Existing unprofiled processes have no additional deployment fence.
+#[cfg(all(unix, feature = "onion"))]
+pub(crate) fn gateway_mounted() -> bool {
+    #[cfg(all(target_os = "linux", any(feature = "eop-client-gateway", feature = "eop-dual-plane")))]
+    return profiled::gateway_mounted();
+    #[cfg(not(all(target_os = "linux", any(feature = "eop-client-gateway", feature = "eop-dual-plane"))))]
+    true
+}
+
+#[cfg(all(unix, feature = "onion"))]
+pub(crate) fn gateway_selected() -> bool {
+    #[cfg(all(target_os = "linux", any(feature = "eop-client-gateway", feature = "eop-dual-plane")))]
+    return profiled::gateway_profile().is_some();
+    #[cfg(not(all(target_os = "linux", any(feature = "eop-client-gateway", feature = "eop-dual-plane"))))]
+    false
+}
 
 /// Which home a personalized harw uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,8 +121,18 @@ pub fn run_with_embedded_uia(artifact: &'static [u8], home: HomeChoice) -> ExitC
             return ExitCode::from(2);
         }
     };
-    if selected == Some(TransportProfile::Client) {
-        return run_client(home);
+    if let Some(profile @ (TransportProfile::Client | TransportProfile::ClientGateway | TransportProfile::DualPlane)) = selected {
+        #[cfg(all(target_os = "linux", any(feature = "eop-client", feature = "eop-client-gateway", feature = "eop-dual-plane")))]
+        let result = profiled::run(embedded, home, profile);
+        #[cfg(not(all(target_os = "linux", any(feature = "eop-client", feature = "eop-client-gateway", feature = "eop-dual-plane"))))]
+        let result: Result<(), String> = Err(format!("native {profile} deployment unavailable"));
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("harw: {error}");
+                ExitCode::from(2)
+            }
+        };
     }
     if let Err(error) =
         harw_runtime::deployment::admit_local_embedded_transport(embedded.transport, selected)
@@ -135,27 +162,6 @@ pub fn run_with_embedded_uia(artifact: &'static [u8], home: HomeChoice) -> ExitC
             }
         }
     })
-}
-
-fn run_client(home: HomeChoice) -> ExitCode {
-    let result = (|| {
-        let (cli, _) = crate::parse_cli();
-        let Some(crate::cli::Command::Attach(args)) = cli.command else {
-            return Err("embedded client supports harw attach --host ALIAS".to_owned());
-        };
-        if let HomeChoice::Named(name) = home {
-            harw_home::set_named_home(name).map_err(|error| error.to_string())?;
-        }
-        crate::apply_process_globals(&cli.global)?;
-        crate::attach_cmd::run_embedded_client(&args, cli.global.home)
-    })();
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("harw: {error}");
-            ExitCode::from(2)
-        }
-    }
 }
 
 /// Asks a yes/no question on the terminal (default no).

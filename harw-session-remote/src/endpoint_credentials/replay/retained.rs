@@ -24,7 +24,7 @@ use super::{
 // Interrupted reservations can leave a separate, bounded set of protected
 // rejections while every ordinary correlation is still within its grace time.
 const MAX_RECEIPTS: usize = 2 * MAX_ACTIVE;
-const MAX_SET_BYTES: u64 = 2 * 1024 * 1024;
+pub(super) const MAX_SET_BYTES: u64 = 2 * 1024 * 1024;
 
 // Only a first successful publication upgrades an existing bare checkpoint.
 // Older binaries reject the envelope because checkpoints deny unknown fields.
@@ -59,6 +59,23 @@ impl Slot {
 }
 
 impl Floor {
+    /// Validate the authoritative slot during an offline format upgrade.
+    /// The issuer and operation still require verification on delivery.
+    pub(super) fn check_upgrade<'a>(
+        &self,
+        record: impl FnOnce(&str) -> Option<&'a [u8]>,
+    ) -> Result<(), Error> {
+        if let Self::WithReceipts(head) = self {
+            let bytes = record(head.slot.file()).ok_or(Error::Storage)?;
+            if ContentDigest::of(bytes) != head.digest {
+                return Err(Error::Conflict);
+            }
+            let receipts: Receipts = serde_json::from_slice(bytes).map_err(|_| Error::Storage)?;
+            receipts.check(head.checkpoint, u64::MAX)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn checkpoint(&self) -> SealedDeliveryCheckpoint {
         match self {
             Self::Bare(checkpoint) => *checkpoint,

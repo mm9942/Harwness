@@ -9,22 +9,24 @@ use harw_protocol::e2ee::receipt::{
     SEALED_CHILD_INFO_RECEIPT_BYTES, SealedChildInfoOutcome, SignedChildInfoReceipt,
 };
 use harw_protocol::e2ee::{MAX_SEALED_CONTROL_FRAME_BYTES, SealedControlFrame, SealedControlPlane};
-use harw_types::ContentDigest;
+use harw_types::{ContentDigest, ItemId};
 use serde::{Deserialize, Serialize};
 
 use super::{
     ChildInfoAllocation, ChildInfoDestination, SealedDeliveryError as Error, SealedMessageSigner,
     child_info_receipt::verify_child_info_receipt,
-    replay::{GenesisRecord, PrivateDirectory, initialize_unpublished_pair, separate_paths},
+    replay::{
+        GenesisRecord, JournalRole, PrivateDirectory, initialize_unpublished_pair, separate_paths,
+    },
     seal_child_info,
 };
 
-const STATE: &str = "child-info-outbox-v1.json";
-const FLOOR: &str = "child-info-outbox-floor-v1.json";
-const INITIALIZING: &str = "child-info-outbox-initializing-v1.json";
-const MAX_STATE: u64 =
+pub(super) const STATE: &str = "child-info-outbox-v1.json";
+pub(super) const FLOOR: &str = "child-info-outbox-floor-v1.json";
+pub(super) const INITIALIZING: &str = "child-info-outbox-initializing-v1.json";
+pub(super) const MAX_STATE: u64 =
     4 * (MAX_SEALED_CONTROL_FRAME_BYTES + SEALED_CHILD_INFO_RECEIPT_BYTES) as u64 + 4096;
-const MAX_FLOOR: u64 = 512;
+pub(super) const MAX_FLOOR: u64 = 512;
 
 /// The retained commitment to one exact revision of the sender's outbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,6 +154,30 @@ struct State {
 struct Pending {
     ciphertext: Vec<u8>,
     may_have_sent: bool,
+    /// Retained in the authenticated outbox checkpoint. The transport's
+    /// random message ID is independent of the encrypted domain operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delivery: Option<ContentDigest>,
+}
+
+/// Check the exact retained revision or its sole interrupted successor.
+/// An offline storage upgrade cannot advance a floor or resolve a receipt.
+pub(super) fn check_upgrade(
+    bytes: &[u8],
+    floor: &[u8],
+    scope: ContentDigest,
+) -> Result<u64, Error> {
+    let head: SealedChildInfoOutboxCheckpoint =
+        serde_json::from_slice(floor).map_err(|_| Error::Storage)?;
+    let state: State = serde_json::from_slice(bytes).map_err(|_| Error::Storage)?;
+    state.check(scope)?;
+    if head.scope != scope
+        || head.state.as_bytes() == &[0; 32]
+        || state.checkpoint(bytes) != head && state.predecessor != Some(head)
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(head.revision)
 }
 
 /// Whether one immutable frame is ready or requires a recipient receipt.
@@ -242,6 +268,7 @@ impl SealedChildInfoOutbox {
         let floor = SealedChildInfoOutboxFloor::new(floor, scope);
         let _floor = floor.files.lock()?;
         let _journal = journal.lock()?;
+        let journal = journal.protected(JournalRole::Sender, scope, true)?;
         let head = write_state(&journal, &State::genesis(scope), scope)?;
         floor.write_locked(head).map_err(|_| Error::Uncertain)?;
         journal_parent.sync_all().map_err(|_| Error::Uncertain)?;
@@ -272,6 +299,8 @@ impl SealedChildInfoOutbox {
         let (journal, floor) = initialize_unpublished_pair(
             &journal_path,
             &floor_path,
+            scope,
+            JournalRole::Sender,
             INITIALIZING,
             GenesisRecord {
                 name: STATE,
@@ -315,7 +344,11 @@ impl SealedChildInfoOutbox {
         floor: Box<dyn SealedChildInfoExternalFloor>,
     ) -> Result<Self, Error> {
         Self {
-            journal: PrivateDirectory::open(journal)?,
+            journal: PrivateDirectory::open(journal)?.protected(
+                JournalRole::Sender,
+                scope,
+                false,
+            )?,
             floor: OutboxFloor::External(floor),
             scope,
         }
@@ -329,7 +362,8 @@ impl SealedChildInfoOutbox {
         reconcile: bool,
     ) -> Result<Self, Error> {
         let (journal, floor) = separate_paths(journal, floor)?;
-        let journal = PrivateDirectory::open(&journal)?;
+        let journal =
+            PrivateDirectory::open(&journal)?.protected(JournalRole::Sender, scope, false)?;
         let floor = SealedChildInfoOutboxFloor::new(PrivateDirectory::open(&floor)?, scope);
         journal.require_distinct(&floor.files)?;
         Self {
@@ -385,9 +419,13 @@ impl SealedChildInfoOutbox {
             };
             let message = seal_child_info(destination, allocation, signer, info, issued_at_ms)
                 .map_err(|_| Error::NotAdmitted)?;
+            let item = info
+                .delivery_id(destination.child, destination.parent)
+                .map_err(|_| Error::NotAdmitted)?;
             state.pending = Some(Pending {
                 ciphertext: message.ciphertext().to_vec(),
                 may_have_sent: false,
+                delivery: Some(ContentDigest::of(item.as_str().as_bytes())),
             });
             Ok(())
         })
@@ -417,6 +455,29 @@ impl SealedChildInfoOutbox {
         SealedControlFrame::decode(&wire)
             .map(|frame| frame.header().message_id)
             .map_err(|_| Error::Storage)
+    }
+
+    /// Resolve a submission ID under the retained floor. Prior Worker slots
+    /// used their context-derived operation ID in the signed header. Permit
+    /// that comparison only on legacy frames lacking a delivery commitment.
+    #[cfg(any(feature = "onion", test))]
+    pub fn ready_message_for(
+        &self,
+        expected: &ItemId,
+        legacy_worker_id: Option<[u8; 16]>,
+    ) -> Result<[u8; 16], Error> {
+        let _floor = self.floor.lock()?;
+        let _journal = self.journal.lock()?;
+        let pending = self.current()?.0.pending.ok_or(Error::NotAdmitted)?;
+        if pending.may_have_sent {
+            return Err(Error::Uncertain);
+        }
+        let id = pending.frame()?.header().message_id;
+        match pending.delivery {
+            Some(delivery) if delivery == ContentDigest::of(expected.as_str().as_bytes()) => Ok(id),
+            None if legacy_worker_id == Some(id) => Ok(id),
+            _ => Err(Error::NotAdmitted),
+        }
     }
 
     /// Drop an expired slot only when the persisted state still proves that

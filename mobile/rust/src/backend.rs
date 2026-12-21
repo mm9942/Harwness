@@ -4,8 +4,6 @@ use std::sync::Arc;
 use harw_protocol::SessionPort;
 use harw_protocol::session_wire::{ClientCaps, HelloAck};
 use harw_session_remote::RemotePort;
-#[cfg(all(unix, feature = "android-vpn", feature = "onion"))]
-use harw_session_remote::RemoteConnection;
 
 /// Which kind of host a [`Backend`] talks to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,12 +45,9 @@ impl Backend {
     }
 
     #[cfg(all(unix, feature = "android-vpn", feature = "onion"))]
-    pub(crate) fn remote_managed(
-        connection: Arc<RemoteConnection>,
-        owner: Arc<harw_session_remote::rollover::MountedRollover>,
-    ) -> Self {
-        let ack = connection.hello_ack().clone();
-        let port = Arc::new(RemotePort::from_rollover_session(connection, owner));
+    pub(crate) fn remote_managed(port: RemotePort) -> Self {
+        let ack = port.connection().hello_ack().clone();
+        let port = Arc::new(port);
         Self {
             port: port.clone(),
             remote: Some(port),
@@ -87,6 +82,11 @@ impl Backend {
 
     pub(crate) fn port(&self) -> &dyn SessionPort {
         self.port.as_ref()
+    }
+
+    /// Only authenticated Onion visits opt into separate application ports.
+    pub(crate) fn isolated_anchor(&self) -> Option<&harw_session_remote::RemoteConnection> {
+        self.remote.as_ref().filter(|port| port.uses_isolated_domains()).map(|port| port.connection())
     }
 
     pub(crate) fn peer_revoked(&self) -> bool {

@@ -80,7 +80,7 @@ mod vision_admission;
 mod vision_batch;
 
 pub use dod::{
-    MobileDodDefenseAction, MobileDodDefenseAudit, MobileDodDefenseAuditRow,
+    MobileDodAssignedIncident, MobileDodAssignmentAdvice, MobileDodContainment, MobileDodDefenseAction, MobileDodDefenseAudit, MobileDodDefenseAuditRow,
     MobileDodDefenseAuditState, MobileDodDefenseOutcome,
 };
 pub use chatgpt_local::{ChatgptLocal, ChatgptLocalStatus};
@@ -93,10 +93,28 @@ pub use core::cloud_assistant::{
 };
 pub use core::auto_title::{AutoTitleAccess, AutoTitlePublication, AutoTitleSeedPair};
 pub use core::{MobileApprovalAuthorization, MobileCore};
+#[cfg(feature = "onion")]
+pub use core::workspace::{
+    MobileWorkspaceAgent, MobileWorkspaceError, MobileWorkspacePin, MobileWorkspaceRead,
+    MobileWorkspaceSource, MobileWorkspaceTarget, MobileWorkspaceTools, MobileWorkspaceVisit,
+};
+#[cfg(feature = "onion")]
+pub use core::endpoint::{
+    MobileEndpoint, MobileEndpointActivity, MobileEndpointEvent, MobileEndpointOperation,
+    MobileEndpointReply, MobileEndpointReview, MobileEndpointStage, MobileEndpointStatus,
+    MobileEndpointVisit,
+};
 pub use core::uia_model::MobileUiaModelAccess;
 pub use core::personal_uia::{
     MobilePersonalUiaActivityKind, MobilePersonalUiaActivityReference, MobilePersonalUiaActivityRefresh, MobilePersonalUiaActivityState, MobilePersonalUiaActivityStatus,
-    MobilePersonalUiaWorkDriverObservation,
+    MobilePersonalUiaWorkDriverObservation, MobilePersonalUiaModelChoice,
+    MobilePersonalUiaSettings, MobilePersonalUiaSettingsReview, MobilePersonalUiaSettingsStatus,
+    MobilePersonalUiaCapability, MobilePersonalUiaLifecycle, MobilePersonalUiaLifecycleReview,
+    MobilePersonalUiaNote, MobilePersonalUiaSchedule, MobilePersonalUiaScheduleKind,
+    MobilePersonalUiaScheduleStatus, MobilePersonalUiaWorkbench, MobilePersonalUiaWorkbenchCommand,
+    MobilePersonalUiaWorkbenchResult, MobilePersonalUiaWorkbenchReview,
+    MobilePersonalUiaSetup, MobilePersonalUiaSetupHealth,
+    MobilePersonalUiaPermissions, MobilePersonalUiaAlert, MobilePersonalUiaInbox, MobilePersonalUiaInboxReview,
     MobilePersonalUiaAvailability, MobilePersonalUiaChoice, MobilePersonalUiaConversationPage,
     MobilePersonalUiaCyclePreview, MobilePersonalUiaCycleStartResult, MobilePersonalUiaHistoryPage,
     MobilePersonalUiaMessage, MobilePersonalUiaMessageRole, MobilePersonalUiaPresentation,
@@ -121,7 +139,7 @@ pub use core::remote_terminal::{
     MobileTerminalChoice, MobileTerminalDirectory, MobileTerminalError, MobileTerminalFrame,
     MobileTerminalOpen, MobileTerminalPhase, MobileTerminalProfile, MobileTerminalReceipt,
     MobileTerminalPartialInput, MobileTerminalResizeReceipt, MobileTerminalRow, MobileTerminalRowChange,
-    MobileTerminalScreenUpdate, MobileTerminalSource, MobileTerminalStart, MobileTerminalStatus,
+    MobileTerminalScreenUpdate, MobileTerminalStreamIssue, MobileTerminalSource, MobileTerminalStart, MobileTerminalStatus,
     MobileTerminalStyle,
     MobileTerminalWindow,
 };

@@ -1,9 +1,24 @@
-# DoD BPF v1 build domain
+# DoD BPF build domain
 
 This directory is intentionally independent of Cargo.  Its four C sources
 produce one program per ELF: `sched_process_exec`, `sched_process_exit`, and
 task-context `tcp_v4_connect`/`tcp_v6_connect` fentry hooks.  All share the
 byte-addressed header in `include/harw_dod_wire_v1.h`.
+
+The current objects produce wire ABI 2. Install readers first, including the
+probe binary, and switch objects and their manifest together. The new reader
+also accepts ABI 1, with process start unknown. ABI 2 preserves the 56-byte
+prefix, reserved bytes and payload formats. The additional eight bytes encode
+the kernel thread-group leader start time in boot-relative nanoseconds.
+Zero means unavailable. Compare a process only within the independently
+observed boot, cgroup, UID and PID. No path, timestamp or PID grants authority.
+
+The exec hook writes the initialized prefix and captured path with
+`bpf_ringbuf_output`. Its two string boundary guards remain local. The TCP
+and exit hooks use constant-sized reservations. The same scope, four maps,
+loss counters and payload limits apply to all versions. Before deployment,
+verify the target BTF, object manifest and the complete verifier result in
+the isolated VM. An unavailable hook or field leaves coverage unknown.
 
 `make` first requires exact `clang`, `bpftool`, and `llvm-objdump` output
 lines in `toolchain.lock.toml`. The checked-in lock records the Ubuntu

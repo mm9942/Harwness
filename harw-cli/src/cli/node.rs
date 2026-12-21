@@ -56,8 +56,11 @@ pub enum DeviceAction {
 }
 
 /// Aktionen des `harw node`-Subcommands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Subcommand)]
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum NodeAction {
+    /// Prüft und exportiert eine ausdrücklich genehmigte Empfängerbindung.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    RolloverRecipient(crate::onion_rollover::recipients::Arguments),
     /// Zeigt `[session_listener]`, Bind-Adresse, Dateirechte, Gerätezahlen und Probleme.
     ///
     /// Liest und erzeugt keinen Schlüssel im Auth-Hub.
@@ -86,12 +89,40 @@ pub enum AdminAction {
         #[command(subcommand)]
         action: AdminMembershipAction,
     },
+    /// Verwaltet verschlüsselte Zustelljournale ohne Nachrichtenversand.
+    #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+    ChildInfoJournal {
+        #[command(flatten)]
+        options: crate::admin::child_info_journal::Arguments,
+    },
     /// Verwaltet die getrennte Onion-Identität für interne Laufzeit-Peers.
     OnionInternalIdentity {
         #[arg(long)]
         config: std::path::PathBuf,
         #[arg(value_enum)]
         operation: InternalOnionIdentityOperation,
+    },
+    /// Übernimmt signierte interne Adresswechsel mit unabhängigem Prüfstand.
+    #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+    OnionInternalRecipient {
+        #[arg(long)]
+        config: std::path::PathBuf,
+        #[command(subcommand)]
+        operation: InternalRecipientOperation,
+    },
+    /// Verwaltet den lokalen Wechsel genau eines überwachten Onion-Dienstes.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    OnionRollover {
+        #[command(flatten)]
+        options: crate::onion_rollover::operator::Arguments,
+    },
+    /// Verwaltet die verschlüsselte Sicherung der festen Client-Onion-Identität.
+    OnionClientIdentity {
+        /// Nur die separate ältere R18-Dienstidentität verwenden.
+        #[arg(long)]
+        agent_tools: bool,
+        #[arg(value_enum)]
+        operation: ClientOnionIdentityOperation,
     },
     /// Rotiert die Onion-Identität bewusst: neue .onion-Adresse beim nächsten Gateway-Start.
     /// Alle Geräte müssen danach einmal direkt neu verbunden werden. Ohne `--yes` passiert nichts.
@@ -107,6 +138,35 @@ pub enum InternalOnionIdentityOperation {
     Provision,
     Backup,
     Restore,
+    /// Vorhandene Klartextsicherung gegen die laufende Identität prüfen und versiegeln.
+    Migrate,
+}
+
+#[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum InternalRecipientOperation {
+    /// Erstellt ein neues Journal und den getrennten Prüfstand für Generation eins.
+    Provision,
+    /// Prüft den lokal gespeicherten Stand ohne Verbindung zum Dienst.
+    Status,
+    /// Klärt einen unterbrochenen Schreibvorgang anhand des ursprünglichen Journals.
+    Reconcile,
+    /// Prüft ein signiertes Angebot oder eine Entscheidung aus der Austauschdatei.
+    Ingest { file: std::path::PathBuf },
+    /// Prüft die unabhängig zugestellte signierte Historie vor dem nächsten Verbindungsaufbau.
+    Recover { file: std::path::PathBuf },
+    /// Prüft die Veröffentlichung und gleicht die exakte Quittung ab.
+    Sync,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum ClientOnionIdentityOperation {
+    /// Neue Client-Identität und versiegelte Sicherung ohne Veröffentlichung anlegen.
+    Provision,
+    Backup,
+    Restore,
+    /// Vorhandene Klartextsicherung gegen die lokale Identität prüfen und versiegeln.
+    Migrate,
 }
 
 /// Explizite Mitgliedschaftsverwaltung durch den lokalen Eigentümer des Gateway-Zustands.

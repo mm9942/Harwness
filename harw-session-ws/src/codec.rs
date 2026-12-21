@@ -9,11 +9,11 @@
 use bytes::Bytes;
 use harw_protocol::approvals::APPROVAL_REPLAY_INCOMPLETE_NOTICE;
 use harw_protocol::channel::{
-    ASSISTANT_PERSONA_REVISION_FEATURE, MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES,
+    ASSISTANT_PERSONA_REVISION_FEATURE, ASSISTANT_INBOX_FEATURE, ASSISTANT_PERMISSIONS_FEATURE, ASSISTANT_SETUP_FEATURE, ASSISTANT_SETTINGS_FEATURE, ASSISTANT_LIFECYCLE_FEATURE, MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES,
 };
 use harw_protocol::methods::{
     METHOD_ASSISTANT_CYCLE_PREVIEW, METHOD_ASSISTANT_CYCLE_START, METHOD_ASSISTANT_DISCOVERY,
-    METHOD_ASSISTANT_PERSONA_REVISION, METHOD_SESSION_HELLO, NOTIF_EVENT_FRAME,
+    METHOD_ASSISTANT_PERSONA_REVISION, METHOD_ASSISTANT_INBOX, METHOD_ASSISTANT_PERMISSIONS, METHOD_ASSISTANT_SETUP, METHOD_ASSISTANT_SETTINGS, METHOD_ASSISTANT_LIFECYCLE, METHOD_SESSION_HELLO, NOTIF_EVENT_FRAME,
 };
 use harw_protocol::{
     FrameEnvelope, NotificationEnvelope, PortError, RequestEnvelope, ResponseEnvelope, WireError,
@@ -217,6 +217,12 @@ fn bounded_assistant_request(request: &RequestEnvelope) -> bool {
     match request.method.as_str() {
         METHOD_ASSISTANT_DISCOVERY
         | METHOD_ASSISTANT_PERSONA_REVISION
+        | METHOD_ASSISTANT_SETTINGS
+        | METHOD_ASSISTANT_INBOX
+        | METHOD_ASSISTANT_PERMISSIONS
+        | METHOD_ASSISTANT_SETUP
+        | METHOD_ASSISTANT_LIFECYCLE
+        | harw_protocol::endpoint::METHOD
         | METHOD_ASSISTANT_CYCLE_PREVIEW
         | METHOD_ASSISTANT_CYCLE_START => true,
         METHOD_SESSION_HELLO => request
@@ -226,7 +232,7 @@ fn bounded_assistant_request(request: &RequestEnvelope) -> bool {
             .is_some_and(|names| {
                 names
                     .iter()
-                    .any(|name| name.as_str() == Some(ASSISTANT_PERSONA_REVISION_FEATURE))
+                    .any(|name| matches!(name.as_str(), Some(ASSISTANT_PERSONA_REVISION_FEATURE | ASSISTANT_INBOX_FEATURE | ASSISTANT_PERMISSIONS_FEATURE | ASSISTANT_SETUP_FEATURE | harw_protocol::channel::ASSISTANT_WORKBENCH_FEATURE | ASSISTANT_SETTINGS_FEATURE | ASSISTANT_LIFECYCLE_FEATURE | harw_protocol::endpoint::FEATURE)))
             }),
         _ => false,
     }
@@ -250,6 +256,19 @@ pub fn decode(message: Message, limits: &WsLimits) -> Result<Inbound, CodecError
             Ok(match wire {
                 // A submission-capable listener can have a larger generic limit.
                 // Count the original request, including JSON whitespace.
+                WireMessage::Request(request)
+                    if request.method == harw_protocol::methods::METHOD_ASSISTANT_WORKBENCH
+                        && text.len() > harw_protocol::channel::MAX_ASSISTANT_WORKBENCH_MESSAGE_BYTES =>
+                {
+                    return Err(CodecError::TooBig);
+                }
+                WireMessage::Request(request)
+                    if request.method != harw_protocol::methods::METHOD_ASSISTANT_WORKBENCH
+                        && request.method.starts_with("assistant.")
+                        && text.len() > harw_protocol::uia::MAX_ASSISTANT_SUBMIT_MESSAGE_BYTES =>
+                {
+                    return Err(CodecError::TooBig);
+                }
                 WireMessage::Request(request)
                     if text.len() > MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES
                         && bounded_assistant_request(&request) =>

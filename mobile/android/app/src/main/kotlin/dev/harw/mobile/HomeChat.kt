@@ -166,6 +166,8 @@ private fun HomeShortcutStack(
             HomeAction.PersonalUia -> HomeShortcutButton(
                 R.drawable.hero_sparkles,
                 shortcut.displayName ?: stringResource(R.string.personal_uia_title),
+                detail = shortcut.badge?.let { stringResource(R.string.uia_inbox_unread, it.unread.toString()) },
+                badge = shortcut.badge,
                 onClick = onPersonalUia,
             )
             HomeAction.Settings -> HomeShortcutButton(
@@ -271,6 +273,7 @@ private data class HomeShortcutButton(
     val detail: String? = null,
     val enabled: Boolean = true,
     val onClick: () -> Unit = {},
+    val badge: PersonalUiaBadge? = null,
 )
 
 private val HomeShortcutIconSize = 22.dp
@@ -289,7 +292,7 @@ private fun HomeShortcutMenu(
     ) {
         for (button in buttons) {
             HomeAccentShortcut(buttonHeight, button.onClick, button.enabled) {
-                HomeShortcutLabel(button.icon, button.label, button.detail)
+                HomeShortcutLabel(button.icon, button.label, button.detail, button.badge)
             }
         }
     }
@@ -334,9 +337,11 @@ private fun HomeShortcutLabel(
     icon: Int,
     label: String,
     detail: String? = null,
+    badge: PersonalUiaBadge? = null,
 ) {
     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-        Icon(
+        if (badge != null) PersonalUiaAvatar(badge, Modifier.align(Alignment.CenterStart).size(HomeShortcutIconSize))
+        else Icon(
             painterResource(icon),
             contentDescription = null,
             modifier = Modifier.align(Alignment.CenterStart).size(HomeShortcutIconSize),
@@ -509,14 +514,15 @@ internal fun NewChatScreen(
                 }
                 if (missingUia) StatusMessage(stringResource(R.string.chat_local_uia_missing), error = true)
             } else {
-                val block = modelChipBlock(manage.support, true)
+                val block = modelChipBlock(manage.support, true)?.let { stringResource(it) }
                 val catalog = manage.modelCatalogFor(null)
                 AssistChip(
                     onClick = { modelsOpen = true },
                     enabled = block == null && !busy,
                     label = {
                         Text(
-                            draft.model ?: modelChipLabel(null, catalog?.liveModel, catalog?.liveProvider),
+                            draft.model ?: modelChipLabel(null, catalog?.liveModel, catalog?.liveProvider)
+                                ?: stringResource(R.string.live_chat_model),
                             maxLines = 1, overflow = TextOverflow.Ellipsis,
                         )
                     },

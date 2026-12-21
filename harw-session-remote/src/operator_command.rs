@@ -100,6 +100,32 @@ pub struct Connection<S = UpgradedIo> {
     used: bool,
     process: Option<ProcessOffer>,
     tracking: Option<Tracking>,
+    route: Option<crate::ChannelLiveness>,
+    #[cfg(feature = "onion")]
+    _rollover: Option<(
+        std::sync::Arc<crate::rollover::MountedRollover>,
+        std::sync::Arc<crate::rollover::RolloverMonitor>,
+    )>,
+}
+
+/// One submitted intent before the first receipt has been read. Dropping
+/// this handle cannot retry the intent or release it for another submit.
+#[must_use = "read the receipt or reconcile the original intent on a fresh connection"]
+pub struct Submission<'a, S> {
+    connection: &'a mut Connection<S>,
+    intent: &'a Intent,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Submission<'_, S> {
+    /// Read the acknowledgement without sending another request.
+    pub async fn finish(self) -> Result<CommandStatus, CommandError> {
+        self.connection.read_submitted(
+            &self.intent.receipt,
+            &self.intent.spec.profile,
+            &self.intent.spec.cwd,
+            CONTROL_TIMEOUT,
+        ).await
+    }
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
@@ -114,6 +140,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             used: false,
             process: None,
             tracking: None,
+            route: None,
+            #[cfg(feature = "onion")]
+            _rollover: None,
         };
         conn.send(Client::Hello).await?;
         match conn.control().await? {
@@ -136,8 +165,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         &self.node
     }
 
+    #[cfg(feature = "onion")]
+    pub(crate) fn retain_route(&mut self, route: crate::ChannelLiveness) {
+        self.route = Some(route);
+    }
+
+    #[cfg(feature = "onion")]
+    pub(crate) fn monitor_rollover(&mut self, owner: std::sync::Arc<crate::rollover::MountedRollover>) {
+        let monitor = owner.monitor_session();
+        self._rollover = Some((owner, monitor));
+    }
+
+    /// A signed cutover must also discard already-buffered protocol events.
+    #[must_use]
+    pub fn route_retired(&self) -> bool {
+        self.route.as_ref().is_some_and(crate::ChannelLiveness::is_retired)
+    }
+
     pub fn profiles(&self) -> &[ProfileInfo] {
-        &self.profiles
+        if self.route_retired() { &[] } else { &self.profiles }
     }
 
     pub fn is_streaming(&self) -> bool {
@@ -145,6 +191,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     }
 
     pub async fn submit(&mut self, intent: &mut Intent) -> Result<CommandStatus, CommandError> {
+        self.begin_submit(intent).await?.finish().await
+    }
+
+    /// Consume the unique local submission attempt and send the command.
+    /// Save the intent's receipt before calling this method. After loss, use
+    /// only status on a new visit bound to the same enrollment.
+    pub async fn begin_submit<'a>(&'a mut self, intent: &'a mut Intent) -> Result<Submission<'a, S>, CommandError> {
         if self.used
             || intent.attempted
             || intent.spec.node != self.node
@@ -163,13 +216,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         })
         .await
         .map_err(|_| CommandError::OutcomeUnknown)?;
-        self.read_submitted(
-            &intent.receipt,
-            &intent.spec.profile,
-            &intent.spec.cwd,
-            CONTROL_TIMEOUT,
-        )
-        .await
+        Ok(Submission { connection: self, intent })
     }
 
     /// Ask this exact authenticated channel for a fixed-profile fleet offer.
@@ -397,6 +444,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     }
 
     async fn send(&mut self, request: Client) -> Result<(), CommandError> {
+        if self.route_retired() {
+            return Err(CommandError::Transport);
+        }
         let json = serde_json::to_string(&request).map_err(|_| CommandError::Protocol)?;
         if json.len() > MAX_CONTROL_BYTES {
             return Err(CommandError::Invalid);
@@ -407,7 +457,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         )
         .await
         .map_err(|_| CommandError::Timeout)?
-        .map_err(|_| CommandError::Transport)
+        .map_err(|_| CommandError::Transport)?;
+        if self.route_retired() {
+            return Err(CommandError::Transport);
+        }
+        Ok(())
     }
 
     async fn control(&mut self) -> Result<Server, CommandError> {
@@ -422,6 +476,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     }
 
     async fn receive(&mut self, deadline: Duration) -> Result<Message, CommandError> {
+        let Some(route) = self.route.clone() else {
+            return self.receive_until(deadline).await;
+        };
+        tokio::select! {
+            biased;
+            () = route.retired() => Err(CommandError::Transport),
+            result = self.receive_until(deadline) => {
+                if route.is_retired() { Err(CommandError::Transport) } else { result }
+            }
+        }
+    }
+
+    async fn receive_until(&mut self, deadline: Duration) -> Result<Message, CommandError> {
         timeout(deadline, async {
             loop {
                 match self.socket.next().await {

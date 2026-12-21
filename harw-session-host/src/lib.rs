@@ -37,6 +37,8 @@
 #![forbid(unsafe_code)]
 
 pub mod agents;
+mod application_audit;
+pub use application_audit::ApplicationAudit;
 pub mod remote_agents;
 pub mod approvals;
 pub mod arbiter;
@@ -73,8 +75,11 @@ pub use durable_approvals::DurableApprovals;
 pub use durable_replay::DurableTranscripts;
 pub use error::HostError;
 pub use host::{
+    AssistantInteractionCheck, AssistantInteractionHorizon, AssistantInteractionReceipt,
     CompletedPersonalUiaReceipt, PersonalUiaReceiptRequest, read_persistent_uia_completed_receipt,
-    AssistantDeliveryGuard, AssistantDeliveryScope,
+    AssistantDeliveryGuard, AssistantDeliveryScope, AssistantInboxDeliveryGuard,
+    AssistantNotebookDeliveryGuard, AssistantSetupProjection, AssistantSetupProvider, AssistantNotebookWitness,
+    AssistantWorkbenchProjection, AssistantWorkbenchProvider,
     AssistantJobStatusProvider, AssistantWorkDriverOrigin, AssistantWorkDriverStatusProvider,
     AssistantAdmission, AssistantDeviceGrant, AssistantGrantAuthority, AssistantPresentationProvider,
     AssistantSendGate, AssistantTrust, AssistantTurnTarget, AssistantTurnWriter,

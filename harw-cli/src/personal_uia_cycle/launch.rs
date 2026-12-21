@@ -180,9 +180,6 @@ fn run_detached_in_scope(
         .block_on(prepared.target(&home))
         .map_err(|error| error.to_string())?;
     let store = launch_store(&jobs).map_err(|error| error.to_string())?;
-    let launch_lock = store
-        .lock(&lock_id(&work))
-        .map_err(|error| error.to_string())?;
     let job = jobs.get(&work).map_err(|error| error.to_string())?;
     let (source, workspace) = ready_scope(&job).map_err(|error| error.to_string())?;
     if source != prepared.source() || workspace != cwd || target.profile_name() != profile {
@@ -197,15 +194,31 @@ fn run_detached_in_scope(
             ticket: ticket_digest(&ticket),
         },
     };
-    if read_state(&store, &work)
-        .map_err(|error| error.to_string())?
-        .as_ref()
-        != Some(&expected)
-    {
-        return Err(
-            "The exact Personal UIA launch ticket is unavailable or already consumed.".into(),
-        );
-    }
+    let check_ticket = || {
+        if read_state(&store, &work)
+            .map_err(|error| error.to_string())?
+            .as_ref()
+            != Some(&expected)
+        {
+            return Err(
+                "The exact Personal UIA launch ticket is unavailable or already consumed."
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    };
+    // A withdrawn grant, replaced ticket or competing claim ends this
+    // wait. No caller/launch locks and no credential resolution while idle.
+    let admission = crate::job_worker::personal_admission(&home, &jobs, &job, || {
+        check_ticket()?;
+        prepared
+            .with_current(&home, &cwd, &jobs, &target, &job, || Ok(()))
+            .map_err(|error| error.to_string())
+    })?;
+    let launch_lock = store
+        .lock(&lock_id(&work))
+        .map_err(|error| error.to_string())?;
+    check_ticket()?;
     let ttl = SignedDuration::from_secs(LEASE_TTL_SECONDS);
     let claim = prepared
         .with_current(&home, &cwd, &jobs, &target, &job, || {
@@ -230,6 +243,9 @@ fn run_detached_in_scope(
         })
         .map_err(|error| error.to_string())?;
     drop(launch_lock);
+    let _permit = admission
+        .activate(&claim)
+        .map_err(|error| error.to_string())?;
     let transcript_root = jobs.root().join("transcripts");
     let context = Arc::new(JobWorkerContext {
         transcript_root,

@@ -51,6 +51,7 @@ struct Definition {
 struct Instance {
     instance_id: String,
     definition_id: String,
+    lifecycle: &'static str,
     definition_current: bool,
     model_configured: bool,
     device_grant: Grant,
@@ -185,6 +186,8 @@ pub(crate) async fn inspect(home: &Path, device: &DeviceId) -> Result<DeviceSetu
                     grant.as_ref().is_some_and(|row| {
                         row.capabilities
                             .contains(&AssistantCapability::DelegateTasks)
+                            || row.capabilities.contains(&AssistantCapability::Configure)
+                            || row.capabilities.contains(&AssistantCapability::ManageLifecycle)
                     })
                 }) && crate::personal_uia_grant::require_delegate_owner(&path, &member).is_ok();
             snapshot = Some((first, delegate_owner));
@@ -211,6 +214,7 @@ pub(crate) async fn inspect(home: &Path, device: &DeviceId) -> Result<DeviceSetu
                 detail::Details::new(&record, grant.as_ref(), &device_grant, delegate_owner);
             Instance {
                 instance_id: record.instance.instance_id.as_str().to_owned(),
+                lifecycle: record.lifecycle.state.label(),
                 definition_current: definitions.iter().any(|(definition, _)| {
                     definition.id == record.definition.id
                         && definition.digest == record.definition.digest
@@ -361,9 +365,10 @@ impl DeviceSetup {
                 ""
             };
             lines.push(format!(
-                "{}\t{}{check}\t{grant}\t{model}",
+                "{}\t{}{check}\t{}\t{grant}\t{model}",
                 row.instance_id.escape_default(),
                 row.definition_id.escape_default(),
+                row.lifecycle,
             ));
         }
         lines.join("\n")

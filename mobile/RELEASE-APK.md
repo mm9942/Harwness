@@ -20,7 +20,20 @@ and hashes for the APK, packaged ARM64 library and generated bindings.
 When reusing native outputs, provenance is included only if both native
 artifact hashes match that record. The release helper records APK verification
 and leaves test results unclaimed. For a published APK it also keeps the
-sidecar in the update-service directory.
+sidecar in the update-service directory. The publisher validates both
+retained channels against their own manifest, bytes, Android package,
+version and single signing identity while holding the same publication
+lock. Beta needs an existing Stable release. A new Beta code must exceed
+both previous codes. The helper supplies the APK sidecar through
+`HARW_UPD_PROVENANCE`. The publisher verifies it against the copied APK
+and records the build commit after replacing the manifest. Use
+`release-apk --notes-file FILE` for notes stored on disk.
+
+Uploads use a hidden, non-downloadable staging path. A versioned APK
+is immutable. After a crash before the atomic manifest rename, a retry
+can reuse the file only if its bytes are identical. Investigate an
+occupied path with different bytes before allocating a new version.
+Never delete a published APK to get past a version or signature check.
 
 Do not invoke the OTA helper, OTA publisher, or update-service machinery
 to stage or distribute a GitHub release APK.

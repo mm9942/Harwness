@@ -140,8 +140,8 @@
 //! Aufgabe, nicht die eines CLI-Kontrollflächen-Servers.
 //!
 //! # Nebenläufigkeit
-//! [`serve_web`] baut eine einthreadige `tokio`-Runtime (wie
-//! `main::serve_mcp`) und läuft darin bis `BoundWebServer::serve` endet.
+//! Die Web-Runtime hat zwei Worker für unabhängige Onion-SDK-Verbindungen.
+//! Sie läuft, bis `BoundWebServer::serve` endet.
 //! Die `RuntimeAssembly` liegt in einem `Arc` und wird per `Arc::clone` in
 //! die Kontext-Fabrik gereicht; jede Verbindung bedient `harw-web` in einer
 //! eigenen Task.
@@ -150,6 +150,9 @@
 //! Ein `String` bei fehlendem Home, Config-/Trust-Fehlern
 //! ([`harw_runtime::RuntimeError`]), Montage- oder Sandbox-Fehlern,
 //! Routenfehlern ([`harw_web::error::WebError`]) oder Bindefehlern.
+
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(crate) mod assistant;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -262,7 +265,7 @@ const EVENT_BUS_CAPACITY: usize = 64;
 /// binden kann.
 ///
 /// # Concurrency
-/// Baut eine eigene einthreadige `tokio`-Runtime, siehe Moduldoc.
+/// Baut eine eigene `tokio`-Runtime, siehe Moduldoc.
 pub(crate) fn serve_web(
     home: Option<PathBuf>,
     listen: WebListenOptions,
@@ -366,13 +369,19 @@ pub(crate) fn serve_web(
         None => None,
     };
 
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    let bridge: Option<Arc<dyn harw_web::assistant::BrowserAssistant>> =
+        Some(Arc::new(assistant::Bridge::new(home.clone())));
+    #[cfg(not(all(target_os = "linux", feature = "onion")))]
+    let bridge: Option<Arc<dyn harw_web::assistant::BrowserAssistant>> = None;
     let factory_assembly = Arc::clone(&assembly);
     let context_factory: Arc<harw_web::server::WebContextFactory> =
         Arc::new(move |peer: &PeerCredentials, tier: PermissionTier| {
-            web_context_for(&factory_assembly, &root_sandbox, &approver, *peer, tier)
+            web_context_for(&factory_assembly, &root_sandbox, &approver, *peer, tier, bridge.clone())
         });
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
         .enable_all()
         .build()
         .map_err(|error| format!("could not start web runtime: {error}"))?;
@@ -779,9 +788,14 @@ fn web_context_for(
     approver: &Arc<dyn ApprovalActorResolver>,
     peer: PeerCredentials,
     tier: PermissionTier,
+    bridge: Option<Arc<dyn harw_web::assistant::BrowserAssistant>>,
 ) -> OpContext {
+    let mut services = assembly.services().service_map(ServiceSurface::Web);
+    if let Some(bridge) = bridge {
+        services.insert(harw_web::assistant::AssistantHttp::new(bridge));
+    }
     web_op_context(
-        assembly.services().service_map(ServiceSurface::Web),
+        services,
         assembly.approval_store(),
         root_sandbox,
         approver,
@@ -884,7 +898,7 @@ mod tests {
             Arc::new(StaticUidApprovalActorMap::new(vec![]));
         let peer = PeerCredentials::new(1, 1, 1);
 
-        let ctx = web_context_for(&assembly, &root, &approver, peer, PermissionTier::Owner);
+        let ctx = web_context_for(&assembly, &root, &approver, peer, PermissionTier::Owner, None);
 
         assert!(ctx.service::<OperationRegistry>().is_some());
         assert_eq!(ctx.service::<PeerCredentials>(), Some(&peer));
@@ -909,7 +923,7 @@ mod tests {
         ));
         let peer = PeerCredentials::new(1, 1000, 1000);
 
-        let ctx = web_context_for(&assembly, &root, &approver, peer, PermissionTier::Observer);
+        let ctx = web_context_for(&assembly, &root, &approver, peer, PermissionTier::Observer, None);
 
         let permissions = ctx.sandbox().permissions();
         assert!(permissions.contains(Permission::ReadWorkspace));

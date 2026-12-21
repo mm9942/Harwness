@@ -5,7 +5,7 @@ use harw_protocol::onion_rollover::Digest;
 use harw_protocol::terminal::{TerminalProfileInfo, TerminalSize, TerminalSnapshot, TerminalState};
 use harw_session_host::{ClientIdentity, membership::VerifiedUserMembership};
 use harw_session_remote::rollover::{MountedRollover, RolloverError};
-use harw_session_remote::terminal::{Disconnect, OpenIntent, TerminalConnection, TerminalError};
+use harw_session_remote::terminal::{Disconnect, OpenIntent, TerminalConnection, TerminalError, TerminalEvent};
 use harw_session_remote::ConnectCancellation;
 use harw_terminal::{
     TerminalAccess, TerminalDirectoryIdentity, TerminalGrant, TerminalGrantTable, TerminalIdentity,
@@ -28,7 +28,7 @@ pub(super) struct Launcher {
 }
 
 impl Launcher {
-    fn from_env() -> TestResult<Self> {
+    pub(super) fn from_env() -> TestResult<Self> {
         let socket = PathBuf::from(std::env::var_os("HARW_TEST_TERMINAL_LAUNCHER_SOCKET")
             .ok_or("set HARW_TEST_TERMINAL_LAUNCHER_SOCKET to the disposable VM launcher socket")?);
         let uid = std::env::var("HARW_TEST_TERMINAL_LAUNCHER_UID")?.parse()?;
@@ -87,6 +87,7 @@ impl TerminalProbe {
         self,
         owner: &Arc<MountedRollover>,
         cancel: &ConnectCancellation,
+        exercise_input: bool,
     ) -> TestResult<PendingOpen> {
         let mut connection = owner
             .connect_monitored_terminal(Instant::now() + NETWORK, cancel)
@@ -110,6 +111,30 @@ impl TerminalProbe {
         assert_eq!(original.state, TerminalState::Attached);
         assert_eq!(original.handle.epoch, 1);
         assert_eq!(original.input_offset, 0);
+        let original = if exercise_input {
+            let TerminalEvent::Opened(opened) = timeout(LOCAL, connection.next_event()).await?? else {
+                return Err("original Open acknowledgement unavailable".into());
+            };
+            assert_eq!(opened.handle, original.handle);
+            assert_eq!(opened.open_request_id, original.open_request_id);
+            // One ordinary printable key, without Enter. Verify it reached
+            // the launcher and leave its acknowledgement unread. Even if
+            // buffered locally, it must be discarded on the signed cutover.
+            connection.send_input(b"x").await?;
+            timeout(LOCAL, async {
+                loop {
+                    let rows = self.observer.list().map_err(refusal)?;
+                    if let Some(row) = intent.reconcile(&rows) && row.input_offset != 0 {
+                        assert_eq!(row.handle, original.handle);
+                        assert_eq!(row.input_offset, 1);
+                        return Ok::<_, io::Error>(row.clone());
+                    }
+                    sleep(POLL).await;
+                }
+            }).await??
+        } else {
+            original
+        };
         Ok(PendingOpen { connection, origin, profile, intent, original, observer: self.observer })
     }
 }
@@ -172,7 +197,7 @@ impl PendingOpen {
         };
         assert_eq!(recovered.handle, self.original.handle);
         assert_eq!(recovered.open_request_id, exact);
-        assert_eq!(recovered.input_offset, 0);
+        assert_eq!(recovered.input_offset, self.original.input_offset);
         assert_eq!(recovered.output_start, recovered.output_end);
         assert!(recovered.signal.is_some(), "launcher must report the stopped process after cgroup cleanup");
         assert!(recovered.exit_code.is_none(), "the fixture process must stay active until retirement");
@@ -191,6 +216,7 @@ impl PendingOpen {
         let rows = self.observer.list().map_err(refusal)?;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].handle, recovered.handle);
+        assert_eq!(rows[0].input_offset, self.original.input_offset);
         Ok(())
     }
 }

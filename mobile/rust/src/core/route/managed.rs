@@ -40,6 +40,10 @@ pub struct MobileOnionRolloverReview {
     pub authority_fingerprint: String,
     pub enrollment_revision: u64,
     pub policy_revision: u64,
+    #[uniffi(default = 1)]
+    pub genesis_generation: u64,
+    #[uniffi(default = 1)]
+    pub genesis_high_water: u64,
 }
 
 #[derive(Clone, Debug, thiserror::Error, uniffi::Error)]
@@ -113,8 +117,16 @@ impl CheckpointOwner for Checkpoints {
 struct PublicRole {
     version: u16,
     genesis_locator: String,
+    #[serde(default = "first_generation")]
+    genesis_generation: u64,
+    #[serde(default)]
+    genesis_high_water: Option<u64>,
     scope: RouteScope,
     authority_public_key_hex: String,
+}
+
+fn first_generation() -> u64 {
+    LocatorGeneration::FIRST.get()
 }
 
 struct Reviewed {
@@ -330,12 +342,20 @@ fn review(
         "version": 1, "label": "Android Onion", "server_node_id": profile.expected_node.as_str(),
         "server_public_key_hex": &profile.profile.server_public_key_hex, "onion": &public.genesis_locator,
     }).to_string()).map_err(|_| invalid_role())?;
-    let enrollment = RolloverEnrollment::from_trusted_profile(
+    let generation = LocatorGeneration::new(public.genesis_generation).map_err(|_| invalid_role())?;
+    let high_water = LocatorGeneration::new(public.genesis_high_water.unwrap_or(generation.get()))
+        .map_err(|_| invalid_role())?;
+    if high_water.get() < generation.get() {
+        return Err(invalid_role());
+    }
+    let enrollment = RolloverEnrollment::from_trusted_profile_at_floor(
         scope.clone(),
         &pinned,
         &local.identity,
         authority,
-        LocatorGeneration::FIRST,
+        generation,
+        high_water,
+        generation,
     )
     .map_err(|_| invalid_role())?;
 
@@ -344,6 +364,18 @@ fn review(
     role.update(profile_key.as_bytes());
     role.update(&scope.commitment().map_err(|_| invalid_role())?);
     role.update(authority_fingerprint.as_bytes());
+    // Beta 78 and earlier enrolled generation one with exactly the original
+    // role digest. A later fresh enrollment must never reuse that floor.
+    if generation != LocatorGeneration::FIRST {
+        role.update(b"/genesis-generation/");
+        role.update(&generation.get().to_be_bytes());
+    }
+    // A signed abort spends a reservation without replacing the locator.
+    // Bind that higher floor to new enrollments without rekeying old ones.
+    if high_water != generation {
+        role.update(b"/genesis-high-water/");
+        role.update(&high_water.get().to_be_bytes());
+    }
     let review = MobileOnionRolloverReview {
         profile_key,
         role_key: role.finalize().to_hex().to_string(),
@@ -353,6 +385,8 @@ fn review(
         node: scope.node,
         recipient: scope.recipient_node,
         genesis_locator: public.genesis_locator,
+        genesis_generation: generation.get(),
+        genesis_high_water: high_water.get(),
         authority_id: scope.authority_id,
         authority_version: scope.authority_version,
         authority_fingerprint: authority_fingerprint.to_hex().to_string(),
@@ -519,7 +553,7 @@ impl Dialer {
     pub(super) async fn connect_managed_session(
         &self,
         anchor: &ValidatedProfile,
-        managed: &ProfileRollover,
+        managed: &Arc<ProfileRollover>,
         options: ConnectOptions,
     ) -> Result<super::super::Backend, harw_session_remote::RemoteError> {
         let cancellation = ConnectCancellation::new();
@@ -528,7 +562,49 @@ impl Dialer {
             anchor, managed, ClientChannel::Session, b"android-session", options,
             RECOVERY_BUDGET, &cancellation, None,
         ).await.map_err(session_failure)?;
-        Ok(super::super::Backend::remote_managed(connection, managed.owner.clone()))
+        let dialer = self.clone();
+        let profile = anchor.clone();
+        let managed = Arc::clone(managed);
+        let (network, lifetime) = {
+            let epoch = lock(&dialer.inner.managed_network);
+            let owner = epoch.owner.clone().ok_or_else(|| session_failure(route_retired()))?;
+            (
+                dialer.inner.managed_channels.network_generation(),
+                ChannelLiveness::new(epoch.network.clone(), Some(owner)),
+            )
+        };
+        if lifetime.is_retired() {
+            return Err(session_failure(route_retired()));
+        }
+        let port = harw_session_remote::RemotePort::from_rollover_session(connection, managed.owner.clone())
+            .with_managed_domains(move |channel, scope, options, deadline, cancel| {
+                let dialer = dialer.clone();
+                let profile = profile.clone();
+                let managed = managed.clone();
+                let lifetime = lifetime.clone();
+                async move {
+                    if lifetime.is_retired() || network != dialer.inner.managed_channels.network_generation() {
+                        return Err(route_retired());
+                    }
+                    let optional = dialer.auxiliary_onion_route(&profile)?.lifetime;
+                    // Chat already synchronized the publication and monitors
+                    // handover. Recheck its durable pin and retained floor on
+                    // use without an additional Tor control dial per chunk.
+                    let purpose = scope.to_be_bytes();
+                    let visit = managed.owner.acquire_channel(channel, &purpose, options, deadline, &cancel);
+                    let visit = tokio::select! {
+                        biased;
+                        () = optional.retired() => return Err(route_retired()),
+                        visit = on_bound_route(&lifetime, &cancel, deadline, visit) => visit?,
+                    };
+                    if optional.is_retired() || lifetime.is_retired()
+                        || network != dialer.inner.managed_channels.network_generation() {
+                        return Err(route_retired());
+                    }
+                    Ok(visit)
+                }
+            });
+        Ok(super::super::Backend::remote_managed(port))
     }
 
     pub(super) async fn connect_managed_assistant(
@@ -901,6 +977,32 @@ mod tests {
         let role = document(&scope, genesis, &public_authority);
         let found = review(&profile, &client, &role)?.review;
         assert_eq!(found.genesis_locator, genesis);
+        assert_eq!(found.genesis_generation, 1);
+        assert_eq!(found.genesis_high_water, 1);
+        let mut current_role: serde_json::Value = serde_json::from_str(&role)?;
+        current_role["genesis_generation"] = 1.into();
+        let explicit = review(&profile, &client, &current_role.to_string())?.review;
+        assert_eq!(explicit.role_key, found.role_key);
+        current_role["genesis_generation"] = 2.into();
+        let next = review(&profile, &client, &current_role.to_string())?.review;
+        assert_eq!(next.genesis_generation, 2);
+        assert_eq!(next.profile_key, found.profile_key);
+        assert_ne!(next.role_key, found.role_key);
+        assert_eq!(next.genesis_high_water, 2);
+        current_role["genesis_high_water"] = 2.into();
+        let same = review(&profile, &client, &current_role.to_string())?.review;
+        assert_eq!(same.role_key, next.role_key);
+        current_role["genesis_high_water"] = 3.into();
+        let aborted = review(&profile, &client, &current_role.to_string())?.review;
+        assert_eq!(aborted.genesis_generation, 2);
+        assert_eq!(aborted.genesis_high_water, 3);
+        assert_ne!(aborted.role_key, next.role_key);
+        current_role["genesis_high_water"] = 1.into();
+        assert!(review(&profile, &client, &current_role.to_string()).is_err());
+        current_role["genesis_generation"] = 0.into();
+        assert!(review(&profile, &client, &current_role.to_string()).is_err());
+        current_role["genesis_generation"] = serde_json::Value::Null;
+        assert!(review(&profile, &client, &current_role.to_string()).is_err());
         assert_eq!(Some(found.profile_key), profile_key(&profile, &client));
         assert!(review(&profile, &another_phone, &role).is_err());
         assert!(

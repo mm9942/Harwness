@@ -99,6 +99,10 @@ fn local_date_projection_observes_leap_day_rule_without_storing_derived_age() ->
     };
     let february = calendar(LeapDay::February28);
     let march = calendar(LeapDay::March1);
+    assert_eq!(march.anniversary_in(2000), None);
+    assert_eq!(march.anniversary_in(2023), Some(date("2023-03-01")?));
+    assert_eq!(february.anniversary_in(2023), Some(date("2023-02-28")?));
+    assert_eq!(march.anniversary_in(2024), Some(date("2024-02-29")?));
     assert_eq!(march.age_on(date("1999-12-31")?), None);
     assert_eq!(march.age_on(date("2000-02-29")?), Some(0));
     assert_eq!(february.age_on(date("2023-02-27")?), Some(22));
@@ -126,7 +130,13 @@ fn age_anchor_uses_actual_next_annual_occurrence_and_fixed_age_has_no_calendar()
     assert_eq!(anchored.age_on(date("2026-12-31")?), Some(18));
     assert_eq!(anchored.age_on(date("2027-01-01")?), Some(19));
 
+    assert_eq!(anchored.anniversary_in(2025), None);
+    assert_eq!(anchored.anniversary_in(2026), Some(date("2026-01-01")?));
     let fixed = PersonaAge::Fixed { years: 17 };
+    assert_eq!(fixed.anniversary_in(2026), None);
+    let omitted = PersonaAge::Unspecified {};
+    assert_eq!(omitted.anniversary_in(2026), None);
+    assert_eq!(omitted.age_on(date("2026-01-01")?), None);
     assert_eq!(fixed.age_on(date("2025-12-31")?), Some(17));
     assert_eq!(fixed.age_on(date("2035-12-31")?), Some(17));
     Ok(())

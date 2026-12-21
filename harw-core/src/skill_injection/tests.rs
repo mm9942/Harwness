@@ -795,9 +795,19 @@ fn session_with_id(
     ceiling: Option<ContextCeiling>,
     with_program: bool,
 ) -> TestResult<AgentSession> {
+    session_with_instructions(id, injector, ceiling, with_program, Arc::new(StaticInstructions))
+}
+
+fn session_with_instructions(
+    id: harw_types::SessionId,
+    injector: Option<Arc<SkillInjector>>,
+    ceiling: Option<ContextCeiling>,
+    with_program: bool,
+    instructions: Arc<dyn InstructionsProvider>,
+) -> TestResult<AgentSession> {
     let (tx, _rx) = mpsc::unbounded_channel();
     let registry = ExtensionRegistryBuilder::default()
-        .instructions_provider(Arc::new(StaticInstructions))
+        .instructions_provider(instructions)
         .build();
     let mut session = AgentSession::new_with_id(id, AgentRole::Assistant, None, registry, tx)
         .with_spawn_context(SpawnContext {
@@ -1157,6 +1167,60 @@ fn an_answered_but_unrecorded_excerpt_keeps_its_bytes_and_its_pending_record() -
     assert_eq!(injector.pending_deliveries().len(), 1);
     injector.reset_after_compaction();
     assert!(injector.pending_deliveries().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancellation_after_skill_selection_before_dispatch_records_no_delivery() -> TestResult {
+    use crate::cancel::{CancelReason, CancelToken};
+    use crate::turn_loop::{TurnControl, TurnOutcome};
+
+    struct CancelAtBaseline {
+        injector: Arc<SkillInjector>,
+        token: CancelToken,
+    }
+
+    impl InstructionsProvider for CancelAtBaseline {
+        fn load<'a>(&'a self) -> ExtFuture<'a, LoadedInstructions> {
+            Box::pin(async move {
+                // Baseline loading follows skill selection. No scheduling or
+                // timing assumption is necessary to hit this exact interval.
+                assert_eq!(self.injector.active_count(), 1);
+                self.token.cancel(CancelReason::User);
+                StaticInstructions.load().await
+            })
+        }
+    }
+
+    for with_program in [false, true] {
+        let injector = Arc::new(injector(SkillInjectionSettings::default()));
+        let token = CancelToken::new();
+        let mut session = session_with_instructions(
+            harw_types::SessionId::new(),
+            Some(Arc::clone(&injector)),
+            Some(local_ceiling()?),
+            with_program,
+            Arc::new(CancelAtBaseline {
+                injector: Arc::clone(&injector),
+                token: token.clone(),
+            }),
+        )?;
+        let store = InMemoryStateStore::new();
+        let model = RecordingModelProvider::with_response("unreachable");
+        let result = run_turn(
+            &mut session,
+            &model,
+            &store,
+            TurnInput::user("why does the borrow checker complain?")
+                .with_control(TurnControl::new().with_cancel(token)),
+        )
+        .await
+        .map_err(ctx("cancel after selection"))?;
+        assert!(matches!(result, TurnOutcome::Cancelled { reason: CancelReason::User }));
+        assert!(model.recorded().is_empty());
+        assert!(store.load_skill_injections(session.id()).await?.is_empty());
+        assert!(injector.pending_deliveries().is_empty());
+    }
     Ok(())
 }
 

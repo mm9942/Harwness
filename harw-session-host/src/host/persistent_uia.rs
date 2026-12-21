@@ -9,7 +9,10 @@ mod discovery;
 mod writer;
 pub use writer::{AssistantJobStatusProvider, AssistantWorkDriverOrigin, AssistantWorkDriverStatusProvider};
 pub use writer::{
-    AssistantDeliveryGuard, AssistantDeliveryScope,
+    AssistantInteractionCheck, AssistantInteractionHorizon, AssistantInteractionReceipt,
+    AssistantDeliveryGuard, AssistantDeliveryScope, AssistantInboxDeliveryGuard,
+    AssistantNotebookDeliveryGuard, AssistantSetupProjection, AssistantSetupProvider, AssistantNotebookWitness,
+    AssistantWorkbenchProjection, AssistantWorkbenchProvider,
     AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage,
     AssistantHistoryPartCursor, AssistantHistoryPartPage, AssistantHistoryRequest,
     AssistantHistoryRole, AssistantSendGate, AssistantSubmitHorizon, AssistantTurnTarget,
@@ -52,6 +55,10 @@ pub struct AssistantDeviceGrant {
     pub revision: NonZeroU64,
     pub expires_at: Timestamp,
     pub capabilities: Vec<AssistantCapability>,
+    /// Immutable digest of the local device settings review, if granted.
+    pub settings_scope: Option<harw_types::ContentDigest>,
+    /// Independent local pause/resume review bound to the exact coordinator.
+    pub lifecycle_scope: Option<harw_types::ContentDigest>,
 }
 
 impl AssistantDeviceGrant {
@@ -69,6 +76,12 @@ impl AssistantDeviceGrant {
             && match capability {
                 AssistantCapability::DelegateTasks => {
                     crate::uia_grants::permits_personal_cycle(&self.capabilities)
+                }
+                AssistantCapability::ManageLifecycle => {
+                    self.lifecycle_scope.is_some() && crate::uia_grants::permits_lifecycle(&self.capabilities)
+                }
+                AssistantCapability::Configure => {
+                    self.settings_scope.is_some() && crate::uia_grants::permits_settings(&self.capabilities)
                 }
                 AssistantCapability::ReadPersonaRevision => {
                     crate::uia_grants::permits_persona_revision(&self.capabilities)
@@ -129,6 +142,19 @@ pub trait AssistantGrantAuthority: Send + Sync {
         Err(HostError::Revoked)
     }
 
+    /// Dedicated notebook and setup visits require Discover, ReadConversation
+    /// and SendMessage together under the same ordered grant lock.
+    fn with_current_notebook_delivery(
+        &self,
+        _instance: &AssistantInstanceRef,
+        _member: &VerifiedUserMembership,
+        _revision: NonZeroU64,
+        _expires_at: Timestamp,
+        _deliver: &mut dyn FnMut() -> Result<(), HostError>,
+    ) -> Result<(), HostError> {
+        Err(HostError::Revoked)
+    }
+
 }
 
 /// Trusted reader for one already authorized instance. Calculate viewer
@@ -165,6 +191,8 @@ pub(super) struct MountedAssistantAuthority {
     coordinator: CoordinatorRef,
     grants: Arc<dyn AssistantGrantAuthority>,
     presentation: OnceLock<Arc<dyn AssistantPresentationProvider>>,
+    setup: OnceLock<Arc<dyn AssistantSetupProvider>>,
+    workbench: OnceLock<Arc<dyn AssistantWorkbenchProvider>>,
     job_status: OnceLock<Arc<dyn AssistantJobStatusProvider>>,
     work_driver_status: OnceLock<Arc<dyn AssistantWorkDriverStatusProvider>>,
     writer: OnceLock<writer::WriterMounts>,
@@ -200,7 +228,10 @@ pub struct AssistantAdmission {
     instance: AssistantInstanceRef,
     member: VerifiedUserMembership,
     capability: AssistantCapability,
+    notebook_access: bool,
     effective_capabilities: Vec<AssistantCapability>,
+    settings_scope: Option<harw_types::ContentDigest>,
+    lifecycle_scope: Option<harw_types::ContentDigest>,
     cycle: Option<Arc<PersonalCycleTarget>>,
     grant_revision: NonZeroU64,
     expires_at: Timestamp,
@@ -273,6 +304,8 @@ impl SessionHost {
                 coordinator,
                 grants,
                 presentation: OnceLock::new(),
+                setup: OnceLock::new(),
+                workbench: OnceLock::new(),
                 job_status: OnceLock::new(),
                 work_driver_status: OnceLock::new(),
                 writer: OnceLock::new(),
@@ -378,7 +411,12 @@ impl HostConnection {
         capability: AssistantCapability,
     ) -> Result<&MountedAssistantAuthority, HostError> {
         let caps = self.granted()?;
-        let permitted = if capability == AssistantCapability::DelegateTasks {
+        let permitted = if matches!(capability, AssistantCapability::Configure | AssistantCapability::ManageLifecycle) {
+            self.identity.principal.tier() == harw_types::PermissionTier::Owner
+                && self.identity.caps.approve
+                && self.persistent_uia_delivery.is_some()
+                && caps == (ClientCaps { observe: true, steer: true, ..ClientCaps::NONE })
+        } else if capability == AssistantCapability::DelegateTasks {
             // The Assistant channel negotiates only observe and steer. The
             // independent approval opt-in is the authenticated device policy,
             // rechecked by the ordered carrier against the current enrollment.
@@ -440,6 +478,17 @@ impl HostConnection {
         instance_id: AssistantInstanceId,
         capability: AssistantCapability,
     ) -> Result<AssistantAdmission, HostError> {
+        self.admit_personal_read(instance_id, capability, false).await
+    }
+
+    // Companion rights constrain access to a narrower read surface without
+    // adding steer, approve or any other authority to its OBSERVE carrier.
+    async fn admit_personal_read(
+        &self,
+        instance_id: AssistantInstanceId,
+        capability: AssistantCapability,
+        notebook_access: bool,
+    ) -> Result<AssistantAdmission, HostError> {
         let authority = self.persistent_uia_authority(capability)?;
         let member = self
             .authenticated_membership()
@@ -468,7 +517,13 @@ impl HostConnection {
         }
         self.persistent_uia_authority(capability)?;
         let caps = self.granted()?;
-        if !grant.permits(&instance, &member, capability, Timestamp::now()) {
+        let now = Timestamp::now();
+        if !grant.permits(&instance, &member, capability, now)
+            || notebook_access
+                && (capability != AssistantCapability::ReadConversation
+                    || !grant.permits(&instance, &member, AssistantCapability::Discover, now)
+                    || !grant.permits(&instance, &member, AssistantCapability::SendMessage, now))
+        {
             return Err(HostError::NotFound);
         }
         Ok(AssistantAdmission {
@@ -476,6 +531,7 @@ impl HostConnection {
             instance,
             member,
             capability,
+            notebook_access,
             cycle: None,
             // The base presentation remains compatible with existing readers.
             // Separate persona and delegation rights never enter its snapshot.
@@ -491,6 +547,8 @@ impl HostConnection {
                     && grant.capabilities.contains(&capability)
             })
             .collect(),
+            settings_scope: grant.settings_scope,
+            lifecycle_scope: grant.lifecycle_scope,
             grant_revision: grant.revision,
             expires_at: grant.expires_at,
         })
@@ -529,13 +587,30 @@ impl HostConnection {
             && admission
                 .effective_capabilities
                 .contains(&AssistantCapability::ReadConversation);
+        let writer = if include_unread {
+            self.persistent_uia_authority(AssistantCapability::ReadConversation)?
+                .writer_for(&instance).cloned()
+        } else { None };
         static READERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
         let permit = READERS
             .try_acquire()
             .map_err(|_| HostError::Busy("persistent UIA presentation busy".into()))?;
         let mut snapshot = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            provider.read_presentation(&instance, &viewer, include_unread)
+            let mut view = provider.read_presentation(&instance, &viewer, include_unread)?;
+            if let Some(snapshot) = &mut view
+                && let Some(writer) = writer
+                && snapshot.instance == instance
+                && snapshot.capabilities.contains(&AssistantCapability::ReadConversation)
+                && snapshot.unread_count.is_none()
+            {
+                // Optional projection. A busy or corrupt history must never
+                // fabricate a zero count or block other authorized surfaces.
+                snapshot.unread_count = writer.unread_count(
+                    &instance, snapshot.config_revision, &snapshot.definition,
+                ).ok();
+            }
+            Ok::<_, HostError>(view)
         })
         .await
         .map_err(|_| HostError::Storage("persistent UIA presentation lookup stopped".into()))??

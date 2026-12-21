@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_schedule_reminder">Recordatorio</string>
+    <string name="uia_schedule_research">Investigación</string>
+    <string name="uia_schedule_setup">Comprobación de configuración</string>
+    <string name="uia_schedule_anniversary">Aniversario del asistente</string>
+    <string name="uia_schedule_planned">Programado</string>
+    <string name="uia_schedule_paused">En pausa</string>
+    <string name="uia_schedule_cancelled">Cancelado</string>
+    <string name="uia_schedule_finished">Finalizado</string>
+    <string name="uia_schedule_expired">Caducado</string>
+    <string name="uia_schedule_source_changed">Origen modificado</string>
+    <string name="uia_schedule_revoked">Acceso revocado</string>
+    <string name="uia_schedule_zone">Zona del programa %1$s · ejecuciones %2$s</string>
+    <string name="uia_schedule_until">Caduca el %1$s</string>
+    <string name="uia_schedule_next">Próxima fecha %1$s</string>
+    <string name="uia_schedule_previous">Última ejecución %1$s</string>
+    <string name="uia_schedule_unknown">No hay comparación disponible</string>
+    <string name="uia_schedule_changed">Última comparación con cambio</string>
+    <string name="uia_schedule_unchanged">Última comparación sin cambios</string>
+    <string name="uia_schedule_fetch">Cargar programas</string>
+    <string name="uia_schedule_empty">No se han compartido programas.</string>
+    <string name="uia_schedule_read_only">Los programas son de solo lectura. Las horas se muestran en la zona horaria del dispositivo.</string>
+</resources>

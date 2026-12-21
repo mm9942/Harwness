@@ -15,6 +15,22 @@ import org.junit.Test
 
 class PersonalUiaDirectoryTest {
     @Test
+    fun fullServerRosterKeepsTheLastSameNamedRowSelectableAndReleasesEveryHandle() = runBlocking {
+        val choices = List(64) { LocalPersonalUiaChoice("agent-" + it.toString().padStart(2, '0'), "Alex") }
+        val rows = PersonalUiaDirectoryRows<LocalPersonalUiaChoice>()
+        val released = mutableListOf<LocalPersonalUiaChoice>()
+        val picker = launch(start = CoroutineStart.UNDISPATCHED) {
+            rows.show({ choices }) { released += it }
+        }
+        assertTrue(MaxPersonalUiaSelections >= choices.size)
+        assertTrue(rows.contains(choices.last()))
+        assertFalse(rows.contains(choices.last().copy()))
+        assertEquals(64, personalUiaNameOrdinals(choices.map { it.name }, choices.map { it.id }).last())
+        picker.cancelAndJoin()
+        assertEquals(choices, released)
+    }
+
+    @Test
     fun onlyNamesRepeatedWithinOneSourceReceiveNumbers() {
         assertEquals(
             listOf(1, null, 2, 1, 2),

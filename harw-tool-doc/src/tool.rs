@@ -276,7 +276,18 @@ async fn run(context: &ToolExecutionContext, args: &DocReadPdfArgs) -> DocToolRe
     let mistral_client = if force_native {
         None
     } else {
-        crate::mistral::mistral_ocr()
+        crate::mistral::mistral_ocr().filter(|client| {
+            // A process-global OCR installation cannot grant POST to another
+            // session. The research-only open web scope is insufficient.
+            let host = client.host();
+            harw_tools::require_host_access(context, host, DocReadPdfExecutor::NAME).is_none()
+                && context
+                    .sandbox()
+                    .network_scope()
+                    .hosts()
+                    .any(|name| name.eq_ignore_ascii_case(host))
+                && !context.cancel().is_some_and(|cancel| cancel.is_cancelled())
+        })
     };
 
     let (document, fallback_note) = if let Some(client) = mistral_client {

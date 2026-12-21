@@ -3749,6 +3749,7 @@ mod tests {
             reason_source: None,
             origin: None,
             cgroup: None,
+            cgroup_observation: None,
             ended_at: None,
             child_link: ChildRunLink::NotAChild,
         }

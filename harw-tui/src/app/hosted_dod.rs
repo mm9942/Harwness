@@ -1,6 +1,8 @@
 //! Human-operated security pane for the current pinned hosted visit.
 
+mod assignments;
 mod audit;
+mod observations;
 
 use std::cell::Cell;
 use std::sync::Arc;
@@ -71,6 +73,7 @@ enum Tab {
     Receipts,
     Sensors,
     DefenseAudit,
+    Assignments,
 }
 
 impl Tab {
@@ -81,7 +84,8 @@ impl Tab {
             Self::Decisions => Self::Receipts,
             Self::Receipts => Self::Sensors,
             Self::Sensors => Self::DefenseAudit,
-            Self::DefenseAudit => Self::Findings,
+            Self::DefenseAudit => Self::Assignments,
+            Self::Assignments => Self::Findings,
         }
     }
 
@@ -93,6 +97,7 @@ impl Tab {
             Self::Receipts => "Receipts",
             Self::Sensors => "Sensors",
             Self::DefenseAudit => "Defense audit",
+            Self::Assignments => "Assistant assignments",
         }
     }
 }
@@ -227,6 +232,9 @@ pub(super) struct HostedDod {
     source: Option<Arc<dyn HostedDodSource>>,
     pending: Option<Pending>,
     snapshot: Option<DodSnapshot>,
+    freshness: Option<observations::Freshness>,
+    evidence_scroll: Cell<observations::EvidenceScroll>,
+    guide: assignments::Guide,
     saved: Option<Vec<DodRecovery>>,
     last_receipt: Option<DodReceipt>,
     tab: Tab,
@@ -272,6 +280,9 @@ impl HostedDod {
             source: None,
             pending: None,
             snapshot: None,
+            freshness: None,
+            evidence_scroll: Cell::default(),
+            guide: assignments::Guide::default(),
             saved: None,
             last_receipt: None,
             tab: Tab::Findings,
@@ -286,14 +297,17 @@ impl HostedDod {
     }
 
     pub(super) fn poll(&mut self) -> bool {
+        let changed = self.expire_observations();
+        let changed = self.expire_assignments() || changed;
         let Some(pending) = self.pending.as_mut() else {
-            return false;
+            return changed;
         };
         let update = match pending.updates.try_recv() {
             Ok(update) => update,
-            Err(oneshot::error::TryRecvError::Empty) => return false,
+            Err(oneshot::error::TryRecvError::Empty) => return changed,
             Err(oneshot::error::TryRecvError::Closed) => {
                 self.pending = None;
+                self.guide.cancel_navigation();
                 self.notice = "The DoD request ended. Refresh or look up a saved receipt.".into();
                 return true;
             }
@@ -308,10 +322,12 @@ impl HostedDod {
             Update::Open(Err(error)) => self.notice = error,
             Update::Refresh(read, saved) => {
                 self.apply_read(read);
+                self.finish_assignment_read();
                 self.apply_saved(saved);
             }
             Update::Sent(result, saved) => {
                 self.snapshot = None;
+                self.guide.begin_read(None);
                 self.apply_saved(saved);
                 match result {
                     Ok(receipt) => {
@@ -349,6 +365,7 @@ impl HostedDod {
 
     fn apply_read(&mut self, result: Read) {
         self.row_action.invalidate();
+        self.evidence_scroll.take();
         self.snapshot = match result {
             Ok(snapshot) => Some(snapshot),
             Err(error) => {
@@ -357,6 +374,7 @@ impl HostedDod {
             }
         };
         self.selected = 0;
+        self.expire_observations();
     }
 
     fn apply_saved(&mut self, saved: Saved) {
@@ -383,6 +401,9 @@ impl HostedDod {
         if self.pending.is_some() {
             return;
         }
+        self.guide.begin_read(after.clone());
+        self.row_action.invalidate();
+        self.snapshot = None;
         if let Some(source) = self.source.clone() {
             self.notice = "Refreshing the pinned DoD source…".into();
             self.pending = Some(Pending::start(async move {
@@ -430,6 +451,8 @@ impl HostedDod {
 
     /// Returns true on Escape when the pane should close.
     pub(super) fn key(&mut self, key: KeyEvent, captured: Option<Instant>) -> bool {
+        self.expire_observations();
+        self.expire_assignments();
         if self.draft.is_some() {
             self.draft_key(key, captured);
             return false;
@@ -438,8 +461,11 @@ impl HostedDod {
             return true;
         }
         if key.code == KeyCode::Tab {
+            self.guide.cancel_navigation();
+            self.guide.clear_draw();
             self.tab = self.tab.next();
             self.selected = 0;
+            self.evidence_scroll.take();
             self.row_action.invalidate();
             return false;
         }
@@ -447,6 +473,11 @@ impl HostedDod {
             return false;
         }
         match key.code {
+            KeyCode::PageUp | KeyCode::PageDown if self.tab.scrollable()
+                && key.kind != KeyEventKind::Release =>
+            {
+                self.evidence_scroll.get_mut().turn(key.code);
+            }
             KeyCode::Up | KeyCode::Down => {
                 let selected = if key.code == KeyCode::Up {
                     self.selected.saturating_sub(1)
@@ -455,10 +486,17 @@ impl HostedDod {
                 };
                 if self.selected != selected {
                     self.selected = selected;
+                    self.evidence_scroll.take();
                     self.row_action.invalidate();
                 }
             }
             KeyCode::Char('r') if key.kind == KeyEventKind::Press => self.refresh(),
+            KeyCode::Char('a') if key.kind == KeyEventKind::Press && key.modifiers.is_empty() => {
+                self.tab = Tab::Assignments;
+                self.selected = 0;
+                self.guide.clear_draw();
+                self.row_action.invalidate();
+            }
             KeyCode::Char('n') if key.kind == KeyEventKind::Press && self.tab == Tab::Inbox => {
                 let next = self.snapshot.as_ref()
                     .and_then(|view| view.inbox.as_ref())
@@ -469,6 +507,9 @@ impl HostedDod {
                 }
             }
             KeyCode::Enter if key.kind == KeyEventKind::Press => match self.tab {
+                Tab::Assignments if confirm_key(key, self.row_action.at, captured) => {
+                    self.locate_assigned_question();
+                }
                 Tab::Inbox if confirm_key(key, self.row_action.at, captured) => {
                     let question = self
                         .snapshot
@@ -496,6 +537,12 @@ impl HostedDod {
 
     fn draft_key(&mut self, key: KeyEvent, captured: Option<Instant>) {
         if key.kind != KeyEventKind::Press || !key.modifiers.is_empty() {
+            return;
+        }
+        if matches!(key.code, KeyCode::Char('1' | '2' | '3') | KeyCode::Enter)
+            && !self.may_answer()
+        {
+            self.notice = "No current answer authority. Refresh the original inbox.".into();
             return;
         }
         let Some(draft) = self.draft.as_mut() else {
@@ -543,6 +590,8 @@ impl HostedDod {
     }
 
     pub(super) fn invalidate_draw(&mut self) {
+        self.evidence_scroll.take();
+        self.guide.clear_draw();
         self.painted.set(None);
         self.row_action.invalidate();
         if let Some(draft) = self.draft.as_mut() {
@@ -551,6 +600,9 @@ impl HostedDod {
     }
 
     pub(super) fn did_draw(&mut self) {
+        if self.guide.did_draw() {
+            self.row_action.at = None;
+        }
         self.row_action.did_draw();
         if let Some(draft) = self.draft.as_mut() {
             draft.review.did_draw(self.painted.take(), draft.answer.is_some());
@@ -559,6 +611,7 @@ impl HostedDod {
 
     fn rows(&self) -> usize {
         match self.tab {
+            Tab::Assignments => self.snapshot.as_ref().map_or(0, |view| view.current_assignments().count()),
             Tab::Findings => self.snapshot.as_ref().map_or(0, |view| view.findings.len()),
             Tab::Inbox => self
                 .snapshot
@@ -586,6 +639,7 @@ impl HostedDod {
         ));
         let inner = outer.inner(area);
         frame.render_widget(outer, area);
+        self.guide.start_draw();
         self.painted.set(None);
         self.row_action.painted.set(false);
         if inner.width == 0 || inner.height == 0 {
@@ -626,6 +680,7 @@ impl HostedDod {
         );
         let text = self.body();
         let row_actions: &[&str] = match self.tab {
+            Tab::Assignments => &[assignments::LOCATE],
             Tab::Inbox => &[REVIEW_QUESTION, INSPECT_QUESTION],
             Tab::Receipts => &[LOOK_UP_RECEIPT],
             _ => &[],
@@ -633,11 +688,21 @@ impl HostedDod {
         self.row_action.painted.set(
             self.pending.is_none() && action_line_is_visible(&text, body, row_actions),
         );
-        frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), body);
+        let paragraph = Paragraph::new(text).wrap(Wrap { trim: false });
+        let (offset, keys) = if self.tab.scrollable() && body.height > 0 {
+            let mut scroll = self.evidence_scroll.get();
+            let lines = paragraph.line_count(body.width);
+            let offset = scroll.draw(body.width, body.height, lines);
+            self.evidence_scroll.set(scroll);
+            (offset, if lines > usize::from(body.height) { " · PgUp/PgDn Scroll" } else { "" })
+        } else {
+            (0, "")
+        };
+        frame.render_widget(paragraph.scroll((offset, 0)), body);
         let footer = Rect::new(inner.x, body.bottom(), inner.width, inner.height.min(2));
         frame.render_widget(
             Paragraph::new(format!(
-                "{}\nTab Change view · ↑/↓ Select · r Refresh · Esc Back",
+                "{}\nTab · ↑/↓ Select{keys} · r Refresh · Esc Back",
                 clean(&self.notice)
             )),
             footer,
@@ -677,7 +742,7 @@ impl HostedDod {
             lines.push(format!("Request {}", clean(saved.request_id())));
             lines.push(format!("Selected {}", choice(saved.choice())));
             lines.push("Enter Confirm this exact triage answer · Esc Cancel".into());
-        } else if question.answer_available() {
+        } else if self.may_answer() {
             lines.push(
                 "1 Allow current (skip triage) · 2 Treat as low (skip triage) · 3 Route normally"
                     .into(),
@@ -697,9 +762,13 @@ impl HostedDod {
             return self.receipts_body();
         }
         let Some(view) = self.snapshot.as_ref() else {
+            if self.pending.is_some() {
+                return "Waiting for a fresh DoD view…".into();
+            }
             return "No current DoD view. Press r to refresh.".into();
         };
         match self.tab {
+            Tab::Assignments => self.guide.body(view, self.selected),
             Tab::Findings => self.findings_body(view),
             Tab::Inbox => self.inbox_body(view),
             Tab::Decisions => self.decisions_body(view),
@@ -725,10 +794,20 @@ impl HostedDod {
             lines.push(format!("Health publication {written}"));
         }
         lines.push(health_schema(view));
+        let assigned = view.current_assignments().count();
+        if assigned > 0 {
+            lines.push(format!("Assistant assignments on this page · {assigned} · a View guidance"));
+        }
         if !view.installed {
             lines.push("DoD producer is not installed.".into());
         }
-        if let Some(coverage) = &view.coverage {
+        lines.push(format!(
+            "Warden activation at snapshot · {} · effects checked separately",
+            clean(&view.warden_activation)
+        ));
+        if view.current_health_stale() != Some(false) {
+            lines.push("Current sensor coverage unknown. Refresh the source.".into());
+        } else if let Some(coverage) = &view.coverage {
             lines.push(format!(
                 "Coverage · filesystem {} · advisory {} · Docker {} · IPC {} · Landlock {}",
                 clean(&coverage.filesystem),
@@ -741,11 +820,11 @@ impl HostedDod {
             lines.push("Producer coverage unknown.".into());
         }
         if let Some(status) = &view.owner_status {
-            lines.push(format!("Dispatcher · {}", clean(status)));
+            lines.push(format!("Dispatcher at snapshot · {}", clean(status)));
         }
         if let Some(probes) = &view.probes {
             lines.push(format!(
-                "IPC probes · connected {} · events {} · drops {} · rejected {} · decode errors {}",
+                "IPC probes at snapshot · connected {} · events {} · drops {} · rejected {} · decode errors {}",
                 count(probes.connected),
                 count(probes.events),
                 count(probes.dropped),
@@ -761,6 +840,10 @@ impl HostedDod {
             } else {
                 "bounded or incomplete view"
             }
+        ));
+        lines.push(format!(
+            "{} shown · {} retained at snapshot",
+            view.findings.len(), count(view.findings_retained_total)
         ));
         lines.push(audit::History::from_snapshot(view).summary());
         if view.verified_empty {
@@ -791,13 +874,40 @@ impl HostedDod {
             if finding.scope_obfuscated {
                 lines.push("Producer obfuscated the originating scope.".into());
             }
+            if let Some(sample) = view.current_containment(self.selected) {
+                let bit = |value| match value {
+                    Some(true) => "yes",
+                    Some(false) => "no",
+                    None => "unknown",
+                };
+                lines.push(format!(
+                    "Target {} · observed {} · freeze requested {} · kernel frozen {} · Warden marker {}",
+                    clean(&sample.target_digest), sample.observed_unix,
+                    bit(sample.freeze_requested), bit(sample.kernel_frozen), bit(sample.warden_marker_present)
+                ));
+                lines.push(match sample.network_generation.zip(sample.network_observed_unix) {
+                    Some((generation, time)) => format!(
+                        "Rules at {time} · generation {generation} · ingress {} · egress {}",
+                        bit(sample.network_ingress), bit(sample.network_egress)
+                    ),
+                    None => "Network rules unknown · no fresh target-bound readback".into(),
+                });
+                if let Some((checked, deadline)) = sample.warden_hold_checked_unix.zip(sample.warden_thaw_at_unix) {
+                    lines.push(format!("Warden timer checked {checked} · planned thaw {deadline} · verify actual release separately"));
+                } else {
+                    lines.push("Warden timer and release status unknown.".into());
+                }
+                lines.push("Filesystem, IPC, devices and inherited handles unknown.".into());
+            } else {
+                lines.push("Live containment unknown · no verified current target sample.".into());
+            }
             if let Some(sensor) = finding
                 .sensor
                 .as_ref()
                 .and_then(|id| view.sensors.iter().find(|row| row.id == *id))
             {
                 lines.push(format!(
-                    "Sensor {} · {} · readings {} · errors {}",
+                    "Sensor at snapshot {} · {} · readings {} · errors {}",
                     clean(&sensor.id),
                     clean(&sensor.state),
                     count(sensor.readings),
@@ -824,6 +934,19 @@ impl HostedDod {
         lines.push(health_schema(view));
         if view.sensors_truncated {
             lines.push("Some sensor rows were omitted from this snapshot.".into());
+        }
+        if view.current_health_stale() != Some(false) {
+            lines.push("Current inventory unknown. Rows below are historical.".into());
+        } else if let Some(expected) = &view.expected_sensors {
+            let missing: Vec<_> = expected.iter()
+                .filter(|id| !view.sensors.iter().any(|row| row.id == **id))
+                .map(|id| clean(id)).collect();
+            lines.push(format!("Configured sensors · {} expected · {} missing", expected.len(), missing.len()));
+            if !missing.is_empty() {
+                lines.push(missing.join(", "));
+            }
+        } else {
+            lines.push("Configured sensor inventory unavailable.".to_owned());
         }
         if let Some(sensor) = view.sensors.get(self.selected) {
             lines.push(format!(
@@ -857,7 +980,7 @@ impl HostedDod {
         let mut lines = vec![format!(
             "Pending {} · {}{}",
             inbox.pending_total,
-            if inbox.current {
+            if view.current_inbox() {
                 "current page"
             } else {
                 "stale page"
@@ -882,7 +1005,7 @@ impl HostedDod {
                 question.expires_unix()
             ));
             lines.push(
-                if question.answer_available() {
+                if self.may_answer() {
                     REVIEW_QUESTION
                 } else {
                     INSPECT_QUESTION
@@ -965,7 +1088,7 @@ impl HostedDod {
 }
 
 fn health_freshness(view: &DodSnapshot) -> &'static str {
-    match view.health_stale {
+    match view.current_health_stale() {
         Some(false) => "current",
         Some(true) => "stale",
         None => "freshness unknown",

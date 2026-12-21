@@ -562,6 +562,28 @@ fn chain_plans(
         }
         _ => policy_for(spec.sandbox_profile, workspace_root),
     };
+    if let Some(program) = bwrap.offline_analysis_program() {
+        if scoped.is_some() || cgroup.is_none() || resource_limits != EnforcementState::Enforced
+            || !spec.resources.require_rlimits || spec.resources.wall_timeout.is_none()
+            || spec.resources.memory_max.is_none() || spec.resources.pids_max.is_none()
+            || spec.resources.cpu_max.is_none()
+            || ["/tmp", "/usr", "/lib", "/lib64", "/dev", "/etc", "/proc", "/sys"]
+                .iter().any(|path| workspace_root.starts_with(path))
+        {
+            return Err(RuntimeError::Sandbox {
+                detail: "offline analysis requires a private workspace, delegated cgroup and enforced limits".to_owned(),
+            });
+        }
+        // Remove the generic profile's host configuration, process, runtime
+        // and broad executable trees before the bind plan is constructed.
+        // The input workspace is readable only, never executable.
+        policy.filesystem.read_only = vec![workspace_root.to_path_buf()];
+        policy.filesystem.exec = ["/lib", "/lib64", "/usr/lib", "/usr/lib64"]
+            .into_iter().map(PathBuf::from).filter(|path| path.is_dir()).collect();
+        policy.filesystem.exec.push(program.to_path_buf());
+        policy.filesystem.read_write.retain(|path|
+            matches!(path.to_str(), Some("/tmp" | "/dev/null" | "/dev/zero")));
+    }
     if let Some(files) = bwrap.pinned_platform_files() {
         let Some(scoped) = scoped.as_mut().filter(|scope| {
             spec.sandbox_profile == SandboxProfileName::NoNetwork
@@ -1387,6 +1409,44 @@ impl LinuxExecutor {
     #[must_use]
     pub fn options(&self) -> &LinuxExecutorOptions {
         &self.options
+    }
+
+    /// Sample the delegated cgroup of a just-started job. Bracket the live
+    /// leader check with kernel identifiers from the executor's directory.
+    /// This equality key only annotates observations. It never authorizes
+    /// signalling or modifies recovery admission.
+    #[must_use]
+    pub fn observed_cgroup(
+        &self,
+        ctx: &AttemptContext,
+        identity: &LinuxRecoveryIdentity,
+    ) -> Option<harw_types::ContentDigest> {
+        use std::io::Read as _;
+        if identity.attempt_id != ctx.attempt_id || identity.process_start_time? == 0 {
+            return None;
+        }
+        let backend = self.cgroup.as_ref()?;
+        let CgroupRecovery::Reopened(group) =
+            reopen_job_cgroup(Some(backend.as_ref()), identity, ctx)
+        else {
+            return None;
+        };
+        let kernel_id = backend.kernel_id(&group).ok()?;
+        let live = harw_job_linux::proc::snapshot(identity.pid).ok()?;
+        if live.state.has_terminated() || identity.compare(&live).is_some()
+            || live.cgroup_v2_path.as_deref() != Some(group.proc_path())
+            || backend.kernel_id(&group).ok()? != kernel_id
+        {
+            return None;
+        }
+        let mut boot = String::new();
+        std::fs::File::open("/proc/sys/kernel/random/boot_id").ok()?
+            .take(38).read_to_string(&mut boot).ok()?;
+        harw_types::dod_audit::observed_cgroup(
+            boot.strip_suffix('\n')?,
+            &format!("/sys/fs/cgroup{}", group.proc_path()),
+            kernel_id,
+        )
     }
 
     /// Number of job cgroups that stayed busy past every removal attempt
@@ -4334,6 +4394,52 @@ mod chain_tests {
         assert!(access(&src).is_some_and(|rule| rule.write));
         assert_eq!(policy.network, harw_job_linux::NetworkPolicy::Allow);
         chain.inner.validate().map_err(ctx("inner plan"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn offline_analysis_chain_refuses_an_ambient_profile_or_missing_cgroup() -> TestResult {
+        let scene = scene()?;
+        let mount = TrampolineMount {
+            exec_path: PathBuf::from(TRAMPOLINE),
+            attempt_dir: scene.plans.join("analysis"),
+        };
+        let analyzer = bwrap()
+            .with_offline_analysis_program(PathBuf::from("/usr/bin/jq"))
+            .with_tmpfs_size(std::num::NonZeroU64::MIN);
+        let mut spec = JobSpec::command("/usr/bin/jq")
+            .sandbox(SandboxProfileName::ReadOnlyAnalysis)
+            .sandbox_requirement(SandboxRequirement::Required)
+            .resources(ResourceRequest {
+                memory_max: Some(128 << 20), pids_max: Some(16),
+                cpu_max: Some(harw_job_core::spec::CpuBandwidth::cpus(1)),
+                wall_timeout: Some(jiff::SignedDuration::from_secs(10)),
+                cpu_time_max: Some(4), require_rlimits: true,
+                ..ResourceRequest::default()
+            }).build().map_err(ctx("analysis"))?;
+        let cgroup = || Some(ChainCgroup {
+            root:Path::new("/sys/fs/cgroup/harw-fixture"), name:"analysis",
+            proc_path:"/harw-fixture/analysis", pids_cover:true,
+        });
+        let plan = |spec: &JobSpec, limits| chain_plans(
+            &analyzer, &mount, spec, &scene.workspace, cgroup(), limits,
+        );
+        assert!(chain_plans(&analyzer, &mount, &spec, &scene.workspace, None, S::Enforced).is_err());
+        assert!(plan(&spec, S::Partial).is_err());
+        let chain = plan(&spec, S::Enforced).map_err(ctx("offline analysis"))?;
+        let policy = inner_policy(&chain)?;
+        assert!(chain.outer.args.iter().any(|arg| arg == "--unshare-net"));
+        assert!(!has_triple(&chain.outer.args, ["--ro-bind-try", "/etc", "/etc"]));
+        assert!(policy.filesystem.read_only.contains(&scene.workspace));
+        assert!(!policy.filesystem.read_write.contains(&scene.workspace));
+        assert!(!policy.filesystem.exec.contains(&scene.workspace));
+        assert!(policy.filesystem.exec.contains(&PathBuf::from("/usr/bin/jq")));
+        assert!(!policy.filesystem.exec.contains(&PathBuf::from("/usr")));
+        spec.env.push(("HOME".into(), "/home/private".into()));
+        assert!(plan(&spec, S::Enforced).is_err());
+        spec.env.clear();
+        spec.program = "/usr/bin/sh".into();
+        assert!(plan(&spec, S::Enforced).is_err());
         Ok(())
     }
 

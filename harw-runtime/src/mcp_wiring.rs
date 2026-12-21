@@ -1,10 +1,10 @@
 //! MCP-Server als Agent-Werkzeuge der Wurzelsitzung.
 //!
-//! [`McpContributor`] verbindet beim Bau der Montage jeden in `[mcps.<name>]`
-//! mit `enabled = true` konfigurierten Server (Streamable HTTP oder stdio)
-//! und hängt einen [`harw_mcp_client::tool_bridge::McpToolProvider`] an die
-//! Wurzel-Registry. Die Werkzeuge heißen `mcp.<server>.<tool>`; der Executor
-//! prüft selbst `NetworkAccess` + Host (HTTP) bzw. `ExecuteProcess` (stdio).
+//! [`McpContributor`] verbindet nur aktivierte Server mit expliziter
+//! Freigabe für den aktuellen Einstieg und die aktuelle Sandbox. Die
+//! Werkzeuge heißen `mcp.<server>.<tool>`. Der Executor prüft bei jedem
+//! Aufruf den Zielhost und die Netzwerkberechtigung oder die Berechtigungen
+//! für den isolierten Prozess und das gebundene Arbeitsverzeichnis.
 //!
 //! # Laufzeit
 //! Die Montage wird außerhalb jedes Tokio-Kontexts gebaut, die TUI startet
@@ -18,7 +18,15 @@
 //! Montagefehler: er fehlt schlicht in der Werkzeugliste und wird per
 //! `tracing::warn!` gemeldet.
 
+use std::ffi::OsString;
+use std::path::Path;
 use std::sync::{Arc, OnceLock};
+
+use harw_authority::{Permission, SandboxSpec};
+use harw_sandbox::BwrapLauncher;
+use secrecy::ExposeSecret as _;
+
+use crate::spec::EntryKind;
 
 use harw_config::{McpServerToml, McpTransportToml, ResolvedConfig, SecretRef};
 use harw_mcp_client::tool_bridge::{McpEndpoint, McpServerSpec, McpToolProvider};
@@ -45,75 +53,189 @@ fn mcp_runtime() -> Option<&'static tokio::runtime::Runtime> {
         .as_ref()
 }
 
-/// Löst eine [`SecretRef`] für ein MCP-Bearer-Token auf. `keyring:`/`secrets:`
-/// sind hier (ohne Secret-Store) nicht auflösbar und liefern `None`.
-fn resolve_token(reference: &SecretRef) -> Option<Vec<u8>> {
+/// No fallback to a different backend, external CLI login or anonymous session.
+fn resolve_token(home: &Path, reference: &SecretRef) -> Option<Vec<u8>> {
     let value = match reference {
         SecretRef::Env(name) => std::env::var(name).ok()?,
-        SecretRef::File(path) => std::fs::read_to_string(path).ok()?,
-        SecretRef::FileJson { path, pointer } => {
-            let raw = std::fs::read_to_string(path).ok()?;
-            let doc: serde_json::Value = serde_json::from_str(&raw).ok()?;
-            doc.pointer(pointer)?.as_str()?.to_owned()
+        SecretRef::File(_) | SecretRef::FileJson { .. } => {
+            harw_provider_http::resolve_local_credential_file(Some(home), reference)
+                .ok()?
+                .expose_secret()
+                .to_owned()
         }
-        SecretRef::Keyring(_) | SecretRef::Secrets(_) => {
-            tracing::warn!(
-                reference = %reference.as_ref_string(),
-                "mcp.credential_backend_unsupported_here"
-            );
-            return None;
-        }
+        SecretRef::Keyring(_) | SecretRef::Secrets(_) => return None,
     };
-    let trimmed = value.trim();
-    (!trimmed.is_empty()).then(|| trimmed.as_bytes().to_vec())
+    let token = value.trim().as_bytes();
+    (!token.is_empty() && token.len() <= 8192 && token.iter().all(u8::is_ascii_graphic))
+        .then(|| token.to_vec())
 }
 
-/// Übersetzt die konfigurierten, aktiven Server in Verbindungs-Specs.
+/// Build only the MCP sessions admitted by this specific root. An open
+/// research GET policy never authorizes MCP POST or credential resolution.
 #[must_use]
-pub fn server_specs(config: &ResolvedConfig) -> Vec<McpServerSpec> {
-    let mut specs: Vec<McpServerSpec> = config
-        .mcps
-        .iter()
-        .filter(|(_, server)| server.enabled)
-        .filter_map(|(key, server)| spec_for(key, server))
-        .collect();
+pub fn server_specs(
+    config: &ResolvedConfig,
+    entry: EntryKind,
+    home: &Path,
+    sandbox: &SandboxSpec,
+) -> Vec<McpServerSpec> {
+    if !matches!(entry, EntryKind::Tui | EntryKind::OneShot) {
+        return Vec::new();
+    }
+    let mut specs = Vec::new();
+    for (key, server) in &config.mcps {
+        if !server.enabled {
+            continue;
+        }
+        let name = if server.name.trim().is_empty() {
+            key
+        } else {
+            &server.name
+        };
+        if let Some(endpoint) = allowed_endpoint(config, home, sandbox, server) {
+            specs.push(McpServerSpec {
+                name: name.clone(),
+                endpoint,
+                allowed_tools: server.tools.clone(),
+            });
+        } else {
+            // Neither a locator nor a credential reference belongs in logs.
+            tracing::warn!("mcp.server_not_admitted");
+        }
+    }
     specs.sort_by(|a, b| a.name.cmp(&b.name));
     specs
 }
 
-fn spec_for(key: &str, server: &McpServerToml) -> Option<McpServerSpec> {
-    let name = if server.name.trim().is_empty() {
-        key.to_owned()
-    } else {
-        server.name.clone()
-    };
-    let endpoint = match server.transport {
+fn allowed_endpoint(
+    config: &ResolvedConfig,
+    home: &Path,
+    sandbox: &SandboxSpec,
+    server: &McpServerToml,
+) -> Option<McpEndpoint> {
+    match server.transport {
         McpTransportToml::StreamableHttp => {
-            let Some(url) = server.url.clone() else {
-                tracing::warn!(server = %name, "mcp.http_server_without_url");
+            if !sandbox.permissions().contains(Permission::NetworkAccess)
+                || server.command.is_some()
+                || !server.args.is_empty()
+            {
                 return None;
-            };
-            McpEndpoint::Http {
-                url,
-                token: server.auth.as_ref().and_then(resolve_token),
             }
+            let url = server.url.as_deref()?;
+            let host = harw_mcp_client::endpoint_host(url, false).ok()?;
+            let local = host == "localhost"
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback());
+            if !config
+                .network
+                .allow_hosts
+                .iter()
+                .any(|entry| entry.trim().eq_ignore_ascii_case(&host))
+                || !sandbox
+                    .network_scope()
+                    .hosts()
+                    .any(|entry| entry.eq_ignore_ascii_case(&host))
+                || !sandbox.network_scope().allows(&host)
+                || (local && !config.network.allow_private)
+            {
+                return None;
+            }
+            let token = match &server.auth {
+                None => None,
+                Some(reference) => {
+                    // A server-side login or inference credential does not
+                    // double as an outbound tool credential.
+                    if config
+                        .providers
+                        .values()
+                        .any(|p| p.auth.as_ref() == Some(reference))
+                        || config
+                            .auth
+                            .credential_pool
+                            .values()
+                            .flatten()
+                            .any(|entry| &entry.secret == reference)
+                        || config.mcps.values().any(|other| {
+                            other.enabled
+                                && other.auth.as_ref() == Some(reference)
+                                && other.url != server.url
+                        })
+                    {
+                        return None;
+                    }
+                    let listener = &config.harness.mcp_listener;
+                    let principal = listener
+                        .principals
+                        .iter()
+                        .any(|p| &p.credential_ref == reference);
+                    if local {
+                        let address = listener.listen_addr.parse::<std::net::SocketAddr>().ok()?;
+                        if !principal
+                            || !listener.enabled
+                            || listener.path != "/mcp"
+                            || !address.ip().is_loopback()
+                            || address.port() == 0
+                            || url != format!("http://{address}/mcp")
+                        {
+                            return None;
+                        }
+                        return Some(McpEndpoint::LocalListener {
+                            address,
+                            token: resolve_token(home, reference)?,
+                        });
+                    }
+                    if principal {
+                        return None;
+                    }
+                    Some(resolve_token(home, reference)?)
+                }
+            };
+            Some(McpEndpoint::Http {
+                url: url.to_owned(),
+                token,
+            })
         }
         McpTransportToml::Stdio => {
-            let Some(command) = server.command.clone() else {
-                tracing::warn!(server = %name, "mcp.stdio_server_without_command");
-                return None;
-            };
-            McpEndpoint::Stdio {
-                command,
-                args: server.args.clone(),
-                env: Vec::new(),
-            }
+            isolated_stdio(home, sandbox, server, &BwrapLauncher::discover().ok()?)
         }
-    };
-    Some(McpServerSpec {
-        name,
-        endpoint,
-        allowed_tools: server.tools.clone(),
+    }
+}
+
+fn isolated_stdio(
+    home: &Path,
+    sandbox: &SandboxSpec,
+    server: &McpServerToml,
+    launcher: &BwrapLauncher,
+) -> Option<McpEndpoint> {
+    if !sandbox.permissions().contains(Permission::ExecuteProcess)
+        || !sandbox.permissions().contains(Permission::ReadWorkspace)
+        || server.auth.is_some()
+        || server.url.is_some()
+    {
+        return None;
+    }
+    let workspace = sandbox.workspace().canonical_root();
+    let home = home.canonicalize().ok()?;
+    if home.starts_with(workspace) || workspace.starts_with(&home) {
+        return None;
+    }
+    let command = server
+        .command
+        .as_deref()
+        .filter(|command| !command.trim().is_empty())?;
+    let invocation: Vec<OsString> = std::iter::once(OsString::from(command))
+        .chain(server.args.iter().map(|arg| OsString::from(arg.as_str())))
+        .collect();
+    let plan = launcher.plan_read_only(sandbox, &[], &invocation).ok()?;
+    Some(McpEndpoint::IsolatedStdio {
+        command: launcher.executable().to_str()?.to_owned(),
+        args: plan
+            .args()
+            .iter()
+            .map(|arg| arg.to_str().map(str::to_owned))
+            .collect::<Option<_>>()?,
+        workspace: workspace.to_owned(),
     })
 }
 
@@ -138,8 +260,8 @@ fn connect_blocking(specs: Vec<McpServerSpec>) -> Option<Arc<McpToolProvider>> {
             .ok()
             .flatten()
     })?;
-    for warning in warnings {
-        tracing::warn!(%warning, "mcp.server_warning");
+    if !warnings.is_empty() {
+        tracing::warn!(count = warnings.len(), "mcp.server_warnings");
     }
     Some(Arc::new(provider))
 }
@@ -154,7 +276,12 @@ impl AssemblyContributor for McpContributor {
         inputs: &AssemblyInputs<'_>,
         parts: &mut AssemblyParts,
     ) -> RuntimeResult<()> {
-        let specs = server_specs(inputs.config);
+        let specs = server_specs(
+            inputs.config,
+            inputs.spec.entry,
+            &inputs.spec.home,
+            &inputs.spawn_context.sandbox,
+        );
         if specs.is_empty() {
             return Ok(());
         }
@@ -174,58 +301,7 @@ impl AssemblyContributor for McpContributor {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod tests;
 
-    fn server(transport: McpTransportToml, enabled: bool) -> McpServerToml {
-        McpServerToml {
-            name: String::new(),
-            description: String::new(),
-            transport,
-            command: Some("mcp-server".to_owned()),
-            args: vec!["--stdio".to_owned()],
-            url: Some("https://mcp.example.test/mcp".to_owned()),
-            auth: Some(SecretRef::Env("HARW_TEST_MCP_TOKEN_UNSET".to_owned())),
-            tools: vec!["search".to_owned()],
-            enabled,
-        }
-    }
-
-    #[test]
-    fn only_enabled_servers_become_specs_with_key_as_fallback_name() {
-        let mut config = ResolvedConfig::default();
-        config.mcps.insert(
-            "docs".to_owned(),
-            server(McpTransportToml::StreamableHttp, true),
-        );
-        config
-            .mcps
-            .insert("off".to_owned(), server(McpTransportToml::Stdio, false));
-        let specs = server_specs(&config);
-        assert_eq!(specs.len(), 1);
-        assert_eq!(specs[0].name, "docs");
-        assert_eq!(specs[0].allowed_tools, vec!["search".to_owned()]);
-        assert!(matches!(
-            specs[0].endpoint,
-            McpEndpoint::Http { token: None, .. }
-        ));
-    }
-
-    #[test]
-    fn stdio_server_maps_command_and_args() {
-        let mut config = ResolvedConfig::default();
-        config
-            .mcps
-            .insert("local".to_owned(), server(McpTransportToml::Stdio, true));
-        let specs = server_specs(&config);
-        assert!(matches!(
-            &specs[0].endpoint,
-            McpEndpoint::Stdio { command, args, .. } if command == "mcp-server" && args == &["--stdio".to_owned()]
-        ));
-    }
-
-    #[test]
-    fn keyring_references_are_not_resolved_here() {
-        assert!(resolve_token(&SecretRef::Keyring("x".to_owned())).is_none());
-    }
-}
+#[cfg(test)]
+pub(crate) mod fixture;

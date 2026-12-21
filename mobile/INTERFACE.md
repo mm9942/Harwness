@@ -82,9 +82,11 @@ The optional Owner status check also uses the attachment visit. Publish a `fence
 
 ## Personal UIA discovery
 
-On the active Onion profile, `discoverPersonalUias` lists up to eight server instances visible to this device. Keep on-device choices separate. Pass the selected row's `selection` to `openDiscoveredPersonalUiaVisit` on the same live connection. The bridge verifies the exact owner, instance, coordinator and configuration again. Equal display names may identify different instances. Close discarded picker handles and rediscover after reconnecting.
+On the active Onion profile, `discoverPersonalUias` lists up to 64 server instances visible to this device. The native visit walks authenticated pages of at most eight entries and rejects duplicate rows, repeated cursors, changed sources and incomplete directories. Keep on-device choices separate. Pass the selected row's `selection` to `openDiscoveredPersonalUiaVisit` on the same live connection. The bridge verifies the exact owner, instance, coordinator and configuration again. Equal display names may identify different instances. Close discarded picker handles and rediscover after reconnecting.
 
 Discovery alone grants no chat access. Use `visit.history(false)` to read or `visit.conversation(false)` to request the latest page for writing. Enable sending only when `page.canSubmit` and `visit.canSubmit()` are both true. Call `visit.retire()` when leaving the foreground visit.
+
+The optional recorded time belongs to the original message and follows all its parts. Keep the UTC value intact when formatting it for display. Older peers leave it absent. Inbox, setup, permissions, model choices, lifecycle and the owner-shared notebook each negotiate separate capabilities. A verified choice in one channel grants no authority in another. Notebook changes consume a single reviewed selection, grant and sharing revision. Only a selected, editable note supplies its revision for an update or deletion.
 
 ## Connection routes
 

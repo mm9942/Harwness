@@ -212,19 +212,54 @@ pub struct ExecutionAdmission {
     principal: Principal,
     maximum_tier: PermissionTier,
     approval_actor: ApprovalActor,
+    remote_creator: Option<(harw_types::TenantId, crate::record::CreatorExecutionBinding)>,
 }
 
 impl ExecutionAdmission {
     pub(crate) fn new(
-        principal: Principal,
+        identity: &crate::identity::ClientIdentity,
         maximum_tier: PermissionTier,
         approval_actor: ApprovalActor,
     ) -> Self {
         Self {
-            principal,
+            principal: identity.principal.clone(),
             maximum_tier,
             approval_actor,
+            remote_creator: identity.tenant.as_ref().and_then(|tenant| {
+                (identity.agent.is_none() && identity.is_remote()).then(|| {
+                    (tenant.clone(), crate::record::CreatorExecutionBinding::from_identity(identity))
+                })
+            }),
         }
+    }
+
+    /// Matches the exact authenticated human creator revalidated for this
+    /// execution. A legacy transcript, agent or local actor cannot stand in
+    /// for the enrolled gateway device, even with the same principal label.
+    #[must_use]
+    pub fn admits_remote_creator(
+        &self,
+        tenant: &harw_types::TenantId,
+        device: &harw_types::DeviceId,
+        node: &harw_types::NodeId,
+        fingerprint: &[u8; 32],
+    ) -> bool {
+        let Some((actual, binding)) = &self.remote_creator else {
+            return false;
+        };
+        let id = format!("device:{}", device.as_str());
+        actual == tenant
+            && binding.kind == harw_types::PrincipalKind::Human
+            && binding.surface == harw_types::IngressSurface::Gateway
+            && binding.zone == harw_types::TrustZone::Remote
+            && binding.strength == harw_types::AuthStrength::MutualTls
+            && binding.device.as_ref() == Some(device)
+            && binding.authenticated_node.as_ref() == Some(node)
+            && binding.authenticated_key_fingerprint.as_ref() == Some(fingerprint)
+            && self.maximum_tier >= PermissionTier::Operator
+            && self.principal.tier() >= PermissionTier::Operator
+            && self.principal.id() == id
+            && self.approval_actor == (ApprovalActor::Operator { id })
     }
 
     /// Authenticated principal narrowed to the host composition's ceiling.
@@ -249,6 +284,39 @@ impl ExecutionAdmission {
     pub fn approval_actor(&self) -> &ApprovalActor {
         &self.approval_actor
     }
+}
+
+#[cfg(test)]
+#[test]
+fn remote_creator_requires_current_tenant_device_node_and_key() {
+    use harw_types::{AuthStrength, DeviceId, IngressSurface, NodeId, PrincipalKind, TenantId, TrustZone};
+    let tenant = TenantId::from_str("tenant");
+    let device = DeviceId::from_str("phone");
+    let node = NodeId::from_str("client");
+    let mut creator = crate::identity::test_identity::scoped(7, PermissionTier::Operator, &tenant);
+    let admission = |identity: &crate::identity::ClientIdentity| {
+        ExecutionAdmission::new(identity, PermissionTier::Operator, identity.actor.clone())
+    };
+    assert!(!admission(&creator).admits_remote_creator(&tenant, &device, &node, &[9; 32]));
+    creator.principal = Principal::trusted_ingress(
+        PrincipalKind::Human, "device:phone", IngressSurface::Gateway, PermissionTier::Operator,
+    );
+    creator.actor = ApprovalActor::Operator { id: "device:phone".into() };
+    creator.device = Some(device.clone());
+    creator.authenticated_node = Some(node.clone());
+    creator.authenticated_key_fingerprint = Some([9; 32]);
+    creator.zone = TrustZone::Remote;
+    creator.strength = AuthStrength::MutualTls;
+    let current = admission(&creator);
+    assert!(current.admits_remote_creator(&tenant, &device, &node, &[9; 32]));
+    assert!(!current.admits_remote_creator(&TenantId::new(), &device, &node, &[9; 32]));
+    assert!(!current.admits_remote_creator(&tenant, &DeviceId::new(), &node, &[9; 32]));
+    assert!(!current.admits_remote_creator(&tenant, &device, &NodeId::new(), &[9; 32]));
+    assert!(!current.admits_remote_creator(&tenant, &device, &node, &[8; 32]));
+    creator.principal = Principal::trusted_ingress(
+        PrincipalKind::Human, "device:phone", IngressSurface::Gateway, PermissionTier::Observer,
+    );
+    assert!(!admission(&creator).admits_remote_creator(&tenant, &device, &node, &[9; 32]));
 }
 
 /// Configured physical journal used by this exact driver's state store.

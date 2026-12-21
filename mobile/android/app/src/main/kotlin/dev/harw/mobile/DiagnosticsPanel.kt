@@ -152,7 +152,7 @@ internal fun DiagnosticsPanel(connection: HarwConnection, local: Boolean, onClos
 }
 
 
-private val Domain.diagnosticLabel: Int
+internal val Domain.diagnosticLabel: Int
     get() = when (this) {
         Domain.CHAT -> R.string.harw_diagnostics_domain_chat
         Domain.STREAM -> R.string.harw_diagnostics_domain_stream

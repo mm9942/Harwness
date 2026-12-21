@@ -384,6 +384,7 @@ mod tests {
                 ppid: 3,
                 uid: 4,
                 cgroup_id: 5,
+                start_boottime_ns: None,
             },
             payload,
         };
@@ -410,6 +411,7 @@ mod tests {
                 ppid: 6,
                 uid: 1000,
                 cgroup_id: 99,
+                start_boottime_ns: None,
             },
             payload: vec![],
         };

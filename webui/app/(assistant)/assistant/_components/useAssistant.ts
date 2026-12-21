@@ -1,0 +1,338 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+
+import {
+  appendPart, directory, isToken, readPage,
+  type Action, type Activity, type Cycle, type Entry, type Failure,
+  type History, type Session, type Settings,
+} from "@/lib/assistant";
+import { readNotebook, type Notebook } from "@/lib/assistantNotebook";
+import { readIncidents, readSetup, type Incidents, type Setup } from "@/lib/assistantEvidence";
+import { readDiagnostics, type Diagnostics } from "@/lib/diagnostics";
+import { callAssistant } from "@/lib/webClient";
+
+export type Notice = Failure | "idle" | "completed" | "user_committed" | "applied" | "admitted";
+export type State = {
+  session?: Session;
+  notice?: Notice;
+  entries?: Entry[];
+  notebook?: Notebook;
+  diagnostics?: Diagnostics;
+  setup?: Setup;
+  incidents?: Incidents;
+  history?: History;
+  settings?: Settings;
+  lifecycle?: { paused: boolean; review: string };
+  persona?: { name: string; revision: string };
+  cycle?: Cycle;
+  activity?: Activity;
+  expanded?: boolean;
+};
+
+function download(document: string, name: string) {
+  const link = window.document.createElement("a");
+  link.href = URL.createObjectURL(new Blob([document], { type: "application/json" }));
+  link.download = name;
+  link.click();
+  const url = link.href;
+  window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
+}
+
+export function saveActivity(cycle: Cycle) {
+  download(cycle.document, "harw-activity.json");
+}
+
+function readable(session: Session) {
+  return !!session.view?.capabilities.includes("read_conversation");
+}
+
+// No credentials, presentation, transcript or review are saved in browser
+// storage. Only the server can resume a short-lived HttpOnly session.
+export function useAssistant() {
+  const [state, set] = useState<State>({ notice: "idle" });
+  const [busy, setBusy] = useState<Action["action"]>();
+  const current = useRef<State>(state);
+  const proof = useRef<{ csrf: string; selection: string | null } | null>(null);
+  const task = useRef<AbortController | null>(null);
+  const expiry = useRef<number | undefined>(undefined);
+  const notebookLimit = useRef<number | undefined>(undefined);
+  const changingNote = useRef(false);
+  const observationLimit = useRef<number | undefined>(undefined);
+  const diagnosticLimit = useRef<number | undefined>(undefined);
+
+  const update = useCallback((next: State) => {
+    current.current = next;
+    set(next);
+  }, []);
+
+  const dismissEvidence = useCallback(() => {
+    window.clearTimeout(observationLimit.current);
+    const previous = current.current;
+    if (previous.setup || previous.incidents) update({ ...previous, setup: undefined, incidents: undefined });
+  }, [update]);
+
+  const dismissNotebook = useCallback(() => {
+    window.clearTimeout(notebookLimit.current);
+    const previous = current.current;
+    if (previous.notebook) update({ ...previous, notebook: undefined });
+  }, [update]);
+
+  const closeDiagnosticVisit = useCallback(() => {
+    const auth = proof.current;
+    window.clearTimeout(diagnosticLimit.current);
+    if (!auth || !current.current.diagnostics) return;
+    void callAssistant({ action: "close_endpoints" }, auth.csrf, auth.selection, new AbortController().signal)
+      .catch(() => undefined);
+  }, []);
+
+  const clear = useCallback((notice: Notice) => {
+    closeDiagnosticVisit();
+    window.clearTimeout(expiry.current);
+    window.clearTimeout(observationLimit.current);
+    window.clearTimeout(notebookLimit.current);
+    task.current?.abort();
+    task.current = null;
+    proof.current = null;
+    update({ notice });
+    setBusy(undefined);
+  }, [update, closeDiagnosticVisit]);
+
+  const run = useCallback(async (action: Action, code?: string, diagnosticLogin = false) => {
+    if (task.current && action.action !== "logout") return;
+    const controller = new AbortController();
+    task.current?.abort();
+    task.current = controller;
+    setBusy(action.action);
+    // Never present a previous independent observation during reauthorization.
+    dismissEvidence();
+    changingNote.current = action.action === "notebook" && ["save", "delete"].includes(action.operation.op);
+    if (action.action !== "notebook") dismissNotebook();
+    let next = current.current;
+    let command: Action | undefined = action;
+    let outcome: Notice | undefined;
+    if (action.action === "logout" || action.action === "discover" || action.action === "close_endpoints") {
+      window.clearTimeout(diagnosticLimit.current);
+      update({});
+      next = {};
+    }
+    try {
+      while (command) {
+        const sent: Action = command;
+        command = undefined;
+        const bootstrap = sent.action === "login" || sent.action === "resume";
+        const auth = proof.current;
+        if (!bootstrap && !auth) { clear("login_required"); return; }
+        const sentAt = performance.now();
+        const reply = await callAssistant(
+          sent, bootstrap ? "bootstrap" : auth!.csrf,
+          bootstrap ? null : auth!.selection, controller.signal, code,
+        );
+        code = undefined;
+        if (controller.signal.aborted) return;
+        if (reply.state !== "ok") {
+          if (["withdrawn", "expired", "signed_out", "cleanup_failed", "login_required"].includes(reply.state)) {
+            clear(reply.state);
+            return;
+          }
+          if (isToken(reply.csrf)) {
+            proof.current = { csrf: reply.csrf, selection: reply.selection ?? null };
+          }
+          if (sent.action === "notebook") {
+            window.clearTimeout(notebookLimit.current);
+            next.notebook = { status: changingNote.current ? "uncertain" : "unavailable" };
+          }
+          if (reply.state === "review" || reply.state === "invalid" || reply.state === "page_expired"
+              || reply.state === "refresh" || reply.state === "busy") {
+            update({ ...next, notice: reply.state });
+          } else {
+            // A fresh read must precede showing previously private data.
+            update({ notice: reply.state });
+          }
+          return;
+        }
+        const { data, state: _, ...session } = reply;
+        proof.current = { csrf: session.csrf, selection: session.selection };
+        window.clearTimeout(expiry.current);
+        const transit = Math.max(0, performance.now() - sentAt);
+        const lifetime = Math.min(session.expires_in * 1_000, session.view?.grant_ms ?? Infinity) - transit;
+        if (lifetime <= 0) { clear("expired"); return; }
+        expiry.current = window.setTimeout(() => clear("expired"), lifetime);
+        if (session.selection !== next.session?.selection || !session.selection) next = {};
+        next = { ...next, session, notice: outcome };
+        if (session.view && session.view.availability !== "available") next.notice = "offline";
+        switch (sent.action) {
+          case "resume":
+          case "login":
+          case "reconnect":
+          case "select":
+            next = { session };
+            if (diagnosticLogin) command = { action: "endpoints" };
+            else if (!session.selection) command = { action: "discover" };
+            else if (readable(session)) command = { action: "history" };
+            break;
+          case "endpoint":
+          case "endpoints":
+          case "invite_endpoint": {
+            const diagnostics = readDiagnostics(data);
+            next.diagnostics = diagnostics;
+            window.clearTimeout(diagnosticLimit.current);
+            const target = diagnostics.endpoints.find(e => e.key === diagnostics.inspection?.key);
+            const lifetime = target?.seconds ?? Math.min(...diagnostics.endpoints.map(e => e.seconds), 30);
+            const remaining = Math.min(30, lifetime) * 1_000 - transit;
+            if (remaining <= 0) { clear("idle"); return; }
+            diagnosticLimit.current = window.setTimeout(() => clear("idle"), remaining);
+            break;
+          }
+          case "close_endpoints":
+            command = { action: "discover" };
+            break;
+          case "discover":
+            next.entries = directory(data);
+            break;
+          case "history":
+            next.history = readPage(data, sent.before ? next.history : undefined);
+            next.expanded = !!sent.before;
+            break;
+          case "history_part":
+            if (!next.history) throw Error();
+            next.history = appendPart(data, next.history, sent.cursor);
+            next.expanded = true;
+            break;
+          case "send":
+          case "receipt": {
+            const delivery = (data as { delivery: string }).delivery;
+            outcome = delivery === "completed" || delivery === "user_committed" ? delivery : "unknown";
+            next = { session, notice: outcome };
+            if (readable(session)) command = { action: "history" };
+            break;
+          }
+          case "notebook": {
+            window.clearTimeout(notebookLimit.current);
+            const view = readNotebook(data, sent.operation, next.notebook);
+            if ("valid_ms" in view) {
+              const remaining = view.valid_ms - transit;
+              if (remaining <= 0) { clear("expired"); return; }
+              notebookLimit.current = window.setTimeout(() => {
+                if (task.current) {
+                  clear(changingNote.current ? "unknown" : "expired");
+                  return;
+                }
+                update({ ...current.current, notebook: { status: "changed" } });
+              }, remaining);
+            }
+            next.notebook = view;
+            break;
+          }
+          case "setup":
+            next.setup = readSetup(data);
+            observationLimit.current = window.setTimeout(dismissEvidence, 30_000);
+            break;
+          case "assigned_incidents":
+          case "original_question": {
+            const view = readIncidents(data, sent.action === "original_question");
+            const remaining = "valid_ms" in view ? view.valid_ms - transit : 30_000;
+            next.incidents = remaining > 0 ? view : { status: "changed" };
+            observationLimit.current = window.setTimeout(dismissEvidence, remaining > 0 ? remaining : 30_000);
+            break;
+          }
+          case "settings":
+            next.settings = data as Settings;
+            next.lifecycle = undefined;
+            next.cycle = undefined;
+            break;
+          case "lifecycle":
+            next.lifecycle = data as State["lifecycle"];
+            next.settings = undefined;
+            next.cycle = undefined;
+            break;
+          case "apply_lifecycle":
+          case "apply_settings":
+            outcome = "applied";
+            command = { action: "discover" };
+            break;
+          case "persona":
+            next.persona = data as State["persona"];
+            break;
+          case "watch":
+          case "activity":
+            next.activity = data as Activity;
+            break;
+          case "export_source":
+            download((data as { document: string }).document, "harw-work-source.json");
+            break;
+          case "preview_cycle":
+            next.cycle = data as Cycle;
+            next.lifecycle = undefined;
+            next.settings = undefined;
+            break;
+          case "start_cycle":
+            outcome = "admitted";
+            next.cycle = undefined;
+            command = { action: "activity" };
+            break;
+          case "mark_read":
+          case "refresh":
+          case "logout":
+            break;
+        }
+        update(next);
+      }
+    } catch {
+      if (!controller.signal.aborted) {
+        window.clearTimeout(notebookLimit.current);
+        const effect = changingNote.current || ["send", "start_cycle", "apply_settings", "apply_lifecycle", "mark_read"].includes(action.action)
+          || (action.action === "endpoint" && ["start_capture", "stop_capture"].includes(action.operation.op));
+        update({ notice: effect ? "unknown" : "offline" });
+      }
+    } finally {
+      if (task.current === controller) {
+        task.current = null;
+        setBusy(undefined);
+      }
+    }
+  }, [clear, update, dismissEvidence, dismissNotebook]);
+
+  useEffect(() => {
+    const hide = () => { if (document.hidden) clear("idle"); };
+    const leave = () => clear("idle");
+    document.addEventListener("visibilitychange", hide);
+    window.addEventListener("pagehide", leave);
+    const heartbeat = window.setInterval(() => {
+      const diagnostics = current.current.diagnostics;
+      if (!diagnostics || document.hidden || task.current) return;
+      const selection = diagnostics.inspection;
+      if (selection) void run({ action: "endpoint", target: selection.key, operation: { op: "poll" } });
+      else void run({ action: "endpoints" });
+    }, 3_000);
+    const interval = window.setInterval(() => {
+      const { session, expanded, settings, cycle, notice, diagnostics, notebook } = current.current;
+      if (diagnostics) return;
+      if (document.hidden || !session || task.current || notice === "restart") return;
+      if (notebook && "valid_ms" in notebook) {
+        // Only re-read the originally opened page. A reviewed proposal
+        // expires independently and cannot be renewed in the background.
+        if (!notebook.review) void run({ action: "notebook", operation: { op: "renew" } });
+        return;
+      }
+      if (!session.selection) void run({ action: "discover" });
+      else if (!expanded && !settings && !cycle && readable(session)) void run({ action: "history" });
+      else void run({ action: "refresh" });
+    }, 30_000);
+    return () => {
+      task.current?.abort();
+      closeDiagnosticVisit();
+      window.clearInterval(heartbeat);
+      window.clearTimeout(observationLimit.current);
+      window.clearTimeout(notebookLimit.current);
+      window.clearTimeout(expiry.current);
+      window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", hide);
+      window.removeEventListener("pagehide", leave);
+    };
+  }, [clear, run, closeDiagnosticVisit]);
+
+  return { state, busy, run, dismissEvidence, dismissNotebook, authenticated: !!proof.current };
+}
+
+export type Run = ReturnType<typeof useAssistant>["run"];

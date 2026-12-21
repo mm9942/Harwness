@@ -5,6 +5,7 @@ export interface ChatComposerProps {
   readonly onSubmit: (text: string) => void;
   readonly disabled: boolean;
   readonly pending: boolean;
+  readonly byteLimit?: number;
 }
 
 /**
@@ -25,13 +26,14 @@ export interface ChatComposerProps {
  * # Returns
  * Ein `<form>` mit Textfeld und Sende-Schaltfläche.
  */
-export function ChatComposer({ onSubmit, disabled, pending }: ChatComposerProps): JSX.Element {
+export function ChatComposer({ onSubmit, disabled, pending, byteLimit }: ChatComposerProps): JSX.Element {
   const [text, setText] = useState("");
+  const tooLong = byteLimit !== undefined && new TextEncoder().encode(text.trim()).length > byteLimit;
 
   function handleSubmit(event: FormEvent<HTMLFormElement>): void {
     event.preventDefault();
     const trimmed = text.trim();
-    if (trimmed.length === 0) {
+    if (disabled || pending || tooLong || trimmed.length === 0) {
       return;
     }
     onSubmit(trimmed);
@@ -49,8 +51,10 @@ export function ChatComposer({ onSubmit, disabled, pending }: ChatComposerProps)
         disabled={disabled || pending}
         onChange={(event) => setText(event.target.value)}
         rows={3}
+        autoComplete="off"
       />
-      <button type="submit" disabled={disabled || pending || text.trim().length === 0}>
+      {tooLong && <span role="alert">Kürze die Nachricht auf höchstens {byteLimit} Bytes.</span>}
+      <button type="submit" disabled={disabled || pending || tooLong || text.trim().length === 0}>
         {pending ? "Wird gesendet…" : "Senden"}
       </button>
     </form>

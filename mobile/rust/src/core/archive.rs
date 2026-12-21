@@ -163,7 +163,7 @@ impl MobileCore {
             session_id: session.clone(),
             before_sequence,
         };
-        let result = self.archive_read_on(link, move |port| port.archive_checkpoint_previous(params))?;
+        let result = self.archive_read_on(link, true, move |port| port.archive_checkpoint_previous(params))?;
         if let Some(previous) = &result
             && (previous.checkpoint.session_id != session
                 || previous.checkpoint.checkpoint_id.is_empty()
@@ -192,7 +192,7 @@ impl MobileCore {
             },
         };
         let result =
-            self.archive_read(&scope, move |port| port.archive_checkpoint_issue(params))?;
+            self.archive_read_on(self.archive_link(&scope)?, false, move |port| port.archive_checkpoint_issue(params))?;
         if result.session_id != session
             || result.revision
                 != (ArchivePositionV1 {
@@ -357,17 +357,18 @@ impl MobileCore {
         F: for<'a> FnOnce(&'a dyn SessionPort) -> PortFuture<'a, T> + Send + 'static,
     {
         let link = self.archive_link(scope)?;
-        self.archive_read_on(link, call)
+        self.archive_read_on(link, true, call)
     }
 
-    fn archive_read_on<T, F>(&self, link: Arc<Link>, call: F) -> Result<T, MobileError>
+    fn archive_read_on<T, F>(&self, link: Arc<Link>, isolated: bool, call: F) -> Result<T, MobileError>
     where
         T: Send + 'static,
         F: for<'a> FnOnce(&'a dyn SessionPort) -> PortFuture<'a, T> + Send + 'static,
     {
         let shared = Arc::clone(&self.shared);
         self.run(async move {
-            let response = link.request(call(link.backend.port())).await?;
+            let request = call(link.backend.port());
+            let response = if isolated { link.domain_request(request).await? } else { link.request(request).await? };
             if !shared.state().same_link(&link) {
                 return Err(MobileError::Denied {
                     detail: "Archive source connection changed".into(),

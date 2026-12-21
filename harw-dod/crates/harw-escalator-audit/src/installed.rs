@@ -9,6 +9,7 @@ use harw_fsutil::{OpenMode, open_beneath, open_dir_at, open_dir_nofollow, same_f
 use harw_dod_warden_proto::{FreezeReceipt, TimedFreezeStatus, WardenAction};
 use harw_types::dod_audit::{
     DEFENSE_AUDIT_DIR, DEFENSE_AUDIT_FILE, DefenseAudit, DefenseOutcome, MAX_DEFENSE_AUDIT_BYTES,
+    TimedHoldReadback,
 };
 use rustix::fs::{AtFlags, Mode, OFlags, fchmod, openat, renameat, unlinkat};
 
@@ -154,12 +155,30 @@ impl<'owner> AuditPublisher<'owner> {
             };
             return (outcome, entry.hold_settled);
         }
-        let settled = has_hold && matches!(
-            warden().and_then(|peer| peer.timed_status(entry.authorization.clone())),
-            Ok(ReceiptResponse::Report(
-                TimedFreezeStatus::Released | TimedFreezeStatus::Dropped | TimedFreezeStatus::Settled
-            ))
-        );
+        if !has_hold {
+            return (entry.outcome, entry.hold_settled);
+        }
+        let status = warden().and_then(|peer| peer.timed_status(entry.authorization.clone()));
+        // A separate expiring observation does not change the durable
+        // receipt or delay reconciliation if publication is unavailable.
+        let slot = TimedHoldReadback::slot(entry.record_digest());
+        let output = &self.installation.output;
+        if let Ok(ReceiptResponse::Report(TimedFreezeStatus::Active { thaw_at })) = &status {
+            let sample = TimedHoldReadback {
+                record_digest: entry.record_digest(),
+                kernel_id: entry.authorization.target.kernel_id.get(),
+                checked_unix: jiff::Timestamp::now().as_second(),
+                thaw_at_unix: thaw_at.as_second(),
+            };
+            if let Ok(bytes) = serde_json::to_vec(&sample) {
+                let _ = write_projection(output, &slot, ".hold.tmp", &bytes);
+            }
+        } else {
+            let _ = unlinkat(output, slot.as_str(), AtFlags::empty());
+        }
+        let settled = matches!(status, Ok(ReceiptResponse::Report(
+            TimedFreezeStatus::Released | TimedFreezeStatus::Dropped | TimedFreezeStatus::Settled
+        )));
         (entry.outcome, entry.hold_settled || settled)
     }
 
@@ -265,7 +284,10 @@ fn write_report(directory: &File, report: &DefenseAudit) -> io::Result<()> {
     if !report.validate_at(report.written_unix) || bytes.len() as u64 > MAX_DEFENSE_AUDIT_BYTES {
         return Err(refused());
     }
-    let temporary = ".outcomes.tmp";
+    write_projection(directory, DEFENSE_AUDIT_FILE, ".outcomes.tmp", &bytes)
+}
+
+fn write_projection(directory: &File, name: &str, temporary: &str, bytes: &[u8]) -> io::Result<()> {
     match unlinkat(directory, temporary, AtFlags::empty()) {
         Ok(()) | Err(rustix::io::Errno::NOENT) => (),
         Err(error) => return Err(error.into()),
@@ -277,7 +299,7 @@ fn write_report(directory: &File, report: &DefenseAudit) -> io::Result<()> {
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         private,
     )?);
-    file.write_all(&bytes)?;
+    file.write_all(bytes)?;
     let dir = directory.metadata()?;
     let meta = file.metadata()?;
     if meta.uid() != dir.uid() || meta.gid() != dir.gid() || meta.nlink() != 1 {
@@ -285,7 +307,7 @@ fn write_report(directory: &File, report: &DefenseAudit) -> io::Result<()> {
     }
     fchmod(&file, private | Mode::RGRP)?;
     file.sync_all()?;
-    renameat(directory, temporary, directory, DEFENSE_AUDIT_FILE)?;
+    renameat(directory, temporary, directory, name)?;
     directory.sync_all()
 }
 

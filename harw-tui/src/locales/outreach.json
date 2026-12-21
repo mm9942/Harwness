@@ -1,0 +1,14 @@
+{
+  "outreach.controls": {
+    "en": "No reply needed. On the gateway, use harw uia outreach --help to check the reason, pause or mute a topic.",
+    "de": "Eine Antwort ist freiwillig. Auf dem Gateway zeigt harw uia outreach --help, wie du den Anlass prüfst, pausierst oder ein Thema stummschaltest.",
+    "es": "No hace falta responder. En la puerta de enlace, harw uia outreach --help explica cómo consultar el motivo, pausar o silenciar un tema.",
+    "fr": "Aucune réponse attendue. Sur la passerelle, harw uia outreach --help explique comment consulter le motif, suspendre les prises de contact ou désactiver un sujet.",
+    "pt": "Não é preciso responder. No gateway, harw uia outreach --help explica como consultar o motivo, pausar ou silenciar um assunto.",
+    "ja": "返信は不要です。ゲートウェイで harw uia outreach --help を実行すると、理由の確認、一時停止、トピックのミュートの方法が分かります。",
+    "zh-CN": "无需回复。在网关上运行 harw uia outreach --help，了解如何查看联系原因、暂停联系或将某一话题静音。",
+    "ko": "답장하지 않아도 됩니다. 게이트웨이에서 harw uia outreach --help 를 실행하면 연락 이유 확인, 일시 중지, 주제별 알림 끄기 방법을 볼 수 있습니다.",
+    "vi": "Bạn không cần trả lời. Trên cổng kết nối, chạy harw uia outreach --help để xem cách kiểm tra lý do, tạm dừng hoặc tắt thông báo cho một chủ đề.",
+    "hi": "जवाब देना ज़रूरी नहीं है। कारण देखने, संपर्क रोकने या किसी विषय को म्यूट करने का तरीका जानने के लिए गेटवे पर harw uia outreach --help चलाएँ।"
+  }
+}

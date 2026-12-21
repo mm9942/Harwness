@@ -1130,12 +1130,44 @@ pub fn validate_message(text: &str) -> Result<String, String> {
 struct PendingQuestion {
     id: u64,
     reply: oneshot::Sender<String>,
+    /// Only a local child blocked on its own question pauses its own
+    /// budget. A separate remote worker cannot pause this local clock.
+    pauses_child: bool,
     /// Runde 9, E3: seit wann die Frage offen ist (die Wartezeit zählt nicht
     /// zum Zeitbudget des Kindes, [`ChildComms::question_wait`]).
     asked_at: Instant,
     /// Runde 9, E3: Auszug der Frage (für den Zustellhinweis an den
     /// Elternteil, [`ChildComms::pending_question_excerpt`]).
     excerpt: String,
+}
+
+/// One agent-to-agent question owned by an admitted direct child. It never
+/// enters the human approval store. Dropping the waiter retracts only this
+/// question, including on attempt withdrawal or a local timeout.
+pub struct AttemptQuestion {
+    comms: Arc<ChildComms>,
+    child: SessionId,
+    parent: SessionId,
+    id: u64,
+    answer: oneshot::Receiver<String>,
+}
+
+impl AttemptQuestion {
+    pub async fn answer(mut self, timeout: Duration) -> Option<String> {
+        tokio::time::timeout(timeout.min(PARENT_QUESTION_TIMEOUT), &mut self.answer)
+            .await
+            .ok()?
+            .ok()
+    }
+}
+
+impl Drop for AttemptQuestion {
+    fn drop(&mut self) {
+        self.comms.drop_question(&self.child, self.id);
+        if let Some(inbox) = self.comms.state().inbox.get_mut(self.parent.as_str()) {
+            inbox.retain(|message| message.child != self.child || message.question_id != Some(self.id));
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -1165,6 +1197,7 @@ impl CommsState {
     /// Entfernt die offene Frage von `child` und verbucht ihre Wartezeit.
     fn take_question(&mut self, child: &str) -> Option<PendingQuestion> {
         let question = self.questions.remove(child)?;
+        if !question.pauses_child { return Some(question); }
         let waited = question.asked_at.elapsed();
         let total = self.question_waited.entry(child.to_owned()).or_default();
         *total = total.saturating_add(waited);
@@ -1533,6 +1566,7 @@ impl ChildComms {
         let open = state
             .questions
             .get(child.as_str())
+            .filter(|question| question.pauses_child)
             .map(|question| question.asked_at.elapsed())
             .unwrap_or_default();
         done.saturating_add(open)
@@ -1698,7 +1732,38 @@ impl ChildComms {
         role: &str,
         text: &str,
     ) -> Result<(u64, oneshot::Receiver<String>), String> {
-        let mut state = self.state();
+        self.ask_parent_locked(self.state(), child, parent, role, text, true)
+    }
+
+    pub(crate) fn begin_attempt_question(
+        self: &Arc<Self>,
+        child: &SessionId,
+        parent: &SessionId,
+        role: &str,
+        text: &str,
+    ) -> Option<AttemptQuestion> {
+        let text = validate_message(text).ok()?;
+        let state = self.state.lock().ok()?;
+        if !state.journals.get(child.as_str()).is_some_and(|journal| {
+            journal.running && &journal.parent == parent && journal.role == role
+        }) || state.inbox.get(parent.as_str()).is_some_and(|inbox| inbox.len() >= PARENT_INBOX_MAX)
+            || state.next_question == u64::MAX
+        {
+            return None;
+        }
+        let (id, answer) = self.ask_parent_locked(state, child, parent, role, &text, false).ok()?;
+        Some(AttemptQuestion { comms: self.clone(), child: child.clone(), parent: parent.clone(), id, answer })
+    }
+
+    fn ask_parent_locked(
+        &self,
+        mut state: MutexGuard<'_, CommsState>,
+        child: &SessionId,
+        parent: &SessionId,
+        role: &str,
+        text: &str,
+        pauses_child: bool,
+    ) -> Result<(u64, oneshot::Receiver<String>), String> {
         if state.questions.contains_key(child.as_str()) {
             return Err("es ist bereits eine Frage an den Elternteil offen".to_owned());
         }
@@ -1710,6 +1775,7 @@ impl ChildComms {
             PendingQuestion {
                 id,
                 reply,
+                pauses_child,
                 asked_at: Instant::now(),
                 excerpt: excerpt(text, 160),
             },
@@ -1942,6 +2008,47 @@ mod tests {
 
     fn ids() -> (SessionId, SessionId) {
         (SessionId::new(), SessionId::new())
+    }
+
+    #[tokio::test]
+    async fn attempt_questions_preserve_lineage_budget_and_answer_ownership() -> TestResult {
+        let (child, parent) = ids();
+        let comms = Arc::new(ChildComms::default());
+        let ask = |target: &SessionId, role: &str, text: &str| {
+            comms.begin_attempt_question(&child, target, role, text)
+        };
+        assert!(ask(&parent, "executor", "ready?").is_none());
+        comms.open_journal(&child, &parent, "executor", None);
+        assert!(ask(&SessionId::new(), "executor", "ready?").is_none());
+        assert!(ask(&parent, "sibling", "ready?").is_none());
+        assert!(ask(&parent, "executor", &"x".repeat(MESSAGE_MAX_BYTES + 1)).is_none());
+        let first = ask(&parent, "executor", &"x".repeat(MESSAGE_MAX_BYTES))
+            .ok_or(TestError::Missing("first question"))?;
+        assert!(ask(&parent, "executor", "another?").is_none());
+        assert_eq!(comms.question_wait(&child), Duration::ZERO);
+        drop(first);
+        assert!(!comms.has_parent_messages(&parent));
+        let next = ask(&parent, "executor", "ready?")
+            .ok_or(TestError::Missing("next question"))?;
+        assert_eq!(comms.take_parent_messages(&parent).len(), 1);
+        assert_eq!(comms.deliver_to_child(&child, "parent", "yes"), Ok(MessageDelivery::AnsweredQuestion));
+        assert_eq!(next.answer(Duration::from_secs(1)).await.as_deref(), Some("yes"));
+        assert_eq!(comms.question_wait(&child), Duration::ZERO);
+        Ok(())
+    }
+
+    #[test]
+    fn attempt_question_cannot_displace_unread_local_messages() {
+        let (child, parent) = ids();
+        let comms = Arc::new(ChildComms::default());
+        comms.open_journal(&child, &parent, "worker", None);
+        for _ in 0..PARENT_INBOX_MAX {
+            assert!(comms.post_info(&SessionId::new(), &parent, "worker", "local", Instant::now()).is_ok());
+        }
+        assert!(comms.begin_attempt_question(&child, &parent, "worker", "question?").is_none());
+        let inbox = comms.take_parent_messages(&parent);
+        assert_eq!(inbox.len(), PARENT_INBOX_MAX);
+        assert!(inbox.iter().all(|message| message.text == "local"));
     }
 
     #[test]

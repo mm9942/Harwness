@@ -5,6 +5,7 @@ use std::sync::Arc;
 use harw_protocol::{PortError, PortFuture, SessionPort};
 
 mod driver;
+pub mod personal;
 mod replay;
 
 pub(crate) use driver::{Action, Attached, AttachmentRef, Driver, DriverEvent, SessionRef, Visit};

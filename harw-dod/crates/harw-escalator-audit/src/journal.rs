@@ -47,6 +47,12 @@ pub(super) struct Entry {
     pub(super) hold_settled: bool,
 }
 
+impl Entry {
+    pub(super) fn record_digest(&self) -> ContentDigest {
+        self.proposal.record_digest
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Authentication {

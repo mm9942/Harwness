@@ -17,6 +17,7 @@ pub mod events;
 pub mod fleet_turn;
 pub mod fleet_process;
 pub mod items;
+pub mod endpoint;
 pub mod media;
 pub mod methods;
 pub mod onion_rollover;

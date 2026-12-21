@@ -158,6 +158,11 @@ pub struct ProcessContext {
     /// die reale UID ist.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub euid: Option<u32>,
+    /// Boot-relative start of the observed thread-group leader. Pair it
+    /// with the independently observed host boot, pid, UID and cgroup ID.
+    /// Missing on legacy records and on failed kernel observations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_boottime_ns: Option<u64>,
 }
 
 impl ProcessContext {
@@ -200,6 +205,7 @@ impl ProcessContext {
             ppid: None,
             comm: None,
             euid: None,
+            start_boottime_ns: None,
         })
     }
 }
@@ -695,6 +701,7 @@ mod tests {
                 ppid: Some(1),
                 comm: Some("sshd".to_owned()),
                 euid: Some(0),
+                start_boottime_ns: None,
             }),
         }
     }
@@ -765,6 +772,7 @@ mod tests {
                 ppid: None,
                 comm: None,
                 euid: None,
+                start_boottime_ns: None,
             })
         );
     }

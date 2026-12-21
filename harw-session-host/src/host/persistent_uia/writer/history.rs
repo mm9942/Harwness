@@ -73,9 +73,16 @@ pub struct AssistantHistoryPage {
     delivery: AssistantSubmitHorizon,
     // Preserve the original selections independently of the public messages.
     parts: Vec<parts::PartPosition>,
+    recorded_at: Vec<Timestamp>,
 }
 
 impl AssistantHistoryPage {
+    /// Exact capture times from the visible items on this page, in transcript order.
+    #[must_use]
+    pub fn recorded_at(&self) -> &[Timestamp] {
+        &self.recorded_at
+    }
+
     /// Sealed read horizon for trusted submit composition. A transport
     /// should expose only its own bounded opaque token for this value.
     #[must_use]
@@ -108,6 +115,7 @@ struct PageProjection {
     horizon: HistoryHorizon,
     older_before: Option<u64>,
     parts: Vec<parts::PartPosition>,
+    recorded_at: Vec<Timestamp>,
 }
 
 impl HostConnection {
@@ -168,6 +176,7 @@ impl HostConnection {
             config_revision: binding.config_revision,
             messages: projection.messages,
             parts: projection.parts,
+            recorded_at: projection.recorded_at,
             next,
             delivery: AssistantSubmitHorizon {
                 admission,
@@ -187,7 +196,9 @@ impl HostConnection {
         &self,
         page: &AssistantHistoryPage,
     ) -> Result<(), HostError> {
-        let AssistantSubmitHorizon { admission, binding, .. } = &page.delivery;
+        let AssistantSubmitHorizon {
+            admission, binding, ..
+        } = &page.delivery;
         if page.instance != admission.instance || page.config_revision != binding.config_revision {
             return Err(HostError::Revoked);
         }
@@ -273,10 +284,20 @@ pub(super) fn verify_horizon(
 
 // Every projection authenticates the same prefix, including invisible rows.
 // A later append cannot change the horizon of an existing continuation.
-fn scan_horizon(
+pub(super) fn scan_horizon(
     session: &SessionId,
     records: impl IntoIterator<Item = Result<TranscriptRecord, SessionStoreError>>,
     expected: Option<HistoryHorizon>,
+    visit: impl FnMut(TranscriptRecord) -> Result<(), HostError>,
+) -> Result<HistoryHorizon, HostError> {
+    scan_with_prefix(session, records, expected, None, visit)
+}
+
+fn scan_with_prefix(
+    session: &SessionId,
+    records: impl IntoIterator<Item = Result<TranscriptRecord, SessionStoreError>>,
+    expected: Option<HistoryHorizon>,
+    prefix: Option<&crate::uia_catalog::ReadPosition>,
     mut visit: impl FnMut(TranscriptRecord) -> Result<(), HostError>,
 ) -> Result<HistoryHorizon, HostError> {
     let mut records = records.into_iter();
@@ -294,7 +315,15 @@ fn scan_horizon(
         let line = record.to_jsonl_line().map_err(|_| history_unavailable())?;
         digest.update(line.as_bytes());
         next_record = next_record.checked_add(1).ok_or_else(history_unavailable)?;
+        if prefix
+            .is_some_and(|p| p.head == next_record && digest.finalize().as_bytes() != &p.digest)
+        {
+            return Err(HostError::Revoked);
+        }
         visit(record)?;
+    }
+    if prefix.is_some_and(|p| p.head > next_record || p.head == 0) {
+        return Err(HostError::Revoked);
     }
     let horizon = HistoryHorizon {
         head: next_record,
@@ -304,6 +333,84 @@ fn scan_horizon(
         return Err(HostError::Revoked);
     }
     Ok(horizon)
+}
+
+pub(super) struct InboxScan {
+    pub(super) previous: Option<crate::uia_catalog::ReadPosition>,
+    pub(super) unread: u32,
+    pub(super) latest_unread: Option<ItemId>,
+    pub(super) head: u64,
+    pub(super) digest: [u8; 32],
+}
+
+pub(super) fn inbox_scan(
+    mount: &WriterMount,
+    binding: &PersonalUiaRecord,
+    through: Option<&ItemId>,
+) -> Result<InboxScan, HostError> {
+    mount.confirm_directory()?;
+    let previous = mount.catalog.read_position(binding)?;
+    let session = &binding.canonical_session;
+    let snapshot = match mount
+        .transcripts
+        .snapshot_reader(session, MAX_TRANSCRIPT_BYTES)
+    {
+        Ok(snapshot) => Some(snapshot),
+        Err(SessionStoreError::NotFound { .. }) => None,
+        Err(_) => return Err(history_unavailable()),
+    };
+    scan_inbox(session, snapshot.into_iter().flatten(), previous, through)
+}
+
+fn scan_inbox(
+    session: &SessionId,
+    records: impl IntoIterator<Item = Result<TranscriptRecord, SessionStoreError>>,
+    previous: Option<crate::uia_catalog::ReadPosition>,
+    through: Option<&ItemId>,
+) -> Result<InboxScan, HostError> {
+    let mut latest = None;
+    let mut matches = 0u32;
+    let mut unread = 0_u32;
+    let mut latest_unread = None;
+    // Duplicate visible IDs cannot identify a unique notification. The
+    // complete scan is already bounded by MAX_TRANSCRIPT_BYTES.
+    let mut visible_ids = std::collections::HashSet::new();
+    let horizon = scan_with_prefix(session, records, None, previous.as_ref(), |record| {
+        if record.kind == RecordKind::Item
+            && let Some(message) = visible_message(record.payload)?
+        {
+            if !visible_ids.insert(message.id.clone()) {
+                return Err(HostError::Revoked);
+            }
+            if through == Some(&message.id) {
+                matches = matches.saturating_add(1);
+            }
+            if message.role == AssistantHistoryRole::Assistant
+                && previous.as_ref().is_none_or(|p| record.sequence >= p.head)
+            {
+                unread = unread.saturating_add(1);
+                latest_unread = Some(message.id.clone());
+            }
+            latest = Some(message.id);
+        }
+        if previous
+            .as_ref()
+            .is_some_and(|p| p.head == record.sequence + 1 && latest.as_ref() != Some(&p.latest))
+        {
+            return Err(HostError::Revoked);
+        }
+        Ok(())
+    })?;
+    if through.is_some() && (through != latest.as_ref() || matches != 1) {
+        return Err(HostError::Revoked);
+    }
+    Ok(InboxScan {
+        previous,
+        unread,
+        latest_unread,
+        head: horizon.head,
+        digest: horizon.digest,
+    })
 }
 
 fn project(
@@ -327,21 +434,25 @@ fn project(
                 messages.pop_front();
                 older_visible = true;
             }
-            messages.push_back((sequence, message));
+            messages.push_back((sequence, message, record.recorded_at));
         }
         Ok(())
     })?;
     let older_before = messages
         .front()
-        .map(|(sequence, _)| *sequence)
+        .map(|(sequence, _, _)| *sequence)
         .filter(|_| older_visible);
     let parts = messages
         .iter()
-        .filter(|(_, message)| message.truncated)
-        .map(|(sequence, message)| parts::PartPosition::after_first(*sequence, message))
+        .filter(|(_, message, _)| message.truncated)
+        .map(|(sequence, message, _)| parts::PartPosition::after_first(*sequence, message))
         .collect::<Result<_, _>>()?;
     Ok(PageProjection {
-        messages: messages.into_iter().map(|(_, message)| message).collect(),
+        recorded_at: messages.iter().map(|(_, _, stamp)| *stamp).collect(),
+        messages: messages
+            .into_iter()
+            .map(|(_, message, _)| message)
+            .collect(),
         horizon,
         older_before,
         parts,
@@ -459,6 +570,104 @@ mod tests {
             "content": [{"type": "text", "text": text}],
             "file_context": "private attachment text"
         })
+    }
+
+    #[test]
+    fn record_times_follow_visible_items_across_parts_clock_rollback_and_pagination() -> TestResult
+    {
+        let session = SessionId::new();
+        let mut rows = [
+            item(&session, 0, user("first", "earlier"))?,
+            item(&session, 1, json!({"type": "reasoning", "text": "hidden"}))?,
+            item(&session, 2, user("long", &"ä".repeat(MAX_MESSAGE_BYTES)))?,
+            item(&session, 3, user("last", "later"))?,
+        ];
+        for (row, second) in rows.iter_mut().zip([10, 11, 12, 9]) {
+            row.recorded_at = Timestamp::new(second, 123_456_789)?;
+        }
+        let current = project(&session, rows.iter().cloned().map(Ok), None, 2)?;
+        assert_eq!(
+            current.recorded_at,
+            [rows[2].recorded_at, rows[3].recorded_at]
+        );
+        assert_eq!(current.parts.len(), 1);
+        let cursor = Some((current.horizon, current.older_before.ok_or("older page")?));
+        let older = project(&session, rows.iter().cloned().map(Ok), cursor, 2)?;
+        assert_eq!(older.recorded_at, [rows[0].recorded_at]);
+        rows[2].recorded_at = Timestamp::new(12, 123_456_790)?;
+        assert!(project(&session, rows.into_iter().map(Ok), cursor, 2).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn read_position_only_advances_to_one_exact_visible_message() -> TestResult {
+        let session = SessionId::new();
+        let reply = |id: &str| {
+            json!({
+                "type":"assistant_message", "id":id,
+                "content":[{"type":"text","text":"visible reply"}], "phase":"final_answer",
+            })
+        };
+        let mut records = vec![
+            item(&session, 0, user("user", "hello"))?,
+            item(&session, 1, reply("one"))?,
+            item(&session, 2, json!({"type":"reasoning","text":"private"}))?,
+        ];
+        let latest = ItemId::from_str("one");
+        let initial = scan_inbox(
+            &session,
+            records.iter().cloned().map(Ok),
+            None,
+            Some(&latest),
+        )?;
+        assert_eq!(initial.unread, 1);
+        assert_eq!(initial.latest_unread.as_ref(), Some(&latest));
+        let cursor = crate::uia_catalog::ReadPosition {
+            scope: harw_types::ContentDigest::of(b"owner and instance"),
+            head: initial.head,
+            digest: initial.digest,
+            latest: latest.clone(),
+        };
+        let observed = scan_inbox(
+            &session,
+            records.iter().cloned().map(Ok),
+            Some(cursor.clone()),
+            None,
+        )?;
+        assert_eq!(observed.unread, 0);
+        assert!(observed.latest_unread.is_none());
+        records.push(item(&session, 3, reply("two"))?);
+        let observed = scan_inbox(
+            &session,
+            records.iter().cloned().map(Ok),
+            Some(cursor.clone()),
+            None,
+        )?;
+        assert_eq!(observed.unread, 1);
+        assert_eq!(observed.latest_unread, Some(ItemId::from_str("two")));
+        assert!(
+            scan_inbox(
+                &session,
+                records.iter().cloned().map(Ok),
+                Some(cursor.clone()),
+                Some(&latest)
+            )
+            .is_err()
+        );
+        records.push(item(&session, 4, reply("one"))?);
+        assert!(scan_inbox(&session, records.iter().cloned().map(Ok), None, None).is_err());
+        assert!(
+            scan_inbox(
+                &session,
+                records.iter().cloned().map(Ok),
+                None,
+                Some(&latest)
+            )
+            .is_err()
+        );
+        records[2].payload = json!({"type":"reasoning","text":"changed"});
+        assert!(scan_inbox(&session, records.into_iter().map(Ok), Some(cursor), None).is_err());
+        Ok(())
     }
 
     #[test]

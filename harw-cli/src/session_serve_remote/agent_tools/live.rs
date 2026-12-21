@@ -252,7 +252,7 @@ async fn exercise(root: &Path) -> TestResult {
         };
         assert!(human.is_live());
         assert_eq!(human.plane(), OnionPlane::Client);
-        assert!(onion_identity::expected_locator(&chat_dir)?.as_ref() == Some(human.locator()));
+        assert!(onion_identity::client::recorded(&chat_dir)?.as_ref() == Some(human.locator()));
         assert!(human.locator().host() != work.locator().host());
         assert!(session_listener::onion_locator().is_none());
 

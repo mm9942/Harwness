@@ -34,6 +34,9 @@ use crate::{
 
 const MAX_SPEC_BYTES: u32 = 8 * 1024;
 
+#[cfg(feature = "onion-internal-probe")]
+pub(crate) mod peer;
+
 #[derive(Args, Debug)]
 pub struct UiaTeamArgs {
     /// Existing enrolled device for the owner invoking this local command.
@@ -45,6 +48,9 @@ pub struct UiaTeamArgs {
 
 #[derive(Subcommand, Debug)]
 enum TeamCommand {
+    /// Governed, attempt-bound work on an independently approved Internal node.
+    #[cfg(feature = "onion-internal-probe")]
+    Peer(peer::PeerArgs),
     /// Authorize, revise or revoke one exact read-only contribution.
     Grant {
         /// Exact owner-reviewed PeerReadGrant JSON.
@@ -141,6 +147,8 @@ impl TeamOperation {
                 Self::Cancel(Box::new(read_spec(&grant)?), read_spec(&spec)?)
             }
             TeamCommand::Receipt { spec } => Self::Receipt(read_spec(&spec)?),
+            #[cfg(feature = "onion-internal-probe")]
+            TeamCommand::Peer(_) => return Err("Peer work requires its own admission.".into()),
         })
     }
 
@@ -166,32 +174,13 @@ pub(crate) fn execute(global: &GlobalArgs, args: UiaTeamArgs) -> Result<(), Stri
     }
     let device =
         DeviceId::try_from_str(&args.device).map_err(|_| "Invalid enrolled owner device.")?;
+    #[cfg(feature = "onion-internal-probe")]
+    if let TeamCommand::Peer(command) = args.command {
+        return peer::execute(global, &home, &profile, &device, command);
+    }
     let operation = TeamOperation::from_args(args.command)?;
     let selection = operation.selection();
-    let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
-    let project =
-        harw_home::project::discover_project(&cwd, &[]).map_err(|error| error.to_string())?;
-    let project_key = harw_home::project::project_key(&project.root);
-    if selection.project != project_key {
-        return Err(format!(
-            "Team specification requires the current project key {project_key}."
-        ));
-    }
-    let layers = harw_home::paths::config_layers_report_at_profile(&home, &profile, &cwd)
-        .map_err(|error| error.to_string())?;
-    if layers.untrusted_repo.is_some() {
-        return Err("The project's Harwness directory is unavailable to the owner team.".into());
-    }
-    let configured =
-        harw_config::discover_config(&layers.layers).map_err(|error| error.to_string())?;
-    let plan_config = crate::plan_tool_config_from_section(&configured.harness.tools.plan)?;
-    let project_home = harw_home::project::ProjectHome::at(&project);
-    let plan_path = project_home.plans_dir().join(crate::DEFAULT_PLAN_SPACE);
-    if !plan_config.persist || !plan_path.is_dir() {
-        return Err("The current project has no durable team plan store.".into());
-    }
-    let plans =
-        FilePlanStore::with_config(&plan_path, plan_config).map_err(|error| error.to_string())?;
+    let plans = open_team_plan(&home, &profile, &selection.project)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -233,6 +222,32 @@ pub(crate) fn execute(global: &GlobalArgs, args: UiaTeamArgs) -> Result<(), Stri
     Printer::new(global.output()).value(&text, output)
 }
 
+fn open_team_plan(home: &Path, profile: &str, required_project: &str) -> Result<FilePlanStore, String> {
+    let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+    let project =
+        harw_home::project::discover_project(&cwd, &[]).map_err(|error| error.to_string())?;
+    let project_key = harw_home::project::project_key(&project.root);
+    if required_project != project_key {
+        return Err(format!(
+            "Team specification requires the current project key {project_key}."
+        ));
+    }
+    let layers = harw_home::paths::config_layers_report_at_profile(home, profile, &cwd)
+        .map_err(|error| error.to_string())?;
+    if layers.untrusted_repo.is_some() {
+        return Err("The project's Harwness directory is unavailable to the owner team.".into());
+    }
+    let configured =
+        harw_config::discover_config(&layers.layers).map_err(|error| error.to_string())?;
+    let plan_config = crate::plan_tool_config_from_section(&configured.harness.tools.plan)?;
+    let project_home = harw_home::project::ProjectHome::at(&project);
+    let plan_path = project_home.plans_dir().join(crate::DEFAULT_PLAN_SPACE);
+    if !plan_config.persist || !plan_path.is_dir() {
+        return Err("The current project has no durable team plan store.".into());
+    }
+    FilePlanStore::with_config(&plan_path, plan_config).map_err(|error| error.to_string())
+}
+
 struct LocalOwner<'a> {
     issuer: &'a Target,
     recipient: &'a Target,
@@ -254,6 +269,7 @@ impl LocalOwner<'_> {
             .with_current_team_pair(self.recipient, |catalog, issuer, recipient| {
                 if !matches_record(&selection.issuer, issuer)
                     || !matches_record(&selection.recipient, recipient)
+                    || (!self.receipt_only && (!issuer.is_active() || !recipient.is_active()))
                     || selection.issuer.instance.coordinator
                         != selection.recipient.instance.coordinator
                 {

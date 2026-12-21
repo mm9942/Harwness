@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="live_chat_archive_off">The archive is unavailable on this connection.</string>
+    <string name="live_chat_archive_tip">Save a host-confirmed version. Older unverified versions remain separate.</string>
+    <string name="live_chat_archive_save">Save this version</string>
+    <string name="live_chat_before_edit">Before editing</string>
+    <string name="live_chat_before_replace">Before history replacement</string>
+    <string name="live_chat_previous_saved">Open previous confirmed version</string>
+    <string name="live_chat_even_older">Open earlier version</string>
+    <string name="live_chat_opening">Opening session…</string>
+    <string name="live_chat_waiting">Waiting for an active session.</string>
+    <string name="live_chat_empty">No messages yet.</string>
+    <string name="live_chat_error_close">Dismiss error</string>
+    <string name="live_chat_open_archive">Open server archive</string>
+    <string name="live_chat_unverified_image">Image reference could not be verified</string>
+    <string name="live_chat_fork">Continue up to here in a new chat</string>
+    <string name="live_chat_edit">Edit message</string>
+    <string name="live_chat_version_readonly">Earlier version (view only)</string>
+    <string name="live_chat_older">Older version</string>
+    <string name="live_chat_newer">Newer version</string>
+    <string name="live_chat_regenerate">Regenerate</string>
+    <string name="live_chat_resume">Resume</string>
+    <string name="live_chat_uncertain">Delivery is uncertain. Check the history before sending again.</string>
+    <string name="live_chat_review_latest">Review latest history</string>
+    <string name="live_chat_discard">Discard draft</string>
+    <string name="live_chat_commands">Commands</string>
+    <string name="live_chat_activity">Activity</string>
+    <string name="live_chat_choose_provider">Choose provider</string>
+    <string name="live_chat_choose_model">Choose model</string>
+    <string name="live_chat_catalog_empty">No models in the catalog.</string>
+    <string name="live_chat_next_reply">Applies from the next reply.</string>
+    <string name="live_chat_profile_default">Use profile default model</string>
+    <string name="live_chat_no_providers">No providers configured. Add one in Settings.</string>
+    <string name="live_chat_error_label">Error</string>
+    <string name="live_chat_notice_label">Background message</string>
+    <string name="live_chat_reasoning_label">Reasoning</string>
+</resources>

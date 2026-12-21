@@ -87,13 +87,22 @@ impl ChannelKey {
             options.limits.max_message_bytes,
             options.limits.max_frame_bytes,
             options.limits.attachment_buffer,
+            options.limits.max_in_flight,
+            options.limits.response_buffer,
+            options.limits.max_attachments,
+            options.limits.hello_timeout,
+            options.limits.ping_interval,
+            options.limits.idle_timeout,
         ))
         .map_err(|_| failure(ConnectFailureKind::Configuration))?;
-        let mut label = Vec::with_capacity(scope.purpose.len() + negotiated.len() + 50);
+        // Long, otherwise legal feature sets must not exceed the Onion
+        // isolation label limit. All negotiated bounds participate in reuse.
+        let negotiated = harw_types::ContentDigest::of(&negotiated);
+        let mut label = Vec::with_capacity(scope.purpose.len() + 60);
         label.extend_from_slice(b"harw.client-channel.v1\0");
         label.extend_from_slice(&(scope.purpose.len() as u16).to_be_bytes());
         label.extend_from_slice(scope.purpose);
-        label.extend_from_slice(&negotiated);
+        label.extend_from_slice(negotiated.as_bytes());
         let isolation = IsolationScope::from_label(&label)
             .map_err(|_| failure(ConnectFailureKind::Configuration))?;
         Self::new(
@@ -177,8 +186,12 @@ impl ChannelKey {
         false
     }
 
-    fn is_client_session(&self) -> bool {
-        self.family == ChannelFamily::Client(ClientChannel::Session)
+    fn dial_class(&self) -> DialClass {
+        match self.family {
+            ChannelFamily::Client(ClientChannel::Session) => DialClass::Session,
+            ChannelFamily::Client(ClientChannel::JobControl | ClientChannel::DodAction) => DialClass::Decision,
+            _ => DialClass::Auxiliary,
+        }
     }
 }
 
@@ -285,22 +298,37 @@ struct Manager<T: ReusableChannel> {
     jitter: AtomicUsize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DialClass {
+    Session,
+    Decision,
+    Auxiliary,
+}
+
 #[derive(Clone)]
 struct DialSlots {
     total: Arc<Semaphore>,
     auxiliary: Option<Arc<Semaphore>>,
+    bulk: Option<Arc<Semaphore>>,
 }
 
 pub(crate) struct DialPermit {
     _total: OwnedSemaphorePermit,
     _auxiliary: Option<OwnedSemaphorePermit>,
+    _bulk: Option<OwnedSemaphorePermit>,
 }
 
 impl DialSlots {
-    async fn acquire(&self, session: bool) -> Result<DialPermit, ConnectFailure> {
-        // Let auxiliary dials queue before the shared semaphore. They cannot
-        // occupy its last permit while waiting for their own quota.
-        let auxiliary = match self.auxiliary.as_ref().filter(|_| !session) {
+    async fn acquire(&self, class: DialClass) -> Result<DialPermit, ConnectFailure> {
+        // Take the narrowest quota first. A blocked bulk request holds no
+        // resources needed for a decision, a job stop or a client reconnect.
+        let bulk = match self.bulk.as_ref().filter(|_| class == DialClass::Auxiliary) {
+            Some(slots) => Some(slots.clone().acquire_owned().await),
+            None => None,
+        }
+        .transpose()
+        .map_err(|_| failure(ConnectFailureKind::Cancelled))?;
+        let auxiliary = match self.auxiliary.as_ref().filter(|_| class != DialClass::Session) {
             Some(slots) => Some(slots.clone().acquire_owned().await),
             None => None,
         }
@@ -315,6 +343,7 @@ impl DialSlots {
         Ok(DialPermit {
             _total: total,
             _auxiliary: auxiliary,
+            _bulk: bulk,
         })
     }
 }
@@ -463,6 +492,8 @@ impl<T: ReusableChannel> ChannelManager<T> {
                 total: Arc::new(Semaphore::new(limits.parallel_dials)),
                 auxiliary: (reserve_session && limits.parallel_dials > 1)
                     .then(|| Arc::new(Semaphore::new(limits.parallel_dials - 1))),
+                bulk: (reserve_session && limits.parallel_dials > 2)
+                    .then(|| Arc::new(Semaphore::new(limits.parallel_dials - 2))),
             },
             limits,
             jitter: AtomicUsize::new(0),
@@ -592,13 +623,13 @@ impl<T: ReusableChannel> ChannelManager<T> {
             () = cancellation.cancelled() => return Err(failure(ConnectFailureKind::Cancelled)),
             () = lifetime.retired() => return Err(failure(ConnectFailureKind::Cancelled)),
             () = tokio::time::sleep_until(deadline) => return Err(failure(ConnectFailureKind::Timeout)),
-            permit = self.0.slots.acquire(false) => permit?,
+            permit = self.0.slots.acquire(DialClass::Auxiliary) => permit?,
         };
         let mut state = self.0.lock();
         if state.network != network || lifetime.is_retired() {
             return Err(failure(ConnectFailureKind::Cancelled));
         }
-        if !self.0.can_admit(&state, false) {
+        if !self.0.can_admit(&state, DialClass::Auxiliary) {
             return Err(failure(ConnectFailureKind::Unavailable));
         }
         state.dedicated += 1;
@@ -698,7 +729,7 @@ impl<T: ReusableChannel> ChannelManager<T> {
             if let Some(waiter) = existing {
                 (waiter, false, None)
             } else {
-                if !self.0.can_admit(&state, key.is_client_session())
+                if !self.0.can_admit(&state, key.dial_class())
                     && !state.entries.contains_key(&key)
                 {
                     return Err(failure(ConnectFailureKind::Unavailable));
@@ -723,13 +754,12 @@ impl<T: ReusableChannel> ChannelManager<T> {
             let jitter = self.0.jitter.fetch_add(1, Ordering::Relaxed) % 191;
             let key = key.clone();
             tokio::spawn(async move {
-                let attempt = recover(slots, key.is_client_session(), &flight.cancel, jitter, dial);
+                let attempt = recover(slots, key.dial_class(), &flight.cancel, deadline, jitter, dial);
                 let result = tokio::select! {
                     biased;
                     () = flight.cancel.cancelled() => Err(failure(ConnectFailureKind::Cancelled)),
-                    result = tokio::time::timeout_at(deadline, attempt) => {
-                        result.unwrap_or_else(|_| Err(failure(ConnectFailureKind::Timeout)))
-                    }
+                    () = tokio::time::sleep_until(deadline) => Err(failure(ConnectFailureKind::Timeout)),
+                    result = attempt => result,
                 };
                 complete(manager, key, flight, result);
             });
@@ -751,20 +781,21 @@ impl<T: ReusableChannel> ChannelManager<T> {
 }
 
 impl<T: ReusableChannel> Manager<T> {
-    fn can_admit(&self, state: &State<T>, session: bool) -> bool {
+    fn can_admit(&self, state: &State<T>, class: DialClass) -> bool {
         let occupied = state.channel_count();
         if occupied >= self.limits.channels {
             return false;
         }
-        if session || self.slots.auxiliary.is_none() {
+        if class == DialClass::Session || self.slots.auxiliary.is_none() {
             return true;
         }
-        let sessions = state
-            .entries
-            .keys()
-            .filter(|key| key.is_client_session())
-            .count();
-        occupied.saturating_sub(sessions) < self.limits.channels - 1
+        let active = |class| state.entries.iter().any(|(key, entry)| {
+            key.dial_class() == class && !matches!(entry, Entry::Terminal(..))
+        });
+        let reserved = usize::from(!active(DialClass::Session))
+            + usize::from(class == DialClass::Auxiliary && self.slots.bulk.is_some()
+                && !active(DialClass::Decision));
+        occupied + reserved < self.limits.channels
     }
 
     fn lock(&self) -> MutexGuard<'_, State<T>> {
@@ -798,8 +829,9 @@ impl<T: ReusableChannel> Entry<T> {
 
 async fn recover<T, F, Fut>(
     slots: DialSlots,
-    session: bool,
+    class: DialClass,
     cancellation: &ConnectCancellation,
+    deadline: Instant,
     jitter: usize,
     dial: F,
 ) -> Result<T, ConnectFailure>
@@ -810,7 +842,13 @@ where
     let mut remaining = MAX_RECOVERY_ATTEMPTS;
     loop {
         let result = {
-            let _slot = slots.acquire(session).await?;
+            let _slot = slots.acquire(class).await?;
+            if cancellation.is_cancelled() {
+                return Err(failure(ConnectFailureKind::Cancelled));
+            }
+            if Instant::now() >= deadline {
+                return Err(failure(ConnectFailureKind::Timeout));
+            }
             dial(cancellation.clone()).await
         };
         remaining -= 1;
@@ -978,6 +1016,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn domains_reuse_exact_options_and_isolate_limits_and_methods() -> TestResult {
+        let network = NonZeroU64::MIN;
+        let server = NodeId::try_from_str("gateway")?;
+        let locator: OnionLocator =
+            "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion:443".parse()?;
+        let make = |channel, options: &ConnectOptions| ChannelKey::client(
+            [1; 32], server.clone(), [2; 32], locator.clone(),
+            channel, ClientChannelScope { profile_revision: network,
+                locator_generation: LocatorGeneration::FIRST, network_generation: network,
+                purpose: b"one-subscription" }, options,
+        );
+        let manager = ChannelManager::<TestConnection>::default();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let cancel = ConnectCancellation::new();
+        let mut keys = std::collections::HashSet::new();
+        for channel in harw_protocol::channel::CLIENT_DOMAINS {
+            let mut options = ConnectOptions::new("one-socket");
+            let original = make(channel, &options)?;
+            assert!(keys.insert(original.clone()));
+            let first = manager.acquire(original.clone(), deadline, &cancel,
+                |_| async { Ok(TestConnection::default()) }).await?;
+            let second = manager.acquire(original.clone(), deadline, &cancel,
+                |_| async { Err(failure(ConnectFailureKind::UnsupportedRoute)) }).await?;
+            assert!(Arc::ptr_eq(&first, &second));
+            options.limits.response_buffer += 1;
+            assert_ne!(original, make(channel, &options)?);
+            options.limits.response_buffer -= 1;
+            options.features.push("x".repeat(1024));
+            assert_ne!(original, make(channel, &options)?);
+            manager.retire(&original);
+            assert!(first.ended().is_some());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn auxiliary_capacity_cannot_take_the_reserved_session_entry() -> TestResult {
         let network = NonZeroU64::MIN;
         let manager = ChannelManager::<TestConnection>::configured(
@@ -1028,6 +1102,55 @@ mod tests {
             .await?;
         assert!(session.ended().is_none());
         assert!(files.ended().is_none());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bulk_pressure_preserves_a_decision_and_a_chat_dial_and_entry() -> TestResult {
+        let network = NonZeroU64::MIN;
+        let manager = ChannelManager::<TestConnection>::configured(
+            network,
+            ChannelLimits { channels: 3, parallel_dials: 3, ..ChannelLimits::default() },
+            true,
+        );
+        {
+            let slots = &manager.0.slots;
+            let _bulk = slots.acquire(DialClass::Auxiliary).await?;
+            let limit = Duration::from_millis(1);
+            assert!(tokio::time::timeout(limit, slots.acquire(DialClass::Auxiliary)).await.is_err());
+            let _decision = tokio::time::timeout(limit, slots.acquire(DialClass::Decision)).await??;
+            assert!(tokio::time::timeout(limit, slots.acquire(DialClass::Decision)).await.is_err());
+            let _session = tokio::time::timeout(limit, slots.acquire(DialClass::Session)).await??;
+            assert_eq!(slots.total.available_permits(), 0);
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let cancel = ConnectCancellation::new();
+        let dial = |_| std::future::ready(Ok(TestConnection::default()));
+        let files = manager.acquire(key(ClientChannel::Files, network)?, deadline, &cancel, dial).await?;
+        let extra = manager.acquire(key(ClientChannel::SessionQuery, network)?, deadline, &cancel, dial).await;
+        assert!(matches!(extra, Err(error) if error.kind() == ConnectFailureKind::Unavailable));
+        let action = manager.acquire(key(ClientChannel::DodAction, network)?, deadline, &cancel, dial).await?;
+        let session = manager.acquire(key(ClientChannel::Session, network)?, deadline, &cancel, dial).await?;
+        assert!(files.ended().is_none() && action.ended().is_none() && session.ended().is_none());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_wins_a_simultaneous_deadline_before_the_dial() -> TestResult {
+        let manager = ChannelManager::<TestConnection>::default();
+        for cancelled in [false, true] {
+            let cancel = ConnectCancellation::new();
+            if cancelled { cancel.cancel(); }
+            let result = recover(
+                manager.0.slots.clone(), DialClass::Auxiliary, &cancel, Instant::now(), 0,
+                |_| std::future::ready(Ok(TestConnection::default())),
+            ).await;
+            assert_eq!(result.unwrap_err().kind(), if cancelled {
+                ConnectFailureKind::Cancelled
+            } else {
+                ConnectFailureKind::Timeout
+            });
+        }
         Ok(())
     }
 

@@ -72,6 +72,10 @@ pub trait IdentityMapper: Send + Sync {
     /// Revalidate current pinned Owner identity, not a DoD or file grant.
     fn dod_owner_current(&self, _identity: &ClientIdentity) -> bool { false }
 
+    /// Exact enrolled human and transport key for a dedicated client visit.
+    /// Domain roles and per-operation grants remain independently required.
+    fn client_domain_identity_current(&self, _identity: &ClientIdentity) -> bool { false }
+
     /// Confirm the exact human enrollment and peer pin for an Assistant write.
     fn personal_uia_submit_identity_current(&self, _identity: &ClientIdentity) -> bool {
         false

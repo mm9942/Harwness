@@ -50,6 +50,10 @@ pub(crate) mod manual_cloud_work;
 pub(crate) mod route;
 mod owner_status;
 pub(crate) mod personal_uia;
+#[cfg(feature = "onion")]
+pub(crate) mod endpoint;
+#[cfg(feature = "onion")]
+pub(crate) mod workspace;
 pub(crate) mod cloud_assistant;
 pub(crate) mod auto_title;
 pub(crate) mod uia_model;
@@ -69,6 +73,9 @@ const MAX_SUBMISSION_BYTES: usize = 256 * 1024;
 const MAX_PROCESS_SUBMISSIONS: usize = 8192;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const PROBE_INTERVAL: Duration = Duration::from_secs(10);
+// The Session gateway sends a WebSocket ping every 15 seconds. Treat only
+// the exact bearer as unhealthy after a full idle window.
+const SESSION_SILENCE: Duration = Duration::from_secs(60);
 const MAX_RECONNECT_ATTEMPTS: u32 = 8;
 /// Two additional bounded attempts after a transient initial Onion failure.
 const MAX_INITIAL_ONION_RETRIES: u32 = 2;
@@ -130,9 +137,17 @@ struct Shared {
     #[cfg(feature = "onion")]
     personal_uia_activity: std::sync::OnceLock<Arc<Semaphore>>,
     #[cfg(feature = "onion")]
+    personal_uia_alert: std::sync::OnceLock<Arc<Semaphore>>,
+    #[cfg(feature = "onion")]
     personal_uia_carriers: std::sync::OnceLock<Arc<Semaphore>>,
     #[cfg(feature = "onion")]
     remote_terminal_windows: std::sync::OnceLock<Arc<Semaphore>>,
+    #[cfg(feature = "onion")]
+    endpoint_visits: std::sync::OnceLock<Arc<Semaphore>>,
+    #[cfg(feature = "onion")]
+    workspace_visits: std::sync::OnceLock<Arc<Semaphore>>,
+    #[cfg(feature = "onion")]
+    endpoint_epoch: std::sync::OnceLock<u64>,
 }
 
 /// Platform implementations registered by Kotlin before the on-device host starts.
@@ -372,6 +387,41 @@ impl Link {
         request: impl Future<Output = Result<T, PortError>>,
     ) -> Result<T, MobileError> {
         self.request_with_timeout(REQUEST_TIMEOUT, request).await
+    }
+
+    async fn domain_request<T>(
+        &self,
+        request: impl Future<Output = Result<T, PortError>>,
+    ) -> Result<T, MobileError> {
+        self.domain_request_with_timeout(REQUEST_TIMEOUT, request).await
+    }
+
+    /// SessionQuery, Attachments, Library and Job domains have independently
+    /// retired sockets. Only a failure of the actual Session bearer can
+    /// retire the Chat link. Direct and local hosts retain their old policy.
+    async fn domain_request_with_timeout<T>(
+        &self,
+        timeout: Duration,
+        request: impl Future<Output = Result<T, PortError>>,
+    ) -> Result<T, MobileError> {
+        let Some(anchor) = self.backend.isolated_anchor() else {
+            return self.request_with_timeout(timeout, request).await;
+        };
+        let outcome = tokio::select! {
+            biased;
+            () = self.stop.cancelled() => return Err(MobileError::Disconnected),
+            result = tokio::time::timeout(timeout, request) => result
+                .unwrap_or_else(|_| Err(PortError::Transport("isolated request deadline exceeded".into()))),
+        };
+        if let Err(error) = anchor.check_session_link(SESSION_SILENCE) {
+            self.fail(if anchor.peer_revoked() {
+                LinkIssue::revoked()
+            } else {
+                LinkIssue::transport("Session connection ended".into())
+            });
+            return Err(error.into());
+        }
+        outcome.map_err(MobileError::from)
     }
 
     async fn request_with_timeout<T>(
@@ -700,7 +750,7 @@ impl MobileCore {
         let link = self.shared.state().active()?;
         self.run(async move {
             Ok(link
-                .request(link.backend.port().list())
+                .domain_request(link.backend.port().list())
                 .await?
                 .into_iter()
                 .map(Into::into)
@@ -730,7 +780,7 @@ impl MobileCore {
         self.run(async move {
             if !link_supports_projects(&link) {
                 let sessions: Vec<MobileSession> = link
-                    .request(link.backend.port().list())
+                    .domain_request(link.backend.port().list())
                     .await?
                     .into_iter()
                     .map(Into::into)
@@ -738,7 +788,7 @@ impl MobileCore {
                 return Ok(legacy_project_page(&sessions));
             }
             let result = link
-                .request(link.backend.port().projects(ProjectsParams {
+                .domain_request(link.backend.port().projects(ProjectsParams {
                     query,
                     limit,
                     cursor,
@@ -795,7 +845,7 @@ impl MobileCore {
             if !link_supports_projects(&link) {
                 let steer = link.backend.granted().steer;
                 let sessions: Vec<MobileSession> = link
-                    .request(link.backend.port().list())
+                    .domain_request(link.backend.port().list())
                     .await?
                     .into_iter()
                     .map(Into::into)
@@ -803,7 +853,7 @@ impl MobileCore {
                 return Ok(legacy_session_page(sessions, project_key.as_deref(), steer));
             }
             let result = link
-                .request(link.backend.port().page(PageParams {
+                .domain_request(link.backend.port().page(PageParams {
                     project_key,
                     query,
                     include_archived,
@@ -1568,7 +1618,7 @@ impl MobileCore {
         self.run(async move {
             let link = shared.state().active()?;
             let result = link
-                .request(link.backend.port().media_get(MediaGetParams {
+                .domain_request(link.backend.port().media_get(MediaGetParams {
                     session_id: id,
                     media,
                 }))
@@ -2099,6 +2149,14 @@ impl MobileCore {
         T: Send + 'static,
         F: for<'a> FnOnce(&'a dyn SessionPort) -> PortFuture<'a, T> + Send + 'static,
     {
+        self.manage_call_routed(feature, false, call)
+    }
+
+    pub(crate) fn manage_call_routed<T, F>(&self, feature: &'static str, isolated: bool, call: F) -> Result<T, MobileError>
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(&'a dyn SessionPort) -> PortFuture<'a, T> + Send + 'static,
+    {
         let link = self.shared.state().active()?;
         if !link.backend.features().iter().any(|f| f == feature) {
             let detail = if feature == features::STEPUP {
@@ -2110,7 +2168,10 @@ impl MobileCore {
                 detail: detail.into(),
             });
         }
-        self.run(async move { link.request(call(link.backend.port())).await })
+        self.run(async move {
+            let request = call(link.backend.port());
+            if isolated { link.domain_request(request).await } else { link.request(request).await }
+        })
     }
 
     /// Hat der Host `feature` bei `session.hello` gewaehrt? Ohne Verbindung `false`. Nie ein Fehler.
@@ -2563,9 +2624,15 @@ async fn monitor_connection(
                 }
             }
             () = tokio::time::sleep(PROBE_INTERVAL) => {
-                // The remote port owns the socket, so a read-only
-                // probe also detects disconnects with no session attached.
-                if let Err(MobileError::Session { detail }) =
+                if let Some(anchor) = link.backend.isolated_anchor() {
+                    if anchor.check_session_link(SESSION_SILENCE).is_err() {
+                        return Some(if anchor.peer_revoked() {
+                            LinkIssue::revoked()
+                        } else {
+                            LinkIssue::transport("Session connection ended".into())
+                        });
+                    }
+                } else if let Err(MobileError::Session { detail }) =
                     link.request(link.backend.port().list()).await
                 {
                     link.fail(LinkIssue::protocol(detail));

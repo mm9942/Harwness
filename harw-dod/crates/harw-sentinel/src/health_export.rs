@@ -669,6 +669,8 @@ struct HealthDocument<'a> {
     written_at: Timestamp,
     config_digest: Option<&'a str>,
     profile: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_sensors: Option<&'a [String]>,
     sensors: Vec<SensorLine<'a>>,
     ipc: IpcLine,
     ring: RingLine,
@@ -701,6 +703,7 @@ pub struct DocumentInputs<'a> {
     pub identity: &'a ConfigIdentity,
     /// Sensor health after `poll_all` (`sensors`).
     pub snapshot: &'a [(SensorId, SensorHealth)],
+    expected_sensors: Option<&'a [String]>,
     /// Per-sensor poll counters.
     pub tracker: &'a SensorTracker,
     /// Cumulative receive-path counters (`ipc`).
@@ -743,6 +746,7 @@ impl<'a> DocumentInputs<'a> {
         Self {
             identity,
             snapshot,
+            expected_sensors: None,
             tracker,
             auth_probe: None,
             ipc: IpcCounters {
@@ -778,6 +782,7 @@ pub fn encode_document(inputs: &DocumentInputs<'_>) -> Result<String, serde_json
     let DocumentInputs {
         identity,
         snapshot,
+        expected_sensors,
         tracker,
         auth_probe,
         ipc,
@@ -814,6 +819,7 @@ pub fn encode_document(inputs: &DocumentInputs<'_>) -> Result<String, serde_json
         written_at: now,
         config_digest: identity.config_digest.as_deref(),
         profile: identity.profile.as_deref(),
+        expected_sensors,
         sensors,
         ipc: IpcLine {
             probes_connected: ipc.probes_connected,
@@ -1030,6 +1036,7 @@ pub struct HealthExporter {
     path: PathBuf,
     identity: ConfigIdentity,
     tracker: SensorTracker,
+    expected_sensors: Option<Vec<String>>,
     auth_probe: Option<AuthProbeCoverage>,
     /// Per-cycle snapshots behind the windowed deltas.
     windows: WindowTracker,
@@ -1054,6 +1061,7 @@ impl HealthExporter {
             path,
             identity,
             tracker: SensorTracker::default(),
+            expected_sensors: None,
             auth_probe: None,
             windows: WindowTracker::default(),
             spool: None,
@@ -1064,6 +1072,21 @@ impl HealthExporter {
             failures: 0,
             failing: false,
         }
+    }
+
+    /// Freeze the configured roster independently of any poll result.
+    /// The named Audit probe has a row even when its UID is unavailable.
+    /// Other IPC peers contribute counters, never synthetic sensor rows.
+    pub fn register_sensors<'a>(&mut self, ids: impl Iterator<Item = &'a str>) {
+        if self.expected_sensors.is_some() || self.written != 0 {
+            return;
+        }
+        let mut ids: Vec<_> = ids.take(65).map(str::to_owned).collect();
+        if self.auth_probe.is_some() {
+            ids.push("audit-auth-ipc".to_owned());
+        }
+        ids.sort_unstable();
+        self.expected_sensors = harw_types::dod_health::valid_sensor_inventory(&ids).then_some(ids);
     }
 
     /// Reports the configured Audit probe, with no UID when unavailable.
@@ -1202,6 +1225,7 @@ impl HealthExporter {
             landlock: self.landlock,
             listener_history: self.listener_history,
             coverage: self.coverage,
+            expected_sensors: self.expected_sensors.as_deref(),
             ..DocumentInputs::new(&self.identity, after, &self.tracker, &windows, now)
         })
         .map_err(io::Error::other)
@@ -1268,6 +1292,7 @@ mod tests {
         written_at: Timestamp,
         config_digest: Option<String>,
         profile: Option<String>,
+        expected_sensors: Option<Vec<String>>,
         sensors: Vec<Sensor>,
         ipc: Ipc,
         ring: Ring,
@@ -1439,6 +1464,8 @@ mod tests {
         let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
         let path = dir.path().join(DEFAULT_HEALTH_FILE_NAME);
         let mut exporter = HealthExporter::new(path.clone(), identity()).with_auth_probe(None);
+        exporter.register_sensors(["listener-0", "cpu-0"].into_iter());
+        exporter.register_sensors(["different"].into_iter());
         assert!(exporter.record_cycle(
             &NullSink,
             &[],
@@ -1449,6 +1476,9 @@ mod tests {
         ));
         let document = read_document(&path)?;
         assert_eq!(document.schema_version, HEALTH_SCHEMA_VERSION);
+        assert_eq!(document.expected_sensors, Some(vec![
+            "audit-auth-ipc".to_owned(), "cpu-0".to_owned(), "listener-0".to_owned()
+        ]));
         assert_eq!(document.sensors.len(), 1);
         let row = &document.sensors[0];
         assert_eq!(row.id, "audit-auth-ipc");
