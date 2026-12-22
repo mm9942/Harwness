@@ -12,6 +12,8 @@
 // Beide Operationen liefern ihr JSON als Text. Eine Liste, die sich nicht
 // vollständig lesen lässt, ist ein `error` und nie eine leere Liste. Die
 // Meldung des JSON-Parsers wird nicht gezeigt, weil sie den Inhalt zitiert.
+// Angaben zu laufenden Chats (`host`, `hosted`, `decisions`, …) fehlen bei
+// einem älteren Server; sind sie da, gelten dieselben strengen Regeln.
 //
 // # Eine Entscheidung geht höchstens einmal hinaus
 // Ist nach dem Absenden unklar, ob der Server die Entscheidung gespeichert
@@ -28,6 +30,7 @@ import { callOperation, findRoute, type OperationResult } from "@/lib/webClient"
 
 import type {
   ApprovalActor,
+  ApprovalHostView,
   ApprovalResolutionRecord,
   ApprovalSubmitResult,
   PendingApprovalsResult,
@@ -94,6 +97,74 @@ function parseQuestion(
   return { rationale: readText(source, "summary") };
 }
 
+const DECISIONS: readonly unknown[] = [
+  "approved",
+  "rejected",
+  "approved_once",
+] satisfies readonly ReviewDecision[];
+
+function isDecision(value: unknown): value is ReviewDecision {
+  return DECISIONS.includes(value);
+}
+
+/** `true` oder nichts: ein fehlendes Feld und `false` sind hier dasselbe. */
+function readFlag(source: JsonObject, field: string): boolean {
+  const value = source[field];
+  if (value !== undefined && typeof value !== "boolean") {
+    throw invalid(field);
+  }
+  return value === true;
+}
+
+/** Die Angaben zu einer Anfrage, die der Sitzungs-Host hält. */
+function parseHosted(
+  source: JsonObject,
+): Pick<PendingApprovalView, "hosted" | "decisions" | "expiresAt" | "isQuestion"> {
+  const { decisions } = source;
+  if (decisions !== undefined && !(Array.isArray(decisions) && decisions.every(isDecision))) {
+    throw invalid("decisions");
+  }
+  return {
+    ...(readFlag(source, "hosted") ? { hosted: true as const } : {}),
+    ...(decisions !== undefined ? { decisions } : {}),
+    ...("expires_at" in source ? { expiresAt: readText(source, "expires_at") } : {}),
+    ...(readFlag(source, "question") ? { isQuestion: true as const } : {}),
+  };
+}
+
+const HOST_STATES: readonly unknown[] = [
+  "running",
+  "no_host",
+  "unavailable",
+  "not_permitted",
+] satisfies readonly ApprovalHostView["state"][];
+
+function isHostState(value: unknown): value is ApprovalHostView["state"] {
+  return HOST_STATES.includes(value);
+}
+
+function parseHost(value: unknown): ApprovalHostView {
+  const source = asObject(value, "host");
+  const { state } = source;
+  const complete = source.complete ?? null;
+  const unsearchedChats = source.unsearched_chats ?? null;
+  if (!isHostState(state)) {
+    throw invalid("host.state");
+  }
+  if (complete !== null && typeof complete !== "boolean") {
+    throw invalid("host.complete");
+  }
+  if (
+    unsearchedChats !== null &&
+    (typeof unsearchedChats !== "number" ||
+      !Number.isSafeInteger(unsearchedChats) ||
+      unsearchedChats < 0)
+  ) {
+    throw invalid("host.unsearched_chats");
+  }
+  return { state, complete, unsearchedChats };
+}
+
 function parsePendingItem(value: unknown): PendingApprovalView {
   const source = asObject(value, "pending");
   return {
@@ -107,6 +178,7 @@ function parsePendingItem(value: unknown): PendingApprovalView {
     actionKind: null,
     irreversible: null,
     ...parseQuestion(source),
+    ...parseHosted(source),
   };
 }
 
@@ -136,7 +208,12 @@ export async function fetchPendingApprovals(): Promise<PendingApprovalsResult> {
     if (!Array.isArray(pending)) {
       throw invalid("pending");
     }
-    return { status: "ok", items: pending.map(parsePendingItem), limit };
+    return {
+      status: "ok",
+      items: pending.map(parsePendingItem),
+      limit,
+      ...("host" in page ? { host: parseHost(page.host) } : {}),
+    };
   } catch {
     return { status: "error", operation, message: UNREADABLE_ANSWER };
   }

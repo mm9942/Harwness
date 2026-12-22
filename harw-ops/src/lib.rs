@@ -14,11 +14,11 @@
 //!   registriert (z. B. via `inventory::submit!` durch Extension-Crate).
 //!
 //! # Op-Set
-//! **Grundausstattung** ([`register_all`], 64 Ops): `help`, `status`, `settings`, `proactive`, `quit`,
+//! **Grundausstattung** ([`register_all`], 65 Ops): `help`, `status`, `settings`, `proactive`, `quit`,
 //! `new`, `work`, `work.result`, `ps`, `attach`, `stop`, `diff`, `agent`, `skills`, `plugins`,
 //! `model`, `provider`, `uia-model`, `uia-provider`, `permissions`, `compact`, `budget`,
 //! `memory`, `effort`, `mode`, `context-proposal`, `approval.pending`,
-//! `approval.resolve`, `add-workdir`, `export`, `usage`, `bug-report`,
+//! `approval.resolve`, `agents.graph`, `add-workdir`, `export`, `usage`, `bug-report`,
 //! `approve`, `deny`, `review`, `cancel`, `retry`, `provider-concurrency`,
 //! `uia-worker-model`, `uia-effort`, `sandbox-lease`, `models`, `workbench`,
 //! `kanban`, `diary`, `palace`, `dream`, `learn`, `matrix`, `jobs`, `dod`,
@@ -202,6 +202,7 @@
 
 pub mod add_workdir;
 pub mod agent;
+pub mod agents_graph;
 pub mod analyze;
 pub mod approval;
 pub mod approve;
@@ -338,7 +339,7 @@ macro_rules! register_ops {
 /// `help, status, settings, proactive, quit, new, work, work.result, ps, attach, stop, diff,
 /// agent, skills,
 /// plugins, model, image.inspect, provider, uia-model, uia-provider, permissions, compact, budget,
-/// memory, effort, mode, context-proposal, approval.pending, approval.resolve,
+/// memory, effort, mode, context-proposal, approval.pending, approval.resolve, agents.graph,
 /// security.events.list, security.findings.list, security.freeze.list,
 /// security.samples.list, security.verdicts.list,
 /// add-workdir, export, usage, bug-report, approve, deny, review, cancel, retry,
@@ -364,7 +365,7 @@ macro_rules! register_ops {
 ///
 /// let mut registry = OperationRegistry::new();
 /// harw_ops::register_all(&mut registry);
-/// assert_eq!(registry.len(), 64);
+/// assert_eq!(registry.len(), 65);
 /// assert!(registry.find_by_name("settings").is_some());
 /// assert!(registry.find_by_name("proactive").is_some());
 /// assert!(registry.find_by_name("tool.describe").is_some());
@@ -457,6 +458,7 @@ register_ops! {
         // demselben Grund wie `mode`/`context-proposal` oben.
         Arc::new(approval::ApprovalPendingOperation),
         Arc::new(approval::ApprovalResolveOperation),
+        Arc::new(agents_graph::AgentsGraphOperation),
         Arc::new(security::SecurityEventsListOperation),
         Arc::new(security::SecurityFindingsListOperation),
         Arc::new(security::SecurityFreezeListOperation),
@@ -847,6 +849,12 @@ mod tests {
             ApprovalPolicy::None,
         ),
         (
+            "agents.graph",
+            "/api/agents/graph",
+            WebMethod::Post,
+            ApprovalPolicy::None,
+        ),
+        (
             "security.events.list",
             "/api/security/events",
             WebMethod::Get,
@@ -973,6 +981,9 @@ mod tests {
                     | "plan"
                     | "goal"
                     | "approval.resolve"
+                    // `agents.graph` ändert nichts, braucht aber die Kennung des Chats im
+                    // Rumpf. Der Web-Server reicht keine Query-Parameter durch.
+                    | "agents.graph"
                     | "assistant.client"
                     | "permissions"
                     | "analyze"
@@ -1017,6 +1028,7 @@ mod tests {
             ("goal", PermissionTier::Operator),
             ("approval.pending", PermissionTier::Observer),
             ("approval.resolve", PermissionTier::Operator),
+            ("agents.graph", PermissionTier::Observer),
             ("security.events.list", PermissionTier::Operator),
             ("security.findings.list", PermissionTier::Operator),
             ("security.freeze.list", PermissionTier::Operator),
@@ -1099,7 +1111,7 @@ mod tests {
         let mut reg = OperationRegistry::new();
         register_all(&mut reg);
         assert_eq!(reg.len(), super::BASE_OP_COUNT);
-        assert_eq!(reg.len(), 64);
+        assert_eq!(reg.len(), 65);
         for name in [
             "settings",
             "proactive",
@@ -1387,6 +1399,7 @@ mod tests {
             "context-proposal",
             "approval.pending",
             "approval.resolve",
+            "agents.graph",
             "security.events.list",
             "security.findings.list",
             "security.freeze.list",

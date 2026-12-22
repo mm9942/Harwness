@@ -989,6 +989,7 @@ mod tests {
             busy: false,
             can_edit: false,
             can_resume: false,
+            pending_domains: Vec::new(),
         })
     }
 

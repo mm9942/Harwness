@@ -15,6 +15,12 @@
     <string name="uia_automation_kind_briefing">Briefing</string>
     <string name="uia_automation_kind_reflect">Reflection</string>
     <string name="uia_automation_kind_goal">Goal check</string>
+    <string name="uia_automation_kind_survey">Topic research</string>
+    <string name="uia_automation_domains_waiting">Waiting for your decision: %1$s</string>
+    <string name="uia_automation_domain_allow">Allow %1$s</string>
+    <string name="uia_automation_domain_refuse">Refuse %1$s</string>
+    <string name="uia_automation_website_allow_confirm">Research %2$s may read pages on %1$s.</string>
+    <string name="uia_automation_website_refuse_confirm">Research %2$s must not read pages on %1$s.</string>
     <string name="uia_automation_change_time">Change time or repetition</string>
     <string name="uia_automation_change_research">Change page or search</string>
     <string name="uia_automation_change_note">Choose another note</string>

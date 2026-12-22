@@ -1,6 +1,6 @@
 // Agentenbaum — Unterseite der Routen-Gruppe (Knoten UI-03).
 //
-// Rein lesend: siehe `_components/AgentTree.tsx`-Kopf für die Begründung.
+// Rein lesend: siehe `_components/AgentTree.tsx`-Kopf.
 import type { JSX } from "react";
 
 import { AgentTree } from "./_components/AgentTree";

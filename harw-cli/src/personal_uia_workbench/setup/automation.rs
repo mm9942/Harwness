@@ -7,7 +7,14 @@
 
 mod runs;
 
-use super::super::{RejectedChange, research};
+use super::super::{
+    RejectedChange,
+    research::{self, pipeline},
+};
+use crate::{
+    personal_uia_policy,
+    personal_uia_provision::{STORE, open_private},
+};
 use harw_knowledge::workbench::assistant::{Author, NoteRef, Notebook};
 use harw_ops::workbench::agenda::{
     Action as Task, Binding, Delta, Entry, MAX_ACTIVE, MAX_OCCURRENCES, MAX_REMINDER_BYTES,
@@ -26,7 +33,7 @@ use harw_protocol::uia::{
 };
 use harw_session_host::{
     AssistantAdmission, AssistantAutomationProvider, AssistantNotebookWitness, HostError,
-    uia_catalog::PersonalUiaRecord,
+    uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord},
 };
 use harw_types::{ContentDigest, WorkId};
 use jiff::{SignedDuration, Timestamp, civil::Time, tz::TimeZone};
@@ -81,7 +88,7 @@ impl AssistantAutomationProvider for Fleet {
 /// Neither right implies the other. Local checks belong to the reminders.
 fn manages(access: &Access, action: &Task) -> bool {
     match action {
-        Task::Research { .. } => access.research,
+        Task::Research { .. } | Task::Survey { .. } => access.research,
         _ => access.reminders,
     }
 }
@@ -91,7 +98,7 @@ fn manages(access: &Access, action: &Task) -> bool {
 fn permitted(access: &Access, change: &Change) -> bool {
     match change {
         Change::CreateReminder { .. } => access.reminders,
-        Change::CreateResearch { .. } => access.research,
+        Change::CreateResearch { .. } | Change::DecideDomain { .. } => access.research,
         Change::Edit { edit, .. } if edit.url.is_some() || edit.term.is_some() => access.research,
         Change::Edit { .. } | Change::Resume { .. } => access.reminders || access.research,
     }
@@ -307,7 +314,9 @@ fn course(
     let (left, total) = if let Some(rule) = &plan.recurrence {
         let dates = nominal(rule, anchor, completed)?;
         let total = completed.checked_add(dates.len())?;
-        if total > MAX_OCCURRENCES || ((plan.research() || plan.thinks()) && total > MAX_CHECKS) {
+        if total > MAX_OCCURRENCES
+            || ((plan.research() || plan.thinks() || plan.surveys()) && total > MAX_CHECKS)
+        {
             return None;
         }
         // A delayed or snoozed run keeps a nominal date that has passed.
@@ -611,6 +620,8 @@ fn row(
             ..
         } => (Kind::GoalRevisit, false, None),
         Task::Reflect { .. } => (Kind::Reflect, false, None),
+        // Its approval names the search service, the model and the data.
+        Task::Survey { only_changes, .. } => (Kind::Survey, false, Some(*only_changes)),
     };
     let (url, term) = match &plan.action {
         Task::Research { url, term, .. } => (Some(url.clone()), Some(term.clone())),
@@ -620,6 +631,16 @@ fn row(
     let controlled = manages(access, &plan.action) && !busy;
     let last = entry.runs.last();
     let note = plan.source.id.as_str();
+    let pending_domains = if status == Label::Scheduled && !busy {
+        state
+            .agenda
+            .pending_domains(&plan.id)
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    } else {
+        Vec::new()
+    };
     Ok(Row {
         id: plan.id.as_str().to_owned(),
         revision: entry.revision,
@@ -650,6 +671,7 @@ fn row(
             && status.active()
             && (status == Label::Paused || entry.next_due.is_some_and(|due| due > now)),
         can_resume: controlled && resumable(state, entry, now, limit),
+        pending_domains,
     })
 }
 
@@ -834,6 +856,8 @@ fn stage(
             }
             course
         }
+        // Only `Source::decided` answers this.
+        Change::DecideDomain { .. } => return Err(RejectedChange::Protected),
         Change::Resume {
             expected,
             expires_at,
@@ -1066,6 +1090,64 @@ fn list(state: &mut State, binding: &Binding, id: &WorkId) -> Result<(), Rejecte
 }
 
 impl Source {
+    /// The owner's answer about one website that a topic research waits for.
+    /// The row names no next date, because the run goes on with the next pass
+    /// and both reviews must see the same row.
+    #[allow(clippy::too_many_arguments)]
+    fn decided(
+        &self,
+        state: &mut State,
+        scope: ContentDigest,
+        binding: &Binding,
+        access: &Access,
+        record: &PersonalUiaRecord,
+        change: &Change,
+        now: Timestamp,
+        limit: Timestamp,
+    ) -> Result<Staged, RejectedChange> {
+        let protected = |_| RejectedChange::Protected;
+        let Change::DecideDomain {
+            id,
+            expected,
+            host,
+            allow,
+        } = change
+        else {
+            return Err(RejectedChange::Protected);
+        };
+        let id = WorkId::try_from_str(id).map_err(|_| RejectedChange::Protected)?;
+        let entry = current(state, scope, binding, access, &id, *expected)?;
+        if entry.status != Status::Scheduled {
+            return Err(RejectedChange::Protected);
+        }
+        let deadline = state
+            .agenda
+            .survey(&id)
+            .and_then(|run| run.parked.as_ref())
+            .map(|parked| parked.until.min(entry.plan.expires_at).min(limit))
+            .ok_or(RejectedChange::Protected)?;
+        let directory = open_private(&self.remote.join(STORE).join("catalog"))
+            .map_err(|_| RejectedChange::Protected)?;
+        let catalog = PersonalUiaCatalog::from_directory(directory).map_err(protected)?;
+        let policy = personal_uia_policy::current(&catalog, record);
+        let sources = pipeline::sources_digest(&policy).map_err(|_| RejectedChange::Protected)?;
+        state
+            .agenda
+            .decide_domain(&id, host, *allow, sources, Some(binding.digest), now)
+            .map_err(|_| RejectedChange::Protected)?;
+        let entry = state.agenda.find(&id).ok_or(RejectedChange::Conflict)?;
+        let mut row =
+            row(state, entry, access, now, limit).map_err(|_| RejectedChange::Protected)?;
+        row.next_due = None;
+        Ok(Staged {
+            row,
+            next: Vec::new(),
+            message: None,
+            research: None,
+            deadline,
+        })
+    }
+
     fn automation(
         &self,
         opened: Opened<'_>,
@@ -1153,19 +1235,33 @@ impl Source {
                     .iter()
                     .find(|entry| entry.binding == binding && entry.plan.id.as_str() == id)
                     .map(|entry| entry.revision);
-                match stage(
-                    &mut session.state,
-                    scope,
-                    &binding,
-                    &access,
-                    change,
-                    checked_at,
-                    expires_at,
-                    &|url| {
-                        research::authorize(&self.home, &self.profile, url)
-                            .is_ok_and(|checked| checked.as_url().as_str() == url)
-                    },
-                ) {
+                let staged = if matches!(change, Change::DecideDomain { .. }) {
+                    self.decided(
+                        &mut session.state,
+                        scope,
+                        &binding,
+                        &access,
+                        record,
+                        change,
+                        checked_at,
+                        expires_at,
+                    )
+                } else {
+                    stage(
+                        &mut session.state,
+                        scope,
+                        &binding,
+                        &access,
+                        change,
+                        checked_at,
+                        expires_at,
+                        &|url| {
+                            research::authorize(&self.home, &self.profile, url)
+                                .is_ok_and(|checked| checked.as_url().as_str() == url)
+                        },
+                    )
+                };
+                match staged {
                     Err(RejectedChange::Protected) => Reply::Protected { id },
                     Err(RejectedChange::Conflict) => Reply::Conflict {
                         id,

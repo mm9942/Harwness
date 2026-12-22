@@ -474,6 +474,35 @@ enum Command {
         #[arg(long = "memory", value_name = "SPACE/FACT")]
         memories: Vec<String>,
     },
+    /// Prüft oder bestätigt eine Recherche zu einem Forschungsthema über mehrere Quellen.
+    ///
+    /// Die Notiz enthält die Frage. Eine Website außerhalb der eigenen Liste wird erst nach einer
+    /// Entscheidung mit `website` gelesen.
+    Survey {
+        #[command(flatten)]
+        schedule: Schedule,
+        #[command(flatten)]
+        repeat: Repeat,
+        /// Aktives Forschungsthema.
+        #[arg(long, value_name = "ID")]
+        topic: String,
+        /// Nur melden, wenn sich etwas geändert hat.
+        #[arg(long)]
+        only_changes: bool,
+        #[command(flatten)]
+        quiet: Quiet,
+    },
+    /// Erlaubt oder verweigert eine Website, auf die eine Themenrecherche wartet.
+    Website {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        host: String,
+        #[arg(long, conflicts_with = "refuse", required_unless_present = "refuse")]
+        allow: bool,
+        #[arg(long)]
+        refuse: bool,
+    },
     /// Zeigt Termine, letzte Ergebnisse und die nächste Fälligkeit dieses Gerätes.
     Scheduled,
     /// Zeigt die vollständige Prüfhistorie mit Quellen, Lücken und Vergleichsbelegen.
@@ -870,8 +899,10 @@ fn dispatch(
             if topic {
                 let topic = notes.topics().get(&key).ok_or(HostError::NotFound)?;
                 // Nothing can link to a topic, so there is no empty list here.
-                return Ok(json!({"id": key, "kind": "topic", "revision": topic.revision,
-                    "links": links::rows(&topic.links)}));
+                return Ok(
+                    json!({"id": key, "kind": "topic", "revision": topic.revision,
+                    "links": links::rows(&topic.links)}),
+                );
             }
             let note = notes
                 .get(&key)
@@ -1108,6 +1139,34 @@ fn dispatch(
             };
             schedule(owner, session, binding, input, action, calendar)
         }
+        Command::Survey {
+            schedule: input,
+            repeat,
+            topic,
+            only_changes,
+            quiet,
+        } => {
+            let calendar = Calendar {
+                recurrence: repeat.recurrence(&input.time_zone, 0)?,
+                quiet_hours: quiet.hours(false)?,
+            };
+            without_credentials(session, &input)?;
+            let action = research::pipeline::action(owner, id(&topic)?, only_changes)?;
+            schedule(owner, session, binding, input, action, calendar)
+        }
+        Command::Website {
+            id: name,
+            host,
+            allow,
+            refuse: _,
+        } => {
+            owned(session, &binding, &name)?;
+            let key = id(&name)?;
+            research::pipeline::decide(owner, session, &key, &host, allow, None)?;
+            session.save(owner.grant.expires_at)?;
+            Ok(json!({"id": name, "host": host, "allowed": allow,
+                "waiting_websites": session.state.agenda.pending_domains(&key)}))
+        }
         Command::Scheduled => {
             let rows = session.state.agenda.entries.iter()
                 .filter(|row| row.binding == binding)
@@ -1117,6 +1176,7 @@ fn dispatch(
                     "next_due": row.next_due, "reserved": row.reservation, "runs": row.runs.len(),
                     "last": row.runs.last(), "recurrence": row.plan.recurrence,
                     "quiet_hours": row.plan.quiet_hours, "anchor": row.anchor,
+                    "waiting_websites": session.state.agenda.pending_domains(&row.plan.id),
                 })).collect::<Vec<_>>();
             Ok(json!({"schedules": rows}))
         }
@@ -1151,6 +1211,9 @@ fn dispatch(
             if run.inbox != Notification::Withdrawn {
                 run.inbox = Notification::Withdrawn;
                 if let Observation::Wake(result) = &mut run.observation {
+                    result.forget();
+                }
+                if let Observation::Research(result) = &mut run.observation {
                     result.forget();
                 }
                 entry.release_source();
@@ -1448,6 +1511,7 @@ fn kind(action: &Action) -> &'static str {
         Action::Research { .. } => "research",
         Action::Briefing { .. } => "briefing",
         Action::Reflect { .. } => "reflect",
+        Action::Survey { .. } => "survey",
     }
 }
 
@@ -1807,7 +1871,10 @@ impl Becomes {
                     revision: reply["record_revision"].as_u64().ok_or_else(unavailable)?,
                     pin: None,
                     existing: reply["state"] == "replayed",
-                    review: reply["confirmation"].as_str().unwrap_or_default().to_owned(),
+                    review: reply["confirmation"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
                 })
             }
             Self::Task(own) => {
@@ -2059,6 +2126,16 @@ fn schedule(
             )
         } else if plan.thinks() {
             Some(wake_budget(&plan, owner.record))
+        } else if plan.surveys() {
+            Some(json!({
+                "role": "survey", "tools": false, "model_calls_per_run": 2,
+                "searches_per_run": 4, "pages_per_run": 8,
+                "rolling_24h_checks_per_instance": MAX_WEB_PER_DAY,
+                "new_websites": "ask_the_owner_first",
+                "sent_to_model": ["question_note", "selected_research_topic", "earlier_findings",
+                    "short_passages_of_read_pages"],
+                "missed": "coalesce_one", "retries": 0,
+            }))
         } else {
             plan.research().then(|| {
                 json!({
@@ -2071,9 +2148,9 @@ fn schedule(
             })
         };
         let mut preview = json!({"state": "preview", "plan": plan, "due_local": local.to_string(),
-            "budget": budget, "model_calls": u8::from(plan.thinks()), "confirmation": approval,
+            "budget": budget, "model_calls": if plan.surveys() { 2 } else { u8::from(plan.thinks()) }, "confirmation": approval,
             "notification_destination": "this_device_reminder_inbox"});
-        if plan.thinks() {
+        if plan.thinks() || plan.surveys() {
             preview["notification_destination"] = json!("assistant_inbox");
             preview["approved_message"] = json!(
                 session
@@ -2571,8 +2648,16 @@ mod link_tests {
     #[test]
     fn a_link_names_exactly_one_target() {
         let head = [
-            "notebook", "--device", "owner", "--instance", "named", "link", "--id", "trip",
-            "--revision", "1",
+            "notebook",
+            "--device",
+            "owner",
+            "--instance",
+            "named",
+            "link",
+            "--id",
+            "trip",
+            "--revision",
+            "1",
         ];
         let accepted = |tail: &[&str]| Parse::try_parse_from([&head[..], tail].concat()).is_ok();
         for tail in [

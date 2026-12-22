@@ -25,8 +25,8 @@ use harw_knowledge::workbench::{
 };
 use harw_ops::workbench::{
     agenda::{
-        Action, Agenda, Binding, Entry, MAX_ACTIVE, MAX_SCHEDULES, MAX_WAKE_BYTES, Notification,
-        Status,
+        Action, Agenda, Binding, Entry, MAX_ACTIVE, MAX_SCHEDULES, MAX_SURVEY_BYTES,
+        MAX_WAKE_BYTES, Notification, Status,
     },
     watch::Watch,
 };
@@ -196,6 +196,8 @@ impl State {
                     1024
                 } else if row.plan.thinks() {
                     MAX_WAKE_BYTES
+                } else if row.plan.surveys() {
+                    MAX_SURVEY_BYTES
                 } else {
                     4096
                 };
@@ -273,7 +275,8 @@ fn settled(row: &Entry, now: Timestamp) -> bool {
         Action::Reminder
         | Action::Research { .. }
         | Action::Briefing { .. }
-        | Action::Reflect { .. } => true,
+        | Action::Reflect { .. }
+        | Action::Survey { .. } => true,
     };
     let last = row.runs.last().map(|run| run.completed_at);
     let boundary = match row.status {

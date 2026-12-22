@@ -230,6 +230,7 @@ export function AutomationRow({ row }: { row: AutomationEntry }) {
       {row.kind === "research" && <div><dt>Letzter Vergleich</dt><dd>{row.last_change === undefined ? "Kein vergleichbares Ergebnis"
         : row.last_change ? "Änderung erkannt" : "Unverändert"}</dd></div>}
       {row.notify_changes !== undefined && <div><dt>Hinweis bei Änderung</dt><dd>{row.notify_changes ? "Ja" : "Nein"}</dd></div>}
+      {row.pending_domains && <div><dt>Wartet auf deine Entscheidung</dt><dd><bdi>{row.pending_domains.join(", ")}</bdi></dd></div>}
     </dl>
   </article>;
 }
@@ -326,6 +327,10 @@ function Automated({ view, item, ...controls }: Props & { view: Automation; item
       <Preview {...controls} label="Fortsetzung mit neuem Ende prüfen" view={view}
         change={{ kind: "resume_automation", handle, expires_at: toInstant(expiry) }} />
     </>}
+    {item.pending_domains?.map(host => <div key={host} className="assistant-bar">
+      <Preview {...controls} label={host + " erlauben"} view={view} change={{ kind: "decide_website", handle, host, allow: true }} />
+      <Preview {...controls} label={host + " verweigern"} view={view} change={{ kind: "decide_website", handle, host, allow: false }} />
+    </div>)}
   </section>;
 }
 
@@ -374,8 +379,11 @@ function AutomationSummary({ view, change }: { view: Automation & Pick<Current, 
     </>}
     {change.kind === "resume_automation" && <p>{change.expires_at === null ? "Unverändert fortsetzen. Versäumte Termine werden nicht nachgeholt."
       : "Fortsetzen mit neuem Ende " + zoned(change.expires_at, zone)}</p>}
-    <h3>Nächste Termine</h3>
-    <ul>{details.next.map(next => <li key={next}>{zoned(next, zone)}</li>)}</ul>
+    {change.kind === "decide_website" && <p>Website <bdi>{change.host}</bdi> für diese Recherche {change.allow ? "erlauben" : "verweigern"}</p>}
+    {details.next.length > 0 && <>
+      <h3>Nächste Termine</h3>
+      <ul>{details.next.map(next => <li key={next}>{zoned(next, zone)}</li>)}</ul>
+    </>}
     {view.review?.message !== undefined && <pre className="assistant-note-body">{view.review.message}</pre>}
     {use && <>
       <h3>Netzwerknutzung</h3>

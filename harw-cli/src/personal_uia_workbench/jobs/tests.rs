@@ -243,3 +243,32 @@ fn a_recurring_occurrence_is_its_anchor_and_a_single_one_keeps_its_old_key() -> 
     assert!(key(&inconsistent).is_err());
     Ok(())
 }
+
+#[test]
+fn each_step_of_a_research_has_its_own_key_that_survives_a_restart() -> TestResult {
+    let now = Timestamp::now();
+    let scope = ContentDigest::of(b"scope");
+    let key = |row: &Entry| -> TestResult<ContentDigest> {
+        let reserved = row.reservation.ok_or("missing reservation")?;
+        Ok(occurrence_digest(scope, row, reserved)?)
+    };
+    let mut row = reserved_entry(now)?;
+    row.plan.action = Action::Survey {
+        topic: WorkId::try_from_str("topic")?,
+        search_host: "search.example.org".into(),
+        processor: ContentDigest::of(b"route"),
+        only_changes: true,
+    };
+    let first = key(&row)?;
+    assert_eq!(first, key(&row.clone())?);
+    if let Some(reserved) = &mut row.reservation {
+        reserved.reserved_at = now.checked_add(SignedDuration::from_secs(1))?;
+    }
+    assert_ne!(first, key(&row)?);
+    if let Some(reserved) = &mut row.reservation {
+        reserved.reserved_at = now;
+    }
+    row.approval = ContentDigest::of(b"another review");
+    assert_ne!(first, key(&row)?);
+    Ok(())
+}

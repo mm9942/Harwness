@@ -332,7 +332,10 @@ fn the_owner_confirms_exactly_the_shown_permission() -> TestResult {
     // Another content needs another confirmation.
     assert!(give(&allowing(true, confirm.clone())).is_err());
     let since = now();
-    assert_eq!(give(&allowing(false, confirm.clone()))?["state"], "committed");
+    assert_eq!(
+        give(&allowing(false, confirm.clone()))?["state"],
+        "committed"
+    );
     let stored = read(&directory)?.delegation.ok_or("stored")?;
     assert!(stored.since_unix >= since && !stored.capture && stored.escalate);
     assert_eq!(stored.expires_unix, unlimited());
@@ -857,7 +860,7 @@ fn an_incident_shows_only_what_a_live_duty_covers() -> TestResult {
     assert_eq!(view["links"][0]["event"], "terminal_opened");
     assert_eq!(view["checks"][0]["state"], "not_allowed");
     assert_eq!(view["check_proposals"][0]["reason"], "permission_changed");
-    let text = view.to_string() + &show(&locked(&directory)?).to_string();
+    let text = format!("{view}{}", show(&locked(&directory)?));
     for hidden in [
         key("secret-alias").to_string().as_str(),
         "host_epoch",

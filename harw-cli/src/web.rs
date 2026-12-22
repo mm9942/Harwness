@@ -117,7 +117,9 @@
 //! der diese `uid` serverseitig auf einen `ApprovalActor` abbildet. Es gibt
 //! **keinen** zweiten Weg, aus dem ein `ApprovalActor` entstehen könnte:
 //! weder `ApprovalResolveArgs` noch diese Datei lesen ihn aus dem
-//! Anfragerumpf.
+//! Anfragerumpf. Das gilt für den Speicherweg. Anfragen laufender Chats hält
+//! der Sitzungs-Host; dort entsteht der Actor aus der Verbindung dieses
+//! Servers zum Host ([`host_link`]), und beide Namen gelten nie als gleich.
 //!
 //! # Die Genehmiger-Tabelle — ohne Vorgabewert, wie [`StaticUidTierMap`]
 //! [`StaticUidApprovalActorMap`] wird hier — genau wie [`StaticUidTierMap`]
@@ -132,7 +134,10 @@
 //! [`ApprovalStore::new`] ist infallibel und öffnet keine Datei sofort. Diese
 //! Datei baut ihn aus dem (Pflicht-)Home und übergibt ihn der Montage
 //! ([`harw_runtime::RuntimeStores::approval_store`]); je Verbindung landet
-//! derselbe `Arc<ApprovalStore>` in der `ServiceMap`.
+//! derselbe `Arc<ApprovalStore>` in der `ServiceMap`. Er ist nur für
+//! Anfragen zuständig, die kein Sitzungs-Host hält; für laufende Chats legt
+//! diese Datei einen [`SessionHostLink`] daneben. Ohne ihn verhält sich
+//! `approval.*` wie ohne Host.
 //!
 //! # `harw-dod`: kein Konsument hier
 //! `harw-cli` braucht `harw-dod` nicht. Die Fassade bündelt Host-Sicherheits-
@@ -153,6 +158,7 @@
 
 #[cfg(all(target_os = "linux", feature = "onion"))]
 pub(crate) mod assistant;
+mod host_link;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -167,7 +173,7 @@ use harw_types::{SessionId, TurnId};
 use harw_web::events::WebEventBus;
 use harw_web::identity::{IdentityMode, WebIdentityConfig};
 use harw_web::router::WebRouteTable;
-use harw_web::security::{ApprovalActorResolver, StaticUidApprovalActorMap};
+use harw_web::security::{ApprovalActorResolver, SessionHostLink, StaticUidApprovalActorMap};
 use harw_web::server::{BoundWebServer, WebServerConfig};
 use harw_web::{PeerCredentials, StaticUidTierMap};
 
@@ -380,6 +386,8 @@ pub(crate) fn serve_web(
         Some(Arc::new(assistant::Bridge::new(home.clone())));
     #[cfg(not(all(target_os = "linux", feature = "onion")))]
     let bridge: Option<Arc<dyn harw_web::assistant::BrowserAssistant>> = None;
+    let host_link = host_link::HostLink::for_home(&home, &cwd)
+        .map(|link| -> Arc<dyn SessionHostLink> { Arc::new(link) });
     let factory_assembly = Arc::clone(&assembly);
     let context_factory: Arc<harw_web::server::WebContextFactory> =
         Arc::new(move |peer: &PeerCredentials, tier: PermissionTier| {
@@ -390,6 +398,7 @@ pub(crate) fn serve_web(
                 *peer,
                 tier,
                 bridge.clone(),
+                host_link.clone(),
             )
         });
 
@@ -789,6 +798,9 @@ fn apply_system_socket_permissions(path: &Path, gid: Option<u32>) -> Result<(), 
 ///   Genehmiger-Tabelle ohne Rückfallwert.
 /// - `peer` (`PeerCredentials`): Kernel-verbürgte Identität dieser Verbindung.
 /// - `tier` ([`PermissionTier`]): vom `PeerAuthorizer` zugeteilte Stufe.
+/// - `bridge`: Brücke zum persönlichen Assistenten, falls eingebaut.
+/// - `host_link`: Verbindung zum Sitzungs-Host. Jeder Peer bekommt sie; wer
+///   sie benutzen darf, entscheiden die Operationen.
 ///
 /// # Returns
 /// Einen frischen [`OpContext`] mit neuer [`SessionId`]/[`TurnId`].
@@ -802,10 +814,14 @@ fn web_context_for(
     peer: PeerCredentials,
     tier: PermissionTier,
     bridge: Option<Arc<dyn harw_web::assistant::BrowserAssistant>>,
+    host_link: Option<Arc<dyn SessionHostLink>>,
 ) -> OpContext {
     let mut services = assembly.services().service_map(ServiceSurface::Web);
     if let Some(bridge) = bridge {
         services.insert(harw_web::assistant::AssistantHttp::new(bridge));
+    }
+    if let Some(host_link) = host_link {
+        services.insert(host_link);
     }
     // Only the packaged service's own history; never a store in the harw home.
     #[cfg(target_os = "linux")]
@@ -924,8 +940,10 @@ mod tests {
             peer,
             PermissionTier::Owner,
             None,
+            None,
         );
 
+        assert!(ctx.service::<Arc<dyn SessionHostLink>>().is_none());
         assert!(ctx.service::<OperationRegistry>().is_some());
         assert_eq!(ctx.service::<PeerCredentials>(), Some(&peer));
         assert!(ctx.service::<Arc<dyn ApprovalActorResolver>>().is_some());
@@ -956,6 +974,7 @@ mod tests {
             peer,
             PermissionTier::Observer,
             None,
+            None,
         );
 
         let permissions = ctx.sandbox().permissions();
@@ -968,6 +987,31 @@ mod tests {
             .service::<Principal>()
             .ok_or(TestError::Missing("principal is registered"))?;
         assert_eq!(principal.tier(), PermissionTier::Observer);
+        Ok(())
+    }
+
+    /// Die Verbindung zum Sitzungs-Host erreicht die Operationen.
+    #[test]
+    fn test_web_context_for_passes_the_session_host_link_on() -> TestResult {
+        let (_home, _cwd, assembly) = test_assembly(false)?;
+        let (_root_dir, root) = test_root_sandbox()?;
+        let approver: Arc<dyn ApprovalActorResolver> =
+            Arc::new(StaticUidApprovalActorMap::new(vec![]));
+        let link: Arc<dyn SessionHostLink> = Arc::new(host_link::HostLink::with_socket(
+            PathBuf::from("/nonexistent/session.sock"),
+        ));
+
+        let ctx = web_context_for(
+            &assembly,
+            &root,
+            &approver,
+            PeerCredentials::new(1, 1000, 1000),
+            PermissionTier::Owner,
+            None,
+            Some(link),
+        );
+
+        assert!(ctx.service::<Arc<dyn SessionHostLink>>().is_some());
         Ok(())
     }
 

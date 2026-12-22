@@ -13,7 +13,9 @@
 //   Weg, eine Aktion ohne Entscheidung auszulösen;
 // - eine Entscheidung geht genau einmal hinaus, auch bei ungewissem
 //   Ergebnis;
-// - ohne lesbaren Fragetext ist nur eine Ablehnung möglich.
+// - ohne lesbaren Fragetext ist nur eine Ablehnung möglich;
+// - Anfragen laufender Chats zeigen nur die Knöpfe, die der Host erlaubt, und
+//   eine unvollständige Liste sagt das.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -159,13 +161,14 @@ describe("PendingApprovalsPanel", () => {
     pending: readonly object[],
     resolve: (body: { session: string; request: string; decision: string }) => Promise<Response> = confirm,
     limit = 200,
+    host?: object,
   ): Promise<void> {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (path: string, init: RequestInit) => {
         if (path === "/api/approval-pending") {
           listed += 1;
-          return Response.json({ text: JSON.stringify({ pending, limit }) });
+          return Response.json({ text: JSON.stringify({ pending, limit, host }) });
         }
         expect(path).toBe("/api/approval-resolve");
         const body = JSON.parse(String(init.body));
@@ -269,6 +272,64 @@ describe("PendingApprovalsPanel", () => {
     );
     expect(container.textContent).toContain("ist nur eine Ablehnung möglich");
     expect(decisions()).toEqual(["approval-decision-rejected"]);
+  });
+
+  const hosted = {
+    ...item,
+    hosted: true,
+    decisions: ["approved", "rejected"],
+    expires_at: "2026-09-01T00:05:00Z",
+    question: false,
+  };
+
+  it("zeigt für einen laufenden Chat nur die erlaubten Entscheidungen", async () => {
+    await open([hosted]);
+    expect(decisions()).toEqual(["approval-decision-approved", "approval-decision-rejected"]);
+    expect(container.textContent).toContain("Aus einem laufenden Chat");
+    expect(container.textContent).toContain("2026-09-01T00:05:00Z");
+    await click("approval-decision-approved");
+    expect(sent).toEqual([
+      { session: "session-1", request: "approval-1", decision: "approved", comment: null },
+    ]);
+  });
+
+  it("lässt eine Frage des Agenten nur ablehnen", async () => {
+    await open([{ ...hosted, question: true }]);
+    expect(find("approval-needs-answer")).not.toBeNull();
+    expect(decisions()).toEqual(["approval-decision-rejected"]);
+  });
+
+  it("nennt eine Anfrage ohne mögliche Entscheidung als hier nicht beantwortbar", async () => {
+    await open([{ ...hosted, decisions: ["approved"], question: true }]);
+    expect(find("approval-no-decision")).not.toBeNull();
+    expect(decisions()).toEqual([]);
+    expect(container.querySelector("textarea")).toBeNull();
+  });
+
+  it.each([
+    [{ state: "unavailable" }, "antwortet nicht"],
+    [{ state: "not_permitted" }, "nur der lokale Zugang"],
+    [{ state: "running", complete: false, unsearched_chats: 3 }, "Nicht geprüfte Chats: 3"],
+  ])("behauptet bei %j nicht, dass nichts offen ist", async (host, text) => {
+    await open([], confirm, 200, host);
+    expect(find("approval-host-notice")?.textContent).toContain(text);
+    expect(find("approval-list-empty")?.textContent).toBe("Keine Anfragen gefunden");
+  });
+
+  it("zeigt den Hinweis zum Host auch über einer gefüllten Liste", async () => {
+    await open([item], confirm, 200, { state: "unavailable" });
+    expect(find("approval-host-notice")).not.toBeNull();
+    expect(decisions()).toHaveLength(3);
+  });
+
+  it.each([
+    [undefined, null],
+    [{ state: "running", complete: true, unsearched_chats: 0 }, null],
+    [{ state: "no_host" }, "Es läuft kein Sitzungs-Host."],
+  ])("nennt eine vollständig gelesene Liste leer: %j", async (host, notice) => {
+    await open([], confirm, 200, host);
+    expect(find("approval-host-notice")?.textContent ?? null).toBe(notice);
+    expect(find("approval-list-empty")?.textContent).toBe("Keine offenen Genehmigungsanfragen");
   });
 
   it("gibt jedem Kommentarfeld eine eigene Kennung und nennt die Obergrenze", async () => {

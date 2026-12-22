@@ -11,7 +11,7 @@ use harw_job_runtime::{
     Budget, BudgetUsage, Job, JobKind, JobOutcome, JobScope, JobState, LeaseToken, RetryPolicy,
     StoredJob,
 };
-use harw_ops::workbench::agenda::{Action, Entry, Gap, Observation, Reservation};
+use harw_ops::workbench::agenda::{Action, Entry, Gap, Observation, ResearchStep, Reservation};
 use harw_session_host::HostError;
 use harw_session_store::{
     CancelRequest, ClaimRequest, CompleteRequest, JobStore, SessionStoreError,
@@ -28,7 +28,11 @@ use crate::{
     personal_uia_provision::{open_private, private_child},
 };
 
-use super::{Owner, digest, research, unavailable};
+use super::{
+    Owner, digest,
+    research::{self, pipeline::Call},
+    unavailable,
+};
 
 mod cancellation;
 #[cfg(test)]
@@ -58,6 +62,8 @@ pub(super) enum Step {
     Fetch(Attempt, research::Started),
     /// The claimed attempt of a wake. Its result comes from `wake.rs`.
     Think(Attempt),
+    /// The claimed attempt of one step of a topic research.
+    Research(Attempt, Box<Call>),
     Committed(Receipt),
     Waiting,
     Cancelled,
@@ -90,6 +96,18 @@ fn occurrence_digest(
     row: &Entry,
     reserved: Reservation,
 ) -> Result<ContentDigest, HostError> {
+    // A topic research has several jobs on one calendar date. Each step is
+    // reserved later than the one before it.
+    if row.plan.surveys() {
+        return digest(&(
+            "harw.personal-uia.notebook.research-step/v1",
+            scope,
+            &row.plan.id,
+            row.approval,
+            reserved.due_at,
+            reserved.reserved_at,
+        ));
+    }
     match (row.occurrence_key(), &row.plan.recurrence) {
         // One schedule and anchor is one job, whatever its revision or delay.
         // The approval separates a later schedule that reuses the ID.
@@ -137,6 +155,7 @@ fn job(
     action: &Action,
 ) -> Result<StoredJob, HostError> {
     let research = matches!(action, Action::Research { .. });
+    let surveys = matches!(action, Action::Survey { .. });
     let thinks = matches!(action, Action::Briefing { .. } | Action::Reflect { .. });
     let mut job = Job::new(
         schedule.occurrence_id().ok_or_else(unavailable)?,
@@ -146,22 +165,23 @@ fn job(
                 Action::Reminder | Action::PersonaAnniversary { .. } => "personal-uia.reminder",
                 Action::SetupHealth { .. } => "personal-uia.setup-health",
                 Action::Briefing { .. } | Action::Reflect { .. } => "personal-uia.wake",
+                Action::Survey { .. } => "personal-uia.research",
             }
             .into(),
         ),
         Budget {
-            // The scheduler reserves the upper bound of a wake.
-            max_tokens: (!thinks).then_some(0),
+            // The scheduler reserves the upper bound of a wake and of a step.
+            max_tokens: (!thinks && !surveys).then_some(0),
             max_wall: Some(if research {
                 LEASE
             } else {
                 LEASE.saturating_add(LEASE)
             }),
-            max_tool_calls: Some(u32::from(research)),
+            max_tool_calls: Some(u32::from(research || surveys)),
         },
         RetryPolicy::try_new(
             // Neither a request nor a model call is ever repeated.
-            if research || thinks { 1 } else { 2 },
+            if research || thinks || surveys { 1 } else { 2 },
             SignedDuration::from_secs(1),
             2.0,
             SignedDuration::from_secs(5),
@@ -299,6 +319,42 @@ impl Occurrence {
         Ok(())
     }
 
+    /// Charge the one web request of this job and start it under the live
+    /// lease and owner.
+    fn request<T>(
+        &self,
+        owner: &Owner<'_>,
+        row: &Entry,
+        attempt: &Attempt,
+        start: impl FnOnce() -> Result<T, Gap>,
+    ) -> Result<Result<T, Gap>, HostError> {
+        let work = &self.draft.job.id;
+        self.jobs
+            .record_usage(
+                work,
+                &attempt.token,
+                &BudgetUsage {
+                    tool_calls: 1,
+                    ..BudgetUsage::default()
+                },
+            )
+            .map_err(|_| unavailable())?;
+        self.jobs
+            .with_admitted_endpoint_attempt(
+                work,
+                1,
+                attempt.token.epoch,
+                attempt.token.endpoint_commitment(),
+                |live| {
+                    self.validate(live)?;
+                    owner.require_live(row.plan.expires_at)?;
+                    Ok::<_, HostError>(start())
+                },
+            )
+            .map_err(|_| unavailable())?
+            .ok_or(HostError::Revoked)?
+    }
+
     fn context(&self, completed_at: Timestamp) -> Result<Vec<u8>, HostError> {
         serde_json::to_vec(&(
             "harw.personal-uia.notebook.receipt/v1",
@@ -327,12 +383,16 @@ impl Occurrence {
             wall: attempt
                 .previous_wall
                 .saturating_add(now.duration_since(attempt.started_at)),
-            tool_calls: self
-                .draft
-                .job
-                .budget
-                .max_tool_calls
-                .ok_or_else(unavailable)?,
+            tool_calls: match &observation {
+                // A model call of a topic research sends no web request.
+                Observation::Step(step) if step.model() => 0,
+                _ => self
+                    .draft
+                    .job
+                    .budget
+                    .max_tool_calls
+                    .ok_or_else(unavailable)?,
+            },
         };
         if self
             .draft
@@ -416,15 +476,18 @@ impl Occurrence {
     }
 }
 
+enum Claimed {
+    /// The only attempt, or one of a local notice.
+    Attempt(Box<Occurrence>, Attempt),
+    /// Nothing to start: waiting, cancelled or finished before.
+    Settled(Step),
+}
+
 /// Caller holds exact current membership, enrollment, source and calendar.
 /// `attempted` stays false only if this pass certainly claimed no job.
-pub(super) fn begin(
-    owner: &Owner<'_>,
-    row: &Entry,
-    attempted: &mut bool,
-) -> Result<Step, HostError> {
+fn claim(owner: &Owner<'_>, row: &Entry, attempted: &mut bool) -> Result<Claimed, HostError> {
     if cancellation::resume(owner, row)? {
-        return Ok(Step::Cancelled);
+        return Ok(Claimed::Settled(Step::Cancelled));
     }
     let occurrence = Occurrence::open(owner, row)?;
     owner.require_live(row.plan.expires_at)?;
@@ -434,7 +497,7 @@ pub(super) fn begin(
     if stored.job.state == JobState::Running {
         let lease = stored.lease.as_ref().ok_or_else(unavailable)?;
         if !lease.is_expired(now) {
-            return Ok(Step::Waiting);
+            return Ok(Claimed::Settled(Step::Waiting));
         }
         occurrence
             .jobs
@@ -443,15 +506,20 @@ pub(super) fn begin(
         stored = occurrence.jobs.get(work).map_err(|_| unavailable())?;
         occurrence.validate(&stored)?;
     }
+    let single = row.plan.research() || row.plan.thinks() || row.plan.surveys();
     match stored.job.state {
         JobState::Failed | JobState::Completed => {
-            return occurrence.receipt(owner.dir, &stored).map(Step::Committed);
+            return occurrence
+                .receipt(owner.dir, &stored)
+                .map(|receipt| Claimed::Settled(Step::Committed(receipt)));
         }
-        JobState::Cancelled => return Ok(Step::Cancelled),
-        JobState::Ready if stored.not_before > now => return Ok(Step::Waiting),
+        JobState::Cancelled => return Ok(Claimed::Settled(Step::Cancelled)),
+        JobState::Ready if stored.not_before > now => {
+            return Ok(Claimed::Settled(Step::Waiting));
+        }
         JobState::Ready
             if stored.job.attempts < stored.job.retry.max_attempts
-                && (!(row.plan.research() || row.plan.thinks())
+                && (!single
                     || (stored.lease_epoch == 0 && stored.job.usage == BudgetUsage::default())) => {
         }
         _ => return Err(HostError::Revoked),
@@ -464,7 +532,7 @@ pub(super) fn begin(
             &stored,
             &ClaimRequest {
                 worker_id: format!("notebook-{}", owner.epoch),
-                lease_ttl: if row.plan.thinks() {
+                lease_ttl: if row.plan.thinks() || row.plan.surveys() {
                     LEASE.saturating_add(LEASE)
                 } else {
                     LEASE
@@ -481,8 +549,25 @@ pub(super) fn begin(
         previous_wall: stored.job.usage.wall,
         tokens: 0,
     };
+    Ok(Claimed::Attempt(Box::new(occurrence), attempt))
+}
+
+/// The same requirements as for [`claim`].
+pub(super) fn begin(
+    owner: &Owner<'_>,
+    row: &Entry,
+    attempted: &mut bool,
+) -> Result<Step, HostError> {
+    if row.plan.surveys() {
+        return Err(HostError::Revoked);
+    }
+    let (occurrence, attempt) = match claim(owner, row, attempted)? {
+        Claimed::Attempt(occurrence, attempt) => (occurrence, attempt),
+        Claimed::Settled(step) => return Ok(step),
+    };
     let observed = match &row.plan.action {
         Action::Briefing { .. } | Action::Reflect { .. } => return Ok(Step::Think(attempt)),
+        Action::Survey { .. } => return Err(HostError::Revoked),
         Action::Reminder | Action::PersonaAnniversary { .. } => Observation::Reminder,
         Action::SetupHealth { receipt, .. } => {
             owner.require_live(row.plan.expires_at)?;
@@ -496,37 +581,9 @@ pub(super) fn begin(
             }
         }
         Action::Research { url, term, .. } => {
-            occurrence
-                .jobs
-                .record_usage(
-                    work,
-                    &attempt.token,
-                    &BudgetUsage {
-                        tool_calls: 1,
-                        ..BudgetUsage::default()
-                    },
-                )
-                .map_err(|_| unavailable())?;
-            let started = occurrence
-                .jobs
-                .with_admitted_endpoint_attempt(
-                    work,
-                    1,
-                    attempt.token.epoch,
-                    attempt.token.endpoint_commitment(),
-                    |live| {
-                        occurrence.validate(live)?;
-                        owner.require_live(row.plan.expires_at)?;
-                        Ok::<_, HostError>(research::begin(
-                            owner.home,
-                            owner.target.profile_name(),
-                            url,
-                            term,
-                        ))
-                    },
-                )
-                .map_err(|_| unavailable())?
-                .ok_or(HostError::Revoked)??;
+            let started = occurrence.request(owner, row, &attempt, || {
+                research::begin(owner.home, owner.target.profile_name(), url, term)
+            })?;
             match started {
                 Ok(request) => return Ok(Step::Fetch(attempt, request)),
                 Err(gap) => Observation::Unavailable(gap),
@@ -541,6 +598,45 @@ pub(super) fn begin(
             row.plan.expires_at.min(owner.grant.expires_at),
         )
         .map(Step::Committed)
+}
+
+/// Claim and start one reserved step of a topic research. `start` runs at most
+/// once and only for a job that nobody claimed before. A `model` call is only
+/// handed over here and checks its authority itself.
+pub(super) fn begin_step(
+    owner: &Owner<'_>,
+    row: &Entry,
+    model: bool,
+    start: impl FnOnce() -> Result<Call, Gap>,
+    attempted: &mut bool,
+) -> Result<Step, HostError> {
+    if !row.plan.surveys() {
+        return Err(HostError::Revoked);
+    }
+    let (occurrence, attempt) = match claim(owner, row, attempted)? {
+        Claimed::Attempt(occurrence, attempt) => (occurrence, attempt),
+        Claimed::Settled(step) => return Ok(step),
+    };
+    let started = if model {
+        start()
+    } else {
+        occurrence.request(owner, row, &attempt, start)?
+    };
+    match started {
+        Ok(call) => Ok(Step::Research(attempt, Box::new(call))),
+        Err(gap) => occurrence
+            .complete(
+                owner.dir,
+                &attempt,
+                Observation::Step(Box::new(ResearchStep::Failed {
+                    model,
+                    gap,
+                    tokens: model.then_some(0),
+                })),
+                row.plan.expires_at.min(owner.grant.expires_at),
+            )
+            .map(Step::Committed),
+    }
 }
 
 pub(super) fn complete(
@@ -560,6 +656,28 @@ pub(super) fn complete(
         observation,
         row.plan.expires_at.min(owner.grant.expires_at),
     )
+}
+
+/// Whether the job of this reservation was claimed or stopped before. False
+/// means that nothing was ever sent for it. The caller holds the notebook
+/// lock, under which alone these jobs are created and claimed.
+pub(super) fn claimed(owner: &Owner<'_>, row: &Entry) -> Result<bool, HostError> {
+    let root = runtime_root(owner)?;
+    let expected = schedule(owner, row)?;
+    let Some(current) = TriggerAdmissionStore::new(&root)
+        .get(&expected.key)
+        .map_err(|_| unavailable())?
+    else {
+        return Ok(false);
+    };
+    let Some(work) = current.occurrence_id() else {
+        return Ok(true);
+    };
+    match JobStore::new(&root).get(&work) {
+        Ok(stored) => Ok(stored.job.state != JobState::Ready || stored.lease_epoch > 0),
+        Err(SessionStoreError::JobNotFound { .. }) => Ok(false),
+        Err(_) => Err(unavailable()),
+    }
 }
 
 /// Fence a reserved handoff before the encrypted calendar drops its reservation.
@@ -638,6 +756,26 @@ mod wake_tests {
         let reminder = draft(&Action::Reminder)?;
         assert_eq!(reminder.job.budget.max_tokens, Some(0));
         assert_eq!(reminder.job.retry.max_attempts, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_research_step_is_one_attempt_and_names_nothing() -> TestResult {
+        let step = draft(&Action::Survey {
+            topic: WorkId::try_from_str("private-topic")?,
+            search_host: "search.example.org".into(),
+            processor: ContentDigest::of(b"route"),
+            only_changes: false,
+        })?;
+        assert_eq!(
+            step.job.kind,
+            JobKind::Custom("personal-uia.research".into())
+        );
+        assert_eq!(step.job.retry.max_attempts, 1);
+        assert_eq!(step.job.budget.max_tool_calls, Some(1));
+        assert_eq!(step.job.budget.max_tokens, None);
+        let bytes = serde_json::to_string(&step)?;
+        assert!(!bytes.contains("private-topic") && !bytes.contains("search.example.org"));
         Ok(())
     }
 }

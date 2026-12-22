@@ -18,7 +18,8 @@ export type Control =
   | { kind: "create_research"; id: string; url: string; term: string; timing: AutomationTiming; notify_changes: boolean }
   | { kind: "edit_automation"; handle: string; timing: AutomationTiming | null; note: boolean;
       url: string | null; term: string | null; notify_changes: boolean | null }
-  | { kind: "resume_automation"; handle: string; expires_at: string | null };
+  | { kind: "resume_automation"; handle: string; expires_at: string | null }
+  | { kind: "decide_website"; handle: string; host: string; allow: boolean };
 
 export const weekdays = {
   monday: "Montag", tuesday: "Dienstag", wednesday: "Mittwoch", thursday: "Donnerstag",
@@ -36,6 +37,7 @@ export type AutomationTiming =
 export const automationKinds = {
   reminder: "Erinnerung", research: "Seitenprüfung", setup_health: "Einrichtungsprüfung",
   persona_anniversary: "Jahrestag", briefing: "Überblick", reflect: "Reflexion", goal_revisit: "Zielprüfung",
+  survey: "Themenrecherche",
 };
 export const automationStates = {
   scheduled: "Geplant", paused: "Pausiert", cancelled: "Abgebrochen", finished: "Abgeschlossen", expired: "Abgelaufen",
@@ -46,7 +48,7 @@ export type AutomationEntry = {
   id: string; revision: string; kind: keyof typeof automationKinds; status: keyof typeof automationStates;
   timing: AutomationTiming; next_due?: string; runs: number; last_run_at?: string; last_change?: boolean; skipped?: number;
   source?: { note: string; revision: string }; url?: string; term?: string; notify_changes?: boolean;
-  busy: boolean; can_edit: boolean; can_resume: boolean;
+  busy: boolean; can_edit: boolean; can_resume: boolean; pending_domains?: string[];
 };
 export type AutomationItem = AutomationEntry & { handle: string };
 export type Automation = {
@@ -262,11 +264,14 @@ function validEntry(row: AutomationEntry) {
     && optional(row.notify_changes, notify => typeof notify === "boolean")
     && [row.busy, row.can_edit, row.can_resume].every(flag => typeof flag === "boolean")
     && (!row.can_edit || active && !row.busy)
-    && (!row.can_resume || !row.busy && (row.status === "paused" || row.status === "expired"));
+    && (!row.can_resume || !row.busy && (row.status === "paused" || row.status === "expired"))
+    && optional(row.pending_domains, hosts => row.kind === "survey" && row.status === "scheduled"
+      && Array.isArray(hosts) && whole(hosts.length, 1, 4) && new Set(hosts).size === hosts.length
+      && hosts.every(host => typeof host === "string" && host.length <= 253 && /^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(host)));
 }
 
 function manages(view: Automation, kind: AutomationEntry["kind"]) {
-  return kind === "research" ? view.rights.research : view.rights.reminders;
+  return kind === "research" || kind === "survey" ? view.rights.research : view.rights.reminders;
 }
 
 export function inspectAutomation(view: Automation, command: ManagementCommand, previous?: Management) {
@@ -302,6 +307,11 @@ export function permittedAutomation(view: Automation, change: Change) {
       ? view.rights.research && page(change.url) && term(change.term) && typeof change.notify_changes === "boolean"
       : view.rights.reminders;
   }
+  if (change.kind === "decide_website") {
+    const row = view.rows.find(item => item.handle === change.handle);
+    return !!row && !row.busy && manages(view, row.kind) && typeof change.allow === "boolean"
+      && !!row.pending_domains?.includes(change.host);
+  }
   if (change.kind !== "edit_automation" && change.kind !== "resume_automation") return false;
   const row = view.rows.find(item => item.handle === change.handle);
   if (!row || !manages(view, row.kind)) return false;
@@ -319,6 +329,10 @@ export function permittedAutomation(view: Automation, change: Change) {
 
 /** The confirmation shows either the exact message or the complete network use, never a part of it. */
 export function inspectReview(details: AutomationDetails | undefined, message: string | undefined, view: Automation, change: Change) {
+  if (change.kind === "decide_website") {
+    return permittedAutomation(view, change) && !!details && Array.isArray(details.next)
+      && !details.next.length && details.research === null && message === undefined;
+  }
   if (change.kind !== "create_reminder" && change.kind !== "create_research"
     && change.kind !== "edit_automation" && change.kind !== "resume_automation") return false;
   const row = "handle" in change ? view.rows.find(item => item.handle === change.handle) : undefined;
@@ -344,6 +358,11 @@ export function matchesAutomation(row: AutomationEntry, change: Change, prior: M
       && row.source?.note === prior.note?.id && row.source?.revision === prior.note?.revision && fulfils(row.timing, change.timing)
       && (change.kind === "create_reminder" ? row.kind === "reminder"
         : row.kind === "research" && row.url === change.url && row.term === change.term && row.notify_changes === change.notify_changes);
+  }
+  if (change.kind === "decide_website") {
+    const shown = prior.rows.find(item => item.handle === change.handle);
+    return !!shown && shown.id === row.id && row.kind === "survey" && shown.revision === row.revision
+      && !row.pending_domains?.includes(change.host);
   }
   if (change.kind !== "edit_automation" && change.kind !== "resume_automation") return false;
   const original = prior.rows.find(item => item.handle === change.handle);

@@ -4571,6 +4571,54 @@
     "vi": "Xem lại mục tiêu",
     "hi": "लक्ष्य समीक्षा"
   },
+  "personal.automation_survey": {
+    "en": "Topic research",
+    "de": "Themenrecherche",
+    "es": "Investigación de un tema",
+    "fr": "Recherche thématique",
+    "pt": "Pesquisa de tema",
+    "ja": "テーマ調査",
+    "zh-CN": "主题调研",
+    "ko": "주제 조사",
+    "vi": "Nghiên cứu chủ đề",
+    "hi": "विषय शोध"
+  },
+  "personal.automation_domains_waiting": {
+    "en": "Waiting for your decision: {hosts}",
+    "de": "Wartet auf deine Entscheidung: {hosts}",
+    "es": "Pendiente de tu decisión: {hosts}",
+    "fr": "En attente de votre décision : {hosts}",
+    "pt": "Aguardando a sua decisão: {hosts}",
+    "ja": "あなたの決定待ち: {hosts}",
+    "zh-CN": "等待你的决定：{hosts}",
+    "ko": "결정 대기 중: {hosts}",
+    "vi": "Đang chờ quyết định của bạn: {hosts}",
+    "hi": "आपके निर्णय की प्रतीक्षा: {hosts}"
+  },
+  "personal.automation_domain_allow": {
+    "en": "Allow this website for this research",
+    "de": "Diese Website für diese Recherche erlauben",
+    "es": "Permitir este sitio para esta investigación",
+    "fr": "Autoriser ce site pour cette recherche",
+    "pt": "Permitir este site para esta pesquisa",
+    "ja": "この調査でこのサイトを許可",
+    "zh-CN": "允许此调研使用该网站",
+    "ko": "이 조사에서 이 웹사이트 허용",
+    "vi": "Cho phép website này cho nghiên cứu này",
+    "hi": "इस शोध के लिए यह वेबसाइट अनुमत करें"
+  },
+  "personal.automation_domain_refuse": {
+    "en": "Refuse this website for this research",
+    "de": "Diese Website für diese Recherche verweigern",
+    "es": "Rechazar este sitio para esta investigación",
+    "fr": "Refuser ce site pour cette recherche",
+    "pt": "Recusar este site para esta pesquisa",
+    "ja": "この調査でこのサイトを拒否",
+    "zh-CN": "拒绝此调研使用该网站",
+    "ko": "이 조사에서 이 웹사이트 거부",
+    "vi": "Từ chối website này cho nghiên cứu này",
+    "hi": "इस शोध के लिए यह वेबसाइट अस्वीकार करें"
+  },
   "personal.persona_history_import": {
     "en": "Revision {revision}: import",
     "de": "Revision {revision}: Import",

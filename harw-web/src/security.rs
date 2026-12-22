@@ -87,6 +87,17 @@
 //! Servers injiziert. Fehlt der Dienst im Kontext, heißt das „nicht
 //! verfügbar“ und nie „leer“.
 //!
+//! # Laufende Chats: nur weiterreichen
+//! Anfragen und Agenten eines laufenden Chats hält der Sitzungs-Host, nicht
+//! der [`ApprovalStore`] dieses Servers. [`SessionHostLink`] reicht Lese- und
+//! Antwortwünsche an ihn weiter. Der Host autorisiert: er bindet die Antwort
+//! an den Actor seiner eigenen Verbindung, prüft Frist und Frage und setzt
+//! den Chat fort. Diese Datei trägt nur die Anfrage; sie setzt keine zwei
+//! Actor-Namen gleich und schreibt für einen gehaltenen Chat nichts in den
+//! Speicher. Die Verbindung selbst baut die Komposition des Servers
+//! (`harw-cli/src/web/host_link.rs`). Fehlt der Dienst im Kontext, heißt das
+//! „nicht verfügbar“ und nie „leer“.
+//!
 //! # Nebenläufigkeit
 //! Alle Funktionen sind zustandslos; [`ApprovalActorResolver`] ist
 //! `Send + Sync` und wird hinter `Arc` geteilt. Sperren hält ausschließlich
@@ -131,7 +142,9 @@
 //! # Ok::<(), harw_web::security::SecurityError>(())
 //! ```
 
+use std::future::Future;
 use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use harw_session_store::approval::{ApprovalRecord, ApprovalResolutionRecord, ApprovalStore};
@@ -140,8 +153,9 @@ use harw_session_store::error::SessionStoreError;
 use harw_types::dod_audit::DefenseAudit;
 use harw_types::{
     ApprovalActor, Clock, IngressSurface, ItemId, Principal, PrincipalKind, ReviewDecision,
-    SessionId,
+    SessionId, TenantId,
 };
+use jiff::Timestamp;
 
 use crate::peer::PeerCredentials;
 
@@ -717,12 +731,203 @@ impl SecurityHistory {
     }
 }
 
+/// Ergebnis eines Aufrufs an den Sitzungs-Host.
+pub type HostFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, HostLinkError>> + Send + 'a>>;
+
+/// Warum ein Aufruf an den Sitzungs-Host kein Ergebnis hat.
+///
+/// # Description
+/// Die Varianten sagen, ob etwas geschehen sein kann: nur bei
+/// [`Self::Uncertain`] ist das offen. Keine trägt Angaben des Hosts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostLinkError {
+    /// Es läuft kein Sitzungs-Host.
+    NoHost,
+    /// Der Host ist nicht lesbar oder antwortet nicht. Es wurde nichts
+    /// gesendet, das eine Wirkung hat.
+    Unavailable,
+    /// Der Chat ist unbekannt oder für diesen Mandanten nicht sichtbar.
+    NotFound,
+    /// Sicher abgelehnt, vor jeder Wirkung.
+    Refused,
+    /// Die Anfrage ist beantwortet, abgelaufen oder dem Host unbekannt.
+    Closed,
+    /// Gesendet, aber ohne lesbare Antwort. Nie erneut senden.
+    Uncertain,
+}
+
+impl std::fmt::Display for HostLinkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NoHost => "Es läuft kein Sitzungs-Host.",
+            Self::Unavailable => "Der Sitzungs-Host antwortet nicht.",
+            Self::NotFound => "Der Sitzungs-Host kennt diesen Chat nicht.",
+            Self::Refused => "Der Sitzungs-Host hat das abgelehnt.",
+            Self::Closed => "Die Anfrage ist nicht mehr offen.",
+            Self::Uncertain => "Es ist unklar, ob der Sitzungs-Host die Antwort gespeichert hat.",
+        })
+    }
+}
+
+impl std::error::Error for HostLinkError {}
+
+/// Eine offene Anfrage eines laufenden Chats.
+#[derive(Clone, PartialEq, Eq)]
+pub struct HostPendingRequest {
+    /// Kennung der Anfrage beim Host.
+    pub request: ItemId,
+    /// Der Chat, der wartet.
+    pub session: SessionId,
+    /// Kennung der Arbeit, die die Anfrage gestellt hat.
+    pub call_id: String,
+    /// Als wer dieser Server beim Host antwortet.
+    pub actor: ApprovalActor,
+    /// Zeitpunkt der Anfrage.
+    pub issued_at: Timestamp,
+    /// Danach nimmt der Host keine Antwort mehr an.
+    pub expires_at: Timestamp,
+    /// Voller Fragetext, angreiferkontrolliert.
+    pub summary: String,
+    /// Die Entscheidungen, die hier möglich sind.
+    pub decisions: Vec<ReviewDecision>,
+    /// Die Anfrage ist eine Frage, die eine Antwort im Chat braucht.
+    pub question: bool,
+}
+
+impl std::fmt::Debug for HostPendingRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Ohne Fragetext.
+        f.debug_struct("HostPendingRequest")
+            .field("request", &self.request)
+            .field("session", &self.session)
+            .field("decisions", &self.decisions)
+            .field("question", &self.question)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Die offenen Anfragen aller sichtbaren laufenden Chats.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostPending {
+    /// Gefundene Anfragen.
+    pub requests: Vec<HostPendingRequest>,
+    /// Mindestens ein Chat ließ sich nicht vollständig lesen.
+    pub incomplete: bool,
+    /// Chats, die gar nicht durchsucht wurden.
+    pub unsearched_chats: u64,
+}
+
+/// Eine menschliche Antwort auf genau eine Anfrage eines Chats.
+#[derive(Clone, PartialEq, Eq)]
+pub struct HostAnswer {
+    /// Der Chat, den der Mensch gesehen hat.
+    pub session: SessionId,
+    /// Die beantwortete Anfrage.
+    pub request: ItemId,
+    /// Die Entscheidung.
+    pub decision: ReviewDecision,
+    /// Optionaler Kommentar.
+    pub comment: Option<String>,
+}
+
+impl std::fmt::Debug for HostAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Ohne Kommentar.
+        f.debug_struct("HostAnswer")
+            .field("session", &self.session)
+            .field("request", &self.request)
+            .field("decision", &self.decision)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Wie der Host eine Antwort aufgenommen hat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostAnswerOutcome {
+    /// Gespeichert; `actor` ist die Identität, unter der der Host sie führt.
+    Resolved {
+        /// Wer für den Host entschieden hat.
+        actor: ApprovalActor,
+    },
+    /// Der Host hält diese Anfrage nicht; es wurde nichts gesendet.
+    NotHeld,
+}
+
+/// Ein Chat des Sitzungs-Hosts. Ohne `Debug`, weil der Titel Inhalt ist.
+#[derive(Clone, PartialEq, Eq)]
+pub struct HostChat {
+    /// Kennung des Chats.
+    pub id: SessionId,
+    /// Titel, falls vergeben.
+    pub title: Option<String>,
+    /// Zustandswort des Hosts, z. B. `running`.
+    pub state: String,
+    /// Letzte Änderung.
+    pub updated_at: Timestamp,
+}
+
+/// Agenten und Jobs eines Chats.
+#[derive(Clone, PartialEq)]
+pub enum HostGraph {
+    /// Dieser Host bietet sie nicht an.
+    Unsupported,
+    /// Das unveränderte JSON des Hosts.
+    Graph(serde_json::Value),
+}
+
+/// Die Chats des Hosts und, falls verlangt, der Graph eines davon.
+#[derive(Clone, PartialEq)]
+pub struct HostAgents {
+    /// Aktive Chats zuerst.
+    pub chats: Vec<HostChat>,
+    /// Es gibt weitere Chats.
+    pub chats_truncated: bool,
+    /// `None`: es wurde kein Chat genannt.
+    pub graph: Option<HostGraph>,
+}
+
+/// Verbindung dieses Servers zum laufenden Sitzungs-Host (siehe Moduldoku,
+/// Abschnitt „Laufende Chats: nur weiterreichen“).
+///
+/// # Description
+/// Wird bei der Komposition des Servers als `Arc<dyn SessionHostLink>` in die
+/// `ServiceMap` gelegt. Wer lesen oder antworten darf, prüft zuerst die
+/// Operation und danach der Host. `tenant` ist der Mandant des Aufrufers:
+/// Chats anderer Mandanten sind für ihn wie unbekannte.
+///
+/// # Concurrency
+/// `Send + Sync`; jede Methode darf nebenläufig aufgerufen werden.
+pub trait SessionHostLink: Send + Sync {
+    /// Ob Aufrufer dieser UID bedient werden: nur die UID des Servers selbst,
+    /// weil der Host ihn für jeden Aufrufer als diese Identität führt.
+    fn serves(&self, uid: u32) -> bool;
+
+    /// Liest die offenen Anfragen der sichtbaren Chats.
+    fn pending_approvals(&self, tenant: Option<TenantId>) -> HostFuture<'_, HostPending>;
+
+    /// Sendet eine Antwort höchstens einmal. Der Host setzt den Chat fort.
+    fn answer_approval(
+        &self,
+        tenant: Option<TenantId>,
+        answer: HostAnswer,
+    ) -> HostFuture<'_, HostAnswerOutcome>;
+
+    /// Liest die Chats und, mit `session`, Agenten und Jobs dieses Chats.
+    /// `after` ist die Revision, die der Aufrufer schon zeigt.
+    fn agents(
+        &self,
+        tenant: Option<TenantId>,
+        session: Option<SessionId>,
+        after: Option<String>,
+    ) -> HostFuture<'_, HostAgents>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        ApprovalActorResolver, ApprovalCaller, HistoryRead, PendingApprovalView, SecurityError,
-        SecurityHistory, StaticUidApprovalActorMap, list_pending_approvals, pending_approval,
-        resolve_approval,
+        ApprovalActorResolver, ApprovalCaller, HistoryRead, HostAnswer, HostPendingRequest,
+        PendingApprovalView, SecurityError, SecurityHistory, StaticUidApprovalActorMap,
+        list_pending_approvals, pending_approval, resolve_approval,
     };
     use crate::peer::PeerCredentials;
     use crate::test_support::{TestError, TestResult, ctx};
@@ -786,6 +991,31 @@ mod tests {
         ApprovalActor::Operator {
             id: "owner".to_owned(),
         }
+    }
+
+    /// Fragetext und Kommentar erscheinen in keiner Debug-Ausgabe.
+    #[test]
+    fn test_host_types_never_print_question_or_comment() {
+        let pending = HostPendingRequest {
+            request: ItemId::from_str("approval-1"),
+            session: SessionId::from_str("session-1"),
+            call_id: "work-1".to_owned(),
+            actor: owner(),
+            issued_at: issued_at(),
+            expires_at: issued_at(),
+            summary: "geheime Frage".to_owned(),
+            decisions: vec![ReviewDecision::Rejected],
+            question: true,
+        };
+        let answer = HostAnswer {
+            session: SessionId::from_str("session-1"),
+            request: ItemId::from_str("approval-1"),
+            decision: ReviewDecision::Rejected,
+            comment: Some("geheimer Kommentar".to_owned()),
+        };
+        let shown = format!("{pending:?} {answer:?}");
+        assert!(shown.contains("approval-1"));
+        assert!(!shown.contains("geheim"));
     }
 
     fn issue_pending(

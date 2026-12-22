@@ -25,6 +25,8 @@ export interface WebRouteDescriptor {
 }
 
 export const WEB_ROUTES: readonly WebRouteDescriptor[] = [
+  // Zeigt Agenten und Jobs eines laufenden Chats. Nur lesend.
+  { operation: "agents.graph", path: "/api/agents/graph", method: "POST", permission: "Observer", approval: "None" },
   // Analysiert den Workspace bottom-up über read-only Analyst-Kindagenten.
   { operation: "analyze", path: "/api/analyze", method: "POST", permission: "Operator", approval: "None" },
   // Listet alle offenen Genehmigungsanfragen. Autorisiert nichts.

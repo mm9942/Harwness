@@ -38,7 +38,7 @@ operator-command-shared-carrier = ["operator-command", "dep:harw-onion"]
 remote-workspace = ["onion"]
 remote-workspace-shared-carrier = ["remote-workspace", "dep:harw-onion"]
 # Typed Onion fleet client. The coordinator and publisher are separate.
-fleet = ["operator-command", "dep:harw-cloud-gateway", "dep:harw-onion", "dep:serde"]
+fleet = ["operator-command", "dep:harw-cloud-gateway", "dep:harw-onion"]
 # Rohe Erweiterungspunkte (eigene `ToolProvider`/`ContextProvider`/
 # `ModelProvider`, `secrets:`-Resolver). KEINE semver-Zusage.
 unstable-internals = ["dep:harw-provider-http"]
@@ -67,7 +67,7 @@ harw-tools = { path = "../harw-tools" }
 harw-types = { path = "../harw-types" }
 hex = { version = "0.4.3", optional = true }
 # Öffentlich: Werkzeug-Argumente/-Ergebnisse und Ereignis-Nutzdaten sind JSON.
-serde = { version = "1", features = ["derive"], optional = true }
+serde = { version = "1", features = ["derive"] }
 serde_json = { workspace = true }
 # `Stream`-Trait für `EventStream` (identisch zu `tokio_stream::Stream`).
 futures-core = "0.3.32"

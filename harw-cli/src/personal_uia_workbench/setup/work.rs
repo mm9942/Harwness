@@ -116,6 +116,7 @@ impl Source {
                         | Action::SetupHealth { .. }
                         | Action::Briefing { .. }
                         | Action::Reflect { .. }
+                        | Action::Survey { .. }
                 ),
                 revision: entry.revision,
                 approved_at: entry.approved_at,
@@ -162,7 +163,8 @@ fn outcome(observation: &Observation) -> ScheduledOutcome {
         Observation::Reminder
         | Observation::Measured(_)
         | Observation::Setup(_)
-        | Observation::Wake(_) => ScheduledOutcome::Completed,
+        | Observation::Wake(_)
+        | Observation::Research(_) => ScheduledOutcome::Completed,
         Observation::Unavailable(Gap::Timeout) => ScheduledOutcome::TimedOut,
         Observation::Unavailable(Gap::Interrupted) => ScheduledOutcome::Unknown,
         Observation::Unavailable(
@@ -173,8 +175,12 @@ fn outcome(observation: &Observation) -> ScheduledOutcome {
             | Gap::Unsupported
             | Gap::TooLarge
             | Gap::Stale
-            | Gap::Untrusted,
+            | Gap::Untrusted
+            | Gap::BudgetExhausted
+            | Gap::PendingDomain,
         ) => ScheduledOutcome::Failed,
+        // The result of one job is never a run.
+        Observation::Step(_) => ScheduledOutcome::Unknown,
     }
 }
 

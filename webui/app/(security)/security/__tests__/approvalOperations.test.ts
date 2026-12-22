@@ -200,6 +200,52 @@ describe("fetchPendingApprovals", () => {
     );
   });
 
+  it("liest die Angaben des Sitzungs-Hosts", async () => {
+    const hosted = {
+      ...ITEM,
+      summary: "Welche Datei?",
+      hosted: true,
+      decisions: ["rejected"],
+      expires_at: "2026-09-01T00:05:00Z",
+      question: true,
+    };
+    stubFetch(async () =>
+      answer({
+        pending: [hosted, { ...hosted, question: false }],
+        limit: 200,
+        host: { state: "running", complete: false, unsearched_chats: 3 },
+      }),
+    );
+    const result = await fetchPendingApprovals();
+    expect(result).toMatchObject({
+      status: "ok",
+      items: [
+        {
+          rationale: "Welche Datei?",
+          hosted: true,
+          decisions: ["rejected"],
+          expiresAt: "2026-09-01T00:05:00Z",
+          isQuestion: true,
+        },
+        { hosted: true },
+      ],
+      host: { state: "running", complete: false, unsearchedChats: 3 },
+    });
+    expect(result.status === "ok" && result.items[1]?.isQuestion).toBeUndefined();
+  });
+
+  it("liest einen Host ohne Zahlen als unbekannt, nicht als vollständig", async () => {
+    stubFetch(async () =>
+      answer({ pending: [], limit: 200, host: { state: "not_permitted" } }),
+    );
+    expect(await fetchPendingApprovals()).toEqual({
+      status: "ok",
+      items: [],
+      limit: 200,
+      host: { state: "not_permitted", complete: null, unsearchedChats: null },
+    });
+  });
+
   it("liefert eine leere Liste nur bei einer lesbaren leeren Antwort", async () => {
     stubFetch(async () => answer({ pending: [], limit: 200 }));
     expect(await fetchPendingApprovals()).toEqual({ status: "ok", items: [], limit: 200 });
@@ -214,6 +260,15 @@ describe("fetchPendingApprovals", () => {
     ["fehlende Kennung", { pending: [{ ...ITEM, request: undefined }], limit: 200 }],
     ["fremder Genehmigertyp", { pending: [{ ...ITEM, actor: { kind: "x" } }], limit: 200 }],
     ["Fragetext als Zahl", { pending: [{ ...ITEM, summary: 7 }], limit: 200 }],
+    ["unbekannte Entscheidung", { pending: [{ ...ITEM, decisions: ["later"] }], limit: 200 }],
+    ["Frist null", { pending: [{ ...ITEM, expires_at: null }], limit: 200 }],
+    ["Herkunft als Text", { pending: [{ ...ITEM, hosted: "ja" }], limit: 200 }],
+    ["unbekannter Hostzustand", { pending: [], limit: 200, host: { state: "x" } }],
+    ["Host null", { pending: [], limit: 200, host: null }],
+    [
+      "negative Chatzahl",
+      { pending: [], limit: 200, host: { state: "running", unsearched_chats: -1 } },
+    ],
   ])("meldet einen Fehler statt einer leeren Liste: %s", async (_, value) => {
     stubFetch(async () => answer(value));
     expect(await fetchPendingApprovals()).toEqual({

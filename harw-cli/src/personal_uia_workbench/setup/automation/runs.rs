@@ -6,12 +6,13 @@ use harw_knowledge::workbench::assistant::{
     Author, Note, NoteChange, NoteContent, Notebook, valid_text,
 };
 use harw_ops::workbench::agenda::{
-    Binding, Delta, Entry, Gap, Measurement, Notification, Observation, Run,
+    Binding, Delta, Entry, Gap, Measurement, Notification, Observation, ResearchState, Run,
 };
 use harw_protocol::uia::{
     ASSISTANT_RUNS_PAGE as PAGE, AssistantAutomationResult as Reply,
-    AssistantEvidenceState as Evidence, AssistantRunChange as Change,
-    AssistantRunGap as RecordedGap, AssistantRunOutcome as Outcome, AssistantRunRow as Row,
+    AssistantEvidenceState as Evidence, AssistantResearchFinding, AssistantResearchReport,
+    AssistantRunChange as Change, AssistantRunGap as RecordedGap, AssistantRunOutcome as Outcome,
+    AssistantRunRow as Row,
 };
 use harw_session_host::HostError;
 use harw_types::{ContentDigest, WorkId};
@@ -45,7 +46,7 @@ fn owned<'a>(
 fn undecided(run: &Run) -> bool {
     matches!(
         run.observation,
-        Observation::Reminder | Observation::Wake(_)
+        Observation::Reminder | Observation::Wake(_) | Observation::Research(_)
     ) && run.inbox == Notification::Pending
 }
 
@@ -83,6 +84,8 @@ fn recorded(gap: Gap) -> RecordedGap {
         Gap::Stale => RecordedGap::Stale,
         Gap::Untrusted => RecordedGap::Untrusted,
         Gap::Interrupted => RecordedGap::Interrupted,
+        Gap::BudgetExhausted => RecordedGap::BudgetExhausted,
+        Gap::PendingDomain => RecordedGap::PendingDomain,
     }
 }
 
@@ -106,6 +109,36 @@ fn saved<'a>(notes: &'a Notebook, run: &WorkId) -> Option<&'a Note> {
                 && !notebook::setup_note(note)
         })
         .min_by(|a, b| a.id.as_str().cmp(b.id.as_str()))
+}
+
+/// Findings of a topic research. None for every other run and a withdrawn one.
+fn report(run: &Run) -> Option<AssistantResearchReport> {
+    let Observation::Research(found) = &run.observation else {
+        return None;
+    };
+    if run.inbox == Notification::Withdrawn {
+        return None;
+    }
+    let mut gaps = Vec::new();
+    for row in &found.gaps {
+        let gap = recorded(row.gap);
+        if gaps.len() < 8 && !gaps.contains(&gap) {
+            gaps.push(gap);
+        }
+    }
+    Some(AssistantResearchReport {
+        partial: found.state == ResearchState::Partial,
+        findings: found
+            .findings
+            .iter()
+            .map(|row| AssistantResearchFinding {
+                text: row.text.clone(),
+                evidence: row.evidence.clone(),
+            })
+            .collect(),
+        gaps,
+        next_step: found.next_step.clone(),
+    })
 }
 
 /// The measured source counts here. The plan may have been edited since.
@@ -154,13 +187,28 @@ fn row(notes: &Notebook, run: &Run) -> Result<Row, HostError> {
             },
             Notification::Pending => return Err(HostError::Revoked),
         },
+        Observation::Research(found) => match run.delta {
+            Some(delta) => Outcome::Checked {
+                observed_at: run.completed_at,
+                change: change(delta),
+            },
+            // Nothing was read, which is not an unchanged topic.
+            None => Outcome::Unavailable {
+                gap: found
+                    .gaps
+                    .first()
+                    .map_or(RecordedGap::Unreachable, |row| recorded(row.gap)),
+            },
+        },
+        // The result of one job is never a run.
+        Observation::Step(_) => return Err(HostError::Revoked),
     };
     Ok(Row {
         work: run.work_id.clone(),
         due_at: run.reservation.due_at,
         completed_at: run.completed_at,
         outcome,
-        report: None,
+        report: report(run),
         saved_note: saved(notes, &run.work_id).map(|note| note.id.as_str().to_owned()),
     })
 }

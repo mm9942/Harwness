@@ -773,6 +773,7 @@ private fun LinkedKind.linkedLabel() = when (this) {
     LinkedKind.BRIEFING -> R.string.uia_notes_kind_briefing
     LinkedKind.REFLECT -> R.string.uia_notes_kind_reflect
     LinkedKind.GOAL_REVISIT -> R.string.uia_notes_kind_goal
+    LinkedKind.SURVEY -> R.string.uia_automation_kind_survey
 }
 
 private fun LinkedStatus.linkedLabel() = when (this) {

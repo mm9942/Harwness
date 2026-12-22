@@ -28,6 +28,12 @@
 // Fehlt der Text, ist er leer oder nicht lesbar, wüsste der Mensch nicht,
 // was er genehmigt. Die Fläche bietet dann ausschließlich „Ablehnen" an.
 //
+// # Anfragen laufender Chats
+// Sie hält der Sitzungs-Host. Er nennt die möglichen Entscheidungen; mehr
+// Knöpfe gibt es nicht. Eine Frage des Agenten braucht eine Antwort, für die
+// es hier kein Feld gibt; auch dann bleibt nur „Ablehnen". Wurde nicht alles
+// gelesen, sagt die Liste das und behauptet nie, es sei nichts offen.
+//
 // # Keine Entscheidung wird wiederholt
 // Nach einer übermittelten, geschlossenen oder ungewissen Entscheidung
 // verschwinden die Knöpfe. Weder Neuladen noch ein Zeitgeber sendet erneut.
@@ -50,6 +56,7 @@ import { DataBlock } from "@/components/ui/DataBlock";
 import { fetchPendingApprovals, submitApprovalDecision } from "../_lib/approvalOperations";
 import type {
   ApprovalActor,
+  ApprovalHostView,
   PendingApprovalsResult,
   PendingApprovalView,
   ReviewDecision,
@@ -179,7 +186,8 @@ function OutcomeNotice({ outcome }: { readonly outcome: Outcome }): JSX.Element 
  * # Description
  * Rendert Umkehrbarkeit, den vollen Text (über `DataBlock`), Kennungen,
  * gebundenen Genehmiger und die Entscheidungsknöpfe: drei mit lesbarem
- * Text, sonst nur „Ablehnen". Nach dem Absenden verschwinden die Knöpfe
+ * Text, sonst nur „Ablehnen", in beiden Fällen höchstens die von
+ * `view.decisions`. Nach dem Absenden verschwinden die Knöpfe
  * lokal, außer der Server hat die Entscheidung sicher abgelehnt
  * (`error`) — eine zweite Bestätigung derselben Anfrage weist
  * `harw-web`/`ApprovalStore::resolve` ohnehin serverseitig ab
@@ -237,7 +245,8 @@ export function ApprovalRequestPanel({
   // Unverändert, wenn etwas zu lesen ist; ein leerer Text ist keine Frage.
   const question =
     view.rationale !== null && view.rationale.trim().length > 0 ? view.rationale : null;
-  const decisions = question === null ? REJECT_ONLY : ALL_DECISIONS;
+  const offered = question === null || view.isQuestion === true ? REJECT_ONLY : ALL_DECISIONS;
+  const decisions = offered.filter((decision) => view.decisions?.includes(decision) ?? true);
 
   return (
     <section className="harw-approval-panel" aria-label="Genehmigungsanfrage">
@@ -260,12 +269,26 @@ export function ApprovalRequestPanel({
       <DataBlock label="Sitzung" value={view.record.session} />
       <DataBlock label="Gebundener Genehmiger" value={actorText(view.record.actor)} />
       <DataBlock label="Ausgestellt am" value={view.record.issuedAt} />
+      {view.expiresAt !== undefined ? (
+        <DataBlock label="Läuft ab am" value={view.expiresAt} />
+      ) : null}
+      {view.hosted === true ? <p>Aus einem laufenden Chat</p> : null}
 
       {outcome !== null ? (
         <OutcomeNotice outcome={outcome} />
+      ) : decisions.length === 0 ? (
+        <p role="note" data-testid="approval-no-decision">
+          Diese Anfrage lässt sich hier nicht beantworten. Bitte im Chat oder auf dem Telefon
+          antworten.
+        </p>
       ) : (
         <>
-          {question === null ? (
+          {view.isQuestion === true ? (
+            <p role="note" data-testid="approval-needs-answer">
+              Diese Frage braucht eine Antwort. Bitte im Chat oder auf dem Telefon antworten; hier
+              ist nur eine Ablehnung möglich.
+            </p>
+          ) : question === null ? (
             <p>Ohne lesbaren Fragetext ist nur eine Ablehnung möglich.</p>
           ) : null}
           <label className="harw-approval-comment-label" htmlFor={commentId}>
@@ -304,6 +327,47 @@ export function ApprovalRequestPanel({
   );
 }
 
+/** Ob Anfragen laufender Chats fehlen können. Ein älterer Server nennt keinen Host. */
+function mayMissRequests(host: ApprovalHostView | undefined): boolean {
+  return (
+    host !== undefined &&
+    (host.state === "unavailable" || host.state === "not_permitted" || host.complete === false)
+  );
+}
+
+/** Sagt, was über die Anfragen laufender Chats bekannt ist. */
+function HostNotice({ host }: { readonly host: ApprovalHostView }): JSX.Element | null {
+  switch (host.state) {
+    case "unavailable":
+      return (
+        <p role="alert" data-testid="approval-host-notice">
+          Der Sitzungs-Host antwortet nicht. Anfragen laufender Chats können fehlen.
+        </p>
+      );
+    case "not_permitted":
+      return (
+        <p role="note" data-testid="approval-host-notice">
+          Anfragen laufender Chats zeigt nur der lokale Zugang des Besitzers.
+        </p>
+      );
+    case "no_host":
+      return (
+        <p role="note" data-testid="approval-host-notice">
+          Es läuft kein Sitzungs-Host.
+        </p>
+      );
+    case "running":
+      return host.complete === false ? (
+        <p role="alert" data-testid="approval-host-notice">
+          Nicht alle Chats konnten geprüft werden; weitere Anfragen können offen sein.
+          {host.unsearchedChats !== null && host.unsearchedChats > 0
+            ? ` Nicht geprüfte Chats: ${host.unsearchedChats}.`
+            : null}
+        </p>
+      ) : null;
+  }
+}
+
 /** Zeigt das Ergebnis des letzten Ladens; `generation` zählt diese Ergebnisse. */
 function PendingApprovalList({
   result,
@@ -328,12 +392,16 @@ function PendingApprovalList({
         </div>
       );
     case "ok":
-      return result.items.length === 0 ? (
-        <p role="status" data-testid="approval-list-empty">
-          Keine offenen Genehmigungsanfragen
-        </p>
-      ) : (
+      return (
         <>
+          {result.host !== undefined ? <HostNotice host={result.host} /> : null}
+          {result.items.length === 0 ? (
+            <p role="status" data-testid="approval-list-empty">
+              {mayMissRequests(result.host)
+                ? "Keine Anfragen gefunden"
+                : "Keine offenen Genehmigungsanfragen"}
+            </p>
+          ) : null}
           {result.items.map((view) => (
             <ApprovalRequestPanel
               key={`${generation}:${view.record.session}:${view.record.request}`}
@@ -392,8 +460,8 @@ export function PendingApprovalsPanel(): JSX.Element {
     <section className="harw-approval-list" aria-label="Offene Genehmigungsanfragen">
       <h2>Offene Genehmigungsanfragen</h2>
       <p role="note">
-        Eine Anfrage kann nur ihr gebundener Genehmiger beantworten. Lehnt der
-        Server die Antwort hier ab, bitte im Chat oder auf dem Telefon antworten.
+        Anfragen laufender Chats beantwortet der Sitzungs-Host. Andere Anfragen
+        kann nur ihr gebundener Genehmiger beantworten.
       </p>
       <button
         type="button"

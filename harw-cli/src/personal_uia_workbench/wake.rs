@@ -521,6 +521,7 @@ fn recent(
             let text = match (&row.plan.action, &run.observation) {
                 (Action::Research { .. }, _) => checked("Source check", state, row, run),
                 (Action::SetupHealth { .. }, _) => checked("Local setup check", state, row, run),
+                (Action::Survey { .. }, _) => checked("Topic research", state, row, run),
                 (Action::Reminder, _) if shown => {
                     let Some(text) = row.source_text(&state.notes) else {
                         continue;

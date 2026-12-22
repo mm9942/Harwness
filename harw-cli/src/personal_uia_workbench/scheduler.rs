@@ -12,9 +12,13 @@ use std::{
 };
 
 use harw_fsutil::{ensure_owned_directory, open_dir_at};
-use harw_knowledge::workbench::assistant::Notebook;
+use harw_knowledge::workbench::{
+    assistant::Notebook,
+    topic::{HypothesisUpdate, TopicState},
+};
 use harw_ops::workbench::agenda::{
-    Action, Binding, Delta, Entry, Gap, MAX_ACTIVE, Notification, Observation, Run, Status,
+    Action, Binding, Delta, Entry, Gap, MAX_ACTIVE, Notification, Observation, Parked,
+    ResearchProgress, ResearchRun, ResearchStep, Run, Status, StepCharge, StepKind, StepSlot,
     WakeSource,
 };
 use harw_protocol::uia::{
@@ -36,7 +40,8 @@ use crate::{
         notices::{self, Writer},
     },
     personal_uia_policy::{
-        self, Bound, Budget, Decision, Demand, EffectivePolicy, Expiry, Reservation, Usage, Want,
+        self, Bound, Budget, Decision, Demand, EffectivePolicy, Expiry, Refusal, Reservation,
+        Usage, Want,
     },
     personal_uia_provision::{STORE, open_private},
     session_serve_remote::personal_uia::load_profile,
@@ -45,7 +50,10 @@ use crate::{
 use super::{
     Mount, Owner, Session, diagnosis, digest,
     jobs::{self, Attempt, Receipt, Step},
-    research::Started,
+    research::{
+        Started,
+        pipeline::{self, Call, Next, Reach},
+    },
     store::due_devices,
     unavailable, wake, with_owner,
 };
@@ -57,6 +65,9 @@ const RECURRING_RETRY: SignedDuration = SignedDuration::from_hours(7 * 24);
 /// Reserved wall time of one check, equal to the job budgets in `jobs.rs`.
 const RESEARCH_WALL: Duration = Duration::from_secs(45);
 const SETUP_WALL: Duration = Duration::from_secs(90);
+/// A topic research ends with what it has once no step succeeded for so long.
+/// This bounds one run and no permission.
+const RUN_LIMIT: SignedDuration = SignedDuration::from_hours(24);
 /// A pause holds a requested reminder no longer than until this close to its
 /// end. Then it still reaches the pull-only inbox instead of expiring.
 const LAST_CHANCE: SignedDuration = SignedDuration::from_hours(1);
@@ -216,6 +227,8 @@ enum Advance {
     Fetch(Attempt, Started, Charge),
     /// One model call, with everything it may use.
     Think(Attempt, Box<wake::Material>, Charge),
+    /// One step of a topic research, either a web request or a model call.
+    Research(Attempt, Box<Call>, Charge),
     Done(Option<Run>),
 }
 
@@ -224,10 +237,12 @@ struct Charge {
     pool: Option<Box<Permit>>,
     policy: Option<Box<Reservation>>,
     web_requests: u64,
-    /// Only for a wake. None is unknown and keeps the reservation.
+    /// Only for a model call. None is unknown and keeps the reservation.
     model_calls: Option<u64>,
     tokens: Option<u64>,
     thinks: bool,
+    /// Zero for the further steps of a topic research.
+    wakes: u64,
     started: Instant,
 }
 
@@ -240,6 +255,7 @@ impl Charge {
             model_calls: None,
             tokens: None,
             thinks: false,
+            wakes: 1,
             started: Instant::now(),
         }
     }
@@ -272,7 +288,7 @@ impl Charge {
             cost_micro_usd: (self.thinks && self.model_calls == Some(0)).then_some(0),
             wall_seconds: Some(whole_seconds(self.started.elapsed())),
             web_requests: Some(self.web_requests),
-            wakes: Some(1),
+            wakes: Some(self.wakes),
         }
     }
 
@@ -321,7 +337,7 @@ pub(super) async fn run_due(
             .filter(|row| row.binding == binding && selected.is_none_or(|id| &row.plan.id == id))
             .filter_map(|row| {
                 let wake = row.wake()?;
-                let slow = row.plan.research() || row.plan.thinks();
+                let slow = row.plan.research() || row.plan.thinks() || row.plan.surveys();
                 (wake <= now).then(|| (slow, wake, row.plan.id.clone()))
             })
             .collect::<Vec<_>>();
@@ -372,6 +388,20 @@ pub(super) async fn run_due(
                 charge.settle_check();
                 result
             }
+            Ok(Advance::Research(mut attempt, call, mut charge)) => {
+                slow_started = true;
+                let answer = call.run(home, &attempt).await;
+                if charge.thinks {
+                    attempt.tokens = answer.tokens.unwrap_or(0);
+                    charge.model_calls = answer.model_calls;
+                    charge.tokens = answer.tokens;
+                }
+                let result = with_owner(home, target, mount, |owner, session| {
+                    finish_step(owner, session, &id, &attempt, answer.step)
+                });
+                charge.settle_check();
+                result
+            }
             Err(reason) => Err(reason),
         };
         match result {
@@ -410,6 +440,25 @@ fn finish_wake(
     record(owner, session, id, receipt, deadline)
 }
 
+/// Record one step under the same authority it started with.
+fn finish_step(
+    owner: &Owner<'_>,
+    session: &mut Session<'_>,
+    id: &WorkId,
+    attempt: &Attempt,
+    step: ResearchStep,
+) -> Result<Option<Run>, HostError> {
+    let binding = owner.enrollment(session)?;
+    super::links::refresh(owner, session)?;
+    let row = authorized(owner, session, &binding, id)?;
+    if !row.source_live(&session.state.notes) || !row.plan.surveys() {
+        return Err(HostError::Revoked);
+    }
+    let deadline = row.plan.expires_at;
+    let receipt = jobs::complete(owner, row, attempt, Observation::Step(Box::new(step)))?;
+    record_step(owner, session, id, &binding, receipt, deadline)
+}
+
 fn authorized<'a>(
     owner: &Owner<'_>,
     session: &'a Session<'_>,
@@ -433,11 +482,21 @@ fn begin(owner: &Owner<'_>, session: &mut Session<'_>, id: &WorkId) -> Result<Ad
     let revoked = session.state.scheduling.iter().any(|grant| {
         grant.reminders.contains(id) && grant.config_revision != owner.record.config_revision
     });
-    if revoked || now >= expiry || !row.source_live(&session.state.notes) {
+    let topic = topic_state(row, &session.state.notes);
+    let closed = topic == Some(Some(TopicState::Closed));
+    if revoked
+        || now >= expiry
+        || !row.source_live(&session.state.notes)
+        || closed
+        || topic == Some(None)
+    {
         let status = if revoked {
             Status::Revoked
         } else if now >= expiry {
             Status::Expired
+        } else if closed && row.source_live(&session.state.notes) {
+            // The owner is done with the topic. Earlier results stay.
+            Status::Finished
         } else {
             Status::SourceChanged
         };
@@ -447,6 +506,7 @@ fn begin(owner: &Owner<'_>, session: &mut Session<'_>, id: &WorkId) -> Result<Ad
             .find_mut(id)
             .ok_or(HostError::NotFound)?;
         invalidate(owner, row, status)?;
+        session.state.agenda.settle_surveys();
         session.save(owner.grant.expires_at)?;
         return Ok(Advance::Done(None));
     }
@@ -465,8 +525,18 @@ fn begin(owner: &Owner<'_>, session: &mut Session<'_>, id: &WorkId) -> Result<Ad
         .find_mut(id)
         .ok_or(HostError::NotFound)?;
     invalidate(owner, row, Status::SourceChanged)?;
+    session.state.agenda.settle_surveys();
     session.save(owner.grant.expires_at)?;
     Ok(Advance::Done(None))
+}
+
+/// The state of the topic that a topic research belongs to. The inner None is
+/// a removed topic. The outer one is another kind of schedule.
+fn topic_state(row: &Entry, notes: &Notebook) -> Option<Option<TopicState>> {
+    let Action::Survey { topic, .. } = &row.plan.action else {
+        return None;
+    };
+    Some(notes.topics().get(topic).map(|topic| topic.state))
 }
 
 fn begin_current(
@@ -490,7 +560,9 @@ fn begin_current(
     let wall = match &row.plan.action {
         Action::Research { .. } => Some(RESEARCH_WALL),
         Action::SetupHealth { .. } => Some(SETUP_WALL),
-        Action::Briefing { .. } | Action::Reflect { .. } => Some(wake::WALL),
+        Action::Briefing { .. } | Action::Reflect { .. } | Action::Survey { .. } => {
+            Some(wake::WALL)
+        }
         Action::Reminder | Action::PersonaAnniversary { .. } => None,
     };
     // Held rows are not saved, so they stay due and use no daily web slot.
@@ -508,6 +580,9 @@ fn begin_current(
     // contact with the owner, which this switch does not hold.
     if !already_reserved && wall.is_some() && owner.catalog.work_intake(owner.record)?.paused {
         return Ok(Advance::Done(None));
+    }
+    if row.plan.surveys() {
+        return begin_survey(owner, session, id, binding, deadline, &policy);
     }
     // An owner limit in the policy replaces the default one.
     let limited = policy
@@ -559,7 +634,7 @@ fn begin_current(
             // occurrence stays due and uses no daily web slot.
             CheckBudget::Waiting => return Ok(Advance::Done(None)),
         }
-        match own_budget(owner, occurrence, wall, web_requests, thinks) {
+        match own_budget(owner, occurrence, wall, web_requests, thinks, charge.wakes) {
             Ok(Decision::Unmetered) => {}
             Ok(Decision::Granted(reservation)) => charge.policy = Some(Box::new(reservation)),
             Ok(Decision::Waiting(reason)) => {
@@ -600,6 +675,9 @@ fn allows_check(policy: &EffectivePolicy, row: &Entry, notes: &Notebook) -> bool
     if row.plan.thinks() {
         return wake::allowed(policy, row, notes);
     }
+    if row.plan.surveys() {
+        return pipeline::allowed(policy, row, notes);
+    }
     let Action::Research {
         url,
         term,
@@ -620,7 +698,11 @@ fn research_labels<'a>(row: &Entry, notes: &'a Notebook, term: &'a str) -> Vec<&
     let note = notes.resolve(&row.plan.source);
     note.and_then(|note| note.title.as_deref())
         .into_iter()
-        .chain(note.into_iter().flat_map(|note| &note.tags).map(String::as_str))
+        .chain(
+            note.into_iter()
+                .flat_map(|note| &note.tags)
+                .map(String::as_str),
+        )
         .chain([term])
         .collect()
 }
@@ -645,11 +727,12 @@ fn own_budget(
     wall: Duration,
     web_requests: u64,
     thinks: bool,
+    wakes: u64,
 ) -> Result<Decision, HostError> {
     let mut demand = Demand {
         wall_seconds: Bound::Known(whole_seconds(wall)),
         web_requests: Bound::Known(web_requests),
-        wakes: Bound::Known(1),
+        wakes: Bound::Known(wakes),
         ..Demand::default()
     };
     if thinks {
@@ -687,6 +770,561 @@ fn shared_budget(
     answer.map_err(HostError::Storage)
 }
 
+/// What the budgets say about one step of a topic research.
+enum Admission {
+    Granted(Charge),
+    /// The step stays due. True is the shared budget of all assistants.
+    Waiting(bool),
+    /// No room for this step in this run.
+    Exhausted,
+}
+
+/// Ask both budgets for one reserved step. The occurrence is the same before
+/// and after the calendar reservation and a restart.
+fn admit_step(
+    owner: &Owner<'_>,
+    progress: &ResearchProgress,
+    kind: StepKind,
+) -> Result<Admission, HostError> {
+    let occurrence = digest(&(
+        "harw.personal-uia.notebook.research-budget/v1",
+        owner.scope,
+        &progress.schedule,
+        progress.approval,
+        progress.due_at,
+        progress.steps,
+    ))?;
+    let thinks = kind.model();
+    let mut charge = if thinks {
+        Charge::wake()
+    } else {
+        Charge::new(1)
+    };
+    charge.wakes = u64::from(progress.steps == 0);
+    match shared_budget(owner, occurrence, wake::WALL, thinks)? {
+        CheckBudget::Unmetered => {}
+        CheckBudget::Reserved(permit) => charge.pool = Some(permit),
+        CheckBudget::Waiting => return Ok(Admission::Waiting(true)),
+    }
+    match own_budget(
+        owner,
+        occurrence,
+        wake::WALL,
+        charge.web_requests,
+        thinks,
+        charge.wakes,
+    ) {
+        Ok(Decision::Unmetered) => {}
+        Ok(Decision::Granted(reservation)) => charge.policy = Some(Box::new(reservation)),
+        Ok(Decision::Waiting(reason)) => {
+            tracing::debug!(%reason, "research step was not admitted");
+            charge.release();
+            return Ok(match reason {
+                Refusal::Spent | Refusal::NeverFits | Refusal::PriceUnknown => Admission::Exhausted,
+                Refusal::Busy
+                | Refusal::Paused
+                | Refusal::Scope
+                | Refusal::Mode
+                | Refusal::Unreadable => Admission::Waiting(false),
+            });
+        }
+        Err(error) => {
+            charge.release();
+            return Err(error);
+        }
+    }
+    Ok(Admission::Granted(charge))
+}
+
+/// Start at most one step of a topic research. The caller checked the owner,
+/// the note, the policy and the pause of new work. Nothing is saved while the
+/// step stays due, except that the run waited for a budget.
+fn begin_survey(
+    owner: &Owner<'_>,
+    session: &mut Session<'_>,
+    id: &WorkId,
+    binding: &Binding,
+    deadline: Timestamp,
+    policy: &EffectivePolicy,
+) -> Result<Advance, HostError> {
+    let now = Timestamp::now();
+    let row = authorized(owner, session, binding, id)?;
+    let until = row.plan.expires_at.min(owner.grant.expires_at);
+    let reserved = row.reservation.is_some();
+    let started = session.state.agenda.survey(id).cloned();
+    let mut progress = match (started, row.next_due) {
+        (Some(progress), _) => progress,
+        (None, Some(due_at)) if !reserved => {
+            ResearchProgress::new(id.clone(), row.approval, due_at, now)
+        }
+        _ => return Err(unavailable()),
+    };
+    let reach = Reach::read(owner, session, policy, id)?;
+    let access = |host: &str| reach.access(host);
+    if reserved {
+        // The step before a restart. Its job says whether it already ran.
+        let kind = progress.running.ok_or_else(unavailable)?;
+        let budget = match admit_step(owner, &progress, kind)? {
+            Admission::Granted(charge) => {
+                return start_step(owner, session, id, binding, deadline, &reach, kind, charge);
+            }
+            Admission::Waiting(budget) => budget,
+            Admission::Exhausted => true,
+        };
+        let row = authorized(owner, session, binding, id)?.clone();
+        if jobs::claimed(owner, &row)? {
+            // A claimed job never starts again, so its result needs no budget.
+            let charge = Charge::new(0);
+            return start_step(owner, session, id, binding, deadline, &reach, kind, charge);
+        }
+        if now.duration_since(progress.last_step_at) <= RUN_LIMIT {
+            return Ok(Advance::Done(None));
+        }
+        // Nothing was sent for this step. Give it up, so that the run can end.
+        let reservation = row.reservation.ok_or_else(unavailable)?;
+        session
+            .state
+            .agenda
+            .end_step(id, reservation)
+            .map_err(super::denied)?;
+        progress.running = None;
+        progress.waited |= budget;
+        store_survey(session, &progress)?;
+        session.save(until)?;
+        // Without its reservation no later pass opens this job. A crash before
+        // the cancellation only leaves an unclaimed one behind.
+        jobs::cancel(owner, &row)?;
+    }
+    if let Some(parked) = &progress.parked {
+        if now < parked.until {
+            return ask_owner(owner, session, id).map(|()| Advance::Done(None));
+        }
+        pipeline::expire(&mut progress);
+        progress.last_step_at = now;
+        store_survey(session, &progress)?;
+        session.save(until)?;
+    }
+    let first = progress.steps == 0;
+    if !first && now.duration_since(progress.last_step_at) > RUN_LIMIT {
+        progress.miss(
+            if progress.waited {
+                Gap::BudgetExhausted
+            } else {
+                Gap::Interrupted
+            },
+            None,
+        );
+        // The time is over. That is no missing decision about a website.
+        progress.web_closed = true;
+        return conclude(owner, session, id, binding, progress, &access, deadline)
+            .map(Advance::Done);
+    }
+    // An owner limit in the policy replaces the default one.
+    let limited = policy
+        .stored
+        .as_ref()
+        .is_some_and(|policy| policy.settings.budget.wakes.is_some());
+    // Each round either starts a step, ends the run or rules something out.
+    loop {
+        pipeline::screen(&mut progress, &access);
+        let kind = match pipeline::next_step(&progress, &access) {
+            Next::Step(kind) => kind,
+            Next::Finish => {
+                return conclude(owner, session, id, binding, progress, &access, deadline)
+                    .map(Advance::Done);
+            }
+            Next::Park(hosts) => {
+                if park(owner, session, id, &mut progress, &hosts, now)? {
+                    session.save(until)?;
+                    return ask_owner(owner, session, id).map(|()| Advance::Done(None));
+                }
+                // No time is left for an answer.
+                for host in &hosts {
+                    pipeline::skip_host(&mut progress, host, Gap::PendingDomain);
+                }
+                continue;
+            }
+        };
+        let agenda = &mut session.state.agenda;
+        // A plan without room for the findings would be wasted.
+        if kind == StepKind::Plan && !limited && !agenda.wakes_free(now, 2) {
+            return Ok(Advance::Done(None));
+        }
+        let before = agenda.clone();
+        let charge = if kind.model() {
+            StepCharge::Wake { limited }
+        } else {
+            StepCharge::Web
+        };
+        let slot = agenda
+            .reserve_step(id, binding, &session.state.notes, now, charge)
+            .map_err(super::denied)?;
+        let admission = match slot {
+            StepSlot::Reserved(_) => admit_step(owner, &progress, kind)?,
+            StepSlot::NotDue => return Ok(Advance::Done(None)),
+            StepSlot::Spent => Admission::Exhausted,
+        };
+        let charge = match admission {
+            Admission::Granted(charge) => charge,
+            Admission::Waiting(budget) => {
+                session.state.agenda = before;
+                if !first && budget && !progress.waited {
+                    progress.waited = true;
+                    store_survey(session, &progress)?;
+                    session.save(until)?;
+                }
+                return Ok(Advance::Done(None));
+            }
+            Admission::Exhausted => {
+                session.state.agenda = before;
+                if first {
+                    return Ok(Advance::Done(None));
+                }
+                if kind.model() {
+                    progress.model_closed = true;
+                } else {
+                    progress.web_closed = true;
+                }
+                progress.miss(Gap::BudgetExhausted, None);
+                continue;
+            }
+        };
+        progress.running = Some(kind);
+        progress.last_reserved_at = Some(now);
+        // Persist the step, its slot and the progress before the job outbox.
+        let saved = store_survey(session, &progress).and_then(|()| session.save(until));
+        if let Err(error) = saved {
+            charge.release();
+            return Err(error);
+        }
+        return start_step(owner, session, id, binding, deadline, &reach, kind, charge);
+    }
+}
+
+fn store_survey(session: &mut Session<'_>, progress: &ResearchProgress) -> Result<(), HostError> {
+    session
+        .state
+        .agenda
+        .set_survey(progress.clone())
+        .map_err(super::denied)
+}
+
+/// Hand the reserved step to its job. A job that ran before only returns its
+/// result.
+#[allow(clippy::too_many_arguments)]
+fn start_step(
+    owner: &Owner<'_>,
+    session: &mut Session<'_>,
+    id: &WorkId,
+    binding: &Binding,
+    deadline: Timestamp,
+    reach: &Reach,
+    kind: StepKind,
+    charge: Charge,
+) -> Result<Advance, HostError> {
+    let mut attempted = false;
+    let claimed = claim_step(
+        owner,
+        session,
+        id,
+        binding,
+        deadline,
+        reach,
+        kind,
+        &mut attempted,
+    );
+    let done = match claimed {
+        Ok(Claimed::Call(attempt, call)) => return Ok(Advance::Research(attempt, call, charge)),
+        Ok(Claimed::Done(run)) => Ok(Advance::Done(run)),
+        Err(error) => Err(error),
+    };
+    if attempted {
+        charge.settle_check();
+    } else {
+        charge.release();
+    }
+    done
+}
+
+enum Claimed {
+    Call(Attempt, Box<Call>),
+    Done(Option<Run>),
+}
+
+/// `attempted` stays false only if this pass certainly claimed no job.
+#[allow(clippy::too_many_arguments)]
+fn claim_step(
+    owner: &Owner<'_>,
+    session: &mut Session<'_>,
+    id: &WorkId,
+    binding: &Binding,
+    deadline: Timestamp,
+    reach: &Reach,
+    kind: StepKind,
+    attempted: &mut bool,
+) -> Result<Claimed, HostError> {
+    let progress = session.state.agenda.survey(id).ok_or_else(unavailable)?;
+    let prepared = pipeline::prepare(owner, session, progress, kind, reach)?;
+    let row = authorized(owner, session, binding, id)?;
+    match jobs::begin_step(
+        owner,
+        row,
+        kind.model(),
+        || prepared.start(owner),
+        attempted,
+    )? {
+        Step::Research(attempt, call) => Ok(Claimed::Call(attempt, call)),
+        Step::Waiting => Ok(Claimed::Done(None)),
+        Step::Cancelled => {
+            let row = session
+                .state
+                .agenda
+                .find_mut(id)
+                .ok_or(HostError::NotFound)?;
+            row.stop(Status::Cancelled);
+            session.state.agenda.settle_surveys();
+            session.save(owner.grant.expires_at)?;
+            Ok(Claimed::Done(None))
+        }
+        Step::Committed(receipt) => {
+            record_step(owner, session, id, binding, receipt, deadline).map(Claimed::Done)
+        }
+        Step::Fetch(..) | Step::Think(_) => Err(HostError::Revoked),
+    }
+}
+
+/// Add the result of one step to the progress. A crash before this save finds
+/// the finished job again and starts nothing twice.
+fn record_step(
+    owner: &Owner<'_>,
+    session: &mut Session<'_>,
+    id: &WorkId,
+    binding: &Binding,
+    receipt: Receipt,
+    deadline: Timestamp,
+) -> Result<Option<Run>, HostError> {
+    let agenda = &session.state.agenda;
+    let row = agenda.find(id).ok_or(HostError::NotFound)?;
+    let Action::Survey { search_host, .. } = &row.plan.action else {
+        return Err(HostError::Revoked);
+    };
+    let until = row.plan.expires_at.min(owner.grant.expires_at);
+    let reservation = row.reservation.ok_or_else(unavailable)?;
+    let mut progress = agenda.survey(id).cloned().ok_or_else(unavailable)?;
+    let kind = progress.running.take().ok_or_else(unavailable)?;
+    let step = match receipt.observation {
+        Observation::Step(step) => *step,
+        // The attempt was lost. Its use is unknown.
+        Observation::Unavailable(gap) => ResearchStep::Failed {
+            model: kind.model(),
+            gap,
+            tokens: None,
+        },
+        _ => return Err(HostError::Revoked),
+    };
+    pipeline::apply(&mut progress, kind, step, search_host);
+    progress.steps = progress.steps.saturating_add(1);
+    progress.last_work = Some(receipt.work_id);
+    progress.last_step_at = Timestamp::now();
+    progress.waited = false;
+    session
+        .state
+        .agenda
+        .end_step(id, reservation)
+        .map_err(super::denied)?;
+    store_survey(session, &progress)?;
+    session.save(until)?;
+    let policy = personal_uia_policy::current(owner.catalog, owner.record);
+    let reach = Reach::read(owner, session, &policy, id)?;
+    let access = |host: &str| reach.access(host);
+    pipeline::screen(&mut progress, &access);
+    if pipeline::next_step(&progress, &access) != Next::Finish {
+        return Ok(None);
+    }
+    conclude(owner, session, id, binding, progress, &access, deadline)
+}
+
+/// Turn the progress into the one result of this date. Suggested statuses,
+/// the result and the end of the progress are one save. None is a clock that
+/// has not passed the last step yet, so the end stays due.
+fn conclude(
+    owner: &Owner<'_>,
+    session: &mut Session<'_>,
+    id: &WorkId,
+    binding: &Binding,
+    progress: ResearchProgress,
+    access: &dyn Fn(&str) -> pipeline::Access,
+    deadline: Timestamp,
+) -> Result<Option<Run>, HostError> {
+    let row = authorized(owner, session, binding, id)?;
+    let Action::Survey { topic, .. } = &row.plan.action else {
+        return Err(HostError::Revoked);
+    };
+    let topic = topic.clone();
+    let now = Timestamp::now();
+    let state = &mut session.state;
+    if !state
+        .agenda
+        .conclude(id, binding, &state.notes, now)
+        .map_err(super::denied)?
+    {
+        return Ok(None);
+    }
+    let work_id = match &progress.last_work {
+        Some(work) => work.clone(),
+        None => {
+            let key = digest(&(
+                "harw.personal-uia.notebook.research-end/v1",
+                owner.scope,
+                id,
+                progress.approval,
+                progress.due_at,
+            ))?;
+            WorkId::from_str(format!("research-{key}"))
+        }
+    };
+    let mut result = pipeline::outcome(progress, access);
+    if let Ok(run) = &mut result {
+        suggest(&mut state.notes, &topic, run, &work_id, now);
+        let title = state
+            .notes
+            .topics()
+            .get(&topic)
+            .map(|topic| topic.title.as_str())
+            .ok_or(HostError::Revoked)?;
+        let text = pipeline::message(pipeline::language(owner.home), title, run);
+        run.message = Some(text);
+        if !run.valid() {
+            // Nothing unreadable reaches the inbox or blocks the next date.
+            run.forget();
+        }
+    }
+    state.agenda.drop_survey(id);
+    let receipt = Receipt {
+        work_id,
+        completed_at: now,
+        observation: pipeline::observation(result),
+    };
+    record(owner, session, id, receipt, deadline).map(Some)
+}
+
+/// Store the suggested statuses in the topic. The owner still decides about
+/// each of them. A refused suggestion does not fail the run.
+fn suggest(
+    notes: &mut Notebook,
+    topic: &WorkId,
+    run: &mut ResearchRun,
+    work: &WorkId,
+    now: Timestamp,
+) {
+    let mut revision = notes.topic_for_run(topic).map(|topic| topic.revision);
+    for row in &mut run.hypothesis_updates {
+        let update = HypothesisUpdate {
+            hypothesis: row.hypothesis.clone(),
+            status: row.status,
+            reason: row.reason.clone(),
+            source_work: work.clone(),
+        };
+        let receipt =
+            revision.and_then(|expected| notes.propose_update(topic, expected, update, now).ok());
+        match receipt {
+            Some(receipt) => revision = Some(receipt.current_revision),
+            None => row.refused = true,
+        }
+    }
+}
+
+/// Note the question about these hosts in the progress. False if the next date
+/// or the end of the approval is too close for an answer.
+fn park(
+    owner: &Owner<'_>,
+    session: &mut Session<'_>,
+    id: &WorkId,
+    progress: &mut ResearchProgress,
+    hosts: &[String],
+    now: Timestamp,
+) -> Result<bool, HostError> {
+    let state = &session.state;
+    let Some(until) = state.agenda.park_limit(id, now) else {
+        return Ok(false);
+    };
+    let row = state.agenda.find(id).ok_or(HostError::NotFound)?;
+    let Action::Survey { topic, .. } = &row.plan.action else {
+        return Err(HostError::Revoked);
+    };
+    let title = state
+        .notes
+        .topics()
+        .get(topic)
+        .map(|topic| topic.title.as_str())
+        .ok_or(HostError::Revoked)?;
+    let mut hosts = hosts.to_vec();
+    hosts.sort();
+    // A second question of the same run is another notice.
+    let key = digest(&(
+        "harw.personal-uia.notebook.research-question/v1",
+        owner.scope,
+        id,
+        progress.approval,
+        progress.due_at,
+        progress.asked,
+        &hosts,
+    ))?;
+    let message = pipeline::question(pipeline::language(owner.home), title, &hosts);
+    progress.asked = progress
+        .asked
+        .saturating_add(u8::try_from(hosts.len()).unwrap_or(u8::MAX));
+    progress.parked = Some(Parked {
+        hosts,
+        decided: Vec::new(),
+        message,
+        notice: WorkId::from_str(format!("question-{key}")),
+        asked: false,
+        created_at: now,
+        until,
+    });
+    store_survey(session, progress)?;
+    Ok(true)
+}
+
+/// Publish the stored question and wait. A retry repeats the same notice, and
+/// quiet hours hold it like every other notice of a check.
+fn ask_owner(owner: &Owner<'_>, session: &mut Session<'_>, id: &WorkId) -> Result<(), HostError> {
+    let agenda = &session.state.agenda;
+    let row = agenda.find(id).ok_or(HostError::NotFound)?;
+    let until = row.plan.expires_at.min(owner.grant.expires_at);
+    let parked = agenda
+        .survey(id)
+        .and_then(|progress| progress.parked.as_ref())
+        .ok_or_else(unavailable)?;
+    if !parked.asked {
+        if row.plan.quiet_until(Timestamp::now()).is_some() {
+            return Ok(());
+        }
+        owner.require_live(until)?;
+        notices::enqueue(
+            &Writer {
+                dir: owner.dir,
+                record: owner.record,
+                member: owner.target.member(),
+                grant_revision: owner.grant.revision,
+                due: None,
+                created_at: parked.created_at,
+                retry_until: parked.until.min(until),
+            },
+            AssistantNoticeKind::Proposal,
+            &parked.notice,
+            Some(AssistantNoticeSource::Schedule {
+                id: id.as_str().to_owned(),
+            }),
+            &parked.message,
+            Some(parked.until),
+        )?;
+    }
+    session.state.agenda.park(id).map_err(super::denied)?;
+    session.save(until)
+}
+
 /// `attempted` stays false only if this pass certainly claimed no job.
 fn dispatch(
     owner: &Owner<'_>,
@@ -713,6 +1351,8 @@ fn dispatch(
             }
         },
         Step::Fetch(attempt, request) => Ok(Advance::Fetch(attempt, request, Charge::new(1))),
+        // Only `begin_survey` starts the steps of a topic research.
+        Step::Research(..) => Err(HostError::Revoked),
         Step::Cancelled => {
             let row = session
                 .state
@@ -780,7 +1420,7 @@ fn pending(row: &mut Entry) -> Result<&mut Run, HostError> {
 /// its own write path so that retries of stored rows still match.
 fn checked_kind(action: &Action) -> Option<AssistantNoticeKind> {
     match action {
-        Action::Research { .. } => Some(AssistantNoticeKind::Research),
+        Action::Research { .. } | Action::Survey { .. } => Some(AssistantNoticeKind::Research),
         Action::SetupHealth { .. } => Some(AssistantNoticeKind::Watch),
         Action::Briefing { .. } | Action::Reflect { .. } => Some(AssistantNoticeKind::Briefing),
         Action::Reminder | Action::PersonaAnniversary { .. } => None,
@@ -836,13 +1476,28 @@ fn deliver(
             return Ok(result);
         }
     }
+    let gone = topic_state(
+        session.state.agenda.find(id).ok_or(HostError::NotFound)?,
+        &session.state.notes,
+    ) == Some(None);
     let row = session
         .state
         .agenda
         .find_mut(id)
         .ok_or(HostError::NotFound)?;
+    let run = pending(row)?;
+    if let Observation::Research(result) = &mut run.observation
+        && (gone || result.message.is_none())
+    {
+        run.inbox = Notification::Suppressed;
+        result.forget();
+        let result = run.clone();
+        row.release_source();
+        session.save(deadline)?;
+        return Ok(result);
+    }
     if row.plan.recurrence.is_some()
-        && (matches!(row.plan.action, Action::Reminder) || row.plan.thinks())
+        && (matches!(row.plan.action, Action::Reminder) || row.plan.thinks() || row.plan.surveys())
     {
         let run = pending(row)?;
         let until = run
@@ -894,6 +1549,10 @@ fn deliver(
         // Rendered once with the result, so a retry repeats the same bytes.
         Action::Briefing { .. } | Action::Reflect { .. } => match &run.observation {
             Observation::Wake(result) => result.message.clone().ok_or(HostError::Revoked)?,
+            _ => return Err(HostError::Revoked),
+        },
+        Action::Survey { .. } => match &run.observation {
+            Observation::Research(result) => result.message.clone().ok_or(HostError::Revoked)?,
             _ => return Err(HostError::Revoked),
         },
         _ => return Err(HostError::Revoked),
@@ -1110,7 +1769,8 @@ fn tellable(row: &Entry, now: Timestamp) -> Option<&Run> {
         Action::Reminder
         | Action::PersonaAnniversary { .. }
         | Action::SetupHealth { .. }
-        | Action::Briefing { .. } => return None,
+        | Action::Briefing { .. }
+        | Action::Survey { .. } => return None,
     };
     (run.inbox == Notification::Published
         && run.completed_at <= now
@@ -1168,7 +1828,10 @@ impl Expiry<'_> {
 /// result is over age.
 fn expired_check(row: &Entry, before: Timestamp, now: Timestamp) -> bool {
     let ended = match &row.plan.action {
-        Action::Research { .. } | Action::Briefing { .. } | Action::Reflect { .. } => true,
+        Action::Research { .. }
+        | Action::Briefing { .. }
+        | Action::Reflect { .. }
+        | Action::Survey { .. } => true,
         Action::SetupHealth { .. } => now >= row.plan.expires_at,
         Action::Reminder | Action::PersonaAnniversary { .. } => false,
     };
@@ -1204,10 +1867,7 @@ mod tests {
                 ..PersonalUiaPolicy::default()
             }),
         };
-        let (long, short) = (
-            SignedDuration::from_hours(2),
-            SignedDuration::from_mins(59),
-        );
+        let (long, short) = (SignedDuration::from_hours(2), SignedDuration::from_mins(59));
         assert!(holds_reminder(&policy(true), long));
         assert!(!holds_reminder(&policy(true), short));
         assert!(!holds_reminder(&policy(false), long));
@@ -1250,6 +1910,15 @@ mod tests {
                 processor,
             },
         ]
+    }
+
+    fn survey() -> TestResult<Action> {
+        Ok(Action::Survey {
+            topic: WorkId::try_from_str("offers")?,
+            search_host: "search.example.org".into(),
+            processor: ContentDigest::of(b"route"),
+            only_changes: false,
+        })
     }
 
     /// Ended at `expires_at`, with one published result.
@@ -1314,6 +1983,82 @@ mod tests {
         (wake.model_calls, wake.tokens) = (Some(1), None);
         assert_eq!(spent(&wake), (Some(1), None, None));
         assert_eq!(spent(&Charge::new(1)), (None, None, None));
+    }
+
+    #[test]
+    fn only_the_first_step_of_a_research_counts_as_a_wake() {
+        assert_eq!(Charge::new(1).usage().wakes, Some(1));
+        let mut later = Charge::wake();
+        later.wakes = 0;
+        assert_eq!(later.usage().wakes, Some(0));
+        assert_eq!(later.usage().model_calls, Some(0));
+    }
+
+    #[test]
+    fn a_research_needs_its_active_topic_and_the_research_switch() -> TestResult {
+        use harw_knowledge::workbench::topic::{TopicChange, TopicContent};
+
+        let policy = |change: fn(&mut PersonalUiaPolicy)| {
+            let mut policy = PersonalUiaPolicy {
+                revision: 1,
+                ..PersonalUiaPolicy::default()
+            };
+            change(&mut policy);
+            EffectivePolicy {
+                status: AssistantPolicyStatus::Stored,
+                stored: Some(policy),
+            }
+        };
+        let now = Timestamp::now();
+        let row = ended(survey()?, now, now)?;
+        let mut notes = Notebook::new(AssistantScope::from_catalog_digest(ContentDigest::of(
+            b"scope",
+        )));
+        let open = policy(|_| {});
+        assert_eq!(topic_state(&row, &notes), Some(None));
+        assert!(!allows_check(&open, &row, &notes));
+        let topic = WorkId::try_from_str("offers")?;
+        let mut change = |expected, change| {
+            notes
+                .change_topic(&topic, expected, change, now)
+                .map(|receipt| (receipt.current_revision, notes.clone()))
+                .map_err(|error| format!("{error:?}"))
+        };
+        let content = TopicContent {
+            title: "Offers".into(),
+            objective: "Find the best one".into(),
+            questions: Vec::new(),
+            hypotheses: Vec::new(),
+            baseline: None,
+            gaps: Vec::new(),
+            next_review_at: None,
+            stopping: Vec::new(),
+        };
+        let (revision, active) = change(0, TopicChange::Save { content })?;
+        assert!(allows_check(&open, &row, &active));
+        assert!(!allows_check(
+            &policy(|policy| policy.paused = true),
+            &row,
+            &active
+        ));
+        let suggest = policy(|policy| {
+            policy.settings.research = harw_protocol::uia::AssistantResearchMode::SuggestOnly;
+        });
+        assert!(!allows_check(&suggest, &row, &active));
+        // The title of the topic is a label. A source list holds no step back,
+        // because it decides about each website.
+        let listed = policy(|policy| {
+            policy.settings.topics = Some(vec!["offers".into()]);
+            policy.settings.sources = Some(Vec::new());
+        });
+        assert!(allows_check(&listed, &row, &active));
+        let elsewhere = policy(|policy| policy.settings.topics = Some(vec!["garden".into()]));
+        assert!(!allows_check(&elsewhere, &row, &active));
+        let state = TopicState::Closed;
+        let (_, closed) = change(revision, TopicChange::SetState { state })?;
+        assert!(!allows_check(&open, &row, &closed));
+        assert_eq!(topic_state(&row, &closed), Some(Some(TopicState::Closed)));
+        Ok(())
     }
 
     #[test]
@@ -1442,14 +2187,18 @@ mod tests {
         let done = ended(research(None), old, old)?;
         assert!(expired(&done));
         assert!(expired(&ended(setup(), old, old)?));
-        for action in wakes() {
+        for action in wakes().into_iter().chain([survey()?]) {
             assert!(expired(&ended(action, Timestamp::MAX, old)?));
         }
         assert!(!expired(&ended(setup(), Timestamp::MAX, old)?));
         assert!(!expired(&ended(Action::Reminder, old, old)?));
         assert!(!expired(&ended(research(None), old, ago(24)?)?));
         // A command from the last two days could still be repeated.
-        assert!(!expired_check(&ended(research(None), old, ago(24)?)?, now, now));
+        assert!(!expired_check(
+            &ended(research(None), old, ago(24)?)?,
+            now,
+            now
+        ));
 
         let mut active = done.clone();
         active.status = Status::Paused;
@@ -1464,7 +2213,7 @@ mod tests {
     }
 
     #[test]
-    fn only_checked_results_leave_the_reminder_path() {
+    fn only_checked_results_leave_the_reminder_path() -> TestResult {
         let research = Action::Research {
             url: "https://example.org/".into(),
             term: "fixture".into(),
@@ -1491,7 +2240,12 @@ mod tests {
         }
         assert_eq!(checked_kind(&research), Some(AssistantNoticeKind::Research));
         assert_eq!(checked_kind(&setup), Some(AssistantNoticeKind::Watch));
+        assert_eq!(
+            checked_kind(&survey()?),
+            Some(AssistantNoticeKind::Research)
+        );
         assert_eq!(checked_kind(&Action::Reminder), None);
         assert_eq!(checked_kind(&anniversary), None);
+        Ok(())
     }
 }

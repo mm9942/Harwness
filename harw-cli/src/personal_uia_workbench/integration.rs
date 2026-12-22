@@ -9,8 +9,8 @@ fn idle_host(owner: &OwnerFixture) -> TestResult<Arc<harw_session_host::SessionH
     Ok(Arc::new(harw_session_host::SessionHost::open(
         harw_session_host::HostConfig::new(owner.home.join("idle-host")),
         Arc::new(crate::session_serve_remote::personal_uia::NoOrdinaryTurns),
-        Arc::new(harw_session_host::MemoryTranscripts::new()),
-        Arc::new(harw_session_host::MemoryApprovals::new()),
+        Arc::new(harw_session_host::replay::MemoryTranscripts::new()),
+        Arc::new(harw_session_host::approvals::MemoryApprovals::new()),
     )?))
 }
 

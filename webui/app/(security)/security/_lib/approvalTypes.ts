@@ -73,6 +73,26 @@ export interface PendingApprovalView {
   readonly rationale: string | null;
   /** Ein Text ist gespeichert, aber nicht lesbar (nur mit `rationale: null`). */
   readonly rationaleUnreadable?: true;
+  /** Der Sitzungs-Host hält diese Anfrage; sie gehört zu einem laufenden Chat. */
+  readonly hosted?: true;
+  /** Nur diese Entscheidungen sind möglich. Fehlt die Angabe, sind es alle. */
+  readonly decisions?: readonly ReviewDecision[];
+  /** Danach nimmt der Sitzungs-Host keine Antwort mehr an. */
+  readonly expiresAt?: string;
+  /** Die Anfrage ist eine Frage, die eine Antwort im Chat braucht. */
+  readonly isQuestion?: true;
+}
+
+/**
+ * Was die Liste über den Sitzungs-Host sagt.
+ *
+ * `complete` und `unsearchedChats` sind `null`, wenn sie nicht bekannt sind —
+ * nie `true` oder 0.
+ */
+export interface ApprovalHostView {
+  readonly state: "running" | "no_host" | "unavailable" | "not_permitted";
+  readonly complete: boolean | null;
+  readonly unsearchedChats: number | null;
 }
 
 /** Aufgelöste Anfrage, so wie `approval.resolve` sie bestätigt. */
@@ -110,4 +130,6 @@ export type PendingApprovalsResult =
       readonly items: readonly PendingApprovalView[];
       /** Mehr Anfragen liefert der Server nicht auf einmal. */
       readonly limit: number;
+      /** Fehlt bei einem Server, der keinen Sitzungs-Host kennt. */
+      readonly host?: ApprovalHostView;
     };

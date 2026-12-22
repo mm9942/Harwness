@@ -137,7 +137,8 @@ impl ResearchStep {
                     && queries.iter().all(ResearchQuery::valid)
             }
             Self::Hits { urls } => {
-                urls.len() <= MAX_HITS && urls.iter().all(|url| valid_text(url, MAX_HIT_BYTES, false))
+                urls.len() <= MAX_HITS
+                    && urls.iter().all(|url| valid_text(url, MAX_HIT_BYTES, false))
             }
             Self::Source { passages, .. } => valid_passages(passages),
             Self::Findings { answer, .. } => answer.valid(),
@@ -147,7 +148,11 @@ impl ResearchStep {
 }
 
 pub(super) fn valid_passages(passages: &[String]) -> bool {
-    passages.iter().map(String::len).fold(0, usize::saturating_add) <= MAX_PASSAGE_BYTES
+    passages
+        .iter()
+        .map(String::len)
+        .fold(0, usize::saturating_add)
+        <= MAX_PASSAGE_BYTES
         && passages
             .iter()
             .all(|line| valid_text(line, MAX_SENTENCE_BYTES, false))
@@ -288,13 +293,15 @@ impl ResearchRun {
             && self.queries.iter().all(ResearchQuery::valid)
             && self.observations.len() <= MAX_FETCHES
             && self.findings.len() <= MAX_FINDINGS
-            && self.findings.iter().all(|row| {
-                valid_text(&row.text, MAX_LINE_BYTES, false) && known(&row.evidence)
-            })
+            && self
+                .findings
+                .iter()
+                .all(|row| valid_text(&row.text, MAX_LINE_BYTES, false) && known(&row.evidence))
             && self.hypothesis_updates.len() <= MAX_UPDATES
-            && self.hypothesis_updates.iter().all(|row| {
-                valid_text(&row.reason, MAX_REASON_BYTES, false) && known(&row.evidence)
-            })
+            && self
+                .hypothesis_updates
+                .iter()
+                .all(|row| valid_text(&row.reason, MAX_REASON_BYTES, false) && known(&row.evidence))
             && self.open.len() <= MAX_OPEN_POINTS
             && self.gaps.len() <= MAX_RUN_GAPS
             && self
@@ -637,7 +644,11 @@ mod research_tests {
         assert_eq!(same.delta(Some(&before)), Some(Delta::Unchanged));
         let other = run(vec![source(A, "is", "The price is 8")?]);
         assert_eq!(other.delta(Some(&before)), Some(Delta::Changed));
-        let new = run(vec![source("https://c.example.org/", "price", "The price is 5")?]);
+        let new = run(vec![source(
+            "https://c.example.org/",
+            "price",
+            "The price is 5",
+        )?]);
         assert_eq!(new.delta(Some(&before)), Some(Delta::Baseline));
         Ok(())
     }
@@ -654,7 +665,11 @@ mod research_tests {
             evidence: vec![digest],
         }];
         assert!(value.valid());
-        for evidence in [Vec::new(), vec![digest, digest], vec![ContentDigest::of(b"other")]] {
+        for evidence in [
+            Vec::new(),
+            vec![digest, digest],
+            vec![ContentDigest::of(b"other")],
+        ] {
             let mut wrong = value.clone();
             wrong.findings[0].evidence = evidence;
             assert!(!wrong.valid());

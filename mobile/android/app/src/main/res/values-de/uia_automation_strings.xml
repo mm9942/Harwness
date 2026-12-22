@@ -15,6 +15,12 @@
     <string name="uia_automation_kind_briefing">Überblick</string>
     <string name="uia_automation_kind_reflect">Rückblick</string>
     <string name="uia_automation_kind_goal">Zielprüfung</string>
+    <string name="uia_automation_kind_survey">Themenrecherche</string>
+    <string name="uia_automation_domains_waiting">Wartet auf deine Entscheidung: %1$s</string>
+    <string name="uia_automation_domain_allow">%1$s erlauben</string>
+    <string name="uia_automation_domain_refuse">%1$s verweigern</string>
+    <string name="uia_automation_website_allow_confirm">Die Recherche %2$s darf Seiten auf %1$s lesen.</string>
+    <string name="uia_automation_website_refuse_confirm">Die Recherche %2$s darf keine Seiten auf %1$s lesen.</string>
     <string name="uia_automation_change_time">Zeit oder Wiederholung ändern</string>
     <string name="uia_automation_change_research">Webseite oder Suche ändern</string>
     <string name="uia_automation_change_note">Andere Notiz wählen</string>

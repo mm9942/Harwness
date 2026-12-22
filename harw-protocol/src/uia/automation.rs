@@ -52,7 +52,17 @@ fn search_term(value: &str) -> bool {
     filled(value, TERM_BYTES, false) && value.trim() == value
 }
 
-/// The first notebook version cannot represent the last three kinds. Its
+/// One exact public host name.
+fn domain(value: &str) -> bool {
+    value.len() <= 253
+        && value.contains('.')
+        && value.split('.').all(|part| (1..=63).contains(&part.len()))
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'))
+}
+
+/// The first notebook version cannot represent the last four kinds. Its
 /// peers refuse unknown values, so a host must leave such schedules out of
 /// every `assistant.workbench` and `assistant.scheduling` reply.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -65,6 +75,8 @@ pub enum AssistantAutomationKind {
     Briefing,
     Reflect,
     GoalRevisit,
+    /// A research of one topic over several sources.
+    Survey,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -349,6 +361,14 @@ pub enum AssistantAutomationChange {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expires_at: Option<Timestamp>,
     },
+    /// Allow or refuse one website that a running topic research waits for.
+    /// The schedule keeps its revision.
+    DecideDomain {
+        id: String,
+        expected: u64,
+        host: String,
+        allow: bool,
+    },
 }
 
 impl AssistantAutomationChange {
@@ -358,7 +378,8 @@ impl AssistantAutomationChange {
             Self::CreateReminder { id, .. }
             | Self::CreateResearch { id, .. }
             | Self::Edit { id, .. }
-            | Self::Resume { id, .. } => id,
+            | Self::Resume { id, .. }
+            | Self::DecideDomain { id, .. } => id,
         }
     }
 
@@ -385,6 +406,9 @@ impl AssistantAutomationChange {
                     (1..u64::MAX).contains(expected) && edit.valid()
                 }
                 Self::Resume { expected, .. } => (1..u64::MAX).contains(expected),
+                Self::DecideDomain { expected, host, .. } => {
+                    (1..u64::MAX).contains(expected) && domain(host)
+                }
             }
     }
 
@@ -394,7 +418,7 @@ impl AssistantAutomationChange {
                 Some(timing)
             }
             Self::Edit { edit, .. } => edit.timing.as_ref(),
-            Self::Resume { .. } => None,
+            Self::Resume { .. } | Self::DecideDomain { .. } => None,
         }
     }
 
@@ -413,6 +437,7 @@ impl AssistantAutomationChange {
             Self::Edit { expected, .. } | Self::Resume { expected, .. } => {
                 expected.saturating_add(1)
             }
+            Self::DecideDomain { expected, .. } => *expected,
         }
     }
 
@@ -455,6 +480,9 @@ impl AssistantAutomationChange {
             }
             Self::Resume { expires_at, .. } => {
                 expires_at.is_none_or(|end| row.timing.expires_at() == end)
+            }
+            Self::DecideDomain { host, .. } => {
+                row.kind == Kind::Survey && !row.pending_domains.contains(host)
             }
         }
     }
@@ -544,7 +572,10 @@ pub struct AssistantAutomationAccess {
 
 impl AssistantAutomationAccess {
     fn manages(&self, kind: AssistantAutomationKind) -> bool {
-        if kind == AssistantAutomationKind::Research {
+        if matches!(
+            kind,
+            AssistantAutomationKind::Research | AssistantAutomationKind::Survey
+        ) {
             self.research
         } else {
             self.reminders
@@ -560,7 +591,7 @@ impl AssistantAutomationAccess {
             A::SaveResult { .. } => self.save_results,
             A::Preview { change } | A::Apply { change, .. } => match change {
                 C::CreateReminder { .. } => self.reminders,
-                C::CreateResearch { .. } => self.research,
+                C::CreateResearch { .. } | C::DecideDomain { .. } => self.research,
                 C::Edit { edit, .. } if edit.egress() => self.research,
                 C::Edit { .. } | C::Resume { .. } => self.reminders || self.research,
             },
@@ -603,6 +634,9 @@ pub struct AssistantAutomationRow {
     pub busy: bool,
     pub can_edit: bool,
     pub can_resume: bool,
+    /// Websites that a topic research may only read after an answer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_domains: Vec<String>,
 }
 
 impl AssistantAutomationRow {
@@ -637,6 +671,12 @@ impl AssistantAutomationRow {
             && self.term.as_deref().is_none_or(search_term)
             && (!self.can_edit || (controlled && self.status.active()))
             && (!self.can_resume || (controlled && matches!(self.status, S::Paused | S::Expired)))
+            && (self.pending_domains.is_empty()
+                || (self.kind == AssistantAutomationKind::Survey
+                    && self.status == S::Scheduled
+                    && self.pending_domains.len() <= 4
+                    && distinct(&self.pending_domains)
+                    && self.pending_domains.iter().all(|host| domain(host))))
     }
 }
 
@@ -1045,6 +1085,10 @@ impl AssistantAutomationReply {
         review_until: Timestamp,
         next: &[Timestamp],
     ) -> bool {
+        // The run goes on at once. No date changes.
+        if matches!(change, AssistantAutomationChange::DecideDomain { .. }) {
+            return next.is_empty();
+        }
         (1..=ASSISTANT_OCCURRENCE_PREVIEW).contains(&next.len())
             && next.is_sorted_by(|a, b| a < b)
             && next
@@ -1075,7 +1119,7 @@ impl AssistantAutomationReply {
             })
         };
         // Without a disclosed network use this can only be a local schedule.
-        let entitled = if research.is_some() {
+        let entitled = if research.is_some() || matches!(change, C::DecideDomain { .. }) {
             self.access.research
         } else {
             self.access.reminders
@@ -1094,6 +1138,7 @@ impl AssistantAutomationReply {
                         && research
                             .is_none_or(|egress| expires_at.is_none_or(|end| egress.ends_at <= end))
                 }
+                C::DecideDomain { .. } => message.is_none() && research.is_none(),
             }
     }
 }
@@ -1231,6 +1276,7 @@ mod tests {
             busy: false,
             can_edit: true,
             can_resume: false,
+            pending_domains: Vec::new(),
         })
     }
 

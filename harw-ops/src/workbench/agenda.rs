@@ -42,7 +42,7 @@ pub const MAX_WAKE_MEMORIES: usize = 8;
 /// Notebook space kept free for each remaining wake.
 pub const MAX_WAKE_BYTES: usize = 8192;
 /// Notebook space kept free for each remaining run of a topic research.
-pub const MAX_SURVEY_BYTES: usize = 32 * 1024;
+pub const MAX_SURVEY_BYTES: usize = 16 * 1024;
 /// Planned dates of one recurring wake or topic research.
 const MAX_WAKE_RUNS: usize = 64;
 const WAKE_CALENDAR: &str =
@@ -1213,9 +1213,7 @@ impl Agenda {
                     row.detached = Some(Detached {
                         at: now,
                         text: reviewed
-                            .filter(|_| {
-                                row.plan.exact() || row.plan.thinks() || row.plan.surveys()
-                            })
+                            .filter(|_| row.plan.exact() || row.plan.thinks() || row.plan.surveys())
                             .map(|(_, text)| text.to_owned()),
                     });
                 }

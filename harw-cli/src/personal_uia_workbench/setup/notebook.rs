@@ -142,7 +142,9 @@ impl Source {
                     .entries
                     .iter()
                     // The first notebook version cannot represent wakes.
-                    .filter(|entry| entry.binding == binding && !entry.plan.thinks())
+                    .filter(|entry| {
+                        entry.binding == binding && !entry.plan.thinks() && !entry.plan.surveys()
+                    })
                     .skip(usize::from(*offset));
                 let rows = visible
                     .by_ref()
@@ -289,7 +291,9 @@ pub(super) fn schedule(entry: &Entry) -> Result<AssistantScheduleRow, HostError>
         Action::Research { .. } => Kind::Research,
         Action::PersonaAnniversary { .. } => Kind::PersonaAnniversary,
         // The first notebook version has no word for these kinds.
-        Action::Briefing { .. } | Action::Reflect { .. } => return Err(HostError::Revoked),
+        Action::Briefing { .. } | Action::Reflect { .. } | Action::Survey { .. } => {
+            return Err(HostError::Revoked);
+        }
     };
     let status = match entry.status {
         Status::Scheduled => StateLabel::Scheduled,
@@ -608,6 +612,7 @@ fn linked(
                     ..
                 } => AssistantAutomationKind::GoalRevisit,
                 Action::Reflect { .. } => AssistantAutomationKind::Reflect,
+                Action::Survey { .. } => AssistantAutomationKind::Survey,
             },
             status: match entry.status {
                 Status::Scheduled => AssistantAutomationStatus::Scheduled,
@@ -658,13 +663,10 @@ fn wire_links(
             .target
             .as_ref()
             .map(|target| {
-                let named = serde_json::to_vec(&(
-                    "harw.personal-uia.notebook2.link/v1",
-                    scope,
-                    target,
-                ))
-                .map(Zeroizing::new)
-                .map_err(|_| HostError::Revoked)?;
+                let named =
+                    serde_json::to_vec(&("harw.personal-uia.notebook2.link/v1", scope, target))
+                        .map(Zeroizing::new)
+                        .map_err(|_| HostError::Revoked)?;
                 let hash = blake3::keyed_hash(key, &named).to_hex();
                 Ok::<_, HostError>(hash.chars().take(16).collect::<String>())
             })
@@ -1203,14 +1205,7 @@ mod full_tests {
                     )?
                     .0
                 }
-                read_only => read(
-                    &state,
-                    self.scope,
-                    &self.binding,
-                    true,
-                    &[7; 32],
-                    read_only,
-                )?,
+                read_only => read(&state, self.scope, &self.binding, true, &[7; 32], read_only)?,
             };
             let request = AssistantNotebook2Request {
                 instance: self.instance.clone(),
@@ -1532,7 +1527,10 @@ mod full_tests {
             link(run, 1, None),
         ];
         for (change, expected) in changes.into_iter().zip(1..) {
-            fixture.state.notes.apply(&key, expected, change, fixture.now)?;
+            fixture
+                .state
+                .notes
+                .apply(&key, expected, change, fixture.now)?;
         }
         fixture.state.notes.settle_links(|link| match &link.target {
             Some(LinkTarget::Memory { fact, .. }) if fact == "forgotten" => Standing::Gone,

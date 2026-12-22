@@ -15,6 +15,12 @@
     <string name="uia_automation_kind_briefing">Resumen</string>
     <string name="uia_automation_kind_reflect">Reflexión</string>
     <string name="uia_automation_kind_goal">Revisión de objetivo</string>
+    <string name="uia_automation_kind_survey">Investigación de un tema</string>
+    <string name="uia_automation_domains_waiting">Pendiente de tu decisión: %1$s</string>
+    <string name="uia_automation_domain_allow">Permitir %1$s</string>
+    <string name="uia_automation_domain_refuse">Rechazar %1$s</string>
+    <string name="uia_automation_website_allow_confirm">La investigación %2$s puede leer páginas de %1$s.</string>
+    <string name="uia_automation_website_refuse_confirm">La investigación %2$s no puede leer páginas de %1$s.</string>
     <string name="uia_automation_change_time">Cambiar hora o repetición</string>
     <string name="uia_automation_change_research">Cambiar página o búsqueda</string>
     <string name="uia_automation_change_note">Elegir otra nota</string>

@@ -1,49 +1,114 @@
-// Agentenbaum — rein lesende Ansicht (Knoten UI-03).
+// Agenten und Jobs eines laufenden Chats — rein lesende Ansicht (Knoten UI-03).
 //
-// Baut die Hierarchie ausschließlich über [`buildAgentTree`] aus
-// `_lib/buildTree.ts` (reine Funktion, siehe deren Kopf) und zeigt jeden
-// Knotennamen sowie jede geschnittene Decke/Permission über [`DataBlock`] —
-// beide Felder sind angreiferkontrolliert.
+// Die Daten kommen vom Sitzungs-Host (`agents.graph`); Baum und Prüfung der
+// Antwort stehen in `_lib/buildTree.ts`, der Umgang mit alten und fehlenden
+// Antworten in `_lib/agentView.ts`. Es gibt hier keinen Knopf, der etwas
+// stoppt.
+//
+// # Unbekannt ist nicht leer
+// Kennt der Host die Jobs oder einen Wert nicht, steht dort „unbekannt", nie
+// „Keine" oder 0.
+//
+// # Angezeigte Werte
+// Rollen, Aufgaben, Meilensteine, Modelle und Titel sind angreiferkontrolliert.
+// Sie gehen durch [`DataBlock`]; nur eine `<option>` trägt sie als JSX-Text.
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import type { JSX } from "react";
 
 import { DataBlock } from "@/components/ui/DataBlock";
-import { connectWebEventStream } from "@/lib/sse";
 
-import { appendGapNotice } from "../../_lib/eventGap";
-import type { AgentNode, GapNotice } from "../../_lib/types";
-import { GapBanner } from "../../_components/GapBanner";
 import { RouteMissingNotice } from "../../_components/RouteMissingNotice";
-import { buildAgentTree, parseAgentNodesFromText, type AgentTreeNode } from "../_lib/buildTree";
+import {
+  applyAnswer,
+  chooseChat,
+  EMPTY_VIEW,
+  markFailed,
+  type AgentView,
+  type ShownGraph,
+} from "../_lib/agentView";
+import type { AgentTreeNode, ChatRow, JobRow } from "../_lib/buildTree";
 import { AGENT_TREE_OPERATIONS, fetchAgentTree, resolveAgentTreeRoute } from "../_lib/webRoutes";
 
-const EVENTS_URL = "/events";
+/** Abstand der Lesevorgänge, solange die Seite sichtbar ist. */
+const REFRESH_MS = 5000;
 
-type LoadState =
-  | { readonly kind: "idle" }
-  | { readonly kind: "loading" }
-  | { readonly kind: "loaded"; readonly nodes: readonly AgentNode[] }
-  | { readonly kind: "unparseable"; readonly rawText: string }
-  | { readonly kind: "error"; readonly message: string };
+const UNKNOWN = "unbekannt";
 
-/** Rendert einen Baumknoten und rekursiv seine Kinder als eingerückte Liste. */
+const CHAT_STATES: ReadonlyMap<string, string> = new Map([
+  ["idle", "ruht"],
+  ["running", "läuft"],
+  ["waiting_for_approval", "wartet auf Genehmigung"],
+  ["waiting_for_child", "wartet auf Unteragenten"],
+  ["queued", "eingereiht"],
+  ["interrupted", "unterbrochen"],
+  ["failed", "fehlgeschlagen"],
+  ["closed", "geschlossen"],
+]);
+
+const ACTIVITIES: ReadonlyMap<string, string> = new Map([
+  ["working", "arbeitet"],
+  ["waiting_on_children", "wartet auf Unteragenten"],
+  ["idle", "ruht"],
+  ["completed", "fertig"],
+  ["failed", "fehlgeschlagen"],
+  ["cancelled", "abgebrochen"],
+]);
+
+const RUN_KINDS: ReadonlyMap<string, string> = new Map([
+  ["foreground", "Vordergrund"],
+  ["background", "Hintergrund"],
+  ["durable", "dauerhafter Job"],
+]);
+
+const JOB_STATES: ReadonlyMap<string, string> = new Map([
+  ["queued", "eingereiht"],
+  ["running", "läuft"],
+  ["blocked", "blockiert"],
+  ["succeeded", "erfolgreich"],
+  ["failed", "fehlgeschlagen"],
+  ["timed_out", "Zeit abgelaufen"],
+  ["cancelled", "abgebrochen"],
+]);
+
+function word(words: ReadonlyMap<string, string>, value: string): string {
+  return words.get(value) ?? UNKNOWN;
+}
+
+function Note({ text }: { readonly text: string }): JSX.Element {
+  return (
+    <div role="note">
+      <DataBlock label="Hinweis" value={text} />
+    </div>
+  );
+}
+
+/** Rendert einen Agenten und eingerückt seine Unteragenten. */
 function TreeNode({ tree }: { readonly tree: AgentTreeNode }): JSX.Element {
+  const { node, children } = tree;
   return (
     <li>
-      <DataBlock label="Agent" value={tree.node.label} />
-      <DataBlock label="span_id / trace_id" value={`${tree.node.spanId} / ${tree.node.traceId}`} />
-      {tree.node.contextCeiling !== null ? (
-        <DataBlock label="Kontext-Decke" value={tree.node.contextCeiling} />
+      <DataBlock label="Agent" value={node.role} />
+      <DataBlock label="Zustand" value={word(ACTIVITIES, node.activity)} />
+      {node.reason !== null ? <DataBlock label="Grund" value={node.reason} /> : null}
+      <DataBlock label="Art" value={word(RUN_KINDS, node.kind)} />
+      {node.task !== null ? <DataBlock label="Aufgabe" value={node.task} /> : null}
+      {node.milestone !== null ? (
+        <DataBlock label="Letzter Meilenstein" value={node.milestone} />
       ) : null}
-      {tree.node.permissions !== null ? (
-        <DataBlock label="Permissions" value={tree.node.permissions} />
+      <DataBlock label="Modell" value={node.model ?? UNKNOWN} />
+      <DataBlock label="Gestartet" value={node.startedAt ?? UNKNOWN} />
+      <DataBlock label="Tokens" value={node.tokens?.toString() ?? UNKNOWN} />
+      <DataBlock label="Werkzeugaufrufe" value={node.toolCalls?.toString() ?? UNKNOWN} />
+      <DataBlock label="Kennung" value={node.id} />
+      {node.omittedChildren > 0 ? (
+        <Note text={`Nicht gezeigte Unteragenten: ${node.omittedChildren}`} />
       ) : null}
-      {tree.children.length > 0 ? (
+      {children.length > 0 ? (
         <ul>
-          {tree.children.map((child) => (
-            <TreeNode key={child.node.spanId} tree={child} />
+          {children.map((child) => (
+            <TreeNode key={child.node.id} tree={child} />
           ))}
         </ul>
       ) : null}
@@ -51,104 +116,236 @@ function TreeNode({ tree }: { readonly tree: AgentTreeNode }): JSX.Element {
   );
 }
 
+/** Drei Fälle: Jobs unbekannt, keine Jobs, Liste. */
+function Jobs({
+  jobs,
+  truncated,
+}: {
+  readonly jobs: readonly JobRow[] | null;
+  readonly truncated: boolean;
+}): JSX.Element {
+  return (
+    <section aria-label="Jobs">
+      <h3>Jobs</h3>
+      {jobs === null ? (
+        <p role="note" data-testid="agent-jobs-unknown">
+          Jobs unbekannt: Der Host meldet die Jobs dieses Chats nicht.
+        </p>
+      ) : jobs.length === 0 ? (
+        <p data-testid="agent-jobs-none">Keine Jobs</p>
+      ) : (
+        <ul>
+          {jobs.map((job) => (
+            <li key={job.workId}>
+              <DataBlock label="Job" value={job.title} />
+              <DataBlock label="Zustand" value={word(JOB_STATES, job.state)} />
+              <DataBlock label="Art" value={job.kind} />
+              {job.summary !== null ? <DataBlock label="Ergebnis" value={job.summary} /> : null}
+              <DataBlock label="Kennung" value={job.workId} />
+            </li>
+          ))}
+        </ul>
+      )}
+      {truncated ? <Note text="Es gibt möglicherweise weitere Jobs." /> : null}
+    </section>
+  );
+}
+
+function Graph({ graph }: { readonly graph: ShownGraph }): JSX.Element {
+  const { content } = graph;
+  return (
+    <>
+      <DataBlock label="Zuletzt gelesen" value={graph.checkedAt} />
+      <section aria-label="Agenten">
+        <h3>Agenten</h3>
+        <ul>
+          <TreeNode tree={content.root} />
+        </ul>
+        {content.truncated || content.omitted > 0 ? (
+          <Note text={`Der Baum ist gekürzt. Nicht gezeigte Agenten: ${content.omitted}`} />
+        ) : null}
+      </section>
+      {content.orphans.length > 0 || content.orphansOmitted > 0 ? (
+        <section aria-label="Agenten ohne bekannten übergeordneten Agenten">
+          <h3>Agenten ohne bekannten übergeordneten Agenten</h3>
+          <ul>
+            {content.orphans.map((orphan) => (
+              <TreeNode key={orphan.node.id} tree={orphan} />
+            ))}
+          </ul>
+          {content.orphansOmitted > 0 ? (
+            <Note text={`Nicht gezeigte Agenten dieser Gruppe: ${content.orphansOmitted}`} />
+          ) : null}
+        </section>
+      ) : null}
+      <Jobs jobs={content.jobs} truncated={content.jobsTruncated} />
+    </>
+  );
+}
+
+function ChatSelect({
+  chats,
+  session,
+  onChoose,
+}: {
+  readonly chats: readonly ChatRow[];
+  readonly session: string;
+  readonly onChoose: (session: string) => void;
+}): JSX.Element {
+  const id = useId();
+  return (
+    <>
+      <label htmlFor={id}>Chat</label>
+      <select id={id} value={session} onChange={(event) => onChoose(event.target.value)}>
+        {chats.some((chat) => chat.id === session) ? null : (
+          <option value={session}>{`${session} (nicht in der Liste)`}</option>
+        )}
+        {chats.map((chat) => (
+          <option key={chat.id} value={chat.id}>
+            {`${chat.title ?? chat.id} — ${word(CHAT_STATES, chat.state)}`}
+          </option>
+        ))}
+      </select>
+    </>
+  );
+}
+
+/** Sagt, ob der letzte Lesevorgang gelang und was davor schon da war. */
+function ReadProblem({ view }: { readonly view: AgentView }): JSX.Element | null {
+  if (view.problem === null) {
+    return null;
+  }
+  return (
+    <div role="alert" data-testid="agent-read-problem">
+      <DataBlock
+        label={view.graph === null ? "Nicht gelesen" : "Möglicherweise veraltet"}
+        value={view.problem}
+      />
+    </div>
+  );
+}
+
 /**
- * Lädt und zeigt den Agentenbaum; abonniert den Ereignisstrom für Lücken.
+ * Zeigt Agenten und Jobs eines laufenden Chats und liest sie regelmäßig neu.
  *
  * # Description
- * Zeigt [`RouteMissingNotice`], solange keine Route existiert. Liefert eine
- * Route Text, der sich nicht als `AgentNode[]` lesen lässt (kein
- * dokumentiertes Schema, siehe `_lib/buildTree.ts`), zeigt diese Ansicht den
- * Rohtext über [`DataBlock`] statt eine Struktur zu erfinden.
+ * Liest beim Öffnen und danach alle fünf Sekunden, solange die Seite sichtbar
+ * ist, nie zwei Mal zugleich. Ohne Auswahl gilt der erste Chat der Liste. Eine
+ * Antwort zu einem inzwischen abgewählten Chat wird verworfen. Zeigt
+ * [`RouteMissingNotice`], solange der Server die Operation nicht kennt.
  *
  * # Returns
- * Das gerenderte Agentenbaum-Fragment.
+ * Das gerenderte Fragment.
  */
 export function AgentTree(): JSX.Element {
-  const [state, setState] = useState<LoadState>({ kind: "idle" });
-  const [gaps, setGaps] = useState<readonly GapNotice[]>([]);
-  const route = resolveAgentTreeRoute();
+  const available = resolveAgentTreeRoute() !== undefined;
+  const [view, setView] = useState<AgentView>(EMPTY_VIEW);
+  // Der Lesevorgang vergleicht mit dem neuesten Stand, nicht mit dem seines Starts.
+  const latest = useRef<AgentView>(EMPTY_VIEW);
+  const mounted = useRef(false);
+  const reading = useRef(false);
 
-  useEffect(() => {
-    if (route === undefined) {
-      return;
-    }
-    let cancelled = false;
-    setState({ kind: "loading" });
-    fetchAgentTree()
-      .then((result) => {
-        if (cancelled || result === undefined) {
-          return;
-        }
-        if (!result.ok) {
-          setState({ kind: "error", message: result.error });
-          return;
-        }
-        const nodes = parseAgentNodesFromText(result.text);
-        setState(nodes === null ? { kind: "unparseable", rawText: result.text } : { kind: "loaded", nodes });
-      })
-      .catch((error: unknown) => {
-        if (!cancelled) {
-          setState({ kind: "error", message: error instanceof Error ? error.message : String(error) });
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [route === undefined]);
-
-  useEffect(() => {
-    const handle = connectWebEventStream(EVENTS_URL, {
-      onGap: (missingCount) => {
-        setGaps((previous) => appendGapNotice(previous, missingCount));
-      },
-    });
-    return () => handle.close();
+  const show = useCallback((next: AgentView): void => {
+    latest.current = next;
+    setView(next);
   }, []);
 
-  const tree = state.kind === "loaded" ? buildAgentTree(state.nodes) : null;
+  const read = useCallback(async (): Promise<void> => {
+    if (reading.current) {
+      return;
+    }
+    reading.current = true;
+    try {
+      for (;;) {
+        const asked = latest.current;
+        const { session, sessionLost, graph } = asked;
+        let next: AgentView;
+        try {
+          const result =
+            session === null || sessionLost
+              ? await fetchAgentTree()
+              : await fetchAgentTree(session, graph?.revision);
+          if (result === undefined) {
+            return;
+          }
+          next = applyAnswer(asked, result);
+        } catch {
+          next = markFailed(asked, "Der Server ist nicht erreichbar.");
+        }
+        if (!mounted.current) {
+          return;
+        }
+        // Inzwischen wurde ein Chat gewählt: diese Antwort gilt nicht mehr.
+        if (latest.current !== asked) {
+          continue;
+        }
+        show(next);
+        // Die erste Liste hat einen Chat gewählt; ihn gleich lesen.
+        if (next.session === null || next.session === session) {
+          return;
+        }
+      }
+    } finally {
+      reading.current = false;
+    }
+  }, [show]);
+
+  useEffect(() => {
+    if (!available) {
+      return;
+    }
+    mounted.current = true;
+    const refresh = (): void => {
+      if (document.visibilityState === "visible") {
+        void read();
+      }
+    };
+    refresh();
+    const timer = window.setInterval(refresh, REFRESH_MS);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      mounted.current = false;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [available, read]);
+
+  const choose = (session: string): void => {
+    show(chooseChat(latest.current, session));
+    void read();
+  };
 
   return (
     <section className="harw-agent-tree" aria-label="Agentenbaum">
-      <h2>Agentenbaum</h2>
-      <GapBanner notices={gaps} />
-      {route === undefined ? (
-        <RouteMissingNotice
-          operation={AGENT_TREE_OPERATIONS.agentTree}
-          detail="Die bestehende /agent-Operation ist Command-only, hat keinen Web-Zweig (#[operation] kennt kein web(...)-Unterattribut), liefert für list aktuell OpError::NotAvailable und trägt kein Feld für parent_span_id/ContextCeiling."
-        />
+      <h2>Agenten und Jobs</h2>
+      {available ? null : <RouteMissingNotice operation={AGENT_TREE_OPERATIONS.agentTree} />}
+      {available && view.host === null && view.problem === null ? (
+        <p role="status">Wird geladen</p>
       ) : null}
-      {state.kind === "loading" ? <DataBlock label="Status" value="Lade Agentenbaum…" /> : null}
-      {state.kind === "error" ? <DataBlock label="Fehler" value={state.message} /> : null}
-      {state.kind === "unparseable" ? (
-        <>
-          <DataBlock
-            label="Hinweis"
-            value="Die Antwort ist kein bekanntes Baum-Format (kein dokumentiertes JSON-Schema für den Agentenbaum) — Rohtext:"
-          />
-          <DataBlock value={state.rawText} />
-        </>
+      <ReadProblem view={view} />
+      {view.host === "no_host" ? (
+        <p role="status" data-testid="agent-no-host">
+          Es läuft kein Sitzungs-Host. Agenten und Jobs laufender Chats sind deshalb nicht bekannt.
+        </p>
       ) : null}
-      {tree !== null ? (
-        <>
-          {tree.parentKeyMissing ? (
-            <DataBlock
-              label="Hinweis"
-              value="Kein gelieferter Knoten trägt eine parent_span_id — der Baumschlüssel fehlt vollständig, daher wird keine Hierarchie angezeigt, nur die flache Liste unten."
-            />
-          ) : null}
-          {tree.orphanCount > 0 ? (
-            <DataBlock
-              label="Hinweis"
-              value={`${tree.orphanCount} Agent(en) verweisen auf eine parent_span_id außerhalb der gelieferten Liste — als Wurzel angezeigt.`}
-            />
-          ) : null}
-          <ul>
-            {tree.roots.map((root) => (
-              <TreeNode key={root.node.spanId} tree={root} />
-            ))}
-          </ul>
-        </>
+      {(view.host === "running" || view.host === "unsupported") && view.session === null ? (
+        <p role="status" data-testid="agent-no-chats">
+          Der Sitzungs-Host hat keine Chats.
+        </p>
+      ) : null}
+      {view.session !== null ? (
+        <ChatSelect chats={view.chats} session={view.session} onChoose={choose} />
+      ) : null}
+      {view.chatsTruncated ? <Note text="Es gibt weitere Chats, die hier nicht stehen." /> : null}
+      {view.host === "unsupported" ? (
+        <p role="status" data-testid="agent-unsupported">
+          Der laufende Sitzungs-Host bietet Agenten und Jobs eines Chats nicht an.
+        </p>
+      ) : null}
+      {view.graph !== null ? (
+        <Graph graph={view.graph} />
+      ) : view.host === "running" && view.session !== null && view.problem === null ? (
+        <p role="status">Wird geladen</p>
       ) : null}
     </section>
   );

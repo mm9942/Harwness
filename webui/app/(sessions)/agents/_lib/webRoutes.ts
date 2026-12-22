@@ -2,35 +2,17 @@
 //
 // # Auflage
 // Wie `(sessions)/_lib/webRoutes.ts`: ausschließlich `findRoute`/
-// `callOperation`, kein roher Pfad-String. `WEB_ROUTES` ist leer — jeder
-// `resolve*`-Aufruf liefert aktuell `undefined`.
+// `callOperation`, kein roher Pfad-String. Kennt `WEB_ROUTES` die Operation
+// nicht, liefert `fetchAgentTree` `undefined`, ohne etwas zu senden.
 //
-// # Geprüft, nicht erfunden
-// `harw-ops::agent` deklariert eine Operation namens `"agent"`
-// (list/stop/budget), aber:
-// - sie ist `Surface::Command` (channel_parity), **kein** `Surface::Web` —
-//   und `#[operation]` (siehe `harw-macros/src/operation.rs`) kennt aktuell
-//   ohnehin nur die Unterattribute `command(...)` und `model_tool(...)`;
-//   es gibt **kein** `web(...)`-Unterattribut, über das irgendeine
-//   Operation im gesamten `harw-ops`-Baum eine Web-Route bekommen könnte.
-//   `Surface::Web` wird ausschließlich in Testcode von
-//   `harw-operations/src/operation.rs` manuell konstruiert.
-// - selbst wenn sie exponiert würde: der `list`-Zweig liefert aktuell immer
-//   `OpError::NotAvailable`, weil `ManagedAgentSpawner` noch nicht in
-//   `OpContext` verdrahtet ist (siehe `harw-ops/src/agent.rs`-Kopf).
-// - `AgentArgs`/`ChildRecord` tragen kein Feld, das eine Eltern-Kind-
-//   Beziehung (`parent_span_id`) an die Operationsschicht durchreicht — die
-//   Trace-Vererbung existiert in `harw-core::child_controller`
-//   (`inherit_trace`), ist aber nicht Teil der Operation.
-//
-// Der hier verwendete Operationsname ist deshalb eine **erwartete**
-// Erweiterung der bestehenden `"agent"`-Operation um eine Web-Route, kein
-// neuer Name — siehe Abschlussbericht.
+// # Nur lesend
+// `agents.graph` (`harw-ops/src/agents_graph.rs`) liest Agenten und Jobs eines
+// laufenden Chats. Es gibt hier keinen Aufruf, der etwas stoppt.
 import { callOperation, findRoute, type OperationResult } from "@/lib/webClient";
 
-/** Erwarteter Operationsname für den Agentenbaum — Erweiterung von `"agent"`. */
+/** Operationsname aus `harw-ops/src/agents_graph.rs`. */
 export const AGENT_TREE_OPERATIONS = {
-  agentTree: "agent",
+  agentTree: "agents.graph",
 } as const;
 
 /** Sucht die Agentenbaum-Route in [`WEB_ROUTES`]. */
@@ -39,16 +21,23 @@ export function resolveAgentTreeRoute() {
 }
 
 /**
- * Ruft die Agentenbaum-Route auf, falls deklariert.
+ * Liest die Chats des Sitzungs-Hosts und den Graph eines davon.
+ *
+ * # Arguments
+ * - `session` (`string`, optional): der Chat. Ohne ihn kommt nur die Liste.
+ * - `after` (`string`, optional): die Revision, die schon gezeigt wird.
  *
  * # Returns
- * `undefined`, wenn die Route (noch) nicht existiert. Sonst das
+ * `undefined`, wenn die Route nicht existiert. Sonst das
  * [`OperationResult`] von `callOperation`.
  */
-export async function fetchAgentTree(): Promise<OperationResult | undefined> {
+export async function fetchAgentTree(
+  session?: string,
+  after?: string,
+): Promise<OperationResult | undefined> {
   const route = resolveAgentTreeRoute();
   if (route === undefined) {
     return undefined;
   }
-  return callOperation(route, { action: "list" });
+  return callOperation(route, { session, after });
 }

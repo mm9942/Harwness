@@ -41,6 +41,7 @@ export const scheduleStates = {
 
 export const linkedKinds = {
   ...scheduleKinds, briefing: "Briefing", reflect: "Reflexion", goal_revisit: "Zielprüfung",
+  survey: "Themenrecherche",
 };
 export const linkedStates = { ...scheduleStates, source_forgotten: "Quelle vergessen" };
 

@@ -23,14 +23,14 @@ use {
         AssistantAutomationStatus, AssistantChecklistItem, AssistantEvidenceState,
         AssistantLinkedSchedule, AssistantNoteAuthor, AssistantNoteContent, AssistantNoteLink,
         AssistantNoteLinkKind, AssistantNoteLinkState, AssistantNoteRelation,
-        AssistantNoteRelationKind, AssistantNoteRow,
-        AssistantNotebook2Action as NotebookAction, AssistantNotebook2Change,
-        AssistantNotebook2Edit as Edit, AssistantNotebook2Reply, AssistantNotebook2Request,
-        AssistantNotebook2Result as NotebookOutcome, AssistantNotebook2Row,
-        AssistantPermissionsRequest, AssistantResearchReport, AssistantRunChange, AssistantRunGap,
-        AssistantRunOutcome, AssistantRunRow, AssistantScheduleChoice, AssistantScheduleKind,
-        AssistantScheduleRow, AssistantScheduleStatus, AssistantWorkbenchAction as Action,
-        AssistantWorkbenchReply, AssistantWorkbenchRequest, AssistantWorkbenchResult as Outcome,
+        AssistantNoteRelationKind, AssistantNoteRow, AssistantNotebook2Action as NotebookAction,
+        AssistantNotebook2Change, AssistantNotebook2Edit as Edit, AssistantNotebook2Reply,
+        AssistantNotebook2Request, AssistantNotebook2Result as NotebookOutcome,
+        AssistantNotebook2Row, AssistantPermissionsRequest, AssistantResearchReport,
+        AssistantRunChange, AssistantRunGap, AssistantRunOutcome, AssistantRunRow,
+        AssistantScheduleChoice, AssistantScheduleKind, AssistantScheduleRow,
+        AssistantScheduleStatus, AssistantWorkbenchAction as Action, AssistantWorkbenchReply,
+        AssistantWorkbenchRequest, AssistantWorkbenchResult as Outcome,
     },
     harw_types::WorkId,
     std::{
@@ -345,6 +345,7 @@ pub enum MobilePersonalUiaNoteScheduleKind {
     Briefing,
     Reflect,
     GoalRevisit,
+    Survey,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -1142,6 +1143,7 @@ impl From<AssistantLinkedSchedule> for MobilePersonalUiaNoteSchedule {
                 Kind::Briefing => MobileKind::Briefing,
                 Kind::Reflect => MobileKind::Reflect,
                 Kind::GoalRevisit => MobileKind::GoalRevisit,
+                Kind::Survey => MobileKind::Survey,
             },
             status: match row.status {
                 State::Scheduled => MobileState::Scheduled,
@@ -1213,7 +1215,13 @@ impl MobilePersonalUiaVisit {
                 .ok_or(Status::RefreshRequired)?;
             if let Some((sharing, action)) = saved.runs_action(&command, started)? {
                 return self
-                    .runs(started, saved.grant, sharing, action, Some(saved.valid_until))
+                    .runs(
+                        started,
+                        saved.grant,
+                        sharing,
+                        action,
+                        Some(saved.valid_until),
+                    )
                     .await;
             }
             if matches!(
@@ -1329,9 +1337,7 @@ impl MobilePersonalUiaVisit {
                     .sharing_revision
             }
         };
-        let reply = self
-            .runs_step(grant, Some(sharing), action, until)
-            .await?;
+        let reply = self.runs_step(grant, Some(sharing), action, until).await?;
         self.project_runs(started, reply)
     }
 
@@ -1761,11 +1767,13 @@ impl MobilePersonalUiaVisit {
         use MobilePersonalUiaWorkbenchResult as View;
         let valid_until = started + Duration::from_millis(proof.valid_for_millis);
         if Instant::now() >= valid_until {
-            return Err(if matches!(result, View::Saved { .. } | View::RunSaved { .. }) {
-                Status::Unconfirmed
-            } else {
-                Status::RefreshRequired
-            });
+            return Err(
+                if matches!(result, View::Saved { .. } | View::RunSaved { .. }) {
+                    Status::Unconfirmed
+                } else {
+                    Status::RefreshRequired
+                },
+            );
         }
         let review = page.map(|page| {
             Arc::new(MobilePersonalUiaWorkbenchReview {
@@ -2334,7 +2342,10 @@ mod tests {
             link(AssistantNoteLinkState::Current, Some(2)),
             View::Current
         );
-        assert_eq!(link(AssistantNoteLinkState::Current, None), View::NotVisible);
+        assert_eq!(
+            link(AssistantNoteLinkState::Current, None),
+            View::NotVisible
+        );
         assert_eq!(
             link(AssistantNoteLinkState::NeedsReview, Some(3)),
             View::NeedsReview
@@ -2360,8 +2371,6 @@ mod tests {
         };
         assert!(matches!(check.view(), Err(Status::Unavailable)));
         check.item = Some("ticket".into());
-        assert!(
-            matches!(check.view(), Ok(View::Check { item, done: true }) if item == "ticket")
-        );
+        assert!(matches!(check.view(), Ok(View::Check { item, done: true }) if item == "ticket"));
     }
 }

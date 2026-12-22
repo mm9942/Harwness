@@ -61,7 +61,7 @@ fn view(
         .agenda
         .entries
         .iter()
-        .filter(|row| &row.binding == binding && !row.plan.thinks())
+        .filter(|row| &row.binding == binding && !row.plan.thinks() && !row.plan.surveys())
         .skip(usize::from(offset));
     let mut rows = Vec::new();
     let mut occupied = Vec::new();
@@ -174,7 +174,7 @@ fn stage(
             let row = state
                 .agenda
                 .find_mut(&id)
-                .filter(|row| &row.binding == binding && !row.plan.thinks())
+                .filter(|row| &row.binding == binding && !row.plan.thinks() && !row.plan.surveys())
                 .ok_or(RejectedChange::Conflict)?;
             if row.revision != *expected {
                 return Err(RejectedChange::Conflict);
