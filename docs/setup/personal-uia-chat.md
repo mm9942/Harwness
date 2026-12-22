@@ -74,6 +74,14 @@ printf '%s' 'Was steht für heute an?' | harw uia chat --host ALIAS --instance U
 harw --json uia chat --host ALIAS --instance UIA receipt
 ```
 
+Dateien und Bilder kommen mit `--attach` dazu. Die Option ist wiederholbar, eine Datei darf höchstens 8 MiB groß sein, und Verknüpfungen werden nicht verfolgt.
+
+```sh
+printf '%s' 'Was steht auf diesem Bild?' | harw uia chat --host ALIAS --instance UIA send --review TOKEN --attach bild.png
+```
+
+Ein Bild geht an das gewählte Modell. Unterstützt es keine Bilder, wird nichts gesendet und der Grund angezeigt. Auf der neuesten Seite des Verlaufs steht unter `tools`, welche Arten von Werkzeugen eine Antwort benutzt hat. `null` bedeutet, dass es unbekannt ist. Auf derselben Maschine mit `--local` gibt es keine Dateien.
+
 Für einen Arbeitsbezug optional `--export PATH` an `send` anhängen. Eine direkte Bestätigung des Nachrichtenpaars kann die Referenz als neue private Datei im eigenen Verzeichnis speichern. Die Datei enthält eine Zuordnung zum Arbeitseingang und gehört unter Zugriffsschutz. Ein späterer Belegabruf kann diesen Export nicht nachholen.
 
 Bei unklarer Übertragung den Beleg und den Verlauf prüfen. Der Client sendet von sich aus kein zweites Mal. `user_committed` bestätigt allein die eigene Nachricht. `unknown` und `unavailable` lassen die Zustellung offen. Der Client sperrt erneuten Versand bei einem offenen Beleg. Erst nach manueller Prüfung kann man ihn mit `acknowledge --review TOKEN` lokal entfernen. Den dafür ausgewiesenen Token aus `receipt` verwenden. Die ursprüngliche Nachricht kann weiterhin eintreffen.

@@ -292,6 +292,18 @@ release.
    calendar rule also needs `--starts-at` from `data.change`. The text output
    of the preview prints these arguments.
 
+### Research a topic from several sources
+
+Run this on the gateway. The note holds the question and `TOPIC` is an active research topic. The first run without `--confirm` only shows a preview.
+
+```sh
+harw uia notebook --device D --instance UIA survey --id ID --note NOTE --revision N --topic TOPIC --due-at DUE --expires-at EXPIRES
+harw uia notebook --device D --instance UIA website --id ID --host example.org --allow
+harw uia notebook --device D --instance UIA website --id ID --host example.org --refuse
+```
+
+Add `--every`, `--at` and `--until` or `--count` to repeat it, and `--only-changes` to hear only about changes. A website outside your own list is not read until you decide with `website`. An app or terminal from an earlier version cannot show the schedule page while a topic research is on it, so update your devices first.
+
 ### Open the conversation directly on the server
 
 On the machine that runs the gateway, the owner can open the same conversation as on the phone. This is off by default. Allow it once as the OS user who owns the Harw home:
@@ -575,6 +587,14 @@ from them. Shared, mounted, local and individually named memories stay. No limit
 you set one. `pause` loses no work:
 it continues after `resume`. `share` lets one device show, narrow or manage the
 policy. It ends with the access of that device.
+
+### Let a device see your chats through an assistant
+
+```sh
+harw uia grant-personal --device D --instance UIA --read-conversation --send-messages --observe-activity --allow-session-access observe,history --allow-session SESSION
+```
+
+`observe` shows name, state and times. `history` adds the messages without tools, files and reasoning. `follow` reads along, and `approval-notices` shows that an approval is open without letting the device answer it. Name up to 32 sessions with `--allow-session`, or use `--allow-all-sessions` for all present and future ones. The permission holds until you revoke it. A new grant replaces the previous one, so repeat every permission the device should keep. The first run only shows a preview.
 
 ### Compare the answers of several assistants
 
@@ -921,6 +941,16 @@ agree.
 | `model show` | The DoD triage model `[dod.triage]` (model, provider and its locality, effort, `max_tokens`, `max_parallel`) and the configured and effective `[dod.watch] mode`, see [Triage model](#triage-model-harw-dod-model-dod-model). Exit 1 when the harw home does not exist. |
 | `model set <provider>/<model>` | Writes `[dod.triage] model` into the home config (`<home>/config.toml`). Refused under `sudo` (exit 3). |
 | `model clear` | Removes `[dod.triage] model` from the home config. Refused under `sudo` (exit 3). |
+
+On Linux with `onion`, a personal assistant may look at a new finding of its own assignment by itself. This is off until you allow it and holds until you withdraw it. It needs the `diagnose` release of the assignment and a permission from `harw uia notebook ... diagnose requester allow`. `--source` takes the position of a source in that permission.
+
+```sh
+harw dod assistant --owner-device D --instance UIA --rule RULE checks allow --permission REVISION --source 1 --status
+harw dod assistant --owner-device D --instance UIA --rule RULE checks show
+harw dod assistant --owner-device D --instance UIA --rule RULE checks withdraw
+```
+
+`allow` and `withdraw` first show a preview and are repeated with `--confirm`. The checks only read. By default there are at most 4 in 24 hours, each with at most 12 queries and 45 seconds.
 
 The service actions only call `systemctl` and write (or remove) the one
 guard file; they never run `cargo` or `make`, and harw never talks to the
