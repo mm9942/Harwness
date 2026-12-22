@@ -246,6 +246,8 @@ internal fun SettingsHub(
     chooseWorkspaceFile: (WorkspaceDocument) -> Unit,
     localDisconnected: Boolean,
     disconnectLocal: () -> Unit,
+    onOpenEndpointSession: ((String) -> Unit)? = null,
+    onOpenEndpointWork: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val cloudBlock = manageOpenBlock(state)?.let { stringResource(it) }
@@ -386,7 +388,10 @@ internal fun SettingsHub(
     }
     // Always over the server connection, also for a chat in the local view.
     if (endpointOpen && (!diagnosticsLocal || endpointConnection !== diagnosticsConnection)) {
-        EndpointDialog(endpointConnection, endpointAuthorization, endpointDevice, diagnosticsLocal) { endpointOpen = false }
+        EndpointDialog(
+            endpointConnection, endpointAuthorization, endpointDevice, diagnosticsLocal,
+            onOpenEndpointSession, onOpenEndpointWork,
+        ) { endpointOpen = false }
     }
     if (assignmentOpen && !diagnosticsLocal) {
         DodAssistantAssignmentDialog(diagnosticsConnection, protectDiagnostics) { assignmentOpen = false }

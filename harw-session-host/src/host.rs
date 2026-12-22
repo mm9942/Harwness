@@ -31,6 +31,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
+use harw_protocol::agent_tree::{
+    AgentGraph, AgentGraphParams, AgentRunKind, AgentTerminal, GraphAgent, MAX_GRAPH_REVISION_BYTES,
+    METHOD_AGENT_GRAPH,
+};
 use harw_protocol::approvals::APPROVAL_REPLAY_INCOMPLETE_NOTICE;
 use harw_protocol::dod::ApplicationEvent;
 use harw_protocol::methods::{
@@ -234,6 +238,7 @@ const HOST_FEATURES: &[&str] = &[
     features::STAGED_IMAGES_V1,
     features::OVERVIEW,
     features::AGENT_SELECT_V1,
+    features::AGENT_GRAPH_V1,
     features::PLAN_STATUS_V1,
     features::ARCHIVE_CHECKPOINT_V1,
     features::ARCHIVE_RETAINED_REWRITE_V1,
@@ -981,6 +986,7 @@ impl SessionHost {
             device_access: AtomicBool::new(false),
             project_memory: project_memory::Visit::default(),
             agent_select: AtomicBool::new(false),
+            agent_graph: AtomicBool::new(false),
             local_plan_bind: Mutex::new(None),
             plan_status_carrier: std::sync::OnceLock::new(),
             cloud_assistant: AtomicBool::new(false),
@@ -2883,6 +2889,8 @@ pub struct HostConnection {
     project_memory: project_memory::Visit,
     /// Feature `agent_select_v1` was granted at hello.
     agent_select: AtomicBool,
+    /// Feature `agent_graph_v1` was granted at hello.
+    agent_graph: AtomicBool,
     local_plan_bind: Mutex<Option<Box<harw_protocol::plan_status::PlanStatusReply>>>,
     plan_status_carrier: std::sync::OnceLock<plan_status::PlanStatusGate>,
     cloud_assistant: AtomicBool,
@@ -3942,6 +3950,7 @@ impl HostConnection {
             .any(|feature| feature.as_str() == features::OVERVIEW)
         {
             granted_features.retain(|feature| feature.as_str() != features::AGENT_SELECT_V1);
+            granted_features.retain(|feature| feature.as_str() != features::AGENT_GRAPH_V1);
         }
         if self.client_domain.as_ref().is_some_and(|visit| {
             !visit
@@ -3976,6 +3985,12 @@ impl HostConnection {
             granted_features
                 .iter()
                 .any(|name| name == features::AGENT_SELECT_V1),
+            Ordering::Release,
+        );
+        self.agent_graph.store(
+            granted_features
+                .iter()
+                .any(|name| name == features::AGENT_GRAPH_V1),
             Ordering::Release,
         );
         self.existing_project_assignment.store(
@@ -7097,6 +7112,94 @@ impl HostConnection {
         })
     }
 
+    /// Admission of `agents.graph`: that of the overview plus its feature.
+    fn agent_graph_admit(
+        &self,
+    ) -> Result<(Arc<crate::overview::Overview>, Option<TenantId>), HostError> {
+        let (overview, tenant) = self.overview_admit(METHOD_AGENT_GRAPH, NEED_OBSERVE)?;
+        if !self.agent_graph.load(Ordering::Acquire) {
+            return Err(HostError::Denied(
+                "feature `agent_graph_v1` not negotiated".into(),
+            ));
+        }
+        Ok((Arc::clone(overview), tenant))
+    }
+
+    /// `agents.graph`: agents and jobs of one session, visible exactly to those
+    /// who may observe the session itself.
+    async fn agent_graph_inner(&self, params: AgentGraphParams) -> Result<AgentGraph, HostError> {
+        let (overview, tenant) = self.agent_graph_admit()?;
+        if params
+            .after
+            .as_ref()
+            .is_some_and(|after| after.len() > MAX_GRAPH_REVISION_BYTES)
+        {
+            return Err(HostError::Protocol("invalid graph revision".into()));
+        }
+        let id = &params.session_id;
+        self.observed_slot(id)?;
+        // The jobs of a project with its own memory are in another ledger:
+        // unknown here, which is not the same as none.
+        let jobs = if self.host.is_ordinary_session(id) {
+            match overview.session_jobs(tenant, id.clone()).await {
+                Ok(jobs) => jobs,
+                Err(_) => {
+                    tracing::warn!(
+                        method = METHOD_AGENT_GRAPH,
+                        "session host: job ledger not readable"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        // A right withdrawn while the ledger was read wins.
+        self.agent_graph_admit()?;
+        let slot = self.observed_slot(id)?;
+        let summary = self.host.summary(&*slot.lock()?);
+        let live = self
+            .host
+            .driver
+            .live_agents()
+            .into_iter()
+            .filter(|agent| &agent.session_id == id)
+            .collect();
+        let (own_turn_active, terminal) = match summary.state {
+            HostedState::Running
+            | HostedState::WaitingForApproval
+            | HostedState::Queued { .. } => (true, None),
+            HostedState::Idle | HostedState::WaitingForChild | HostedState::Interrupted => {
+                (false, None)
+            }
+            HostedState::Closed => (false, Some(AgentTerminal::Completed)),
+            HostedState::Failed => (false, Some(AgentTerminal::Failed(String::new()))),
+        };
+        let root = GraphAgent {
+            id: id.as_str().to_owned(),
+            parent: None,
+            role: "root".to_owned(),
+            kind: AgentRunKind::Foreground,
+            own_turn_active,
+            terminal,
+            task: None,
+            started_at: None,
+            job_work_id: None,
+            last_milestone: None,
+            tokens: None,
+            tool_calls: None,
+            model: summary.model,
+        };
+        let agents = crate::overview::graph_agents(live, jobs.as_ref());
+        let jobs = jobs.map(|jobs| {
+            let rows = jobs.jobs.into_iter().map(|job| job.row).collect();
+            (rows, jobs.truncated)
+        });
+        AgentGraph::build(jiff::Timestamp::now(), root, agents, jobs)
+            .map(|graph| graph.since(params.after.as_deref()))
+            .map_err(|_| HostError::Storage("agent graph could not be encoded".into()))
+    }
+
     async fn agents_stop_inner(
         &self,
         params: AgentStopParams,
@@ -8278,6 +8381,10 @@ impl SessionPort for HostConnection {
         Box::pin(self.agents_list_inner(params).map_err_port())
     }
 
+    fn agent_graph(&self, params: AgentGraphParams) -> PortFuture<'_, AgentGraph> {
+        Box::pin(self.agent_graph_inner(params).map_err_port())
+    }
+
     fn agents_stop(&self, params: AgentStopParams) -> PortFuture<'_, CommandRunResult> {
         Box::pin(self.agents_stop_inner(params).map_err_port())
     }
@@ -8987,6 +9094,118 @@ mod share_tests {
                 .collect();
             assert_eq!(jobs, ["child"]);
         }
+        Ok(())
+    }
+
+    /// A connection that asked for `names`, and whether the graph was granted.
+    async fn graph_client(
+        fx: &Share,
+        identity: ClientIdentity,
+        names: &[&str],
+    ) -> TestResult<(HostConnection, bool)> {
+        let connection = fx.host.connect(identity)?;
+        let ack = connection
+            .hello(HelloParams {
+                client_label: "agent graph".into(),
+                wire_minor: harw_protocol::session_wire::SESSION_WIRE_MINOR,
+                features: names.iter().map(|name| (*name).to_owned()).collect(),
+                requested_caps: None,
+            })
+            .await?;
+        let granted = ack
+            .features
+            .iter()
+            .any(|name| name == features::AGENT_GRAPH_V1);
+        Ok((connection, granted))
+    }
+
+    #[tokio::test]
+    async fn the_graph_of_a_chat_needs_its_feature_and_joins_its_jobs() -> TestResult {
+        use harw_job_core::JobKind;
+        use harw_protocol::agent_tree::{AgentGraphParams, AgentRunKind};
+        use harw_session_store::JobStore;
+
+        use crate::overview::{Overview, tests::fixture_job};
+
+        const BOTH: &[&str] = &[features::OVERVIEW, features::AGENT_GRAPH_V1];
+        let fx = share_fixture(ShareMode::Continue, 20)?;
+        let session = fx.add_row(ThreadOrigin::Cli, None, "chat")?;
+        let store = Arc::new(JobStore::new(fx.profile.path()));
+        let mut child = fixture_job(
+            &fx.tenant,
+            "child-job",
+            JobKind::Custom("agent".into()),
+            serde_json::json!({
+                "kind": "agent",
+                "child_id": "child",
+                "task": "Write tests",
+                "root_session_id": session.as_str(),
+                "recovery": {"snapshot": {
+                    "child": "child", "parent": session.as_str(), "role": "coder",
+                }},
+            }),
+        )?;
+        store.admit(&child)?;
+        // Another chat's agent stays out.
+        child.job.id = harw_types::WorkId::from_str("other-job");
+        child.input["root_session_id"] = "other".into();
+        store.admit(&child)?;
+        fx.host
+            .install_overview(Arc::new(Overview::new(Some(store), None)))?;
+        let asked = |after: Option<String>| AgentGraphParams {
+            session_id: session.clone(),
+            after,
+        };
+
+        let observer = |slot| scoped(slot, PermissionTier::Observer, &fx.tenant);
+        let (_, alone) = graph_client(&fx, observer(21), &[features::AGENT_GRAPH_V1]).await?;
+        assert!(!alone);
+        let (older, granted) = graph_client(&fx, observer(22), &[features::OVERVIEW]).await?;
+        assert!(!granted);
+        assert!(matches!(
+            older.agent_graph(asked(None)).await,
+            Err(PortError::Denied(_))
+        ));
+        let foreign = scoped(
+            23,
+            PermissionTier::Observer,
+            &TenantId::try_from_str("tenant-other")?,
+        );
+        let (foreign, _) = graph_client(&fx, foreign, BOTH).await?;
+        assert!(foreign.agent_graph(asked(None)).await.is_err());
+
+        let (caller, granted) = graph_client(&fx, observer(24), BOTH).await?;
+        assert!(granted);
+        let graph = caller.agent_graph(asked(None)).await?;
+        graph.validate(&asked(None))?;
+        let tree = graph.tree.as_ref().ok_or("missing tree")?;
+        let [root, child] = tree.nodes.as_slice() else {
+            return Err("expected the chat and its child".into());
+        };
+        assert_eq!(root.id, session.as_str());
+        assert_eq!((child.id.as_str(), child.depth), ("child", 1));
+        assert_eq!(child.kind, AgentRunKind::Durable);
+        assert_eq!(child.job_work_id.as_deref(), Some("child-job"));
+        assert_eq!(child.role, "coder");
+        assert_eq!(graph.jobs.as_ref().map(Vec::len), Some(1));
+
+        let again = caller
+            .agent_graph(asked(Some(graph.revision.clone())))
+            .await?;
+        assert!(again.unchanged && again.tree.is_none());
+        assert_eq!(again.revision, graph.revision);
+        assert!(matches!(
+            caller.agent_graph(asked(Some("x".repeat(129)))).await,
+            Err(PortError::Protocol(_))
+        ));
+        let unknown = AgentGraphParams {
+            session_id: SessionId::new(),
+            after: None,
+        };
+        assert!(matches!(
+            caller.agent_graph(unknown).await,
+            Err(PortError::NotFound)
+        ));
         Ok(())
     }
 

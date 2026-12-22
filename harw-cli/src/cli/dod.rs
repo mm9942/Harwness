@@ -5,6 +5,8 @@
 //!
 //! The help texts are German like the rest of the `harw` grammar.
 
+#[cfg(all(target_os = "linux", feature = "onion"))]
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -501,6 +503,61 @@ pub enum DodReviewerAction {
     },
 }
 
+#[cfg(all(target_os = "linux", feature = "onion"))]
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum DodCheckAction {
+    /// Erlaubt der Assistenz, bei einem neuen Befund dieser Zuweisung die gewählten Quellen
+    /// einmal selbst zu lesen. Erfordert die Freigabe diagnose und die Prüferlaubnis aus
+    /// `harw uia notebook diagnose requester`. Ersetzt eine frühere Erlaubnis. Ohne --confirm
+    /// nur Vorschau.
+    Allow {
+        /// Revision der Prüferlaubnis aus `harw uia notebook diagnose requester show`. Eine neue
+        /// Prüferlaubnis benötigt auch hier eine neue Bestätigung.
+        #[arg(long)]
+        permission: NonZeroU64,
+        /// Position der Quelle in dieser Prüferlaubnis, beginnend mit 1. Bis zu viermal möglich.
+        #[arg(long = "source", required = true, value_name = "NUMMER", value_parser = clap::value_parser!(u8).range(1..=4))]
+        sources: Vec<u8>,
+        /// Zustand der dort freigegebenen Sitzung lesen.
+        #[arg(long)]
+        inspect_session: bool,
+        /// Alter des letzten Ereignisses lesen.
+        #[arg(long)]
+        status: bool,
+        /// Eine begrenzte Seite mit Fortschrittsmarkern lesen.
+        #[arg(long)]
+        progress: bool,
+        /// Höchstzahl einzelner Abfragen je Prüfung.
+        #[arg(long, default_value = "12", value_parser = clap::value_parser!(u32).range(1..=12))]
+        max_queries: u32,
+        /// Höchstdauer einer Prüfung in Sekunden.
+        #[arg(long, default_value = "45", value_parser = clap::value_parser!(u16).range(20..=90))]
+        max_secs: u16,
+        /// Höchstzahl der Prüfungen innerhalb von 24 Stunden. Jede zählt zusätzlich als Lauf der
+        /// Zuweisung.
+        #[arg(long, default_value = "4", value_parser = clap::value_parser!(u16).range(1..=24))]
+        budget: u16,
+        /// Eine Aufzeichnung verwenden, die mit `requester approve-capture` gesondert freigegeben
+        /// wurde. Ohne beides wird nie aufgezeichnet.
+        #[arg(long)]
+        capture: bool,
+        /// Keinen Vorschlag hinterlegen, wenn eine Prüfung über diese Erlaubnis hinausginge.
+        #[arg(long)]
+        no_escalate: bool,
+        /// Optionales Ende nach RFC 3339, höchstens bis zum Ende des Leserechts. Ohne Angabe
+        /// gilt die Erlaubnis bis zum Widerruf.
+        #[arg(long)]
+        expires_at: Option<String>,
+        #[command(flatten)]
+        review: DodReview,
+    },
+    /// Zeigt Erlaubnis, Prüfungen, Verknüpfungen und Vorschläge. Startet und wiederholt nichts.
+    Show,
+    /// Nimmt die Erlaubnis zurück. Es beginnt keine weitere Prüfung, das Ergebnis einer laufenden
+    /// wird verworfen. Gespeicherte Ergebnisse bleiben erhalten. Ohne --confirm nur Vorschau.
+    Withdraw(DodReview),
+}
+
 /// Zugriff des angegebenen Geräts auf die Zuweisungen dieser Assistenz.
 #[cfg(all(target_os = "linux", feature = "onion"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, serde::Serialize)]
@@ -633,6 +690,13 @@ pub enum DodAssistantAction {
         /// Auszuführende Aktion der Zweitprüfung.
         #[command(subcommand)]
         action: DodReviewerAction,
+    },
+    /// Verwaltet lesende Prüfungen, welche die Assistenz bei einem neuen Befund selbst beginnen
+    /// darf. Ohne diese Erlaubnis beginnt keine.
+    Checks {
+        /// Auszuführende Aktion der Prüferlaubnis.
+        #[command(subcommand)]
+        action: DodCheckAction,
     },
     /// Zeigt einen gespeicherten Vorfall mit seinen Vorschlägen. Ändert nichts.
     Incident {
@@ -979,6 +1043,77 @@ mod tests {
         assert!(reviewer(&["revoke", "--incident", "X"]).is_err());
         assert!(reviewer(&["show", "--incident", "X"]).is_ok());
         assert!(reviewer(&["show", "--incident", "X", "--confirm", "T"]).is_err());
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    fn checks(arguments: &[&str]) -> Result<DodCheckAction, clap::Error> {
+        #[derive(clap::Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            assistant: DodAssistantArgs,
+        }
+        let scope = "assistant --owner-device d --instance a --rule exec checks";
+        let parsed = <Wrapper as clap::Parser>::try_parse_from(
+            scope.split_whitespace().chain(arguments.iter().copied()),
+        )?;
+        match parsed.assistant.action {
+            DodAssistantAction::Checks { action } => Ok(action),
+            _ => Err(clap::Error::new(clap::error::ErrorKind::InvalidSubcommand)),
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    #[test]
+    fn a_check_names_its_permission_and_sources_within_limits() -> Result<(), clap::Error> {
+        let named = ["allow", "--permission", "3", "--source", "1"];
+        let with = |arguments: &[&str]| checks(&[&named[..], arguments].concat());
+        let DodCheckAction::Allow {
+            permission,
+            sources,
+            inspect_session,
+            status,
+            progress,
+            max_queries,
+            max_secs,
+            budget,
+            capture,
+            no_escalate,
+            expires_at,
+            review,
+        } = with(&["--source", "4", "--status"])?
+        else {
+            return Err(clap::Error::new(clap::error::ErrorKind::InvalidSubcommand));
+        };
+        assert_eq!((permission.get(), sources), (3, vec![1, 4]));
+        assert!(status && !inspect_session && !progress);
+        assert_eq!((max_queries, max_secs, budget), (12, 45, 4));
+        // A recording is never part of the plain permission.
+        assert!(!capture && !no_escalate);
+        assert_eq!((expires_at, review.confirm), (None, None));
+        for refused in [
+            ["--source", "0"],
+            ["--source", "5"],
+            ["--max-queries", "0"],
+            ["--max-queries", "13"],
+            ["--max-secs", "19"],
+            ["--max-secs", "91"],
+            ["--budget", "0"],
+            ["--budget", "25"],
+        ] {
+            assert!(with(&refused).is_err(), "{refused:?}");
+        }
+        for refused in [
+            &named[..3],
+            &["allow", "--source", "1"],
+            &["allow", "--permission", "0", "--source", "1"],
+        ] {
+            assert!(checks(refused).is_err(), "{refused:?}");
+        }
+        assert!(checks(&["withdraw"]).is_ok());
+        assert!(checks(&["withdraw", "--confirm", "T"]).is_ok());
+        assert!(checks(&["show"]).is_ok());
+        assert!(checks(&["show", "--confirm", "T"]).is_err());
         Ok(())
     }
 

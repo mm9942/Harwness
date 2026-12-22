@@ -5,7 +5,9 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -25,6 +27,10 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import uniffi.harw_mobile_ffi.MobileMemoryAccess
+import uniffi.harw_mobile_ffi.MobileMemoryGrantRight as GrantRight
+import uniffi.harw_mobile_ffi.MobileMemoryGrantRow
+import uniffi.harw_mobile_ffi.MobileMemoryGrantState as GrantState
+import uniffi.harw_mobile_ffi.MobileMemoryHeldRight
 import uniffi.harw_mobile_ffi.MobileMemoryPick
 import uniffi.harw_mobile_ffi.MobileMemoryPickStatus
 import uniffi.harw_mobile_ffi.MobileMemoryPicks
@@ -60,7 +66,7 @@ private const val MaxMemoryPicks = 8
 internal fun Command.changesMemory(): Boolean = when (this) {
     is Command.Create, is Command.Update, is Command.Forget, is Command.Revoke, is Command.Select,
     is Command.CreateShared, Command.ConfirmSharedGrant, is Command.WithdrawShared,
-    is Command.SelectMemoryProfile -> true
+    is Command.SelectMemoryProfile, is Command.ConfirmMemoryGrant, is Command.WithdrawMemoryGrant -> true
     else -> false
 }
 
@@ -243,6 +249,9 @@ internal fun MemorySources(result: Outcome.Sources, actions: OwnerActions) {
     if (result.access.share) OutlinedButton(enabled = !changed, onClick = {
         actions.load(Command.SharedMemory)
     }) { Text(stringResource(R.string.shared_memory_title)) }
+    if (result.access.share) OutlinedButton(enabled = !changed, onClick = {
+        actions.load(Command.MemoryGrants)
+    }) { Text(stringResource(R.string.uia_memory_grant_title)) }
     if (result.access.share) OutlinedButton(enabled = !changed, onClick = {
         actions.load(Command.MemoryProfile)
     }) { Text(stringResource(R.string.uia_memory_profile_title)) }
@@ -682,4 +691,200 @@ internal fun SharedMemoryPreview(result: Outcome.SharedPreview, actions: OwnerAc
         actions.review(Command.ConfirmSharedGrant, summary)
     }) { Text(stringResource(R.string.owner_review)) }
     TextButton(onClick = { actions.load(Command.SharedMemory) }) { Text(stringResource(R.string.shared_memory_overview)) }
+}
+
+private fun grantRightLabel(right: GrantRight) = when (right) {
+    GrantRight.READ -> R.string.memory_read
+    GrantRight.INFERENCE -> R.string.memory_inference
+    GrantRight.OUTREACH -> R.string.memory_outreach
+    GrantRight.WRITE -> R.string.shared_memory_write
+}
+
+private fun grantStateLabel(state: GrantState) = when (state) {
+    GrantState.ACTIVE -> R.string.shared_memory_active
+    GrantState.EXPIRED -> R.string.shared_memory_expired
+    GrantState.ENDED -> R.string.uia_memory_grant_ended
+    GrantState.MODEL_CHANGED -> R.string.shared_memory_model_changed
+}
+
+/** The text goes to a model, so the owner has to agree to that. */
+internal fun GrantRight.disclosesText() = this == GrantRight.INFERENCE || this == GrantRight.OUTREACH
+
+/** Another device can also get a right that this one already has. */
+internal fun grantableRights(row: MobileMemoryGrantRow): List<GrantRight> =
+    (row.available + row.held.filter { it.state == GrantState.ACTIVE }.map { it.right }).distinct()
+
+private fun grantTarget(space: String, fact: String?) = if (fact == null) space else "$space/$fact"
+
+@Composable
+private fun grantEnd(expiresAt: String?) = if (expiresAt == null) stringResource(R.string.shared_memory_no_end)
+    else stringResource(R.string.shared_memory_expires, personalUiaTimestamp(expiresAt))
+
+@Composable
+private fun heldRight(held: MobileMemoryHeldRight): String {
+    val provider = held.provider
+    val model = held.model
+    val lines = mutableListOf(
+        stringResource(grantRightLabel(held.right)),
+        stringResource(R.string.shared_memory_state, stringResource(grantStateLabel(held.state)), held.revision.toString()),
+        grantEnd(held.expiresAt),
+    )
+    if (provider != null && model != null) lines.add(stringResource(R.string.shared_memory_route, provider, model))
+    return lines.joinToString("\n")
+}
+
+/** Nothing is preselected. The other device gets only a proposal for the host. */
+@Composable
+private fun GrantEditor(
+    row: MobileMemoryGrantRow, index: UInt, devices: List<String>, actions: OwnerActions, back: () -> Unit,
+) {
+    var device by remember { mutableStateOf<Int?>(null) }
+    var right by remember { mutableStateOf<GrantRight?>(null) }
+    var days by remember { mutableStateOf<Int?>(null) }
+    var unlimited by remember { mutableStateOf(false) }
+    Text(grantTarget(row.space, row.fact), style = MaterialTheme.typography.titleSmall)
+    Text(stringResource(R.string.uia_memory_grant_proposal))
+    devices.forEachIndexed { position, name ->
+        SharedChoice(stringResource(R.string.uia_memory_grant_for_device, name), device == position, actions.canChange) {
+            device = position
+            actions.changed(true)
+        }
+    }
+    HorizontalDivider()
+    grantableRights(row).forEach { item ->
+        SharedChoice(stringResource(grantRightLabel(item)), right == item, actions.canChange) {
+            right = item
+            actions.changed(true)
+        }
+    }
+    HorizontalDivider()
+    sharedDays.forEach { count ->
+        SharedChoice(stringResource(R.string.shared_memory_days, count.toString()), days == count, actions.canChange) {
+            days = count
+            unlimited = false
+            actions.changed(true)
+        }
+    }
+    SharedChoice(stringResource(R.string.shared_memory_no_end), unlimited, actions.canChange) {
+        days = null
+        unlimited = true
+        actions.changed(true)
+    }
+    val target = device
+    val chosen = right
+    val duration = days
+    val complete = unlimited || duration != null
+    OutlinedButton(enabled = actions.canChange && complete && target != null && chosen != null, onClick = {
+        if (complete && target != null && chosen != null) {
+            actions.load(Command.PreviewMemoryGrant(index, chosen, target.toUInt(), duration?.toUShort()))
+        }
+    }) { Text(stringResource(R.string.owner_preview)) }
+    TextButton(onClick = back) { Text(stringResource(R.string.uia_notes_discard)) }
+}
+
+@Composable
+internal fun MemoryGrantsView(result: Outcome.MemoryGrants, actions: OwnerActions) {
+    var proposing by remember { mutableStateOf<Int?>(null) }
+    val target = proposing
+    if (target != null) {
+        GrantEditor(result.rows[target], target.toUInt(), result.devices, actions) {
+            actions.changed(false)
+            proposing = null
+        }
+        return
+    }
+    Text(stringResource(R.string.uia_memory_grant_title), style = MaterialTheme.typography.titleMedium)
+    Text(stringResource(R.string.uia_memory_grant_intro))
+    if (!result.canGrant) Text(stringResource(R.string.uia_memory_grant_only_host))
+    result.proposals.forEach { row ->
+        HorizontalDivider()
+        Text(listOf(
+            grantTarget(row.space, row.fact), stringResource(grantRightLabel(row.right)),
+            stringResource(R.string.uia_memory_grant_for_device, row.device), grantEnd(row.expiresAt),
+            stringResource(R.string.uia_memory_grant_waiting, personalUiaTimestamp(row.validUntil)),
+        ).joinToString("\n"))
+    }
+    if (result.rows.isEmpty()) Text(stringResource(R.string.memory_empty))
+    result.rows.forEachIndexed { position, row ->
+        val index = position.toUInt()
+        val name = grantTarget(row.space, row.fact)
+        HorizontalDivider()
+        Text(name, style = MaterialTheme.typography.titleSmall)
+        if (row.held.isEmpty()) Text(stringResource(R.string.uia_memory_grant_none))
+        row.held.forEach { held ->
+            val summary = heldRight(held)
+            Text(summary)
+            val withdraw = stringResource(R.string.memory_withdraw, stringResource(grantRightLabel(held.right)))
+            val also = if (held.right == GrantRight.READ) "\n\n" + stringResource(R.string.uia_memory_grant_withdraw_read) else ""
+            if (result.access.revoke) OutlinedButton(enabled = actions.canChange, onClick = {
+                actions.review(Command.WithdrawMemoryGrant(index, held.right), "$withdraw\n$name\n$summary$also")
+            }) { Text(withdraw) }
+        }
+        if (!row.selected && row.held.any { it.state == GrantState.ACTIVE }) {
+            Text(stringResource(R.string.uia_memory_grant_not_selected))
+        }
+        row.available.forEach { right ->
+            val label = stringResource(
+                if (right in row.renew) R.string.uia_memory_grant_allow_again else R.string.uia_memory_grant_allow,
+                stringResource(grantRightLabel(right)),
+            )
+            OutlinedButton(enabled = actions.canChange, onClick = {
+                actions.load(Command.PreviewMemoryGrant(index, right, null, null))
+            }) { Text(label) }
+        }
+        if (result.devices.isNotEmpty() && grantableRights(row).isNotEmpty()) {
+            TextButton(enabled = actions.canChange, onClick = { proposing = position }) {
+                Text(stringResource(R.string.uia_memory_grant_other_device))
+            }
+        }
+    }
+    if (result.more) TextButton(onClick = { actions.load(Command.Next) }) {
+        Text(stringResource(R.string.uia_notes_next_page))
+    }
+}
+
+/** Shows only the terms the host returned. The dialog repeats the same text. */
+@Composable
+internal fun MemoryGrantPreview(result: Outcome.MemoryGrantPreview, actions: OwnerActions) {
+    var agreed by remember { mutableStateOf(false) }
+    val device = result.device
+    val provider = result.provider
+    val model = result.model
+    val replaced = result.replaces
+    val discloses = result.right.disclosesText()
+    val lines = mutableListOf(
+        grantTarget(result.space, result.fact),
+        stringResource(grantRightLabel(result.right)),
+        if (device == null) stringResource(R.string.uia_memory_grant_this_device)
+        else stringResource(R.string.uia_memory_grant_for_device, device),
+        grantEnd(result.expiresAt),
+    )
+    if (result.shared) lines.add(stringResource(R.string.uia_memory_grant_shared))
+    if (discloses && provider != null && model != null) {
+        lines.add(stringResource(R.string.uia_memory_grant_inference_effect, provider, model))
+    }
+    if (result.right == GrantRight.OUTREACH) lines.add(stringResource(R.string.uia_memory_grant_outreach_effect))
+    if (device != null) lines.add(stringResource(R.string.uia_memory_grant_proposal))
+    if (replaced != null) {
+        lines.add(stringResource(R.string.uia_memory_grant_replaces, replaced.toString()))
+        if (device == null && result.right == GrantRight.READ) lines.add(stringResource(R.string.uia_memory_grant_withdraw_read))
+    }
+    val summary = lines.joinToString("\n")
+    Text(stringResource(R.string.uia_memory_grant_title), style = MaterialTheme.typography.titleMedium)
+    Text(summary)
+    // Without the model the owner cannot know where the text goes.
+    val complete = !discloses || (provider != null && model != null)
+    if (discloses && complete) Row(
+        Modifier.fillMaxWidth()
+            .toggleable(agreed, enabled = actions.canChange, role = Role.Checkbox) { agreed = it }
+            .padding(vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Checkbox(checked = agreed, onCheckedChange = null, enabled = actions.canChange)
+        Text(stringResource(R.string.uia_memory_grant_agree))
+    }
+    OutlinedButton(enabled = actions.canChange && complete && (agreed || !discloses), onClick = {
+        actions.review(Command.ConfirmMemoryGrant(agreed), summary)
+    }) { Text(stringResource(R.string.owner_review)) }
+    TextButton(onClick = { actions.load(Command.MemoryGrants) }) { Text(stringResource(R.string.common_back)) }
 }

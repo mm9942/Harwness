@@ -150,6 +150,8 @@ pub mod features {
     /// Choose the agent of a chat (`agents.select`; `startable` and `selected` in
     /// `agents.list`). Additive; needs `overview`.
     pub const AGENT_SELECT_V1: &str = "agent_select_v1";
+    /// Agents and jobs of one session as one graph (`agents.graph`). Additive; needs `overview`.
+    pub const AGENT_GRAPH_V1: &str = "agent_graph_v1";
     /// Host-owned exact archive checkpoint, verified pages and inclusive fork (minor >= 5).
     pub const ARCHIVE_CHECKPOINT_V1: &str = "archive_checkpoint_v1";
     /// Explicit reassignment to a pre-existing project; never creates a directory.

@@ -3,28 +3,384 @@ package dev.harw.mobile
 import android.content.Context
 import android.net.Uri
 import android.provider.DocumentsContract
-import java.util.UUID
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import uniffi.harw_mobile_ffi.MobileCancelEnd
+import uniffi.harw_mobile_ffi.MobileCopy
+import uniffi.harw_mobile_ffi.MobileCopyFile
+import uniffi.harw_mobile_ffi.MobileDownload
+import uniffi.harw_mobile_ffi.MobileDownloadFile
+import uniffi.harw_mobile_ffi.MobileExpectedFile
+import uniffi.harw_mobile_ffi.MobileFileChange
+import uniffi.harw_mobile_ffi.MobileFileChangeResult
+import uniffi.harw_mobile_ffi.MobileFileMatch
+import uniffi.harw_mobile_ffi.MobileFileOperation
+import uniffi.harw_mobile_ffi.MobileFilePath
+import uniffi.harw_mobile_ffi.MobileFileSearch
+import uniffi.harw_mobile_ffi.MobileFolderFiles
+import uniffi.harw_mobile_ffi.MobileLocalRule
+import uniffi.harw_mobile_ffi.MobileTargetRule
+import uniffi.harw_mobile_ffi.MobileTransfer
+import uniffi.harw_mobile_ffi.MobileTransferException
+import uniffi.harw_mobile_ffi.MobileTransferFailure
+import uniffi.harw_mobile_ffi.MobileTransferFile
+import uniffi.harw_mobile_ffi.MobileTransferKind
+import uniffi.harw_mobile_ffi.MobileTransferState
+import uniffi.harw_mobile_ffi.MobileTrashEntry
+import uniffi.harw_mobile_ffi.MobileUpload
+import uniffi.harw_mobile_ffi.MobileUploadFile
+import uniffi.harw_mobile_ffi.TransferFileException
 
 internal fun Exception.cloudIssue(): CloudFileIssue = when (this) {
     is CancellationException -> throw this
     is CloudFileException -> issue
+    is MobileTransferException -> when (this) {
+        is MobileTransferException.Locked -> CloudFileIssue.Locked
+        is MobileTransferException.NoSpace, is MobileTransferException.LocalFile -> CloudFileIssue.Storage
+        is MobileTransferException.TooMany -> CloudFileIssue.TooMany
+        is MobileTransferException.HostUnknown, is MobileTransferException.HostsMissing -> CloudFileIssue.HostsUnknown
+        is MobileTransferException.PlaceGone -> CloudFileIssue.PlaceGone
+        is MobileTransferException.NotPossible, is MobileTransferException.Unknown -> CloudFileIssue.NotPossible
+        is MobileTransferException.Invalid -> CloudFileIssue.Invalid
+        is MobileTransferException.KeyLost, is MobileTransferException.InUse, is MobileTransferException.AlreadyRunning,
+        is MobileTransferException.Storage, is MobileTransferException.Closed -> CloudFileIssue.TransferStore
+    }
+    is TransferFileException -> if (this is TransferFileException.Gone) CloudFileIssue.PlaceGone else CloudFileIssue.Storage
     is java.io.IOException -> CloudFileIssue.Storage
     else -> CloudFileIssue.TransferFailed
 }
+
+// ---- pure helpers (JVM-testable) ----
+
+internal enum class CloudFileAction { Open, Edit, Rename, Move, Copy, Download, SaveAs, CopyPath, CopyText, Delete }
+
+/** The largest text that a host changes. */
+internal const val MaxCloudTextBytes = 8L * 1024 * 1024
+
+internal fun CloudFileEntry.canEdit(): Boolean =
+    !isDirectory && addressable && (size == null || size <= MaxCloudTextBytes) &&
+        cloudViewerMime(label).let { it == null || it.startsWith("text/") }
+
+/** What can be offered for [entries] together. [otherHosts]: there is another device to copy to. */
+internal fun cloudFileActions(
+    export: CloudFileExport, entries: List<CloudFileEntry>, otherHosts: Boolean,
+): Set<CloudFileAction> {
+    val single = entries.singleOrNull()
+    if (entries.any { !it.addressable }) return if (single != null) setOf(CloudFileAction.CopyPath) else emptySet()
+    if (entries.isEmpty()) return emptySet()
+    return buildSet {
+        add(CloudFileAction.Download)
+        if (single != null) {
+            add(CloudFileAction.Open)
+            add(CloudFileAction.CopyPath)
+            if (!single.isDirectory) add(CloudFileAction.SaveAs)
+            if (single.canCopyText()) add(CloudFileAction.CopyText)
+        }
+        if (export.sealed && otherHosts) add(CloudFileAction.Copy)
+        if (export.access != CloudFileAccess.Writable) return@buildSet
+        add(CloudFileAction.Move)
+        add(CloudFileAction.Delete)
+        if (single != null) {
+            add(CloudFileAction.Rename)
+            if (single.canEdit()) add(CloudFileAction.Edit)
+        }
+    }
+}
+
+/** What follows when a change was refused. */
+internal enum class CloudChangeNext { Reload, AskHidden, AskPermanent, AskAgain, LookOnly, RefreshAccess, Stop }
+
+internal fun cloudChangeNext(issue: CloudFileIssue): CloudChangeNext = when (issue) {
+    CloudFileIssue.Changed, CloudFileIssue.Reload -> CloudChangeNext.Reload
+    CloudFileIssue.HiddenContent -> CloudChangeNext.AskHidden
+    CloudFileIssue.NoTrash -> CloudChangeNext.AskPermanent
+    CloudFileIssue.Unanswered -> CloudChangeNext.AskAgain
+    CloudFileIssue.OutcomeUnknown, CloudFileIssue.Conflict -> CloudChangeNext.LookOnly
+    CloudFileIssue.NotWritable -> CloudChangeNext.RefreshAccess
+    else -> CloudChangeNext.Stop
+}
+
+/**
+ * Whether [issue] is a final answer to a change that is asked about again. Everything else says
+ * nothing about the first request: rights and load are checked before the host looks it up.
+ */
+internal fun cloudAnswersRepeat(issue: CloudFileIssue): Boolean = when (issue) {
+    CloudFileIssue.Changed, CloudFileIssue.Exists, CloudFileIssue.NotEmpty, CloudFileIssue.TooLarge, CloudFileIssue.NoSpace,
+    CloudFileIssue.PatchMismatch, CloudFileIssue.CannotKeepAttributes, CloudFileIssue.HoldsPrivatePath,
+    CloudFileIssue.HiddenContent, CloudFileIssue.NoTrash, CloudFileIssue.OutcomeUnknown, CloudFileIssue.Conflict,
+    CloudFileIssue.NotAllowedHere -> true
+    else -> false
+}
+
+/** Whether writing there means that programs and start files can be placed. An unknown path counts. */
+internal fun cloudWritingIsStrong(export: CloudFileExport): Boolean {
+    if (export.label == "Home" || export.label == "Filesystem") return true
+    val path = export.absolutePath?.trimEnd('/') ?: return true
+    if (path.isEmpty() || path == "/root" || path == "/home" || path == "/Users") return true
+    return path.substringBeforeLast('/').let { it == "/home" || it == "/Users" }
+}
+
+/** What the owner enters on the host. The words in capitals are the ones used for sharing. */
+internal fun cloudAllowCommand(export: CloudFileExport, device: CloudFileDevice): String =
+    "harw-cloud-files allow-write --state-dir STATE_DIR --source SOURCE --export ${export.id} " +
+        "--tenant TENANT --recipient ${device.id}=${device.fingerprint} --confirm"
+
+/** [name] if a host accepts it exactly like this, and otherwise null. */
+internal fun cloudRemoteName(name: String?): String? {
+    if (name.isNullOrEmpty() || name == "." || name == ".." || name.any { it == '/' || it.isISOControl() }) return null
+    val bytes = try {
+        name.encodeToByteArray(throwOnInvalidSequence = true)
+    } catch (_: java.nio.charset.CharacterCodingException) {
+        return null
+    }
+    return name.takeIf { bytes.size <= 255 }
+}
+
+private const val MaxRemotePathBytes = 4096
+
+/** The folder [path] of the export of [this], without loading anything. Only for sealed exports. */
+internal fun CloudFolder.at(path: String?): CloudFolder {
+    val root = CloudFolder(source, export)
+    if (path == null) return root
+    val parts = path.split('/')
+    return root.copy(crumbs = root.crumbs + parts.indices.map {
+        CloudCrumb(parts.take(it + 1).joinToString("/"), cloudDisplayName(parts[it]), parts[it])
+    })
+}
+
+private fun parentPath(path: String): String? = path.substringBeforeLast('/', "").ifEmpty { null }
+
+/** The same folder after the access to its export changed. References of the two versions differ. */
+internal fun CloudFolder.on(now: CloudFileExport): CloudFolder = when {
+    now.sealed == export.sealed -> copy(export = now)
+    !now.sealed -> CloudFolder(source, now)
+    crumbs.drop(1).any { cloudRemoteName(it.name) == null } -> CloudFolder(source, now)
+    else -> CloudFolder(source, now).at(crumbs.drop(1).joinToString("/") { it.name }.ifEmpty { null })
+}
+
+/** Whether all [entries] can go into the folder [to] of the same export. */
+internal fun cloudMoveFits(entries: List<CloudFileEntry>, to: String?): Boolean = entries.none { entry ->
+    parentPath(entry.reference) == to || to == entry.reference || to?.startsWith(entry.reference + "/") == true
+}
+
+/** The name of a transfer in the list. */
+internal fun cloudTransferName(folder: CloudFolder, entries: List<CloudFileEntry>): String =
+    cloudDisplayName(entries.singleOrNull()?.label ?: folder.crumbs.last().name.takeIf { folder.crumbs.size > 1 } ?: folder.export.label)
+
+/** Matches of the content come first, because they show a line. */
+internal fun cloudFound(parts: List<MobileFileSearch>): MobileFileSearch = MobileFileSearch(
+    matches = parts.flatMap { it.matches }.distinctBy { it.path },
+    complete = parts.all { it.complete }, leftOut = parts.any { it.leftOut },
+)
+
+internal fun MobileFileMatch.entry(): CloudFileEntry =
+    CloudFileEntry(path, path.substringAfterLast('/'), directory, size?.toLong(), revision)
+
+/** [trees] holds everything below each folder of [entries], by its path. */
+internal fun cloudDownloadPlan(
+    host: String, export: String, tree: String, name: String, entries: List<CloudFileEntry>,
+    trees: Map<String, MobileFolderFiles>,
+): MobileDownload {
+    val places = CloudTreePlaces(tree)
+    val folders = mutableListOf<String>()
+    val files = mutableListOf<MobileDownloadFile>()
+    fun file(path: String, revision: String, size: ULong?, place: String) {
+        files += MobileDownloadFile(MobileFilePath(export, path), revision, size, place, MobileLocalRule.KEEP_BOTH)
+    }
+    for (entry in entries) {
+        if (!entry.isDirectory) {
+            file(entry.reference, entry.revision, entry.size?.toULong(), places.file(emptyList(), entry.label))
+            continue
+        }
+        val below = trees.getValue(entry.reference)
+        val local = mutableMapOf<String, List<String>>()
+        for (path in listOf(entry.reference) + below.folders) {
+            val parent = if (path == entry.reference) emptyList() else local.getValue(path.substringBeforeLast('/'))
+            val place = places.folder(parent, path.substringAfterLast('/'))
+            local[path] = place
+            folders += CloudPlace.InTree(tree, place).encode()
+        }
+        for (found in below.files) {
+            val parent = local.getValue(found.path.substringBeforeLast('/'))
+            file(found.path, found.revision, found.size, places.file(parent, found.path.substringAfterLast('/')))
+        }
+    }
+    return MobileDownload(host, name, folders, files)
+}
+
+/** One file or, without a [place], one folder. [path] holds the names as this phone knows them. */
+internal data class CloudUploadItem(val path: List<String?>, val place: String? = null)
+
+/** [upload] is null if nothing is left. [unusable]: entries whose names the host cannot accept. */
+internal data class CloudUploadPlan(val upload: MobileUpload?, val unusable: Int)
+
+/** Parents come before their children in [items]. [target] is the folder in the export. */
+internal fun cloudUploadPlan(
+    host: String, export: String, target: String?, name: String, items: List<CloudUploadItem>,
+): CloudUploadPlan {
+    val folders = mutableListOf<MobileFilePath>()
+    val files = mutableListOf<MobileUploadFile>()
+    val taken = mutableSetOf<String>()
+    var unusable = 0
+    for (item in items) {
+        val names = item.path.map(::cloudRemoteName)
+        val path = if (names.isEmpty() || null in names) null else cloudPath(target, names.joinToString("/"))
+        if (path == null || path.encodeToByteArray().size > MaxRemotePathBytes) {
+            unusable++
+        } else if (item.place == null) {
+            if (taken.add(path)) folders += MobileFilePath(export, path)
+        } else {
+            // Two providers can hand over the same name. One transfer needs different ones.
+            val last = path.substringAfterLast('/')
+            val parent = parentPath(path)
+            var free = path
+            var number = 2
+            while (!taken.add(free)) free = cloudPath(parent, cloudNumberedName(last, number++))
+            files += MobileUploadFile(item.place, MobileFilePath(export, free), MobileTargetRule.KeepBoth)
+        }
+    }
+    val upload = if (folders.isEmpty() && files.isEmpty()) null else MobileUpload(host, name, folders, files)
+    return CloudUploadPlan(upload, unusable)
+}
+
+/** Copies [entries] of [from] into the folder [target] of [to]. Both are a host and its export. */
+internal fun cloudCopyPlan(
+    from: Pair<String, String>, to: Pair<String, String>, target: String?, name: String,
+    entries: List<CloudFileEntry>, trees: Map<String, MobileFolderFiles>,
+): MobileCopy {
+    val folders = mutableListOf<MobileFilePath>()
+    val files = mutableListOf<MobileCopyFile>()
+    for (entry in entries) {
+        val parent = parentPath(entry.reference)
+        fun place(path: String) =
+            MobileFilePath(to.second, cloudPath(target, if (parent == null) path else path.removePrefix("$parent/")))
+        fun file(path: String, revision: String, size: ULong?) {
+            files += MobileCopyFile(MobileFilePath(from.second, path), revision, size, place(path), MobileTargetRule.KeepBoth)
+        }
+        if (!entry.isDirectory) {
+            file(entry.reference, entry.revision, entry.size?.toULong())
+            continue
+        }
+        val below = trees.getValue(entry.reference)
+        (listOf(entry.reference) + below.folders).mapTo(folders, ::place)
+        below.files.forEach { file(it.path, it.revision, it.size) }
+    }
+    return MobileCopy(from.first, to.first, name, folders, files)
+}
+
+/** What a failed transfer means for the file that the person wanted to open. */
+private fun MobileTransferFailure.issue(): CloudFileIssue = when (this) {
+    MobileTransferFailure.SOURCE_CHANGED, MobileTransferFailure.TARGET_CHANGED -> CloudFileIssue.Changed
+    MobileTransferFailure.EXISTS -> CloudFileIssue.Exists
+    MobileTransferFailure.NOT_SHARED -> CloudFileIssue.NotShared
+    MobileTransferFailure.NOT_WRITABLE -> CloudFileIssue.NotWritable
+    MobileTransferFailure.NO_SPACE, MobileTransferFailure.LOCAL_FILE, MobileTransferFailure.PLACE_GONE -> CloudFileIssue.Storage
+    MobileTransferFailure.HOST_NO_SPACE -> CloudFileIssue.NoSpace
+    MobileTransferFailure.TOO_LARGE -> CloudFileIssue.TooLarge
+    MobileTransferFailure.HOST_GONE -> CloudFileIssue.HostsUnknown
+    MobileTransferFailure.IDENTITY_CHANGED -> CloudFileIssue.IdentityChanged
+    MobileTransferFailure.VISIT_REFUSED -> CloudFileIssue.VisitRefused
+    MobileTransferFailure.UNSUPPORTED -> CloudFileIssue.NotAllowedHere
+    MobileTransferFailure.CONFLICT -> CloudFileIssue.Conflict
+    MobileTransferFailure.OUTCOME_UNKNOWN -> CloudFileIssue.OutcomeUnknown
+    MobileTransferFailure.DAMAGED, MobileTransferFailure.NEWER_STORE, MobileTransferFailure.KEY_LOST -> CloudFileIssue.TransferStore
+    MobileTransferFailure.INTEGRITY, MobileTransferFailure.HOST_REFUSED, MobileTransferFailure.PROTOCOL -> CloudFileIssue.TransferFailed
+}
+
+internal fun MobileTransfer.ended(): Boolean = state == MobileTransferState.Done || state is MobileTransferState.Failed
+
+// ---- state of the screen ----
+
+/** A short sentence. [toTransfers]: it offers the list of transfers. */
+internal data class CloudNotice(
+    val text: Int, val arguments: List<Any> = emptyList(), val quantity: Int? = null, val toTransfers: Boolean = false,
+)
+
+/** What is shown instead of the folder. */
+internal sealed interface CloudPane {
+    data object Files : CloudPane
+    data class Search(
+        val folder: CloudFolder, val query: String = "", val names: Boolean = true, val contents: Boolean = false,
+        /** Null: not searched yet. */
+        val found: MobileFileSearch? = null,
+    ) : CloudPane {
+        val entries: List<CloudFileEntry> get() = found?.matches.orEmpty().map { it.entry() }
+    }
+    data class Trash(
+        val source: CloudFileSource, val export: CloudFileExport,
+        /** Null: not loaded yet. */
+        val entries: List<MobileTrashEntry>? = null, val next: String? = null,
+    ) : CloudPane
+    data object Transfers : CloudPane
+    /** Chooses the folder for a move in the same export, or for a copy to another device. */
+    data class Pick(
+        val copy: Boolean, val from: CloudFolder, val entries: List<CloudFileEntry>,
+        val folder: CloudFolder? = null, val page: CloudFilePage? = null,
+    ) : CloudPane {
+        val folders: List<CloudFileEntry> get() = page?.entries.orEmpty().filter { it.isDirectory && it.addressable }
+    }
+}
+
+/** One change without its ID. */
+internal sealed interface CloudAct {
+    data class Change(
+        val target: MobileFilePath, val expected: MobileExpectedFile, val operation: MobileFileOperation,
+    ) : CloudAct
+    data class Restore(val entry: MobileTrashEntry, val to: String? = null) : CloudAct
+    data class Purge(val entry: MobileTrashEntry) : CloudAct
+
+    val path: String get() = when (this) {
+        is Change -> target.path
+        is Restore -> entry.origin.path
+        is Purge -> entry.origin.path
+    }
+}
+
+/** What was sent. After no answer exactly this value is sent again and nothing else. */
+internal data class CloudSend(val id: String, val act: CloudAct)
+
+/** Changes that are made one after another. [acts] is what is left of [total]. */
+internal data class CloudBatch(val source: String, val acts: List<CloudAct>, val total: Int = acts.size) {
+    val done: Int get() = total - acts.size
+    val name: String get() = cloudDisplayName(acts.first().path.substringAfterLast('/'))
+
+    /** The answer of the person is valid for the first entry only. */
+    fun first(change: (MobileFileOperation.Delete) -> MobileFileOperation.Delete): CloudBatch? {
+        val act = acts.firstOrNull() as? CloudAct.Change ?: return null
+        val delete = act.operation as? MobileFileOperation.Delete ?: return null
+        return copy(acts = listOf(act.copy(operation = change(delete))) + acts.drop(1))
+    }
+}
+
+/** What the person has to decide before a change goes on. It survives a pause of the screen. */
+internal sealed interface CloudQuestion {
+    data class Hidden(val batch: CloudBatch, val count: Long) : CloudQuestion
+    data class Permanent(val batch: CloudBatch) : CloudQuestion
+    /** [reason]: why even asking again brought no answer. */
+    data class Again(val batch: CloudBatch, val send: CloudSend, val reason: CloudFileIssue) : CloudQuestion
+    data class RestoreAs(val batch: CloudBatch, val to: String) : CloudQuestion
+}
+
+/** Asks for all exports of a device at once. The answer covers exactly these. */
+internal data class CloudWritingQuestion(
+    val source: CloudFileSource, val exports: List<CloudFileExport>, val device: CloudFileDevice,
+)
+internal data class CloudWritingHelp(val export: CloudFileExport, val device: CloudFileDevice)
 
 internal class CloudFileBrowser(
     private val app: Context, private val port: CloudFilesSources, private val scope: CoroutineScope,

@@ -1,0 +1,1943 @@
+//! The assistant of this phone works on the owner's hosts.
+//!
+//! In standalone mode this module mounts the `hosts.*` tools of `harw-tool-hosts` on every
+//! hosted session. The on-device core knows no host itself: identity, Tor and pins belong to
+//! the core of the cloud connection. The platform passes the hosts in as [`HostSources`]
+//! through `MobileCore::set_host_sources`.
+//!
+//! # Security contract
+//! - One switch of the owner decides: off (the default), read, read and change. It is read again
+//!   in every call, so lowering it acts at once, also in open chats. Nothing here can raise it.
+//! - The right that each host gave this phone is still needed. Nothing here gives, asks for or
+//!   widens a right.
+//! - A host whose identity could not be verified is never dialled, and there is no other way
+//!   than the protected route of the platform.
+//! - An effect is sent once. The receipt of a command is stored before the first byte is sent;
+//!   without it nothing is sent. A lost answer is reported as unknown and never as failed.
+//! - A free shell line needs a person in the platform's own window, in every approval mode.
+//! - Only transfers that the assistant started are shown to it. Attachments come only from the
+//!   chat that calls the tool.
+//! - Names, paths, lines and contents are never logged and never part of `Debug`.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use crate::{
+    MobileCopy, MobileDownload, MobileError, MobileFileSource, MobileTextPreview, MobileTransfer,
+    MobileUpload, home::AppHome,
+};
+
+/// What the assistant may do on the owner's hosts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileHostToolsMode {
+    #[default]
+    Off,
+    Read,
+    ReadAndChange,
+}
+
+/// The stored choice of the owner. Off at first, and off whenever it cannot be read.
+#[uniffi::export]
+pub fn host_tools_mode(files_dir: String) -> Result<MobileHostToolsMode, MobileError> {
+    Ok(AppHome::open(Path::new(&files_dir))?.host_tools_mode())
+}
+
+/// Stores the choice. A lower one acts at once; tools that change something appear only in
+/// chats that are opened afterwards.
+#[uniffi::export]
+pub fn set_host_tools_mode(
+    files_dir: String,
+    mode: MobileHostToolsMode,
+) -> Result<(), MobileError> {
+    AppHome::open(Path::new(&files_dir))?.set_host_tools_mode(mode)
+}
+
+/// One host that the owner enrolled on this phone.
+#[derive(Clone, uniffi::Record)]
+pub struct MobileAssistantHost {
+    pub node_id: String,
+    pub name: String,
+    /// Its identity could not be verified. It is never dialled.
+    pub unverified: bool,
+}
+
+/// Why the platform has no answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error, uniffi::Error)]
+pub enum HostSourceError {
+    #[error("this host is not known")]
+    HostUnknown,
+    #[error("the identity of this host could not be verified")]
+    Unverified,
+    #[error("the hosts are not known yet")]
+    HostsMissing,
+    #[error("the keys are locked")]
+    Locked,
+    #[error("no space left")]
+    NoSpace,
+    #[error("too many transfers")]
+    TooMany,
+    #[error("the place is gone")]
+    PlaceGone,
+    #[error("the hosts are not available now")]
+    Unavailable,
+    /// The transfer may have been stored.
+    #[error("no answer; it may have been stored")]
+    Unanswered,
+}
+
+impl From<uniffi::UnexpectedUniFFICallbackError> for HostSourceError {
+    fn from(_: uniffi::UnexpectedUniFFICallbackError) -> Self {
+        // The payload is deliberately ignored: it must never be formatted.
+        Self::Unanswered
+    }
+}
+
+/// A free shell line that a person must see completely before it runs.
+#[derive(Clone, uniffi::Record)]
+pub struct MobileHostLine {
+    /// Names this question in [`HostSources::withdraw_line`].
+    pub id: String,
+    pub host_id: String,
+    pub host_name: String,
+    pub account: String,
+    pub profile: String,
+    pub folder: String,
+    pub line: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileHostLineAnswer {
+    Confirmed,
+    Declined,
+    /// Nobody could answer.
+    NoPerson,
+}
+
+/// The owner's hosts as the platform holds them. Every call blocks and comes from a worker
+/// thread.
+#[uniffi::export(with_foreign)]
+pub trait HostSources: Send + Sync {
+    /// The complete set. Empty means that no host is enrolled.
+    fn hosts(&self) -> Result<Vec<MobileAssistantHost>, HostSourceError>;
+    /// A new source with the keys for searching and changing. The caller ends it.
+    fn source(&self, node_id: String) -> Result<Arc<MobileFileSource>, HostSourceError>;
+    /// The three below store a transfer and return its ID.
+    fn download(&self, download: MobileDownload) -> Result<String, HostSourceError>;
+    fn upload(&self, upload: MobileUpload) -> Result<String, HostSourceError>;
+    fn copy(&self, copy: MobileCopy) -> Result<String, HostSourceError>;
+    /// `None` means that the transfers are not known now.
+    fn transfers(&self) -> Result<Option<Vec<MobileTransfer>>, HostSourceError>;
+    /// Shows the complete line to a person and waits for the answer.
+    fn confirm_line(&self, line: MobileHostLine) -> Result<MobileHostLineAnswer, HostSourceError>;
+    /// Closes the question. Must not fail.
+    fn withdraw_line(&self, id: String);
+}
+
+/// What an approved call does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileHostAction {
+    EditFile,
+    CreateFile,
+    CreateFolder,
+    Rename,
+    Move,
+    /// To the trash; it can be restored.
+    Delete,
+    Restore,
+    /// Deletes for good.
+    Purge,
+    Copy,
+    Run,
+}
+
+#[derive(Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileHostPlaceKind {
+    /// Host names need not be unique, so the ID is given too. `export` is a label.
+    Host {
+        name: String,
+        id: String,
+        export: String,
+    },
+    /// The assistant's own workspace.
+    Workspace,
+    /// A file attached to the chat; the path is its name.
+    Attachment,
+}
+
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileHostPlace {
+    pub kind: MobileHostPlaceKind,
+    pub path: String,
+}
+
+/// What the approval window shows. Hidden characters are visible already, except in `changes`.
+#[derive(uniffi::Record)]
+pub struct MobileHostQuestion {
+    pub action: MobileHostAction,
+    pub host: Option<String>,
+    pub host_id: Option<String>,
+    pub path: Option<MobileHostPlace>,
+    /// Where something is renamed, moved or copied to.
+    pub target: Option<MobileHostPlace>,
+    /// A copy overwrites what is at `target`.
+    pub replaces: bool,
+    /// A purge also deletes entries that this phone cannot see.
+    pub include_hidden: bool,
+    pub changes: Option<MobileTextPreview>,
+    pub account: Option<String>,
+    pub profile: Option<String>,
+    pub folder: Option<String>,
+    /// The argv as a JSON list, or the shell line.
+    pub command: Option<String>,
+    /// Nothing can be restored afterwards.
+    pub permanent: bool,
+}
+
+#[derive(uniffi::Enum)]
+pub enum MobileHostReview {
+    Ready {
+        question: MobileHostQuestion,
+    },
+    /// The call would fail now, for example because the file has changed.
+    Refused {
+        detail: String,
+    },
+}
+
+#[cfg(not(all(unix, feature = "local-host")))]
+pub(crate) use absent::{HostToolsHub, with_workspace};
+#[cfg(all(unix, feature = "local-host"))]
+pub(crate) use tools::{ChatFiles, HostToolsContributor, HostToolsHub, notice, review};
+#[cfg(all(unix, feature = "local-host"))]
+pub(crate) use workspace::with_workspace;
+
+/// Builds without the on-device host have no assistant that could use the hosts.
+#[cfg(not(all(unix, feature = "local-host")))]
+mod absent {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use super::HostSources;
+    use crate::TransferFiles;
+
+    #[derive(Default)]
+    pub(crate) struct HostToolsHub;
+
+    impl HostToolsHub {
+        #[allow(clippy::unused_self)]
+        pub(crate) fn set(&self, sources: Option<Arc<dyn HostSources>>, directory: PathBuf) {
+            drop((sources, directory));
+        }
+    }
+
+    pub(crate) fn with_workspace(files: Arc<dyn TransferFiles>) -> Arc<dyn TransferFiles> {
+        files
+    }
+}
+
+#[cfg(all(unix, feature = "local-host"))]
+mod tools {
+    use std::collections::{HashMap, HashSet};
+    use std::future::Future;
+    use std::io;
+    use std::os::fd::{AsFd, OwnedFd};
+    use std::path::{Path, PathBuf};
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    use harw_fsutil::{
+        EntryType, OpenMode, WalkLimits, open_beneath, open_dir_nofollow, walk_beneath_fd,
+    };
+    use harw_local_host::ext::{
+        AssemblyContributor, AssemblyInputs, AssemblyParts, RuntimeResult, ToolCall,
+        ToolExecutionContext, ToolName, serde_json,
+    };
+    use harw_protocol::cloud_files::EntryKind;
+    use harw_protocol::cloud_files_v2::{
+        Change, ChangeResult, FileOrigin, FileRow, HostExport, HostRefusal, RunCommand, RunMode,
+        RunProfile, valid_path,
+    };
+    use harw_protocol::operator_command::{CommandSpec, ExpressionProfile, Receipt};
+    use harw_sealed_files::change::TextPreview;
+    use harw_sealed_files::client::{HostClient, HostError, RunOutput, SearchResult, TextPiece};
+    use harw_sealed_files::store::{
+        CommandRecord, StoreError, StoredCommand, TransferStore, WrapError,
+    };
+    use harw_sealed_files::transfer::{
+        FailReason, LocalError, TargetRule, TransferKind, TransferState, TransferView,
+    };
+    use harw_tool_hosts::{
+        Confirmation, CopyFrom, CopyOrder, CopyTo, HostAction, HostCommand, HostEntry, HostFail,
+        HostFiles, HostFuture, HostJob, HostQuery, HostQuestion, HostToolProvider, LocalPlace,
+        PlaceKind, QuestionPlace, RunOrder, ShellProposal, is_protected,
+    };
+    use harw_types::{NodeId, SessionId, ToolCallId};
+    use serde::{Deserialize, Serialize};
+    use tokio::time::timeout_at;
+    use tokio_util::sync::CancellationToken;
+
+    use super::workspace::Place;
+    use super::{
+        HostSourceError, HostSources, MobileAssistantHost, MobileHostAction, MobileHostLine,
+        MobileHostLineAnswer, MobileHostPlace, MobileHostPlaceKind, MobileHostQuestion,
+        MobileHostReview, MobileHostToolsMode,
+    };
+    use crate::home::{AppHome, create_private_dir, write_private_atomic};
+    use crate::{
+        MobileCopy, MobileCopyFile, MobileDownload, MobileDownloadFile, MobileFilePath,
+        MobileFileSource, MobileTargetRule, MobileTextPreview, MobileTransfer,
+        MobileTransferFailure, MobileTransferKind, MobileTransferState, MobileUpload,
+        MobileUploadFile,
+    };
+
+    /// The list is read again after this time; the platform also reports every change.
+    const LIST_AGE: Duration = Duration::from_secs(60);
+    /// How long exports and profiles of a host count as known.
+    const FACTS_AGE: Duration = Duration::from_secs(30);
+    /// Limit for asking all hosts together. A slower host answers the next call.
+    const HOSTS_WAIT: Duration = Duration::from_secs(25);
+    const MAX_JOBS_SHOWN: usize = 20;
+    const MAX_STARTED: usize = 100;
+    const MAX_FOLDER_DEPTH: usize = 64;
+    const MAX_FOLDER_ENTRIES: usize = 10_000;
+    const STORE_TRIES: u32 = 10;
+    const STORE_PAUSE: Duration = Duration::from_millis(200);
+    /// An attachment that was copied out but never became a transfer.
+    const STAGING_KEEP: Duration = Duration::from_secs(24 * 60 * 60);
+    /// A stored transfer may be missing in the platform's list for a moment.
+    const STAGING_SETTLE: Duration = Duration::from_secs(10 * 60);
+
+    const COMMANDS_DIR: &str = "assistant-commands";
+    const STAGING_DIR: &str = "assistant-files";
+    const STARTED_FILE: &str = "assistant-transfers.json";
+    const STAGED_DATA: &str = "data";
+    const STAGED_TRANSFER: &str = "transfer";
+
+    const NOTE: &str = "It uses the right that each host gave this phone; it cannot give rights.";
+    const SWITCHED_OFF: &str = "Work on the owner's hosts is switched off. Only the owner can \
+        switch it on in this app: Settings, \"Personal UIA on this device\", \"Assistant works on \
+        my hosts\".";
+    const READ_ONLY: &str = "Only reading on the owner's hosts is allowed. Nothing was changed. \
+        Only the owner can allow changes in this app: Settings, \"Personal UIA on this device\", \
+        \"Assistant works on my hosts\".";
+    const NOT_AVAILABLE: &str = "The owner's hosts are not available now. Try again later.";
+    const NO_HOST: &str = "No host is enrolled on this phone. The owner can add one in this app: \
+        connect a server in the connection settings, or add a pinned device under Files.";
+    const HOST_GONE: &str = "This host is no longer enrolled on this phone. Use hosts.list.";
+    const ROUTE_OFF: &str = "The protected route (VPN) of this phone is off or not ready. Nothing \
+        was sent. Only the owner can switch it on in this app.";
+    const TOO_MANY: &str =
+        "This phone holds too many transfers. Nothing was started. The owner must remove some.";
+    const COMMANDS_LOST: &str = "The records of commands on this phone cannot be used now. No \
+        command was started by this call.";
+    const RECORD_UNREADABLE: &str = "The record of this command cannot be read now. It may have \
+        run. Never start it again; ask for its state later.";
+    const TRANSFERS_UNKNOWN: &str = "The state of the transfers is not known now. Do not start \
+        them again; ask later.";
+    const INCOMPLETE_FOLDER: &str = "The folder holds entries that this phone cannot see or name. \
+        Nothing was started. Copy the wanted files or subfolders one by one.";
+    const UNUSABLE_FOLDER: &str = "The folder in the workspace holds links, special files, names \
+        that are not text, or too many entries. Nothing was started. Copy a smaller part.";
+    const LONG_PATH: &str =
+        "A path of the copy is too long or not valid for the target. Nothing was started.";
+    const PROTECTED: &str = "The folder holds entries of git or harw, which may not be written \
+        to the workspace. Nothing was started. Copy the other parts one by one.";
+    const NO_ATTACHMENTS: &str = "Attachments cannot be read now. Nothing was started. The owner \
+        attaches the file to this chat with the picker.";
+
+    /// Only one change of [`STARTED_FILE`] at a time.
+    static STARTED: Mutex<()> = Mutex::new(());
+
+    fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn notice(text: &str) -> HostFail {
+        HostFail::Notice(text.to_owned())
+    }
+
+    fn random_id() -> Result<String, HostFail> {
+        let mut bytes = [0_u8; 16];
+        aws_lc_rs::rand::fill(&mut bytes).map_err(|_| notice(NOT_AVAILABLE))?;
+        Ok(hex::encode(bytes))
+    }
+
+    fn now_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
+            .unwrap_or(0)
+    }
+
+    async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+        tokio::task::spawn_blocking(work).await.ok()
+    }
+
+    fn source_fail(error: HostSourceError) -> HostFail {
+        match error {
+            HostSourceError::HostUnknown => notice(HOST_GONE),
+            HostSourceError::Unverified => HostError::IdentityChanged.into(),
+            HostSourceError::HostsMissing | HostSourceError::Unavailable => notice(NOT_AVAILABLE),
+            HostSourceError::Locked => LocalError::Locked.into(),
+            HostSourceError::NoSpace => LocalError::NoSpace.into(),
+            HostSourceError::TooMany => notice(TOO_MANY),
+            HostSourceError::PlaceGone => LocalError::Gone.into(),
+            HostSourceError::Unanswered => HostError::Unanswered.into(),
+        }
+    }
+
+    fn store_fail(error: StoreError) -> HostFail {
+        match error {
+            StoreError::Wrap(WrapError::Locked) => LocalError::Locked.into(),
+            StoreError::NoSpace => LocalError::NoSpace.into(),
+            StoreError::Io(_)
+            | StoreError::Damaged
+            | StoreError::Newer
+            | StoreError::ReadOnly
+            | StoreError::Exists
+            | StoreError::TooMany
+            | StoreError::Wrap(WrapError::Lost | WrapError::Failed) => notice(COMMANDS_LOST),
+        }
+    }
+
+    fn local_fail(error: &io::Error) -> HostFail {
+        match error.kind() {
+            io::ErrorKind::NotFound => LocalError::Gone.into(),
+            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => LocalError::NoSpace.into(),
+            _ => LocalError::Failed.into(),
+        }
+    }
+
+    /// Files that a person attached to a chat of this device.
+    pub(crate) trait ChatFiles: Send + Sync {
+        /// Writes the file `name` of exactly this chat to the new file `to`.
+        fn fetch(
+            &self,
+            session: SessionId,
+            name: String,
+            to: PathBuf,
+        ) -> Pin<Box<dyn Future<Output = Result<(), HostFail>> + Send + '_>>;
+    }
+
+    // --- Hosts of the platform -------------------------------------------
+
+    /// Where the tools find the hosts. It outlives the on-device host and every change of the
+    /// platform's sources.
+    #[derive(Default)]
+    pub(crate) struct HostToolsHub {
+        visit: Mutex<Option<Arc<Visit>>>,
+        /// Of the on-device host that was opened last.
+        home: Mutex<Option<AppHome>>,
+        chat: Mutex<Option<Arc<dyn ChatFiles>>>,
+    }
+
+    impl HostToolsHub {
+        /// Always ends what is open, also for the same sources: profiles, pins or the identity
+        /// may have changed.
+        pub(crate) fn set(&self, sources: Option<Arc<dyn HostSources>>, directory: PathBuf) {
+            let next = sources.map(|sources| Arc::new(Visit::new(sources, directory)));
+            let old = std::mem::replace(&mut *lock(&self.visit), next);
+            if let Some(old) = old {
+                old.retire();
+            }
+        }
+
+        pub(crate) fn set_chat_files(&self, chat: Arc<dyn ChatFiles>) {
+            *lock(&self.chat) = Some(chat);
+        }
+
+        fn visit(&self) -> Option<Arc<Visit>> {
+            lock(&self.visit).clone()
+        }
+    }
+
+    /// Everything that was learned from one set of sources. A retired one keeps nothing new, so
+    /// a late answer never reaches its successor.
+    struct Visit {
+        sources: Arc<dyn HostSources>,
+        /// Private directory of the transfers. It is never created here: after a reset it is
+        /// gone, and a late call must not bring it back.
+        directory: PathBuf,
+        stop: CancellationToken,
+        open: Mutex<HashMap<String, Arc<MobileFileSource>>>,
+        known: tokio::sync::Mutex<Option<(Instant, Arc<Vec<MobileAssistantHost>>)>>,
+        facts: Mutex<HashMap<String, Arc<HostFacts>>>,
+        commands: Mutex<Option<Arc<TransferStore>>>,
+        opening: tokio::sync::Mutex<()>,
+    }
+
+    #[derive(Default)]
+    struct HostFacts {
+        /// One question per host at a time.
+        refresh: tokio::sync::Mutex<()>,
+        last: Mutex<Option<(Instant, Facts)>>,
+    }
+
+    /// `None` means not known now.
+    #[derive(Clone, Default)]
+    struct Facts {
+        online: Option<bool>,
+        exports: Option<Vec<HostExport>>,
+        profiles: Option<Vec<RunProfile>>,
+        route_off: bool,
+    }
+
+    impl Facts {
+        fn of(
+            exports: Result<Vec<HostExport>, HostError>,
+            profiles: Result<Vec<RunProfile>, HostError>,
+        ) -> Self {
+            let online = match &exports {
+                Ok(_) => Some(true),
+                Err(HostError::Offline) => Some(false),
+                Err(_) => None,
+            };
+            let profiles = match profiles {
+                Ok(profiles) => Some(profiles),
+                // The host says that it offers this phone none.
+                Err(
+                    HostError::Unsupported
+                    | HostError::Refused(HostRefusal::NotShared | HostRefusal::Unsupported),
+                ) => Some(Vec::new()),
+                Err(_) => None,
+            };
+            Self {
+                online,
+                profiles: profiles.filter(|_| exports.is_ok()),
+                exports: exports.ok(),
+                route_off: false,
+            }
+        }
+    }
+
+    impl Visit {
+        fn new(sources: Arc<dyn HostSources>, directory: PathBuf) -> Self {
+            Self {
+                sources,
+                directory,
+                stop: CancellationToken::new(),
+                open: Mutex::default(),
+                known: tokio::sync::Mutex::default(),
+                facts: Mutex::default(),
+                commands: Mutex::default(),
+                opening: tokio::sync::Mutex::default(),
+            }
+        }
+
+        fn retire(&self) {
+            // First, so that nothing is kept after the maps were emptied.
+            self.stop.cancel();
+            let open = std::mem::take(&mut *lock(&self.open));
+            let commands = lock(&self.commands).take();
+            lock(&self.facts).clear();
+            for source in open.into_values() {
+                source.invalidate();
+            }
+            drop(commands);
+        }
+
+        fn current(&self) -> Result<(), HostFail> {
+            if self.stop.is_cancelled() {
+                return Err(HostError::Offline.into());
+            }
+            Ok(())
+        }
+
+        /// A question that changes nothing.
+        async fn ask<T: Send + 'static>(
+            &self,
+            call: impl FnOnce(&dyn HostSources) -> Result<T, HostSourceError> + Send + 'static,
+        ) -> Result<T, HostFail> {
+            let sources = self.sources.clone();
+            let answer = tokio::select! { biased;
+                () = self.stop.cancelled() => return Err(HostError::Offline.into()),
+                answer = blocking(move || call(&*sources)) => answer,
+            };
+            match answer {
+                Some(Ok(value)) => Ok(value),
+                Some(Err(HostSourceError::Unanswered)) | None => Err(notice(NOT_AVAILABLE)),
+                Some(Err(error)) => Err(source_fail(error)),
+            }
+        }
+
+        /// Stores a transfer once. It is awaited to its end, because the answer is its only ID.
+        async fn store(
+            &self,
+            call: impl FnOnce(&dyn HostSources) -> Result<String, HostSourceError> + Send + 'static,
+        ) -> Result<String, HostFail> {
+            self.current()?;
+            let sources = self.sources.clone();
+            blocking(move || call(&*sources))
+                .await
+                .unwrap_or(Err(HostSourceError::Unanswered))
+                .map_err(source_fail)
+        }
+
+        async fn hosts(&self) -> Result<Arc<Vec<MobileAssistantHost>>, HostFail> {
+            let mut known = self.known.lock().await;
+            self.current()?;
+            if let Some((at, hosts)) = known.as_ref()
+                && at.elapsed() < LIST_AGE
+            {
+                return Ok(hosts.clone());
+            }
+            let hosts = Arc::new(self.ask(|sources| sources.hosts()).await?);
+            if hosts.is_empty() {
+                return Err(notice(NO_HOST));
+            }
+            *known = Some((Instant::now(), hosts.clone()));
+            Ok(hosts)
+        }
+
+        /// Whether the host may be used at all. It dials nothing.
+        async fn verified(&self, host: &str) -> Result<(), HostFail> {
+            let hosts = self.hosts().await?;
+            match hosts.iter().find(|known| known.node_id == host) {
+                None => Err(notice(HOST_GONE)),
+                Some(known) if known.unverified => Err(HostError::IdentityChanged.into()),
+                Some(_) => Ok(()),
+            }
+        }
+
+        /// The source of a verified host. It dials nothing yet.
+        async fn opened(&self, host: &str) -> Result<Arc<MobileFileSource>, HostFail> {
+            self.verified(host).await?;
+            let open = lock(&self.open).get(host).cloned();
+            if let Some(source) = open {
+                return Ok(source);
+            }
+            let id = host.to_owned();
+            let source = self.ask(move |sources| sources.source(id)).await?;
+            self.keep_open(host, source)
+        }
+
+        fn keep_open(
+            &self,
+            host: &str,
+            source: Arc<MobileFileSource>,
+        ) -> Result<Arc<MobileFileSource>, HostFail> {
+            let kept = {
+                let mut open = lock(&self.open);
+                (!self.stop.is_cancelled()).then(|| {
+                    open.entry(host.to_owned())
+                        .or_insert_with(|| source.clone())
+                        .clone()
+                })
+            };
+            if kept.as_ref().is_none_or(|kept| !Arc::ptr_eq(kept, &source)) {
+                source.invalidate();
+            }
+            kept.ok_or_else(|| HostError::Offline.into())
+        }
+
+        /// The source of a verified host over the protected route, never over another one.
+        async fn source(&self, host: &str) -> Result<Arc<MobileFileSource>, HostFail> {
+            let source = self.opened(host).await?;
+            if !source.protected_route_ready() {
+                return Err(notice(ROUTE_OFF));
+            }
+            Ok(source)
+        }
+
+        async fn facts(&self, host: &str) -> Facts {
+            let slot = lock(&self.facts)
+                .entry(host.to_owned())
+                .or_default()
+                .clone();
+            let _only_one = slot.refresh.lock().await;
+            let last = lock(&slot.last).clone();
+            if let Some((at, facts)) = last
+                && at.elapsed() < FACTS_AGE
+            {
+                return facts;
+            }
+            let facts = self.read_facts(host).await;
+            // The route may be on a moment later.
+            *lock(&slot.last) = (!facts.route_off).then(|| (Instant::now(), facts.clone()));
+            facts
+        }
+
+        async fn read_facts(&self, host: &str) -> Facts {
+            let Ok(source) = self.opened(host).await else {
+                return Facts::default();
+            };
+            if !source.protected_route_ready() {
+                return Facts {
+                    route_off: true,
+                    ..Facts::default()
+                };
+            }
+            let exports = source
+                .host_call(HostError::Offline, |client| async move {
+                    client.exports().await
+                })
+                .await;
+            let profiles = match &exports {
+                Ok(_) => {
+                    source
+                        .host_call(HostError::Offline, |client| async move {
+                            client.run_profiles().await
+                        })
+                        .await
+                }
+                Err(error) => Err(*error),
+            };
+            Facts::of(exports, profiles)
+        }
+
+        /// The profile as it was shown last. `None` if it is not known now.
+        fn profile(&self, host: &str, id: &str) -> Option<RunProfile> {
+            let slot = lock(&self.facts).get(host).cloned()?;
+            let last = lock(&slot.last);
+            let (_, facts) = last.as_ref()?;
+            facts
+                .profiles
+                .as_ref()?
+                .iter()
+                .find(|profile| profile.id == id)
+                .cloned()
+        }
+
+        // --- Commands ----------------------------------------------------
+
+        /// The records of started commands. Only one store may write, so the one of a retired
+        /// visit gets a moment to close.
+        async fn command_store(
+            &self,
+            source: &Arc<MobileFileSource>,
+        ) -> Result<Arc<TransferStore>, HostFail> {
+            let _only_one = self.opening.lock().await;
+            let open = lock(&self.commands).clone();
+            if let Some(store) = open {
+                return Ok(store);
+            }
+            for attempt in 0..STORE_TRIES {
+                if attempt > 0 {
+                    tokio::time::sleep(STORE_PAUSE).await;
+                }
+                self.current()?;
+                let (source, directory) = (source.clone(), self.directory.clone());
+                let store = blocking(move || {
+                    if !directory.is_dir() {
+                        return Err(StoreError::Io(io::ErrorKind::NotFound));
+                    }
+                    source.command_store(&directory.join(COMMANDS_DIR))
+                })
+                .await
+                .unwrap_or(Err(StoreError::Io(io::ErrorKind::Other)))
+                .map_err(store_fail)?;
+                if store.is_writer() {
+                    return self.keep_store(Arc::new(store));
+                }
+            }
+            Err(notice(COMMANDS_LOST))
+        }
+
+        fn keep_store(&self, store: Arc<TransferStore>) -> Result<Arc<TransferStore>, HostFail> {
+            let mut slot = lock(&self.commands);
+            self.current()?;
+            *slot = Some(store.clone());
+            Ok(store)
+        }
+
+        /// All stored commands of enrolled hosts. Those of forgotten hosts are removed.
+        async fn commands(&self) -> Result<Vec<StoredCommand>, HostFail> {
+            let hosts = self.hosts().await?;
+            let directory = self.directory.join(COMMANDS_DIR);
+            match blocking(move || directory.try_exists()).await {
+                Some(Ok(true)) => {}
+                Some(Ok(false)) => return Ok(Vec::new()),
+                Some(Err(_)) | None => return Err(notice(COMMANDS_LOST)),
+            }
+            // Any verified host leads to the keys of this phone.
+            let mut found = Err(notice(COMMANDS_LOST));
+            for host in hosts.iter().filter(|host| !host.unverified) {
+                found = self.opened(&host.node_id).await;
+                if found.is_ok() {
+                    break;
+                }
+            }
+            let store = self.command_store(&found?).await?;
+            let known: HashSet<String> = hosts.iter().map(|host| host.node_id.clone()).collect();
+            blocking(move || {
+                let mut commands = store.commands()?;
+                commands.retain(|command| match command {
+                    StoredCommand::Readable(record) if !known.contains(&record.host) => {
+                        // What cannot be removed now is removed with the next look.
+                        let _ = store.remove_command(&record.receipt.request_id);
+                        false
+                    }
+                    StoredCommand::Readable(_) | StoredCommand::Unreadable { .. } => true,
+                });
+                Ok(commands)
+            })
+            .await
+            .unwrap_or(Err(StoreError::Io(io::ErrorKind::Other)))
+            .map_err(store_fail)
+        }
+
+        async fn command_output(
+            &self,
+            record: CommandRecord,
+            stdout_from: u64,
+            stderr_from: u64,
+        ) -> Result<HostJob, HostFail> {
+            let source = self.source(&record.host).await?;
+            let receipt = record.receipt.clone();
+            let output = source
+                .host_call(HostError::Offline, move |client| async move {
+                    client.run_status(&receipt, stdout_from, stderr_from).await
+                })
+                .await?;
+            Ok(HostJob::Command {
+                id: record.receipt.request_id,
+                host: record.host,
+                output,
+            })
+        }
+
+        // --- Transfers ---------------------------------------------------
+
+        async fn started(&self) -> Result<Vec<Started>, HostFail> {
+            let file = self.directory.join(STARTED_FILE);
+            blocking(move || read_started(&file))
+                .await
+                .and_then(Result::ok)
+                .ok_or_else(|| notice(TRANSFERS_UNKNOWN))
+        }
+
+        /// Without the entry the transfer runs all the same, only the assistant cannot see it.
+        async fn remember(&self, id: &str) {
+            let (directory, id) = (self.directory.clone(), id.to_owned());
+            let _ = blocking(move || remember_started(&directory, id)).await;
+        }
+
+        /// Removes attachments that no transfer needs any more. With unknown transfers it
+        /// removes nothing.
+        async fn tidy(&self) {
+            let staging = self.directory.join(STAGING_DIR);
+            let present = staging.clone();
+            if blocking(move || present.is_dir()).await != Some(true) {
+                return;
+            }
+            if let Ok(Some(transfers)) = self.ask(|sources| sources.transfers()).await {
+                let _ = blocking(move || tidy_staging(&staging, &transfers, SystemTime::now())).await;
+            }
+        }
+
+        // --- Copies ------------------------------------------------------
+
+        async fn host_tree(
+            &self,
+            host: &str,
+            origin: &FileOrigin,
+            revision: String,
+            kind: EntryKind,
+            size: Option<u64>,
+        ) -> Result<HostTree, HostFail> {
+            let EntryKind::Directory = kind else {
+                self.verified(host).await?;
+                return Ok(HostTree {
+                    folders: Vec::new(),
+                    files: vec![HostLeaf {
+                        path: String::new(),
+                        revision,
+                        size,
+                    }],
+                });
+            };
+            let source = self.source(host).await?;
+            let folder = origin.clone();
+            let listing = source
+                .host_call(HostError::Offline, move |client| async move {
+                    client.folder_files(&folder).await
+                })
+                .await?;
+            if listing.left_out || listing.unreachable > 0 {
+                return Err(notice(INCOMPLETE_FOLDER));
+            }
+            let below = format!("{}/", origin.path);
+            let relative = |path: &str| {
+                path.strip_prefix(&below)
+                    .filter(|path| !path.is_empty())
+                    .map(str::to_owned)
+                    .ok_or(HostError::Protocol)
+            };
+            // The target folder itself comes first.
+            let mut folders = vec![String::new()];
+            for folder in &listing.folders {
+                folders.push(relative(folder)?);
+            }
+            let files = listing
+                .files
+                .into_iter()
+                .map(|file| {
+                    Ok(HostLeaf {
+                        path: relative(&file.path)?,
+                        revision: file.revision,
+                        size: file.size,
+                    })
+                })
+                .collect::<Result<_, HostError>>()?;
+            Ok(HostTree { folders, files })
+        }
+
+        async fn start_copy(
+            &self,
+            chat: Option<Arc<dyn ChatFiles>>,
+            session: SessionId,
+            order: CopyOrder,
+        ) -> Result<String, HostFail> {
+            match (order.from, order.to) {
+                (
+                    CopyFrom::Host {
+                        host,
+                        origin,
+                        revision,
+                        kind,
+                        size,
+                    },
+                    CopyTo::Host {
+                        host: to,
+                        target,
+                        rule,
+                    },
+                ) => {
+                    self.verified(&to).await?;
+                    let tree = self.host_tree(&host, &origin, revision, kind, size).await?;
+                    let copy = MobileCopy {
+                        from: host,
+                        to,
+                        name: last_name(&origin.path),
+                        folders: tree
+                            .folders
+                            .iter()
+                            .map(|path| on_host(&target, path))
+                            .collect::<Result<_, _>>()?,
+                        files: tree
+                            .files
+                            .into_iter()
+                            .map(|file| {
+                                Ok(MobileCopyFile {
+                                    origin: on_host(&origin, &file.path)?,
+                                    revision: file.revision,
+                                    size: file.size,
+                                    target: on_host(&target, &file.path)?,
+                                    rule: target_rule(&rule),
+                                })
+                            })
+                            .collect::<Result<_, HostFail>>()?,
+                    };
+                    self.store(move |sources| sources.copy(copy)).await
+                }
+                (
+                    CopyFrom::Host {
+                        host,
+                        origin,
+                        revision,
+                        kind,
+                        size,
+                    },
+                    CopyTo::Workspace { place, rule },
+                ) => {
+                    let tree = self.host_tree(&host, &origin, revision, kind, size).await?;
+                    let download = MobileDownload {
+                        host,
+                        name: last_name(&origin.path),
+                        folders: tree
+                            .folders
+                            .iter()
+                            .map(|path| into_workspace(&place, path))
+                            .collect::<Result<_, _>>()?,
+                        files: tree
+                            .files
+                            .into_iter()
+                            .map(|file| {
+                                Ok(MobileDownloadFile {
+                                    origin: on_host(&origin, &file.path)?,
+                                    revision: file.revision,
+                                    size: file.size,
+                                    place: into_workspace(&place, &file.path)?,
+                                    rule: rule.into(),
+                                })
+                            })
+                            .collect::<Result<_, HostFail>>()?,
+                    };
+                    self.store(move |sources| sources.download(download)).await
+                }
+                (CopyFrom::Workspace(place), CopyTo::Host { host, target, rule }) => {
+                    self.verified(&host).await?;
+                    let name = place
+                        .path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .ok_or(LocalError::Failed)?
+                        .to_owned();
+                    let looked = place.clone();
+                    let tree = blocking(move || local_tree(&looked))
+                        .await
+                        .unwrap_or_else(|| Err(LocalError::Failed.into()))?;
+                    let upload = MobileUpload {
+                        host,
+                        name,
+                        folders: tree
+                            .folders
+                            .iter()
+                            .map(|path| on_host(&target, path))
+                            .collect::<Result<_, _>>()?,
+                        files: tree
+                            .files
+                            .iter()
+                            .map(|path| {
+                                Ok(MobileUploadFile {
+                                    place: workspace_place(&place, path)?,
+                                    target: on_host(&target, path)?,
+                                    rule: target_rule(&rule),
+                                })
+                            })
+                            .collect::<Result<_, HostFail>>()?,
+                    };
+                    self.store(move |sources| sources.upload(upload)).await
+                }
+                (CopyFrom::Attachment(name), CopyTo::Host { host, target, rule }) => {
+                    self.verified(&host).await?;
+                    let chat = chat.ok_or_else(|| notice(NO_ATTACHMENTS))?;
+                    self.upload_attachment(&*chat, session, name, host, target, &rule)
+                        .await
+                }
+                (CopyFrom::Workspace(_) | CopyFrom::Attachment(_), CopyTo::Workspace { .. }) => {
+                    Err(LocalError::Failed.into())
+                }
+            }
+        }
+
+        async fn upload_attachment(
+            &self,
+            chat: &dyn ChatFiles,
+            session: SessionId,
+            name: String,
+            host: String,
+            target: FileOrigin,
+            rule: &TargetRule,
+        ) -> Result<String, HostFail> {
+            let folder = self.directory.join(STAGING_DIR).join(random_id()?);
+            let (directory, created) = (self.directory.clone(), folder.clone());
+            self.current()?;
+            blocking(move || {
+                if !directory.is_dir() {
+                    return Err(LocalError::Gone);
+                }
+                create_private_dir(&directory.join(STAGING_DIR))
+                    .and_then(|()| create_private_dir(&created))
+                    .map_err(|_| LocalError::Failed)
+            })
+            .await
+            .unwrap_or(Err(LocalError::Failed))?;
+            let staged = LocalPlace {
+                root: folder.clone(),
+                path: PathBuf::from(STAGED_DATA),
+            };
+            let stored = async {
+                chat.fetch(session, name.clone(), folder.join(STAGED_DATA))
+                    .await?;
+                let upload = MobileUpload {
+                    host,
+                    name,
+                    folders: Vec::new(),
+                    files: vec![MobileUploadFile {
+                        place: workspace_place(&staged, "")?,
+                        target: on_host(&target, "")?,
+                        rule: target_rule(rule),
+                    }],
+                };
+                self.store(move |sources| sources.upload(upload)).await
+            }
+            .await;
+            match &stored {
+                Ok(id) => {
+                    let id = id.clone();
+                    let _ = blocking(move || {
+                        write_private_atomic(&folder.join(STAGED_TRANSFER), id.as_bytes())
+                    })
+                    .await;
+                }
+                // It may have been stored; the next clean-up decides after its time.
+                Err(HostFail::Host(HostError::Unanswered)) => {}
+                Err(_) => {
+                    let _ = blocking(move || std::fs::remove_dir_all(folder)).await;
+                }
+            }
+            stored
+        }
+    }
+
+    // --- Copies: names and places ----------------------------------------
+
+    /// Paths are relative to what is copied; the empty one is the source itself.
+    struct HostTree {
+        folders: Vec<String>,
+        files: Vec<HostLeaf>,
+    }
+
+    struct HostLeaf {
+        path: String,
+        revision: String,
+        size: Option<u64>,
+    }
+
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct LocalTree {
+        folders: Vec<String>,
+        files: Vec<String>,
+    }
+
+    fn last_name(path: &str) -> String {
+        path.rsplit('/').next().unwrap_or(path).to_owned()
+    }
+
+    fn on_host(base: &FileOrigin, relative: &str) -> Result<MobileFilePath, HostFail> {
+        let path = if relative.is_empty() {
+            base.path.clone()
+        } else {
+            format!("{}/{relative}", base.path)
+        };
+        if !valid_path(&path) {
+            return Err(notice(LONG_PATH));
+        }
+        Ok(MobileFilePath {
+            export: base.export.clone(),
+            path,
+        })
+    }
+
+    fn workspace_place(base: &LocalPlace, relative: &str) -> Result<String, HostFail> {
+        Place::text(&base.root, &base.path.join(relative)).ok_or_else(|| LocalError::Failed.into())
+    }
+
+    fn into_workspace(base: &LocalPlace, relative: &str) -> Result<String, HostFail> {
+        if is_protected(&base.path.join(relative)) {
+            return Err(notice(PROTECTED));
+        }
+        workspace_place(base, relative)
+    }
+
+    fn target_rule(rule: &TargetRule) -> MobileTargetRule {
+        match rule {
+            TargetRule::NewOnly => MobileTargetRule::NewOnly,
+            TargetRule::Skip => MobileTargetRule::Skip,
+            TargetRule::KeepBoth => MobileTargetRule::KeepBoth,
+            TargetRule::Replace { revision, digest } => MobileTargetRule::Replace {
+                revision: revision.clone(),
+                digest: digest.map(|digest| digest.to_vec()),
+            },
+        }
+    }
+
+    /// Everything of a workspace folder or nothing: a part left out would look like a complete
+    /// copy.
+    fn local_tree(place: &LocalPlace) -> Result<LocalTree, HostFail> {
+        let failed = |error: io::Error| local_fail(&error);
+        let root = open_dir_nofollow(&place.root).map_err(failed)?;
+        let source =
+            open_beneath(root.as_fd(), &place.path, OpenMode::read_only()).map_err(failed)?;
+        let metadata = source.metadata().map_err(failed)?;
+        if metadata.is_file() {
+            return Ok(LocalTree {
+                folders: Vec::new(),
+                files: vec![String::new()],
+            });
+        }
+        let limits = WalkLimits {
+            max_depth: MAX_FOLDER_DEPTH,
+            max_entries: MAX_FOLDER_ENTRIES,
+            deadline: None,
+        };
+        let mut tree = LocalTree {
+            folders: vec![String::new()],
+            files: Vec::new(),
+        };
+        let mut walk = walk_beneath_fd(OwnedFd::from(source), limits).map_err(failed)?;
+        for entry in walk.by_ref() {
+            let entry = entry.map_err(|_| notice(UNUSABLE_FOLDER))?;
+            let path = entry
+                .rel_path
+                .to_str()
+                .ok_or_else(|| notice(UNUSABLE_FOLDER))?
+                .to_owned();
+            match entry.entry_type {
+                EntryType::Dir => tree.folders.push(path),
+                EntryType::File => tree.files.push(path),
+                EntryType::Symlink | EntryType::Other => return Err(notice(UNUSABLE_FOLDER)),
+            }
+        }
+        if walk.stopped().is_some() {
+            return Err(notice(UNUSABLE_FOLDER));
+        }
+        Ok(tree)
+    }
+
+    // --- Transfers of the assistant --------------------------------------
+
+    /// A transfer that the assistant started. The owner's own ones are never shown to it.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct Started {
+        id: String,
+        started_ms: u64,
+    }
+
+    fn read_started(file: &Path) -> io::Result<Vec<Started>> {
+        match std::fs::read(file) {
+            Ok(bytes) => {
+                serde_json::from_slice(&bytes).map_err(|_| io::ErrorKind::InvalidData.into())
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn remember_started(directory: &Path, id: String) -> io::Result<()> {
+        let _only_one = lock(&STARTED);
+        if !directory.is_dir() {
+            return Ok(());
+        }
+        let file = directory.join(STARTED_FILE);
+        let mut started = match read_started(&file) {
+            // Nobody can read it again.
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => Vec::new(),
+            read => read?,
+        };
+        started.retain(|known| known.id != id);
+        started.push(Started {
+            id,
+            started_ms: now_ms(),
+        });
+        let extra = started.len().saturating_sub(MAX_STARTED);
+        started.drain(..extra);
+        let bytes = serde_json::to_vec(&started).map_err(io::Error::other)?;
+        write_private_atomic(&file, &bytes).map_err(|_| io::ErrorKind::Other.into())
+    }
+
+    fn tidy_staging(
+        staging: &Path,
+        transfers: &[MobileTransfer],
+        now: SystemTime,
+    ) -> io::Result<()> {
+        let older = |path: &Path, age: Duration| {
+            std::fs::metadata(path)
+                .and_then(|metadata| metadata.modified())
+                .ok()
+                .and_then(|changed| now.duration_since(changed).ok())
+                .is_some_and(|elapsed| elapsed > age)
+        };
+        for entry in std::fs::read_dir(staging)? {
+            let folder = entry?.path();
+            let marker = folder.join(STAGED_TRANSFER);
+            let done = match std::fs::read_to_string(&marker) {
+                Ok(id) => match transfers.iter().find(|transfer| transfer.id == id) {
+                    Some(transfer) => matches!(
+                        transfer.state,
+                        MobileTransferState::Done
+                            | MobileTransferState::Failed {
+                                can_resume: false,
+                                ..
+                            }
+                    ),
+                    None => older(&marker, STAGING_SETTLE),
+                },
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    older(&folder, STAGING_KEEP)
+                }
+                Err(_) => false,
+            };
+            if done {
+                let _ = std::fs::remove_dir_all(&folder);
+            }
+        }
+        Ok(())
+    }
+
+    /// `None` stays `None`: what is not known is never zero.
+    fn transfer_view(transfer: MobileTransfer) -> TransferView {
+        let count = |count: Option<u64>| count.and_then(|count| usize::try_from(count).ok());
+        TransferView {
+            id: transfer.id,
+            kind: transfer.kind.map(|kind| match kind {
+                MobileTransferKind::Download => TransferKind::Download,
+                MobileTransferKind::Upload => TransferKind::Upload,
+                MobileTransferKind::Copy => TransferKind::Copy,
+            }),
+            name: transfer.name,
+            state: match transfer.state {
+                MobileTransferState::Queued => TransferState::Queued,
+                MobileTransferState::Running => TransferState::Running,
+                MobileTransferState::WaitingNetwork => TransferState::WaitingNetwork,
+                MobileTransferState::WaitingUnlock => TransferState::WaitingUnlock,
+                MobileTransferState::Paused => TransferState::Paused,
+                MobileTransferState::Checking => TransferState::Checking,
+                MobileTransferState::Saving => TransferState::Saving,
+                MobileTransferState::Done => TransferState::Done,
+                MobileTransferState::Failed { reason, .. } => {
+                    TransferState::Failed(fail_reason(reason))
+                }
+            },
+            bytes_done: transfer.bytes_done,
+            bytes_total: transfer.bytes_total,
+            bytes_per_second: transfer.bytes_per_second,
+            files_total: count(transfer.files_total),
+            files_done: count(transfer.files_done),
+            files_skipped: count(transfer.files_skipped),
+            files_failed: count(transfer.files_failed),
+            folders_failed: count(transfer.folders_failed),
+        }
+    }
+
+    fn fail_reason(reason: MobileTransferFailure) -> FailReason {
+        match reason {
+            MobileTransferFailure::SourceChanged => FailReason::SourceChanged,
+            MobileTransferFailure::TargetChanged => FailReason::TargetChanged,
+            MobileTransferFailure::Exists => FailReason::Exists,
+            MobileTransferFailure::NotShared => FailReason::NotShared,
+            MobileTransferFailure::NotWritable => FailReason::NotWritable,
+            MobileTransferFailure::Integrity => FailReason::Integrity,
+            MobileTransferFailure::Damaged => FailReason::Damaged,
+            MobileTransferFailure::NewerStore => FailReason::NewerStore,
+            MobileTransferFailure::KeyLost => FailReason::KeyLost,
+            MobileTransferFailure::NoSpace => FailReason::NoSpace,
+            MobileTransferFailure::HostNoSpace => FailReason::HostNoSpace,
+            MobileTransferFailure::TooLarge => FailReason::TooLarge,
+            MobileTransferFailure::PlaceGone => FailReason::PlaceGone,
+            MobileTransferFailure::LocalFile => FailReason::LocalFile,
+            MobileTransferFailure::HostGone => FailReason::HostGone,
+            MobileTransferFailure::IdentityChanged => FailReason::IdentityChanged,
+            MobileTransferFailure::VisitRefused => FailReason::VisitRefused,
+            MobileTransferFailure::Unsupported => FailReason::Unsupported,
+            MobileTransferFailure::Conflict => FailReason::Conflict,
+            MobileTransferFailure::OutcomeUnknown => FailReason::OutcomeUnknown,
+            MobileTransferFailure::HostRefused => FailReason::HostRefused,
+            MobileTransferFailure::Protocol => FailReason::Protocol,
+        }
+    }
+
+    // --- Commands --------------------------------------------------------
+
+    /// The digest that the host computes for the same command, and what is sent.
+    fn prepared(
+        host: &str,
+        profile: RunProfile,
+        folder: &str,
+        command: HostCommand,
+    ) -> Result<([u8; 32], RunCommand), HostError> {
+        let node = NodeId::try_from_str(host).map_err(|_| HostError::Invalid)?;
+        let folder = folder.to_owned();
+        let (digest, command) = match command {
+            HostCommand::Fixed(argv) => {
+                let spec = CommandSpec {
+                    node,
+                    profile: profile.id,
+                    cwd: folder,
+                    argv: argv.clone(),
+                };
+                (spec.digest(), RunCommand::Argv { argv })
+            }
+            HostCommand::Shell(line) => {
+                let line = line.line().to_owned();
+                let digest = shell_digest(node, profile, folder, line.clone())?;
+                (Ok(digest), RunCommand::Shell { line })
+            }
+        };
+        Ok((digest.map_err(|_| HostError::Invalid)?, command))
+    }
+
+    fn shell_digest(
+        node: NodeId,
+        profile: RunProfile,
+        folder: String,
+        line: String,
+    ) -> Result<[u8; 32], HostError> {
+        // An older host does not name it, and without it the digest cannot be right.
+        let interpreter = profile.interpreter.ok_or(HostError::Unsupported)?;
+        ExpressionProfile {
+            id: profile.id,
+            account: profile.account,
+            cwds: profile.folders,
+            interpreter,
+        }
+        .spec(node, folder, line)
+        .and_then(|spec| spec.digest())
+        .map_err(|_| HostError::Invalid)
+    }
+
+    /// Stores the record and only then sends the start, once. Its ID is returned whenever the
+    /// command may have run.
+    async fn launch(
+        store: Arc<TransferStore>,
+        record: CommandRecord,
+        send: impl Future<Output = Result<RunOutput, HostError>>,
+    ) -> Result<String, HostFail> {
+        let id = record.receipt.request_id.clone();
+        let writer = store.clone();
+        blocking(move || writer.put_command(&record))
+            .await
+            .unwrap_or(Err(StoreError::Io(io::ErrorKind::Other)))
+            .map_err(store_fail)?;
+        match send.await {
+            Ok(_)
+            | Err(
+                HostError::Unanswered
+                | HostError::Protocol
+                | HostError::Refused(HostRefusal::OutcomeUnknown),
+            ) => Ok(id),
+            // Certainly not started.
+            Err(error) => {
+                let _ = blocking(move || store.remove_command(&id)).await;
+                Err(error.into())
+            }
+        }
+    }
+
+    /// Closes the window of a line when nobody waits for its answer any more.
+    struct OpenLine {
+        sources: Arc<dyn HostSources>,
+        id: Option<String>,
+    }
+
+    impl Drop for OpenLine {
+        fn drop(&mut self) {
+            let Some(id) = self.id.take() else {
+                return;
+            };
+            let sources = self.sources.clone();
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn_blocking(move || sources.withdraw_line(id));
+            }
+        }
+    }
+
+    // --- Tools -----------------------------------------------------------
+
+    /// The owner's hosts for the tools of one on-device host.
+    struct PhoneHosts {
+        hub: Arc<HostToolsHub>,
+        home: AppHome,
+    }
+
+    impl PhoneHosts {
+        /// The first step of every call. The switch counts as it is now.
+        fn visit(&self, effect: bool) -> Result<Arc<Visit>, HostFail> {
+            match (self.home.host_tools_mode(), effect) {
+                (MobileHostToolsMode::Off, _) => return Err(notice(SWITCHED_OFF)),
+                (MobileHostToolsMode::Read, true) => return Err(notice(READ_ONLY)),
+                (MobileHostToolsMode::Read, false) | (MobileHostToolsMode::ReadAndChange, _) => {}
+            }
+            self.hub.visit().ok_or_else(|| notice(NOT_AVAILABLE))
+        }
+
+        /// The last look before something is stored or sent.
+        fn still(&self, visit: &Visit) -> Result<(), HostFail> {
+            self.visit(true)?;
+            visit.current()
+        }
+
+        async fn entries(&self) -> Result<Vec<HostEntry>, HostFail> {
+            let visit = self.visit(false)?;
+            let hosts = visit.hosts().await?;
+            let deadline = tokio::time::Instant::now() + HOSTS_WAIT;
+            let questions: Vec<_> = hosts
+                .iter()
+                .map(|host| {
+                    (!host.unverified).then(|| {
+                        let (visit, id) = (visit.clone(), host.node_id.clone());
+                        tokio::spawn(async move { visit.facts(&id).await })
+                    })
+                })
+                .collect();
+            let mut entries = Vec::with_capacity(hosts.len());
+            let mut route_off = false;
+            for (host, question) in hosts.iter().zip(questions) {
+                // A question that takes longer goes on for the next call.
+                let facts = match question {
+                    Some(question) => timeout_at(deadline, question)
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or_default(),
+                    None => Facts::default(),
+                };
+                route_off |= facts.route_off;
+                entries.push(HostEntry {
+                    id: host.node_id.clone(),
+                    name: if host.name.trim().is_empty() {
+                        host.node_id.clone()
+                    } else {
+                        host.name.clone()
+                    },
+                    online: facts.online,
+                    exports: facts.exports,
+                    profiles: facts.profiles,
+                });
+            }
+            visit.current()?;
+            if route_off && entries.iter().all(|entry| entry.online.is_none()) {
+                return Err(notice(ROUTE_OFF));
+            }
+            Ok(entries)
+        }
+
+        async fn read<T, W>(
+            &self,
+            host: &str,
+            call: impl FnOnce(Arc<HostClient>) -> W + Send + 'static,
+        ) -> Result<T, HostFail>
+        where
+            T: Send + 'static,
+            W: Future<Output = Result<T, HostError>> + Send + 'static,
+        {
+            let source = self.visit(false)?.source(host).await?;
+            Ok(source.host_call(HostError::Offline, call).await?)
+        }
+
+        async fn changed(&self, host: &str, change: Change) -> Result<ChangeResult, HostFail> {
+            let visit = self.visit(true)?;
+            let source = visit.source(host).await?;
+            self.still(&visit)?;
+            Ok(source
+                .host_call(HostError::Unanswered, move |client| async move {
+                    client.change(&change).await
+                })
+                .await?)
+        }
+
+        async fn copied(&self, session: SessionId, order: CopyOrder) -> Result<String, HostFail> {
+            let visit = self.visit(true)?;
+            visit.tidy().await;
+            self.still(&visit)?;
+            let chat = lock(&self.hub.chat).clone();
+            let id = visit.start_copy(chat, session, order).await?;
+            visit.remember(&id).await;
+            Ok(id)
+        }
+
+        async fn started(&self, host: &str, order: RunOrder) -> Result<String, HostFail> {
+            let visit = self.visit(true)?;
+            let source = visit.source(host).await?;
+            let profile = visit
+                .profile(host, &order.profile)
+                .ok_or(HostError::Offline)?;
+            let RunOrder {
+                profile: id,
+                folder,
+                command,
+            } = order;
+            let (digest, command) = prepared(host, profile, &folder, command)?;
+            // An unreachable host is found out before there is anything to record.
+            source
+                .host_call(HostError::Offline, |client| async move {
+                    client.open().await
+                })
+                .await?;
+            let store = visit.command_store(&source).await?;
+            let receipt = Receipt {
+                request_id: random_id()?,
+                digest,
+            };
+            let record = CommandRecord {
+                host: host.to_owned(),
+                receipt: receipt.clone(),
+                profile: id.clone(),
+                folder: folder.clone(),
+                started_ms: now_ms(),
+            };
+            self.still(&visit)?;
+            let send = source.host_call(HostError::Unanswered, move |client| async move {
+                client.run_start(&receipt, &id, &folder, command).await
+            });
+            launch(store, record, send).await
+        }
+
+        async fn jobs(
+            &self,
+            id: Option<&str>,
+            stdout_from: u64,
+            stderr_from: u64,
+        ) -> Result<Vec<HostJob>, HostFail> {
+            let visit = self.visit(false)?;
+            visit.hosts().await?;
+            let started = visit.started().await?;
+            let Some(id) = id else {
+                return recent(&visit, started).await;
+            };
+            if started.iter().any(|known| known.id == id) {
+                let transfers = visit.ask(|sources| sources.transfers()).await?;
+                let transfer = transfers
+                    .ok_or_else(|| notice(TRANSFERS_UNKNOWN))?
+                    .into_iter()
+                    .find(|transfer| transfer.id == id)
+                    .ok_or(HostFail::UnknownJob)?;
+                return Ok(vec![HostJob::Transfer(transfer_view(transfer))]);
+            }
+            for command in visit.commands().await? {
+                match command {
+                    StoredCommand::Readable(record) if record.receipt.request_id == id => {
+                        let job = visit
+                            .command_output(record, stdout_from, stderr_from)
+                            .await?;
+                        return Ok(vec![job]);
+                    }
+                    StoredCommand::Unreadable { request_id, .. } if request_id == id => {
+                        return Err(notice(RECORD_UNREADABLE));
+                    }
+                    StoredCommand::Readable(_) | StoredCommand::Unreadable { .. } => {}
+                }
+            }
+            Err(HostFail::UnknownJob)
+        }
+
+        async fn confirmed(&self, proposal: ShellProposal) -> Confirmation {
+            let (Ok(visit), Ok(id)) = (self.visit(true), random_id()) else {
+                return Confirmation::NoPerson;
+            };
+            let line = MobileHostLine {
+                id: id.clone(),
+                host_id: proposal.host_id.clone(),
+                host_name: proposal.host_name,
+                account: proposal.account.clone(),
+                profile: proposal.profile.clone(),
+                folder: proposal.folder.clone(),
+                line: proposal.line,
+            };
+            let mut open = OpenLine {
+                sources: visit.sources.clone(),
+                id: Some(id),
+            };
+            let sources = visit.sources.clone();
+            let answer = tokio::select! { biased;
+                () = visit.stop.cancelled() => return Confirmation::NoPerson,
+                answer = blocking(move || sources.confirm_line(line)) => answer,
+            };
+            open.id = None;
+            // The person saw this account and folder; the switch may be lower by now.
+            let unchanged = visit
+                .profile(&proposal.host_id, &proposal.profile)
+                .is_some_and(|profile| {
+                    profile.mode == RunMode::Shell
+                        && profile.account == proposal.account
+                        && profile.folders.contains(&proposal.folder)
+                });
+            match answer {
+                Some(Ok(MobileHostLineAnswer::Declined)) => Confirmation::Declined,
+                Some(Ok(MobileHostLineAnswer::Confirmed))
+                    if unchanged && self.still(&visit).is_ok() =>
+                {
+                    Confirmation::Confirmed
+                }
+                Some(Ok(MobileHostLineAnswer::Confirmed | MobileHostLineAnswer::NoPerson))
+                | Some(Err(_))
+                | None => Confirmation::NoPerson,
+            }
+        }
+    }
+
+    /// The newest commands and transfers. A state that is not known now is never left out in
+    /// silence.
+    async fn recent(visit: &Arc<Visit>, started: Vec<Started>) -> Result<Vec<HostJob>, HostFail> {
+        enum Job {
+            Command(CommandRecord),
+            Transfer(String),
+        }
+        let mut unknown = Vec::new();
+        let mut jobs: Vec<(u64, Job)> = Vec::new();
+        for command in visit.commands().await? {
+            match command {
+                StoredCommand::Readable(record) => {
+                    jobs.push((record.started_ms, Job::Command(record)));
+                }
+                StoredCommand::Unreadable { request_id, .. } => unknown.push(request_id),
+            }
+        }
+        jobs.extend(
+            started
+                .into_iter()
+                .map(|known| (known.started_ms, Job::Transfer(known.id))),
+        );
+        jobs.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+        jobs.truncate(MAX_JOBS_SHOWN);
+
+        let wanted = jobs.iter().any(|(_, job)| matches!(job, Job::Transfer(_)));
+        let transfers = if wanted {
+            visit
+                .ask(|sources| sources.transfers())
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        let deadline = tokio::time::Instant::now() + HOSTS_WAIT;
+        let asked: Vec<_> = jobs
+            .into_iter()
+            .map(|(_, job)| match job {
+                Job::Command(record) => {
+                    let (visit, id) = (visit.clone(), record.receipt.request_id.clone());
+                    let question =
+                        tokio::spawn(async move { visit.command_output(record, 0, 0).await });
+                    (id, Some(question))
+                }
+                Job::Transfer(id) => (id, None),
+            })
+            .collect();
+        let mut found = Vec::new();
+        let mut readable = Vec::new();
+        for (id, question) in asked {
+            let job = match (question, &transfers) {
+                (Some(question), _) => timeout_at(deadline, question)
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .and_then(Result::ok),
+                (None, Some(transfers)) => {
+                    match transfers.iter().find(|transfer| transfer.id == id) {
+                        Some(transfer) => Some(HostJob::Transfer(transfer_view(transfer.clone()))),
+                        // The owner removed it from the list.
+                        None => continue,
+                    }
+                }
+                (None, None) => None,
+            };
+            match job {
+                Some(job) => {
+                    found.push(job);
+                    readable.push(id);
+                }
+                None => unknown.push(id),
+            }
+        }
+        visit.current()?;
+        if unknown.is_empty() {
+            return Ok(found);
+        }
+        unknown.truncate(MAX_JOBS_SHOWN);
+        let mut text = format!(
+            "The state of these commands or transfers cannot be read now: {}. They may have \
+             happened. Never start them again; ask later.",
+            unknown.join(", ")
+        );
+        if !readable.is_empty() {
+            text.push_str(&format!(
+                " Call hosts.status with one of these ids to read the others: {}.",
+                readable.join(", ")
+            ));
+        }
+        Err(HostFail::Notice(text))
+    }
+
+    impl HostFiles for PhoneHosts {
+        fn hosts(&self) -> HostFuture<'_, Vec<HostEntry>> {
+            Box::pin(self.entries())
+        }
+
+        fn find<'a>(
+            &'a self,
+            host: &'a str,
+            query: &'a HostQuery,
+        ) -> HostFuture<'a, SearchResult> {
+            let query = query.clone();
+            Box::pin(self.read(host, move |client| async move {
+                client
+                    .search(
+                        &query.export,
+                        query.path.as_deref(),
+                        query.name.as_deref(),
+                        query.text.as_deref(),
+                    )
+                    .await
+            }))
+        }
+
+        fn stat<'a>(&'a self, host: &'a str, origin: &'a FileOrigin) -> HostFuture<'a, FileRow> {
+            let origin = origin.clone();
+            Box::pin(self.read(host, move |client| async move { client.stat(&origin).await }))
+        }
+
+        fn read_text<'a>(
+            &'a self,
+            host: &'a str,
+            origin: &'a FileOrigin,
+            offset: u64,
+        ) -> HostFuture<'a, TextPiece> {
+            let origin = origin.clone();
+            Box::pin(self.read(host, move |client| async move {
+                client.read_text(&origin, offset).await
+            }))
+        }
+
+        fn change<'a>(
+            &'a self,
+            host: &'a str,
+            change: &'a Change,
+        ) -> HostFuture<'a, ChangeResult> {
+            Box::pin(self.changed(host, change.clone()))
+        }
+
+        fn copy<'a>(
+            &'a self,
+            context: &'a ToolExecutionContext,
+            order: CopyOrder,
+        ) -> HostFuture<'a, String> {
+            Box::pin(self.copied(context.session_id().clone(), order))
+        }
+
+        fn run<'a>(&'a self, host: &'a str, order: RunOrder) -> HostFuture<'a, String> {
+            Box::pin(self.started(host, order))
+        }
+
+        fn status<'a>(
+            &'a self,
+            id: Option<&'a str>,
+            stdout_from: u64,
+            stderr_from: u64,
+        ) -> HostFuture<'a, Vec<HostJob>> {
+            Box::pin(self.jobs(id, stdout_from, stderr_from))
+        }
+
+        fn confirm_expression<'a>(
+            &'a self,
+            _context: &'a ToolExecutionContext,
+            proposal: &'a ShellProposal,
+        ) -> Pin<Box<dyn Future<Output = Confirmation> + Send + 'a>> {
+            Box::pin(self.confirmed(proposal.clone()))
+        }
+    }
+
+    /// Mounts the `hosts.*` tools on every hosted session.
+    pub(crate) struct HostToolsContributor {
+        hub: Arc<HostToolsHub>,
+        home: AppHome,
+    }
+
+    impl HostToolsContributor {
+        pub(crate) fn new(hub: Arc<HostToolsHub>, home: AppHome) -> Self {
+            *lock(&hub.home) = Some(home.clone());
+            Self { hub, home }
+        }
+
+        /// While the switch is off the reading tools say where it is.
+        fn provider(&self) -> HostToolProvider {
+            let provider = HostToolProvider::new(Arc::new(PhoneHosts {
+                hub: self.hub.clone(),
+                home: self.home.clone(),
+            }))
+            .with_note(NOTE);
+            match self.home.host_tools_mode() {
+                MobileHostToolsMode::Off | MobileHostToolsMode::Read => provider.reading_only(),
+                MobileHostToolsMode::ReadAndChange => provider,
+            }
+        }
+    }
+
+    impl AssemblyContributor for HostToolsContributor {
+        fn contribute(
+            &self,
+            _inputs: &AssemblyInputs<'_>,
+            parts: &mut AssemblyParts,
+        ) -> RuntimeResult<()> {
+            let registry = std::mem::take(&mut parts.registry);
+            parts.registry = registry.tool_provider(Arc::new(self.provider()));
+            Ok(())
+        }
+    }
+
+    // --- Approval window -------------------------------------------------
+
+    /// What the approval window shows about a waiting call. `None` for a call without effect.
+    pub(crate) async fn review(
+        hub: Arc<HostToolsHub>,
+        tool: String,
+        arguments: serde_json::Value,
+    ) -> Option<MobileHostReview> {
+        let home = lock(&hub.home).clone()?;
+        let files = PhoneHosts { hub, home };
+        review_with(&files, tool, arguments).await
+    }
+
+    async fn review_with(
+        files: &dyn HostFiles,
+        tool: String,
+        arguments: serde_json::Value,
+    ) -> Option<MobileHostReview> {
+        let call = ToolCall {
+            id: ToolCallId::new(),
+            name: ToolName::new(tool),
+            arguments,
+        };
+        Some(match harw_tool_hosts::question(files, &call).await? {
+            Ok(question) => MobileHostReview::Ready {
+                question: question.into(),
+            },
+            Err(detail) => MobileHostReview::Refused { detail },
+        })
+    }
+
+    impl From<HostAction> for MobileHostAction {
+        fn from(action: HostAction) -> Self {
+            match action {
+                HostAction::EditFile => Self::EditFile,
+                HostAction::CreateFile => Self::CreateFile,
+                HostAction::CreateFolder => Self::CreateFolder,
+                HostAction::Rename => Self::Rename,
+                HostAction::Move => Self::Move,
+                HostAction::Delete => Self::Delete,
+                HostAction::Restore => Self::Restore,
+                HostAction::Purge => Self::Purge,
+                HostAction::Copy => Self::Copy,
+                HostAction::Run => Self::Run,
+            }
+        }
+    }
+
+    impl From<QuestionPlace> for MobileHostPlace {
+        fn from(place: QuestionPlace) -> Self {
+            Self {
+                kind: match place.kind {
+                    PlaceKind::Host { name, id, export } => {
+                        MobileHostPlaceKind::Host { name, id, export }
+                    }
+                    PlaceKind::Workspace => MobileHostPlaceKind::Workspace,
+                    PlaceKind::Attachment => MobileHostPlaceKind::Attachment,
+                },
+                path: place.path,
+            }
+        }
+    }
+
+    impl From<HostQuestion> for MobileHostQuestion {
+        fn from(question: HostQuestion) -> Self {
+            let preview = |changes: TextPreview| MobileTextPreview {
+                diff: changes.diff,
+                added: changes.added,
+                removed: changes.removed,
+                shortened: changes.shortened,
+            };
+            Self {
+                action: question.action.into(),
+                host: question.host,
+                host_id: question.host_id,
+                path: question.path.map(Into::into),
+                target: question.target.map(Into::into),
+                replaces: question.replaces,
+                include_hidden: question.include_hidden,
+                changes: question.changes.map(preview),
+                account: question.account,
+                profile: question.profile,
+                folder: question.folder,
+                command: question.command,
+                permanent: question.permanent,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[path = "host_tools_tests.rs"]
+    mod tests;
+}

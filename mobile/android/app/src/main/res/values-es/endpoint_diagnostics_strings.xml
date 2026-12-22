@@ -209,4 +209,23 @@
     <string name="endpoint_reason_interrupted">el turno se interrumpió</string>
     <string name="endpoint_reason_failed">el turno falló</string>
     <string name="endpoint_reason_closed">el chat está cerrado</string>
+    <string name="endpoint_recovery_title">Sugerencia</string>
+    <string name="endpoint_recovery_reconnect">Vuelve a abrir la sesión. No se detiene nada.</string>
+    <string name="endpoint_recovery_interrupt">Detén el turno en curso. El turno no continúa después. Puedes seguir escribiendo en la sesión.</string>
+    <string name="endpoint_recovery_cancel">Detén el trabajo en la lista de trabajos. Antes verás una vista previa. Un trabajo detenido no puede continuar.</string>
+    <string name="endpoint_recovery_reversible">Se puede deshacer</string>
+    <string name="endpoint_recovery_final">No se puede deshacer</string>
+    <string name="endpoint_recovery_by_open">El propietario lo aprueba al abrir la sesión.</string>
+    <string name="endpoint_recovery_by_stop">El propietario lo aprueba al detener el turno.</string>
+    <string name="endpoint_recovery_by_jobs">Se aprueba en el control de trabajos, después de una vista previa.</string>
+    <string name="endpoint_recovery_manual">No se hace nada automáticamente. Tú decides y lo confirmas.</string>
+    <string name="endpoint_recovery_open_session">Abrir sesión</string>
+    <string name="endpoint_recovery_stop_turn">Detener turno</string>
+    <string name="endpoint_recovery_stop_confirm">¿Detener el turno en curso de esta sesión? No continúa después.</string>
+    <string name="endpoint_recovery_stop_cancel">No detener</string>
+    <string name="endpoint_recovery_open_jobs">Abrir trabajos</string>
+    <string name="endpoint_recovery_check_again">Comprobar de nuevo</string>
+    <string name="endpoint_recovery_recovered">Ha avanzado desde la sugerencia.</string>
+    <string name="endpoint_recovery_not_recovered">Nada se ha movido desde la sugerencia.</string>
+    <string name="endpoint_recovery_unverified">No está demostrado que vuelva a funcionar.</string>
 </resources>

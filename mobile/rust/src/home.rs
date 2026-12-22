@@ -6,6 +6,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
+use crate::host_tools::MobileHostToolsMode;
 use crate::types::{AppHomeInfo, MobileError};
 
 pub(crate) const PHONE_UIA_ID: &str = "harwness.agent.phone-uia@1";
@@ -449,6 +450,27 @@ mod tests {
         let info = home.info()?;
         assert_eq!(info.active_uia.as_deref(), Some(PHONE_UIA_ID));
         assert_eq!(info.active_provider, None);
+        Ok(())
+    }
+
+    #[test]
+    fn work_on_the_hosts_is_off_until_it_is_chosen_and_stays_chosen() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let home = AppHome::open(dir.path())?;
+        assert_eq!(home.host_tools_mode(), MobileHostToolsMode::Off);
+        for mode in [
+            MobileHostToolsMode::Read,
+            MobileHostToolsMode::ReadAndChange,
+            MobileHostToolsMode::Off,
+        ] {
+            home.set_host_tools_mode(mode)?;
+            assert_eq!(AppHome::open(dir.path())?.host_tools_mode(), mode);
+        }
+        let file = home.state_dir().join(HOST_TOOLS_FILE);
+        for unknown in [&b"on"[..], b"", b"read and change", b"\xff\xfe"] {
+            fs::write(&file, unknown)?;
+            assert_eq!(home.host_tools_mode(), MobileHostToolsMode::Off);
+        }
         Ok(())
     }
 

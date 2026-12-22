@@ -117,6 +117,8 @@ import uniffi.harw_mobile_ffi.MobileEndpointVisit
 import uniffi.harw_mobile_ffi.MobileEndpointWaitReason
 import uniffi.harw_mobile_ffi.MobileEndpointWork
 import uniffi.harw_mobile_ffi.MobileException
+import uniffi.harw_mobile_ffi.MobileRecoveryAction
+import uniffi.harw_mobile_ffi.MobileRecoveryVerification
 import uniffi.harw_mobile_ffi.MobileSession
 import uniffi.harw_mobile_ffi.MobileStandingDiagnosis
 import uniffi.harw_mobile_ffi.MobileStandingEnd
@@ -617,7 +619,8 @@ internal fun EndpointLocalSession(access: EndpointAccess, device: HarwConnection
 @Composable
 internal fun EndpointDialog(
     connection: HarwConnection, authorization: ApprovalAuthorization? = null,
-    device: HarwConnection? = null, localView: Boolean = false, onClose: () -> Unit,
+    device: HarwConnection? = null, localView: Boolean = false,
+    onOpenSession: ((String) -> Unit)? = null, onOpenWork: (() -> Unit)? = null, onClose: () -> Unit,
 ) {
     val state by connection.state.collectAsState()
     val source = state.endpointAnchor()
@@ -800,6 +803,19 @@ internal fun EndpointDialog(
                             onFile = { reviewed ->
                                 EndpointFiles.begin(reviewed)
                                 saveFile()
+                            },
+                            connection = connection,
+                            onOpenSession = onOpenSession?.let { openSession ->
+                                { id: String ->
+                                    onClose()
+                                    openSession(id)
+                                }
+                            },
+                            onOpenWork = onOpenWork?.let { openWork ->
+                                {
+                                    onClose()
+                                    openWork()
+                                }
                             },
                         ) {
                             selected = null
@@ -1432,7 +1448,8 @@ internal fun endpointPage(
 private fun EndpointReader(
     visit: MobileEndpointVisit, endpoint: MobileEndpoint, state: WorkspaceState,
     receipts: EndpointCaptureReceipts, lookupStarted: Long,
-    current: () -> Boolean, onFile: (EndpointFileTicket) -> Unit, onBack: () -> Unit,
+    current: () -> Boolean, onFile: (EndpointFileTicket) -> Unit, connection: HarwConnection,
+    onOpenSession: ((String) -> Unit)?, onOpenWork: (() -> Unit)?, onBack: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     var working by remember { mutableStateOf(false) }
@@ -1644,7 +1661,15 @@ private fun EndpointReader(
         reply.session?.let { Text(stringResource(homeStateLabel(it))) }
         reply.dropped?.let { Text(stringResource(R.string.endpoint_cursor, cursor.toString(), it.toString())) }
     }
-    inspection?.let { EndpointInspection(it) }
+    inspection?.let {
+        EndpointInspection(it)
+        // Only a session of this server can be opened from here.
+        val own = sessions.any { session -> session.sessionId == it.session }
+        EndpointRecovery(
+            it, own, state, connection, working,
+            onOpenSession.takeIf { own }, onOpenWork.takeIf { own },
+        ) { run(Action.INSPECT) }
+    }
     if (coverageGap) Text(stringResource(R.string.endpoint_gap), color = MaterialTheme.colorScheme.error)
     FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         TextButton(enabled = !working, onClick = {
@@ -2097,6 +2122,96 @@ private fun EndpointInspection(inspection: MobileEndpointInspection) {
     }
 }
 
+/** A suggestion and its later check. Nothing happens without a tap, and a turn is stopped only
+ * after a confirmation which names exactly that turn. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun EndpointRecovery(
+    inspection: MobileEndpointInspection, own: Boolean, state: WorkspaceState,
+    connection: HarwConnection, working: Boolean,
+    onOpenSession: ((String) -> Unit)?, onOpenWork: (() -> Unit)?, onCheck: () -> Unit,
+) {
+    val proposal = inspection.recovery
+    val check = inspection.recoveryCheck
+    if (proposal == null && check == null) return
+    val window = state.windows[inspection.session]
+    val snapshot = window?.snapshot
+    val turnId = snapshot?.runningTurnId
+    val generation = window?.generation
+    val stoppable = own && turnId != null && generation != null && state.online && !state.stopping &&
+        state.generation == generation && snapshot?.online == true && snapshot.canInterrupt &&
+        window?.stoppingTurnId != turnId
+    // The generation and the turn which the person was asked about.
+    var asked by remember(inspection.session) { mutableStateOf<Pair<Long, String>?>(null) }
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        check?.let { Text(stringResource(it.endpointLabel)) }
+        proposal?.let {
+            Text(stringResource(R.string.endpoint_recovery_title), style = MaterialTheme.typography.titleSmall)
+            Text(stringResource(it.action.adviceLabel))
+            Text(stringResource(
+                if (it.reversible) R.string.endpoint_recovery_reversible else R.string.endpoint_recovery_final,
+            ))
+            Text(stringResource(it.action.approvalLabel))
+            Text(stringResource(R.string.endpoint_recovery_manual))
+        }
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            val openSession: @Composable () -> Unit = {
+                onOpenSession?.let { go ->
+                    TextButton(enabled = !working, onClick = { go(inspection.session) }) {
+                        Text(stringResource(R.string.endpoint_recovery_open_session))
+                    }
+                }
+            }
+            when (proposal?.action) {
+                MobileRecoveryAction.RECONNECT_VIEWER -> openSession()
+                MobileRecoveryAction.INTERRUPT_TURN -> if (stoppable) {
+                    TextButton(enabled = !working, onClick = { asked = generation!! to turnId!! }) {
+                        Text(stringResource(R.string.endpoint_recovery_stop_turn))
+                    }
+                } else openSession()
+                MobileRecoveryAction.CANCEL_JOB -> onOpenWork?.let { openWork ->
+                    TextButton(enabled = !working, onClick = openWork) {
+                        Text(stringResource(R.string.endpoint_recovery_open_jobs))
+                    }
+                }
+                null -> Unit
+            }
+            TextButton(enabled = !working, onClick = onCheck) {
+                Text(stringResource(R.string.endpoint_recovery_check_again))
+            }
+        }
+    }
+    asked?.let { (askedGeneration, askedTurn) ->
+        AlertDialog(
+            properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+            onDismissRequest = { asked = null },
+            text = { Text(stringResource(R.string.endpoint_recovery_stop_confirm)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    asked = null
+                    val sessionId = inspection.session
+                    val latest = connection.state.value
+                    val latestWindow = latest.windows[sessionId]
+                    val live = latestWindow?.snapshot
+                    if (own && latest.online && !latest.stopping && latest.generation == askedGeneration &&
+                        latestWindow?.generation == askedGeneration && live?.online == true &&
+                        live.runningTurnId == askedTurn && live.canInterrupt &&
+                        latestWindow?.stoppingTurnId != askedTurn &&
+                        SessionAction(sessionId, SessionActionKind.Interrupt) !in latest.pendingActions
+                    ) {
+                        connection.interrupt(sessionId, askedGeneration, askedTurn)
+                    }
+                }) { Text(stringResource(R.string.endpoint_recovery_stop_turn)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { asked = null }) {
+                    Text(stringResource(R.string.endpoint_recovery_stop_cancel))
+                }
+            },
+        )
+    }
+}
+
 /** A null [value] is unknown, never zero, no or none. */
 @Composable
 private fun EndpointFact(@StringRes label: Int, value: String?, mark: MobileEndpointMark) {
@@ -2163,6 +2278,27 @@ private val MobileEndpointWaitReason.endpointLabel: Int
         MobileEndpointWaitReason.INTERRUPTED -> R.string.endpoint_reason_interrupted
         MobileEndpointWaitReason.FAILED -> R.string.endpoint_reason_failed
         MobileEndpointWaitReason.CLOSED -> R.string.endpoint_reason_closed
+    }
+
+private val MobileRecoveryAction.adviceLabel: Int
+    get() = when (this) {
+        MobileRecoveryAction.RECONNECT_VIEWER -> R.string.endpoint_recovery_reconnect
+        MobileRecoveryAction.INTERRUPT_TURN -> R.string.endpoint_recovery_interrupt
+        MobileRecoveryAction.CANCEL_JOB -> R.string.endpoint_recovery_cancel
+    }
+
+private val MobileRecoveryAction.approvalLabel: Int
+    get() = when (this) {
+        MobileRecoveryAction.RECONNECT_VIEWER -> R.string.endpoint_recovery_by_open
+        MobileRecoveryAction.INTERRUPT_TURN -> R.string.endpoint_recovery_by_stop
+        MobileRecoveryAction.CANCEL_JOB -> R.string.endpoint_recovery_by_jobs
+    }
+
+private val MobileRecoveryVerification.endpointLabel: Int
+    get() = when (this) {
+        MobileRecoveryVerification.RECOVERED -> R.string.endpoint_recovery_recovered
+        MobileRecoveryVerification.NOT_RECOVERED -> R.string.endpoint_recovery_not_recovered
+        MobileRecoveryVerification.UNVERIFIED -> R.string.endpoint_recovery_unverified
     }
 
 private val MobileEndpointAccessKind.endpointLabel: Int

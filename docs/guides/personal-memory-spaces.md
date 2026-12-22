@@ -134,14 +134,17 @@ or contact availability.
 | `--select` | Replace a fully visible profile by revision. Select up to eight read spaces and at most one online write destination with a write grant. |
 | `--revoke` | Withdraw this device's read, inference or outreach approval by exact grant revision. |
 | `--manage-shared` | Manage the spaces that your assistants share, as described [below](#share-memory-between-your-assistants). Reading a text there also needs `--view`. |
+| `--grant` | Grant rights on these spaces and their direct facts, as described [below](#grant-rights-from-an-owner-client). It also shows the names of facts without any right. |
 
 Use the SDK's `AssistantPresentationClient::memory` or `memory_if_current`.
 Start with `Overview` or the first page of `Search` and retain its sharing
 revision. Present it on subsequent pages, `Get` and every mutation. Use zero
 only for a new record or an initial selection. Check `can_select` and
-`can_save` on current results. Grant creation and expiry extension stay on
-the host. An edit retires existing read and disclosure approvals. Reapprove
-the new revision locally before trying to read it.
+`can_save` on current results. Without `--grant`, new rights and later ends
+stay on the host. An edit retires existing read and disclosure approvals. A
+device with `--grant` offers them again for the new revision. Each one needs
+a new preview and confirmation. Otherwise, reapprove the new revision on the
+host before trying to read it.
 
 An overview or search with `partial` set means some selected sources could
 not be checked. An empty partial page cannot establish that no matches
@@ -154,6 +157,37 @@ restarts with a new epoch. After a change, review a new share locally. An interr
 request under the same live policy returns only the previous receipt.
 `clients revoke` closes this channel for the device and leaves underlying
 source grants intact. Revoke those separately as needed.
+
+### Grant rights from an Owner client
+
+Add `--grant` to a share if the device may give rights itself. The switch is
+off by default. An existing share never gains it. Add `--revoke` if the
+device should also withdraw rights.
+
+```sh
+memory_spaces clients share --spaces ideas --view --save --revoke --grant --mutation-id grant-ideas
+```
+
+The memory view of the terminal, web and Android clients then lists each
+space and direct fact with its rights. Older hosts and clients keep working
+without this list.
+
+- Read, model access and initiative belong to one fact. Write covers a whole
+  space. Each right is granted alone, and read comes first.
+- You review the exact right, device, end and model before you confirm. For
+  model access and initiative, you also confirm that the text goes to that
+  model and stays readable in the main conversation.
+- A right for the device itself lasts until you withdraw it, provided its
+  device grant does too. An assistant cannot propose or confirm a right.
+- For another Owner device, you choose an end or none. This makes only a
+  proposal, which lapses after 7 days. On the host, `clients status` for that
+  device lists it with the command that grants it.
+- Withdrawing read also ends model access, initiative and derived entries of
+  that fact. A right has no effect while its space is not selected on the
+  device.
+
+Project facts, profile mounts, derived facts and local, private or remote
+stores cannot be granted this way.
 
 ## Share memory between your assistants
 

@@ -1,6 +1,7 @@
 use super::super::{
-    MobileMemoryAccess as Access, MobileMemoryDisclosure, MobileMemoryPickStatus as PickStatus,
-    MobileMemoryPreset, MobileMemoryProcessor, MobileMemoryProfile,
+    MobileMemoryAccess as Access, MobileMemoryDisclosure, MobileMemoryGrantProposal,
+    MobileMemoryGrantRight as DeviceRight, MobileMemoryGrantRow, MobileMemoryGrantState,
+    MobileMemoryHeldRight, MobileMemoryPickStatus as PickStatus, MobileMemoryPreset, MobileMemoryProcessor, MobileMemoryProfile,
     MobileMemoryProfileChoice as Choice, MobileMemoryProfileScope as Scope,
     MobileMemoryProfileSource, MobileMemoryRetention, MobileMemoryRight as Right,
     MobileMemoryRow as Row, MobileMemorySource as Source, MobileMemorySourceKind,
@@ -12,7 +13,10 @@ use super::super::{
 use super::{Authority, Binding, Command, Projection, Status, View, valid_interval};
 use harw_protocol::uia::{
     AssistantInstanceId, AssistantMemoryAction as Action, AssistantMemoryDisclosure,
-    AssistantMemoryNarrowing as Narrowing, AssistantMemoryPreset, AssistantMemoryProcessor,
+    AssistantMemoryGrantAction as Rights, AssistantMemoryGrantOffer as Offer,
+    AssistantMemoryGrantProposal, AssistantMemoryGrantResult as RightsOutcome,
+    AssistantMemoryGrantRight as WireDeviceRight, AssistantMemoryGrantRow,
+    AssistantMemoryGrantState, AssistantMemoryHeldRight, AssistantMemoryNarrowing as Narrowing, AssistantMemoryPreset, AssistantMemoryProcessor,
     AssistantMemoryProfileAction as Profile, AssistantMemoryProfileView, AssistantMemoryReply,
     AssistantMemoryResult as Outcome, AssistantMemoryRetention, AssistantMemoryRight as Grant,
     AssistantMemoryRow, AssistantMemorySourceKind, AssistantMemorySourceResidence,
@@ -22,6 +26,7 @@ use harw_protocol::uia::{
     AssistantSharedMemoryRight as WireRight, AssistantSharedMemorySpace,
     AssistantSharedMemoryState as State, AssistantTranscriptResidence,
 };
+use harw_types::DeviceId;
 use jiff::{SignedDuration, Timestamp};
 use std::{num::NonZeroU64, time::Instant};
 
@@ -66,6 +71,16 @@ pub(super) enum Bound {
         write: Option<String>,
         can_change: bool,
     },
+    /// One page of rights. Android names positions of rows and devices.
+    Grants {
+        access: Access,
+        rows: Vec<AssistantMemoryGrantRow>,
+        devices: Vec<DeviceId>,
+        next: Option<u16>,
+        checked: Timestamp,
+    },
+    /// The approval with the exact offer and proof of the host's proposal.
+    GrantReview(Box<Rights>),
 }
 
 /// Limits for a pin that never gives the conversation more than it uses now.
@@ -179,6 +194,108 @@ fn grant_end(checked: Timestamp, days: Option<u16>) -> Result<Option<Timestamp>,
             .map_err(|_| Status::Denied)
     })
     .transpose()
+}
+
+fn rights_action(bound: Bound, command: Command) -> Result<Rights, Status> {
+    match (bound, command) {
+        (Bound::Grants { .. } | Bound::GrantReview(_), Command::MemoryGrants) => {
+            Ok(Rights::List { offset: 0 })
+        }
+        (
+            Bound::Grants {
+                next: Some(offset), ..
+            },
+            Command::Next,
+        ) => Ok(Rights::List { offset }),
+        (
+            Bound::Grants {
+                rows,
+                devices,
+                checked,
+                ..
+            },
+            Command::PreviewMemoryGrant {
+                index,
+                right,
+                device,
+                days,
+            },
+        ) => {
+            let row = rows
+                .into_iter()
+                .nth(index as usize)
+                .ok_or(Status::RefreshRequired)?;
+            let right = WireDeviceRight::from(right);
+            let device = device
+                .map(|index| {
+                    devices
+                        .into_iter()
+                        .nth(index as usize)
+                        .ok_or(Status::RefreshRequired)
+                })
+                .transpose()?;
+            // Another device can also get a right that this one has.
+            let held = row
+                .held
+                .iter()
+                .any(|held| held.right == right && held.state == AssistantMemoryGrantState::Active);
+            if !row.available.contains(&right) && !(device.is_some() && held)
+                || device.is_none() && days.is_some()
+            {
+                return Err(Status::Denied);
+            }
+            Ok(Rights::Propose {
+                offer: Offer {
+                    space: row.space,
+                    fact: row.fact,
+                    right,
+                    device,
+                    expires_at: grant_end(checked, days)?,
+                },
+            })
+        }
+        (Bound::Grants { access, rows, .. }, Command::WithdrawMemoryGrant { index, right })
+            if access.revoke =>
+        {
+            // Also for an expired or ended right. Its own revision counts.
+            let row = rows
+                .into_iter()
+                .nth(index as usize)
+                .ok_or(Status::RefreshRequired)?;
+            let right = WireDeviceRight::from(right);
+            let held = row
+                .held
+                .iter()
+                .find(|held| held.right == right)
+                .ok_or(Status::RefreshRequired)?;
+            Ok(Rights::Withdraw {
+                expected: held.revision,
+                space: row.space,
+                fact: row.fact,
+                right,
+            })
+        }
+        (
+            Bound::GrantReview(approval),
+            Command::ConfirmMemoryGrant {
+                acknowledged: agreed,
+            },
+        ) => match *approval {
+            // The owner sees the consequence and agrees to it, or nothing
+            // is sent.
+            Rights::Approve {
+                offer,
+                acknowledged,
+                proof,
+            } if agreed == acknowledged => Ok(Rights::Approve {
+                offer,
+                acknowledged,
+                proof,
+            }),
+            _ => Err(Status::Denied),
+        },
+        _ => Err(Status::Denied),
+    }
 }
 
 fn shared_action(bound: Bound, command: Command) -> Result<Shared, Status> {
@@ -340,6 +457,14 @@ impl Bound {
                     action: Profile::Inspect,
                 })
             }
+            (Self::Sources { access, .. }, Command::MemoryGrants) if access.share => {
+                Ok(Action::Rights {
+                    action: Rights::List { offset: 0 },
+                })
+            }
+            (bound @ (Self::Grants { .. } | Self::GrantReview(_)), command) => {
+                rights_action(bound, command).map(|action| Action::Rights { action })
+            }
             (Self::Profile { .. }, Command::MemoryProfile) => Ok(Action::Profile {
                 action: Profile::Inspect,
             }),
@@ -411,6 +536,77 @@ impl Authority {
             _ => None,
         }
     }
+}
+
+impl From<DeviceRight> for WireDeviceRight {
+    fn from(right: DeviceRight) -> Self {
+        match right {
+            DeviceRight::Read => Self::Read,
+            DeviceRight::Inference => Self::Inference,
+            DeviceRight::Outreach => Self::Outreach,
+            DeviceRight::Write => Self::Write,
+        }
+    }
+}
+
+impl From<WireDeviceRight> for DeviceRight {
+    fn from(right: WireDeviceRight) -> Self {
+        match right {
+            WireDeviceRight::Read => Self::Read,
+            WireDeviceRight::Inference => Self::Inference,
+            WireDeviceRight::Outreach => Self::Outreach,
+            WireDeviceRight::Write => Self::Write,
+        }
+    }
+}
+
+impl From<AssistantMemoryGrantState> for MobileMemoryGrantState {
+    fn from(state: AssistantMemoryGrantState) -> Self {
+        match state {
+            AssistantMemoryGrantState::Active => Self::Active,
+            AssistantMemoryGrantState::Expired => Self::Expired,
+            AssistantMemoryGrantState::Ended => Self::Ended,
+            AssistantMemoryGrantState::ModelChanged => Self::ModelChanged,
+        }
+    }
+}
+
+impl From<&AssistantMemoryHeldRight> for MobileMemoryHeldRight {
+    fn from(row: &AssistantMemoryHeldRight) -> Self {
+        Self {
+            right: row.right.into(),
+            state: row.state.into(),
+            revision: row.revision,
+            expires_at: row.expires_at.map(|end| end.to_string()),
+            provider: row.provider.clone(),
+            model: row.model.clone(),
+        }
+    }
+}
+
+impl From<&AssistantMemoryGrantRow> for MobileMemoryGrantRow {
+    fn from(row: &AssistantMemoryGrantRow) -> Self {
+        Self {
+            space: row.space.clone(),
+            fact: row.fact.clone(),
+            revision: row.revision,
+            selected: row.selected,
+            held: row.held.iter().map(Into::into).collect(),
+            available: row.available.iter().copied().map(Into::into).collect(),
+            renew: row.renew.iter().copied().map(Into::into).collect(),
+        }
+    }
+}
+
+fn shown_proposal(row: AssistantMemoryGrantProposal) -> Option<MobileMemoryGrantProposal> {
+    Some(MobileMemoryGrantProposal {
+        space: row.offer.space,
+        fact: row.offer.fact,
+        right: row.offer.right.into(),
+        device: row.offer.device?.as_str().to_owned(),
+        expires_at: row.offer.expires_at.map(|end| end.to_string()),
+        valid_until: row.valid_until.to_string(),
+    })
 }
 
 impl From<SharedRight> for WireRight {
@@ -651,6 +847,69 @@ fn project_profile(
     (view, bound)
 }
 
+fn project_rights(result: RightsOutcome, access: Access, checked: Timestamp) -> (View, Bound) {
+    match result {
+        RightsOutcome::List {
+            can_grant,
+            rows,
+            next_offset,
+            devices,
+            proposals,
+        } => {
+            let view = View::MemoryGrants {
+                access,
+                can_grant,
+                rows: rows.iter().map(Into::into).collect(),
+                devices: devices
+                    .iter()
+                    .map(|device| device.as_str().to_owned())
+                    .collect(),
+                proposals: proposals.into_iter().filter_map(shown_proposal).collect(),
+                more: next_offset.is_some(),
+            };
+            let next = Bound::Grants {
+                access,
+                rows,
+                devices,
+                next: next_offset,
+                checked,
+            };
+            (view, next)
+        }
+        RightsOutcome::Proposal {
+            offer,
+            shared,
+            provider,
+            model,
+            expires_at,
+            replaces,
+            proof,
+            ..
+        } => {
+            let view = View::MemoryGrantPreview {
+                space: offer.space.clone(),
+                fact: offer.fact.clone(),
+                right: offer.right.into(),
+                device: offer
+                    .device
+                    .as_ref()
+                    .map(|device| device.as_str().to_owned()),
+                expires_at: expires_at.map(|end| end.to_string()),
+                provider,
+                model,
+                shared,
+                replaces,
+            };
+            let next = Bound::GrantReview(Box::new(Rights::Approve {
+                acknowledged: offer.right.discloses(),
+                offer,
+                proof,
+            }));
+            (view, next)
+        }
+    }
+}
+
 fn project_shared(result: SharedOutcome, checked: Timestamp) -> Result<(View, Bound), Status> {
     match result {
         SharedOutcome::Spaces {
@@ -840,7 +1099,11 @@ pub(super) fn project(
             let (view, next) = project_profile(*profile, access, reply.partial);
             (view, Some(Binding::Memory(next)))
         }
-        Outcome::Shared { .. } | Outcome::Profile { .. } => {
+        Outcome::Rights { result } if share => {
+            let (view, next) = project_rights(*result, access, reply.checked_at);
+            (view, Some(Binding::Memory(next)))
+        }
+        Outcome::Shared { .. } | Outcome::Profile { .. } | Outcome::Rights { .. } => {
             return Err(Status::Unavailable);
         }
     };
@@ -1427,5 +1690,150 @@ mod tests {
             access.select = false;
         }
         assert!(pin(denied, Choice::NoMemory) == Err(Status::Denied));
+    }
+
+    /// One entry that this device reads, with one other Owner device.
+    fn rights(checked: Timestamp) -> Result<(View, Bound), harw_types::InvalidId> {
+        let list = RightsOutcome::List {
+            can_grant: true,
+            rows: vec![AssistantMemoryGrantRow {
+                space: "house".into(),
+                fact: Some("heating".into()),
+                revision: Some(2),
+                selected: false,
+                held: vec![AssistantMemoryHeldRight {
+                    right: WireDeviceRight::Read,
+                    revision: 6,
+                    expires_at: None,
+                    state: AssistantMemoryGrantState::Active,
+                    provider: None,
+                    model: None,
+                }],
+                available: vec![WireDeviceRight::Inference],
+                renew: vec![WireDeviceRight::Inference],
+            }],
+            next_offset: None,
+            devices: vec![DeviceId::try_from_str("tablet")?],
+            proposals: vec![],
+        };
+        Ok(project_rights(list, full_access(true), checked))
+    }
+
+    fn proposed(right: DeviceRight, device: Option<u32>, days: Option<u16>) -> Command {
+        Command::PreviewMemoryGrant {
+            index: 0,
+            right,
+            device,
+            days,
+        }
+    }
+
+    #[test]
+    fn rights_open_only_after_the_negotiated_overview() {
+        assert!(sources(false).action(Command::MemoryGrants).is_err());
+        assert!(metadata().action(Command::MemoryGrants).is_err());
+        assert!(matches!(
+            sources(true).action(Command::MemoryGrants),
+            Ok(Action::Rights {
+                action: Rights::List { offset: 0 }
+            })
+        ));
+        for bound in [sources(true), metadata()] {
+            let confirm = Command::ConfirmMemoryGrant { acknowledged: true };
+            assert!(bound.action(confirm).is_err());
+        }
+    }
+
+    #[test]
+    fn only_an_offered_right_is_proposed_and_only_another_device_has_an_end() -> TestResult {
+        let now = Timestamp::now();
+        let ask = |command| -> Result<Result<Action, Status>, harw_types::InvalidId> {
+            Ok(rights(now)?.1.action(command))
+        };
+        assert!(matches!(
+            ask(proposed(DeviceRight::Inference, None, None))?,
+            Ok(Action::Rights { action: Rights::Propose { offer } })
+                if offer.device.is_none() && offer.expires_at.is_none()
+        ));
+        let end = now.checked_add(SignedDuration::from_hours(7 * 24))?;
+        assert!(matches!(
+            ask(proposed(DeviceRight::Read, Some(0), Some(7)))?,
+            Ok(Action::Rights { action: Rights::Propose { offer } })
+                if offer.expires_at == Some(end)
+                    && offer.device.as_ref().is_some_and(|device| device.as_str() == "tablet")
+        ));
+        for refused in [
+            proposed(DeviceRight::Inference, None, Some(7)),
+            proposed(DeviceRight::Read, None, None),
+            proposed(DeviceRight::Outreach, Some(0), None),
+            proposed(DeviceRight::Read, Some(0), Some(0)),
+            Command::Next,
+        ] {
+            assert!(ask(refused)? == Err(Status::Denied));
+        }
+        assert!(
+            ask(proposed(DeviceRight::Read, Some(1), None))? == Err(Status::RefreshRequired)
+        );
+        let withdraw = |right| Command::WithdrawMemoryGrant { index: 0, right };
+        assert!(matches!(
+            ask(withdraw(DeviceRight::Read))?,
+            Ok(Action::Rights {
+                action: Rights::Withdraw {
+                    right: WireDeviceRight::Read,
+                    expected: 6,
+                    ..
+                }
+            })
+        ));
+        assert!(ask(withdraw(DeviceRight::Inference))? == Err(Status::RefreshRequired));
+        let mut viewer = rights(now)?.1;
+        if let Bound::Grants { access, .. } = &mut viewer {
+            access.revoke = false;
+        }
+        assert!(viewer.action(withdraw(DeviceRight::Read)) == Err(Status::Denied));
+        Ok(())
+    }
+
+    #[test]
+    fn a_disclosure_is_confirmed_only_as_shown_and_with_its_consequence() {
+        let now = Timestamp::now();
+        let proof = harw_types::ContentDigest::of(b"proof");
+        let offer = |right| Offer {
+            space: "house".into(),
+            fact: Some("heating".into()),
+            right,
+            device: None,
+            expires_at: None,
+        };
+        let page = |right: WireDeviceRight| {
+            let model = right.discloses().then(|| "small".to_owned());
+            let result = RightsOutcome::Proposal {
+                offer: offer(right),
+                record_revision: Some(2),
+                shared: false,
+                provider: model.clone(),
+                model,
+                expires_at: None,
+                replaces: None,
+                proof,
+            };
+            project_rights(result, full_access(true), now)
+        };
+        for (right, agreed) in [
+            (WireDeviceRight::Read, false),
+            (WireDeviceRight::Inference, true),
+            (WireDeviceRight::Outreach, true),
+        ] {
+            let confirm = |acknowledged| Command::ConfirmMemoryGrant { acknowledged };
+            assert!(page(right).1.action(confirm(!agreed)) == Err(Status::Denied));
+            let expected = Action::Rights {
+                action: Rights::Approve {
+                    offer: offer(right),
+                    acknowledged: agreed,
+                    proof,
+                },
+            };
+            assert!(page(right).1.action(confirm(agreed)) == Ok(expected));
+        }
     }
 }

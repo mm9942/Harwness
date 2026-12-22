@@ -209,4 +209,23 @@
     <string name="endpoint_reason_interrupted">le tour a été interrompu</string>
     <string name="endpoint_reason_failed">le tour a échoué</string>
     <string name="endpoint_reason_closed">le chat est fermé</string>
+    <string name="endpoint_recovery_title">Suggestion</string>
+    <string name="endpoint_recovery_reconnect">Rouvrez la session. Rien n\'est arrêté.</string>
+    <string name="endpoint_recovery_interrupt">Arrêtez le tour en cours. Le tour ne continue pas ensuite. Vous pouvez continuer à écrire dans la session.</string>
+    <string name="endpoint_recovery_cancel">Arrêtez la tâche dans la liste des tâches. Vous voyez d\'abord un aperçu. Une tâche arrêtée ne peut pas continuer.</string>
+    <string name="endpoint_recovery_reversible">Peut être annulé</string>
+    <string name="endpoint_recovery_final">Ne peut pas être annulé</string>
+    <string name="endpoint_recovery_by_open">Le propriétaire l\'approuve en ouvrant la session.</string>
+    <string name="endpoint_recovery_by_stop">Le propriétaire l\'approuve en arrêtant le tour.</string>
+    <string name="endpoint_recovery_by_jobs">L\'approbation se fait dans le contrôle des tâches, après un aperçu.</string>
+    <string name="endpoint_recovery_manual">Rien n\'est fait automatiquement. Vous décidez et confirmez vous-même.</string>
+    <string name="endpoint_recovery_open_session">Ouvrir la session</string>
+    <string name="endpoint_recovery_stop_turn">Arrêter le tour</string>
+    <string name="endpoint_recovery_stop_confirm">Arrêter le tour en cours de cette session ? Il ne continue pas ensuite.</string>
+    <string name="endpoint_recovery_stop_cancel">Ne pas arrêter</string>
+    <string name="endpoint_recovery_open_jobs">Ouvrir les tâches</string>
+    <string name="endpoint_recovery_check_again">Vérifier à nouveau</string>
+    <string name="endpoint_recovery_recovered">Cela a avancé depuis la suggestion.</string>
+    <string name="endpoint_recovery_not_recovered">Rien n\'a bougé depuis la suggestion.</string>
+    <string name="endpoint_recovery_unverified">Il n\'est pas prouvé que cela fonctionne à nouveau.</string>
 </resources>

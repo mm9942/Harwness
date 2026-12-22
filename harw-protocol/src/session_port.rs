@@ -17,6 +17,7 @@ use std::pin::Pin;
 
 use harw_types::SessionId;
 
+use crate::agent_tree::{AgentGraph, AgentGraphParams, METHOD_AGENT_GRAPH};
 use crate::methods::{
     METHOD_ARCHIVE_CHECKPOINT_DESCRIBE, METHOD_ARCHIVE_CHECKPOINT_ISSUE,
     METHOD_ARCHIVE_CHECKPOINT_PAGE, METHOD_ARCHIVE_CHECKPOINT_PREVIOUS, METHOD_FORK_INCLUSIVE,
@@ -572,6 +573,10 @@ pub trait SessionPort: Send + Sync {
     /// `agents.list` (observe): running child agents across sessions and the agent library.
     fn agents_list(&self, _params: AgentsListParams) -> PortFuture<'_, AgentsListResult> {
         unsupported(METHOD_AGENTS_LIST)
+    }
+    /// `agents.graph` (observe): agents and jobs of one session as one graph.
+    fn agent_graph(&self, _params: AgentGraphParams) -> PortFuture<'_, AgentGraph> {
+        unsupported(METHOD_AGENT_GRAPH)
     }
     /// `agents.stop` (steer): stops a running child agent of a session.
     fn agents_stop(&self, _params: AgentStopParams) -> PortFuture<'_, CommandRunResult> {

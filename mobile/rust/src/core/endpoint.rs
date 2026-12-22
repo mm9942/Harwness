@@ -35,7 +35,10 @@ use harw_protocol::{
 };
 use harw_session_remote::EndpointConnection;
 use harw_types::{ContentDigest, NodeId, SessionId, TurnId};
-use harwness_sdk::{Comparison, Finding, SourceState, SourceView, merge_sources};
+use harwness_sdk::{
+    Comparison, Finding, RecoveryAction, RecoveryProposal, RecoveryVerification, SourceState,
+    SourceView, merge_sources, propose_recovery, verify_recovery,
+};
 use tokio::{
     runtime::Handle,
     sync::{Notify, OwnedSemaphorePermit, Semaphore},
@@ -411,6 +414,29 @@ pub enum MobileEndpointWaitReason {
     Closed,
 }
 
+/// One closed way to help a session which stands still. Nothing runs it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileRecoveryAction {
+    ReconnectViewer,
+    InterruptTurn,
+    CancelJob,
+}
+
+/// What a later read shows. No proof that the suggested step was taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileRecoveryVerification {
+    Recovered,
+    NotRecovered,
+    Unverified,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileRecoveryProposal {
+    pub action: MobileRecoveryAction,
+    /// Whether the effect can be undone.
+    pub reversible: bool,
+}
+
 /// Why one session waits. A value is None if and only if its mark is Unknown,
 /// except `approval`, where None with another mark means that no request is
 /// pending.
@@ -440,6 +466,12 @@ pub struct MobileEndpointInspection {
     /// None is no proof that the session works, see `state`.
     #[uniffi(default = None)]
     pub reason: Option<MobileEndpointWaitReason>,
+    /// What this reading supports. None suggests nothing.
+    #[uniffi(default = None)]
+    pub recovery: Option<MobileRecoveryProposal>,
+    /// This reading compared with the last suggestion of this visit.
+    #[uniffi(default = None)]
+    pub recovery_check: Option<MobileRecoveryVerification>,
 }
 
 /// One diagnosis file, complete and exactly as it is saved.
@@ -1003,6 +1035,49 @@ pub struct MobileEndpointVisit {
     directory: Mutex<Vec<Row>>,
     /// Whether the server knows comparable phones. Asked once per visit.
     extended: OnceLock<bool>,
+    /// The last suggestion, to be checked by a later inspection.
+    proposed: Mutex<Option<Proposed>>,
+}
+
+/// A suggestion and the reading which led to it.
+struct Proposed {
+    target: EndpointRef,
+    session: SessionId,
+    /// `observed_at` of that reading, on the clock of its source.
+    before_ms: u64,
+    action: RecoveryAction,
+}
+
+/// Check the kept suggestion against a new inspection and keep the next one.
+/// Any other reply drops it.
+fn follow_up(
+    kept: &mut Option<Proposed>,
+    target: &EndpointRef,
+    reply: &Reply,
+) -> Option<RecoveryVerification> {
+    let previous = kept.take();
+    let Reply::InspectionV2 {
+        inspect,
+        last_event_age_ms,
+    } = reply
+    else {
+        return None;
+    };
+    let previous = previous.filter(|old| old.target == *target && old.session == inspect.session);
+    let check = previous
+        .as_ref()
+        .map(|old| verify_recovery(old.action, old.before_ms, inspect, *last_event_age_ms));
+    *kept = match propose_recovery(inspect, *last_event_age_ms) {
+        Some(proposal) => Some(Proposed {
+            target: target.clone(),
+            session: inspect.session.clone(),
+            before_ms: inspect.observed_at,
+            action: proposal.action,
+        }),
+        // Still open, so the next reading compares with the same time.
+        None => previous.filter(|_| check != Some(RecoveryVerification::Recovered)),
+    };
+    check
 }
 
 impl Drop for MobileEndpointVisit {
@@ -1093,6 +1168,7 @@ impl MobileCore {
                 pending: Mutex::default(),
                 directory: Mutex::default(),
                 extended: OnceLock::new(),
+                proposed: Mutex::default(),
             }))
         });
         AbortOnDropHandle::new(task)
@@ -1361,6 +1437,7 @@ impl MobileEndpointVisit {
             Action::CaptureStatus => Op::CaptureStatus { id },
             Action::Inspect if session.is_none() && row.shares_session() => {
                 let Some(session) = self.shared_session(&row).await else {
+                    *locked(&self.proposed) = None;
                     return unavailable();
                 };
                 // Never the short read, which no phone answers.
@@ -1370,6 +1447,7 @@ impl MobileEndpointVisit {
                 let Some(session) =
                     session.and_then(|id| harw_types::SessionId::try_from_str(&id).ok())
                 else {
+                    *locked(&self.proposed) = None;
                     return unavailable();
                 };
                 row.inspect(session)
@@ -1568,7 +1646,12 @@ impl MobileEndpointVisit {
     async fn send(&self, row: Row, operation: Op) -> MobileEndpointReply {
         use MobileEndpointStatus as Status;
         let unavailable = || MobileEndpointReply::empty(Status::Unavailable);
+        // Only an inspection may touch the kept suggestion, never the live view.
+        let inspecting = matches!(operation, Op::Inspect { .. } | Op::InspectV2 { .. });
         if !row.allows(&operation) {
+            if inspecting {
+                *locked(&self.proposed) = None;
+            }
             return unavailable();
         }
         let mutating = matches!(
@@ -1579,6 +1662,7 @@ impl MobileEndpointVisit {
                 | Op::Subscribe { .. }
                 | Op::Unsubscribe { .. }
         );
+        let target = row.base.target.clone();
         match self
             .carrier
             .rpc(Request::Query {
@@ -1587,9 +1671,26 @@ impl MobileEndpointVisit {
             })
             .await
         {
-            Ok(Response::Result { result, .. }) => MobileEndpointReply::from_reply(result),
-            _ if mutating => MobileEndpointReply::empty(Status::Unconfirmed),
-            _ => unavailable(),
+            Ok(Response::Result { result, .. }) => {
+                let check = inspecting
+                    .then(|| follow_up(&mut locked(&self.proposed), &target, &result))
+                    .flatten();
+                let mut reply = MobileEndpointReply::from_reply(result);
+                if let Some(inspection) = reply.inspection.as_mut() {
+                    inspection.recovery_check = check.map(Into::into);
+                }
+                reply
+            }
+            _ => {
+                if inspecting {
+                    *locked(&self.proposed) = None;
+                }
+                if mutating {
+                    MobileEndpointReply::empty(Status::Unconfirmed)
+                } else {
+                    unavailable()
+                }
+            }
         }
     }
 }
@@ -2952,9 +3053,33 @@ impl From<WaitReason> for MobileEndpointWaitReason {
     }
 }
 
+impl From<RecoveryProposal> for MobileRecoveryProposal {
+    fn from(proposal: RecoveryProposal) -> Self {
+        Self {
+            action: match proposal.action {
+                RecoveryAction::ReconnectViewer => MobileRecoveryAction::ReconnectViewer,
+                RecoveryAction::InterruptTurn => MobileRecoveryAction::InterruptTurn,
+                RecoveryAction::CancelJob => MobileRecoveryAction::CancelJob,
+            },
+            reversible: proposal.reversible,
+        }
+    }
+}
+
+impl From<RecoveryVerification> for MobileRecoveryVerification {
+    fn from(check: RecoveryVerification) -> Self {
+        match check {
+            RecoveryVerification::Recovered => Self::Recovered,
+            RecoveryVerification::NotRecovered => Self::NotRecovered,
+            RecoveryVerification::Unverified => Self::Unverified,
+        }
+    }
+}
+
 /// The age belongs to the same answer. It proves that a turn makes no progress.
 fn inspected(inspect: SessionInspect, last_event_age_ms: Option<u64>) -> MobileEndpointInspection {
     let reason = inspect.wait_reason(last_event_age_ms).map(Into::into);
+    let recovery = propose_recovery(&inspect, last_event_age_ms).map(Into::into);
     // The shown state has no depth.
     let queue_depth = match inspect.state.value() {
         Some(HostedState::Queued { depth }) => Some(*depth),
@@ -2994,6 +3119,8 @@ fn inspected(inspect: SessionInspect, last_event_age_ms: Option<u64>) -> MobileE
         provider_stage_mark,
         queue_depth,
         reason,
+        recovery,
+        recovery_check: None,
     }
 }
 
@@ -3468,6 +3595,74 @@ mod tests {
         inspect.state = Observed::Unknown;
         let shown = super::inspected(inspect, Some(60_000));
         assert!(shown.state.is_none() && shown.reason.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_suggestion_is_checked_by_the_next_inspection_only()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use RecoveryVerification::{NotRecovered, Recovered, Unverified};
+        let target = target()?;
+        let mut stalled = inspected()?;
+        stalled.approval = Observed::Unknown;
+        stalled.stage = Observed::Unknown;
+        stalled.state = Observed::Known {
+            value: HostedState::Running,
+            age_ms: 0,
+        };
+        let at = stalled.observed_at;
+        let reply = |inspect: &SessionInspect, last_event_age_ms| Reply::InspectionV2 {
+            last_event_age_ms,
+            inspect: Box::new(inspect.clone()),
+        };
+        let mut kept = None;
+        let first = reply(&stalled, Some(60_000));
+        assert_eq!(follow_up(&mut kept, &target, &first), None);
+        assert_eq!(
+            MobileEndpointReply::from_reply(first)
+                .inspection
+                .and_then(|shown| shown.recovery),
+            Some(MobileRecoveryProposal {
+                action: MobileRecoveryAction::InterruptTurn,
+                reversible: false,
+            })
+        );
+
+        // Without a new suggestion the old one keeps its time.
+        let mut later = stalled.clone();
+        later.observed_at = at + 1;
+        assert_eq!(
+            follow_up(&mut kept, &target, &reply(&later, None)),
+            Some(Unverified)
+        );
+        assert_eq!(kept.as_ref().map(|old| old.before_ms), Some(at));
+        assert_eq!(
+            follow_up(&mut kept, &target, &reply(&later, Some(60_001))),
+            Some(NotRecovered)
+        );
+        assert_eq!(kept.as_ref().map(|old| old.before_ms), Some(at + 1));
+
+        later.observed_at = at + 2;
+        later.state = Observed::Known {
+            value: HostedState::Idle,
+            age_ms: 0,
+        };
+        assert_eq!(
+            follow_up(&mut kept, &target, &reply(&later, None)),
+            Some(Recovered)
+        );
+        assert!(kept.is_none());
+
+        // Another session or a reply without a full inspection drops it.
+        let first = reply(&stalled, Some(60_000));
+        follow_up(&mut kept, &target, &first);
+        let mut other = stalled.clone();
+        other.session = SessionId::try_from_str("other")?;
+        assert_eq!(follow_up(&mut kept, &target, &reply(&other, None)), None);
+        assert!(kept.is_none());
+        follow_up(&mut kept, &target, &first);
+        assert_eq!(follow_up(&mut kept, &target, &Reply::Unavailable), None);
+        assert!(kept.is_none());
         Ok(())
     }
 

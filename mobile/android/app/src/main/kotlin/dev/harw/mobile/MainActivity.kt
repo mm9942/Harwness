@@ -1733,6 +1733,17 @@ internal open class MainActivity : HarwLocaleActivity() {
                         (application as HarwApplication).localAutostart.suppress()
                         onDevice.disconnect()
                     },
+                    onOpenEndpointSession = { id ->
+                        // A cloud-only window and a local row may have the same session ID.
+                        window.select(null)
+                        window.selectProject(null)
+                        window.dodRoute = null
+                        viewChosen = true
+                        viewLocal = false
+                        openSettings(null)
+                        window.select(id)
+                    },
+                    onOpenEndpointWork = { openSettings(SettingsRoute.Jobs) },
                 )
             }
             settingsRoute == SettingsRoute.Terminal -> {

@@ -5,6 +5,7 @@
 //! as typed [`PortError`]s through the stable wire codes; a dead connection
 //! is [`PortError::Transport`].
 
+use harw_protocol::agent_tree::{AgentGraph, AgentGraphParams, METHOD_AGENT_GRAPH};
 use harw_protocol::device_access;
 use harw_protocol::methods::{
     METHOD_AGENTS_LIST, METHOD_AGENTS_SELECT, METHOD_AGENTS_STOP, METHOD_JOBS_CANCEL,
@@ -1759,6 +1760,30 @@ impl SessionPort for RemotePort {
         })
     }
 
+    fn agent_graph(&self, params: AgentGraphParams) -> PortFuture<'_, AgentGraph> {
+        Box::pin(async move {
+            if !self
+                .connection
+                .hello_ack()
+                .features
+                .iter()
+                .any(|feature| feature == features::AGENT_GRAPH_V1)
+            {
+                return Err(harw_protocol::PortError::Denied(
+                    "agent graph not negotiated".into(),
+                ));
+            }
+            let graph: AgentGraph = self
+                .connection
+                .call(METHOD_AGENT_GRAPH, &params, Effect::None)
+                .await?;
+            graph.validate(&params).map_err(|_| {
+                harw_protocol::PortError::Protocol("invalid agent graph response".into())
+            })?;
+            Ok(graph)
+        })
+    }
+
     fn agents_stop(&self, params: AgentStopParams) -> PortFuture<'_, CommandRunResult> {
         Box::pin(async move {
             self.connection
@@ -1781,6 +1806,9 @@ mod tests {
     use std::num::NonZeroU64;
 
     use futures_util::{SinkExt, StreamExt};
+    use harw_protocol::agent_tree::{
+        AgentGraph, AgentGraphParams, AgentRunKind, GraphAgent, METHOD_AGENT_GRAPH,
+    };
     use harw_protocol::device_access::{self, Choice, Command, OUTCOME_UNKNOWN, RequestId};
     use harw_protocol::dod;
     use harw_protocol::methods::{
@@ -1799,7 +1827,7 @@ mod tests {
     use harw_protocol::{ClientCaps, PortError, SessionPort};
     use harw_session_ws::codec::{Inbound, decode, encode_response, error_response, ok_response};
     use harw_session_ws::{Role, WebSocketStream, WsLimits};
-    use harw_types::ContentDigest;
+    use harw_types::{ContentDigest, SessionId};
 
     use super::RemotePort;
     use crate::RemoteError;
@@ -2339,6 +2367,68 @@ mod tests {
         assert_eq!(port.project_memory_sources(notes()).await.err(), unreadable);
         drop(port);
         assert_eq!(requests_of(peer).await?, 1);
+        Ok(())
+    }
+
+    fn graph_of(session: &str) -> Result<AgentGraph, serde_json::Error> {
+        let root = GraphAgent {
+            id: session.into(),
+            parent: None,
+            role: "root".into(),
+            kind: AgentRunKind::Foreground,
+            own_turn_active: true,
+            terminal: None,
+            task: None,
+            started_at: None,
+            job_work_id: None,
+            last_milestone: None,
+            tokens: None,
+            tool_calls: None,
+            model: None,
+        };
+        let checked_at = serde_json::from_value("2026-12-22T00:00:00Z".into())?;
+        AgentGraph::build(checked_at, root, Vec::new(), None)
+    }
+
+    #[tokio::test]
+    async fn an_agent_graph_is_only_asked_for_with_its_feature() -> Result<(), TestError> {
+        let (port, server) = device_access_port(&[features::OVERVIEW]).await?;
+        let peer = tokio::spawn(count_calls(server, METHOD_AGENT_GRAPH, None));
+        let params = AgentGraphParams {
+            session_id: SessionId::from_str("chat"),
+            after: None,
+        };
+        assert_eq!(
+            port.agent_graph(params).await.err(),
+            Some(PortError::Denied("agent graph not negotiated".into()))
+        );
+        drop(port);
+        assert_eq!(requests_of(peer).await?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_a_matching_agent_graph_is_accepted() -> Result<(), TestError> {
+        let params = AgentGraphParams {
+            session_id: SessionId::from_str("chat"),
+            after: None,
+        };
+        let good = graph_of("chat")?;
+        let unasked = good.clone().since(Some(&good.revision));
+        let invalid = Some(PortError::Protocol("invalid agent graph response".into()));
+        for (reply, error) in [
+            (good, None),
+            (graph_of("other")?, invalid.clone()),
+            (unasked, invalid),
+        ] {
+            let (port, server) =
+                device_access_port(&[features::OVERVIEW, features::AGENT_GRAPH_V1]).await?;
+            let reply = serde_json::to_value(reply)?;
+            let peer = tokio::spawn(count_calls(server, METHOD_AGENT_GRAPH, Some(Ok(reply))));
+            assert_eq!(port.agent_graph(params.clone()).await.err(), error);
+            drop(port);
+            assert_eq!(requests_of(peer).await?, 1);
+        }
         Ok(())
     }
 

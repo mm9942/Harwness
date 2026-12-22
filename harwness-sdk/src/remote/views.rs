@@ -4,10 +4,11 @@
 
 use std::collections::{HashMap, HashSet};
 
+use harw_protocol::agent_tree::{AgentActivity, AgentGraph, AgentGraphParams, AgentTreeNode};
 use harw_protocol::project_memory::ProjectMemoryState;
 use harw_protocol::session_projection::displayable_id;
 use harw_protocol::session_wire::{
-    AgentsListParams, AgentsListResult, DEFAULT_PAGE_LIMIT, HelloAck, MANAGE_WIRE_MINOR,
+    AgentsListParams, AgentsListResult, DEFAULT_PAGE_LIMIT, HelloAck, JobRow, MANAGE_WIRE_MINOR,
     MAX_OVERVIEW_ROWS, PROJECTS_WIRE_MINOR, PageParams, ProjectsParams, SessionRowPurpose,
     ShareMode, features,
 };
@@ -21,6 +22,8 @@ use crate::{RemoteCallErrorKind, RemoteSessionRef, RemoteSource, Result, SdkErro
 pub(super) struct ViewGrants {
     projects: bool,
     agents: bool,
+    /// The host serves the graph itself. Only together with `agents`.
+    graph: bool,
 }
 
 impl ViewGrants {
@@ -31,9 +34,11 @@ impl ViewGrants {
                 && ack.wire_minor >= minor
                 && ack.features.iter().any(|name| name == feature)
         };
+        let agents = granted(MANAGE_WIRE_MINOR, features::OVERVIEW);
         Self {
             projects: granted(PROJECTS_WIRE_MINOR, features::PROJECTS),
-            agents: granted(MANAGE_WIRE_MINOR, features::OVERVIEW),
+            agents,
+            graph: agents && granted(MANAGE_WIRE_MINOR, features::AGENT_GRAPH_V1),
         }
     }
 }
@@ -186,15 +191,27 @@ pub struct SessionRowV1 {
 }
 
 /// Session-scoped graph of admitted agents. Agents may leave between reads.
-/// Missing parents are not synthesized. No cursor or revision is reported by
-/// the underlying point-in-time observation.
+/// Missing parents are not synthesized. An older host reports neither a
+/// revision nor jobs, orphans or what it left out.
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct AgentGraphV1 {
     /// Hosted root and originating connection.
     pub root: RemoteSessionRef,
-    /// Observed nodes for this root only.
+    /// Observed nodes for this root only, without the root itself.
     pub agents: Vec<AgentNodeV1>,
+    /// Changes with the content of the graph. None: an older host.
+    pub revision: Option<String>,
+    /// Agents the host left out because of its bounds. An older host does not
+    /// say so and is reported as 0.
+    pub omitted: u32,
+    /// Agents whose parent the host does not know, and their descendants. An
+    /// older host lists them in `agents`.
+    pub orphans: Vec<AgentNodeV1>,
+    /// Jobs of the session, active ones first. None: unknown, never "no jobs".
+    pub jobs: Option<Vec<AgentJobV1>>,
+    /// The session may have more jobs than listed.
+    pub jobs_truncated: bool,
 }
 
 /// A child admission without any stop capability or private transcript.
@@ -209,10 +226,38 @@ pub struct AgentNodeV1 {
     pub role: String,
     /// Host lifecycle state.
     pub state: String,
-    /// Admission time in Unix milliseconds, as reported.
+    /// Admission time in Unix milliseconds, as reported. 0 unless `start_known`.
     pub started_ms: u64,
-    /// Number of tool calls observed.
+    /// Number of tool calls observed. 0 unless `tool_calls_known`.
     pub tool_calls: u32,
+    /// Tokens used so far. None: unknown.
+    pub tokens: Option<u64>,
+    /// Job that runs this agent. None: no job, or none is known.
+    pub job_id: Option<String>,
+    /// Whether the host knows the admission time.
+    pub start_known: bool,
+    /// Whether the host counts the tool calls of this agent.
+    pub tool_calls_known: bool,
+}
+
+/// A job of the session, without its input, output or any control right.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct AgentJobV1 {
+    /// Opaque job ID.
+    pub id: String,
+    /// Host name of the kind of job.
+    pub kind: String,
+    /// Host lifecycle state.
+    pub state: String,
+    /// Untrusted display title.
+    pub title: String,
+    /// Submission time in Unix milliseconds.
+    pub submitted_ms: u64,
+    /// Start in Unix milliseconds, if known.
+    pub started_ms: Option<u64>,
+    /// End in Unix milliseconds, if it ended.
+    pub finished_ms: Option<u64>,
 }
 
 fn invalid_reply() -> SdkError {
@@ -331,7 +376,9 @@ impl RemoteHarwness {
     }
 
     /// Observe child agents for a single source-bound root session. This
-    /// uses agents.list once and discards the agent catalog and other roots.
+    /// reads the graph of the host once. For an older host it uses agents.list
+    /// once instead and discards the agent catalog and other roots. A denied
+    /// or failed read is never repeated in the other form.
     ///
     /// # Errors
     /// Rejects foreign roots before dispatch, missing observation rights,
@@ -341,12 +388,103 @@ impl RemoteHarwness {
             return Err(SdkError::ForeignSessionSource);
         }
         require_view(self.views.agents)?;
+        if self.views.graph {
+            let params = AgentGraphParams {
+                session_id: root.id().to_core()?,
+                after: None,
+            };
+            let graph = self
+                .port()
+                .agent_graph(params.clone())
+                .await
+                .map_err(|error| call_error(&self.origin, error, session_error))?;
+            return served_graph(root, &params, graph);
+        }
         let reply = self
             .port()
             .agents_list(AgentsListParams::default())
             .await
             .map_err(|error| call_error(&self.origin, error, session_error))?;
         agent_graph(root, reply)
+    }
+}
+
+fn served_graph(
+    root: &RemoteSessionRef,
+    params: &AgentGraphParams,
+    graph: AgentGraph,
+) -> Result<AgentGraphV1> {
+    let root_id = root.id().as_str();
+    if !displayable_id(root_id) || graph.validate(params).is_err() {
+        return Err(invalid_reply());
+    }
+    let tree = graph.tree.ok_or_else(invalid_reply)?;
+    let agents = tree
+        .nodes
+        .into_iter()
+        .filter(|node| node.id != root_id)
+        .map(served_node)
+        .collect::<Result<_>>()?;
+    Ok(AgentGraphV1 {
+        root: root.clone(),
+        agents,
+        revision: Some(graph.revision),
+        omitted: u32::try_from(tree.omitted)
+            .unwrap_or(u32::MAX)
+            .saturating_add(graph.orphans_omitted),
+        orphans: graph
+            .orphans
+            .into_iter()
+            .map(served_node)
+            .collect::<Result<_>>()?,
+        jobs: graph
+            .jobs
+            .map(|rows| rows.into_iter().map(served_job).collect()),
+        jobs_truncated: graph.jobs_truncated,
+    })
+}
+
+fn served_node(node: AgentTreeNode) -> Result<AgentNodeV1> {
+    if !displayable_id(&node.id) || node.parent.as_ref().is_some_and(|id| !displayable_id(id)) {
+        return Err(invalid_reply());
+    }
+    let started_ms = node
+        .started_at
+        .and_then(|at| u64::try_from(at.as_millisecond()).ok());
+    Ok(AgentNodeV1 {
+        id: SessionId::new(node.id)?,
+        parent: node.parent.map(SessionId::new).transpose()?,
+        role: node.role,
+        state: activity_word(&node.activity).to_owned(),
+        started_ms: started_ms.unwrap_or_default(),
+        tool_calls: node.tool_calls.unwrap_or_default(),
+        tokens: node.tokens,
+        job_id: node.job_work_id,
+        start_known: started_ms.is_some(),
+        tool_calls_known: node.tool_calls.is_some(),
+    })
+}
+
+/// The words agents.list uses, plus "cancelled".
+fn activity_word(activity: &AgentActivity) -> &'static str {
+    match activity {
+        AgentActivity::Working => "running",
+        AgentActivity::WaitingOnChildren { .. } | AgentActivity::Idle => "waiting",
+        AgentActivity::Completed => "done",
+        AgentActivity::Failed { .. } => "failed",
+        AgentActivity::Cancelled => "cancelled",
+    }
+}
+
+fn served_job(row: JobRow) -> AgentJobV1 {
+    AgentJobV1 {
+        id: row.work_id,
+        kind: row.kind,
+        state: row.state,
+        title: row.title,
+        submitted_ms: row.submitted_ms,
+        started_ms: row.started_ms,
+        finished_ms: row.finished_ms,
     }
 }
 
@@ -375,6 +513,10 @@ fn agent_graph(root: &RemoteSessionRef, reply: AgentsListResult) -> Result<Agent
             state: row.state,
             started_ms: row.started_ms,
             tool_calls: row.tool_calls,
+            tokens: None,
+            job_id: None,
+            start_known: row.started_ms > 0,
+            tool_calls_known: true,
         });
     }
     let parents: HashMap<_, _> = agents
@@ -397,8 +539,87 @@ fn agent_graph(root: &RemoteSessionRef, reply: AgentsListResult) -> Result<Agent
     Ok(AgentGraphV1 {
         root: root.clone(),
         agents,
+        revision: None,
+        omitted: 0,
+        orphans: Vec::new(),
+        jobs: None,
+        jobs_truncated: false,
     })
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod graph_tests {
+    use harw_protocol::agent_tree::{AgentRunKind, GraphAgent};
+    use harw_protocol::session_wire::ClientCaps;
+
+    use super::*;
+
+    fn agent(id: &str, parent: Option<&str>) -> GraphAgent {
+        GraphAgent {
+            id: id.into(),
+            parent: parent.map(str::to_owned),
+            role: "worker".into(),
+            kind: AgentRunKind::Foreground,
+            own_turn_active: parent.is_some(),
+            terminal: None,
+            task: None,
+            started_at: None,
+            job_work_id: None,
+            last_milestone: None,
+            tokens: None,
+            tool_calls: None,
+            model: None,
+        }
+    }
+
+    #[test]
+    fn the_served_graph_needs_the_overview_and_its_own_feature() {
+        let mut ack = HelloAck {
+            wire_minor: MANAGE_WIRE_MINOR,
+            features: vec![features::OVERVIEW.into(), features::AGENT_GRAPH_V1.into()],
+            host_epoch: 1,
+            granted: ClientCaps::ALL,
+        };
+        assert!(ViewGrants::negotiated(true, &ack).graph);
+        assert!(!ViewGrants::negotiated(false, &ack).graph);
+        ack.features = vec![features::AGENT_GRAPH_V1.into()];
+        assert!(!ViewGrants::negotiated(true, &ack).graph);
+        ack.features = vec![features::OVERVIEW.into()];
+        let views = ViewGrants::negotiated(true, &ack);
+        assert!(views.agents && !views.graph);
+    }
+
+    #[test]
+    fn a_served_graph_leaves_the_root_out_and_keeps_unknown_values_apart() -> Result<()> {
+        let root = RemoteSessionRef::new(SessionId::new("root")?, RemoteSource::local());
+        let params = |id: &str| AgentGraphParams {
+            session_id: harw_types::SessionId::from_str(id),
+            after: None,
+        };
+        let agents = vec![agent("child", Some("root")), agent("lost", Some("ghost"))];
+        let checked_at = serde_json::from_value("2026-12-22T00:00:00Z".into())
+            .map_err(|_| invalid_reply())?;
+        let served = AgentGraph::build(checked_at, agent("root", None), agents, None)
+            .map_err(|_| invalid_reply())?;
+        let graph = served_graph(&root, &params("root"), served.clone())?;
+        assert_eq!(graph.revision.as_ref(), Some(&served.revision));
+        assert!(graph.jobs.is_none() && graph.omitted == 0);
+        let [child] = graph.agents.as_slice() else {
+            return Err(invalid_reply());
+        };
+        assert_eq!(child.id.as_str(), "child");
+        assert_eq!(child.parent.as_ref(), Some(root.id()));
+        assert_eq!(child.state, "running");
+        assert!(!child.start_known && !child.tool_calls_known);
+        assert_eq!(graph.orphans.len(), 1);
+
+        assert!(matches!(
+            served_graph(&root, &params("other"), served),
+            Err(SdkError::RemoteCall(RemoteCallErrorKind::Protocol))
+        ));
+        Ok(())
+    }
+}

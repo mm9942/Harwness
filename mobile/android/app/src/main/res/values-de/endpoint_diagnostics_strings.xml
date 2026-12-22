@@ -209,4 +209,23 @@
     <string name="endpoint_reason_interrupted">der Lauf wurde unterbrochen</string>
     <string name="endpoint_reason_failed">der Lauf ist fehlgeschlagen</string>
     <string name="endpoint_reason_closed">der Chat ist geschlossen</string>
+    <string name="endpoint_recovery_title">Vorschlag</string>
+    <string name="endpoint_recovery_reconnect">Öffne die Sitzung noch einmal. Es wird nichts beendet.</string>
+    <string name="endpoint_recovery_interrupt">Stoppe die laufende Runde. Die Runde läuft danach nicht weiter. Du kannst in der Sitzung weiterschreiben.</string>
+    <string name="endpoint_recovery_cancel">Beende den Auftrag in der Liste der Aufträge. Du siehst zuerst eine Vorschau. Ein beendeter Auftrag kann nicht weiterlaufen.</string>
+    <string name="endpoint_recovery_reversible">Lässt sich rückgängig machen</string>
+    <string name="endpoint_recovery_final">Lässt sich nicht rückgängig machen</string>
+    <string name="endpoint_recovery_by_open">Die Freigabe ist das Öffnen der Sitzung durch den Eigentümer.</string>
+    <string name="endpoint_recovery_by_stop">Die Freigabe ist das Stoppen der Runde durch den Eigentümer.</string>
+    <string name="endpoint_recovery_by_jobs">Freigegeben wird es in der Auftragssteuerung, nach einer Vorschau.</string>
+    <string name="endpoint_recovery_manual">Es geschieht nichts von selbst. Du entscheidest und bestätigst es selbst.</string>
+    <string name="endpoint_recovery_open_session">Sitzung öffnen</string>
+    <string name="endpoint_recovery_stop_turn">Runde stoppen</string>
+    <string name="endpoint_recovery_stop_confirm">Laufende Runde dieser Sitzung stoppen? Sie läuft danach nicht weiter.</string>
+    <string name="endpoint_recovery_stop_cancel">Nicht stoppen</string>
+    <string name="endpoint_recovery_open_jobs">Aufträge öffnen</string>
+    <string name="endpoint_recovery_check_again">Noch einmal prüfen</string>
+    <string name="endpoint_recovery_recovered">Seit dem Vorschlag geht es wieder weiter.</string>
+    <string name="endpoint_recovery_not_recovered">Seit dem Vorschlag hat sich nichts bewegt.</string>
+    <string name="endpoint_recovery_unverified">Ob es wieder läuft, ist nicht belegt.</string>
 </resources>

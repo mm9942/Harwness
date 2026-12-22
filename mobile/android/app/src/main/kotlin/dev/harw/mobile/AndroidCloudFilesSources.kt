@@ -3,6 +3,8 @@ package dev.harw.mobile
 import com.google.gson.JsonObject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
@@ -10,8 +12,13 @@ import org.json.JSONArray
 import org.json.JSONObject
 import uniffi.harw_mobile_ffi.CloudBrowseException
 import uniffi.harw_mobile_ffi.MobileCore
+import uniffi.harw_mobile_ffi.MobileFileChange
 import uniffi.harw_mobile_ffi.MobileFileDownload
+import uniffi.harw_mobile_ffi.MobileFilePath
 import uniffi.harw_mobile_ffi.MobileFileSource
+import uniffi.harw_mobile_ffi.MobilePathEntry
+import uniffi.harw_mobile_ffi.MobileTransferException
+import uniffi.harw_mobile_ffi.MobileTrashEntry
 import uniffi.harw_mobile_ffi.ServerProfile
 import uniffi.harw_mobile_ffi.parseServerProfile
 
@@ -127,6 +134,39 @@ internal class CloudFilePins(private val store: DeviceStore) {
     }
 }
 
+/** Without an else, so that a new refusal cannot stay without its own meaning. */
+internal fun cloudRefusal(error: CloudBrowseException): CloudFileException = when (error) {
+    is CloudBrowseException.OnionRequired -> CloudFileException(CloudFileIssue.OnionRequired)
+    is CloudBrowseException.InvalidProfile -> CloudFileException(CloudFileIssue.InvalidProfile)
+    is CloudBrowseException.IdentityChanged -> CloudFileException(CloudFileIssue.IdentityChanged)
+    is CloudBrowseException.Offline -> CloudFileException(CloudFileIssue.Offline)
+    is CloudBrowseException.Unsupported -> CloudFileException(CloudFileIssue.Unsupported)
+    is CloudBrowseException.NotShared -> CloudFileException(CloudFileIssue.NotShared)
+    is CloudBrowseException.Revoked -> CloudFileException(CloudFileIssue.Revoked)
+    is CloudBrowseException.Changed -> CloudFileException(CloudFileIssue.Changed)
+    is CloudBrowseException.TooLarge -> CloudFileException(CloudFileIssue.TooLarge)
+    is CloudBrowseException.Busy -> CloudFileException(CloudFileIssue.Busy)
+    is CloudBrowseException.Transfer -> CloudFileException(CloudFileIssue.TransferFailed)
+    is CloudBrowseException.Cancelled -> CloudFileException(CloudFileIssue.Cancelled)
+    is CloudBrowseException.NotWritable -> CloudFileException(CloudFileIssue.NotWritable)
+    is CloudBrowseException.Exists -> CloudFileException(CloudFileIssue.Exists)
+    is CloudBrowseException.NotEmpty -> CloudFileException(CloudFileIssue.NotEmpty)
+    is CloudBrowseException.Reload -> CloudFileException(CloudFileIssue.Reload)
+    is CloudBrowseException.NoSpace -> CloudFileException(CloudFileIssue.NoSpace)
+    is CloudBrowseException.PatchMismatch -> CloudFileException(CloudFileIssue.PatchMismatch, error.line.toLong())
+    is CloudBrowseException.CannotKeepAttributes -> CloudFileException(CloudFileIssue.CannotKeepAttributes)
+    is CloudBrowseException.HoldsPrivatePath -> CloudFileException(CloudFileIssue.HoldsPrivatePath)
+    is CloudBrowseException.HiddenContent -> CloudFileException(CloudFileIssue.HiddenContent, error.count.toLong())
+    is CloudBrowseException.NoTrash -> CloudFileException(CloudFileIssue.NoTrash)
+    is CloudBrowseException.OutcomeUnknown -> CloudFileException(CloudFileIssue.OutcomeUnknown)
+    is CloudBrowseException.Conflict -> CloudFileException(CloudFileIssue.Conflict)
+    is CloudBrowseException.Unavailable -> CloudFileException(CloudFileIssue.Unavailable)
+    is CloudBrowseException.Unanswered -> CloudFileException(CloudFileIssue.Unanswered)
+    is CloudBrowseException.Locked -> CloudFileException(CloudFileIssue.Locked)
+    is CloudBrowseException.VisitRefused -> CloudFileException(CloudFileIssue.VisitRefused)
+    is CloudBrowseException.Invalid -> CloudFileException(CloudFileIssue.Invalid)
+}
+
 private suspend fun <T> fileCall(block: suspend () -> T): T = try {
     withContext(Dispatchers.IO) { block() }
 } catch (e: CancellationException) {
@@ -134,31 +174,38 @@ private suspend fun <T> fileCall(block: suspend () -> T): T = try {
 } catch (e: CloudFileException) {
     throw e
 } catch (e: CloudBrowseException) {
-    fileFailure(when (e) {
-        is CloudBrowseException.Offline -> CloudFileIssue.Offline
-        is CloudBrowseException.OnionRequired -> CloudFileIssue.OnionRequired
-        is CloudBrowseException.InvalidProfile -> CloudFileIssue.InvalidProfile
-        is CloudBrowseException.IdentityChanged -> CloudFileIssue.IdentityChanged
-        is CloudBrowseException.Unsupported -> CloudFileIssue.Unsupported
-        is CloudBrowseException.NotShared -> CloudFileIssue.NotShared
-        is CloudBrowseException.Revoked -> CloudFileIssue.Revoked
-        is CloudBrowseException.Changed -> CloudFileIssue.Changed
-        is CloudBrowseException.TooLarge -> CloudFileIssue.TooLarge
-        is CloudBrowseException.Cancelled -> CloudFileIssue.Cancelled
-        else -> CloudFileIssue.TransferFailed
-    })
+    throw cloudRefusal(e)
 } catch (_: java.io.IOException) {
     fileFailure(CloudFileIssue.Storage)
 } catch (_: org.json.JSONException) {
     fileFailure(CloudFileIssue.Storage)
 }
 
+/** Starts a reference that is no path. No valid path can hold a line break. */
+private const val NoPath = "\n"
+
+/** [directory] is the path of the folder in its export, or null for the export itself. */
+internal fun cloudSealedEntry(directory: String?, row: MobilePathEntry): CloudFileEntry = CloudFileEntry(
+    reference = if (row.addressable) cloudPath(directory, row.name) else NoPath + row.revision + NoPath + row.label,
+    label = if (row.addressable) row.name else row.label,
+    isDirectory = row.directory, size = row.size?.toLong(), revision = row.revision, addressable = row.addressable,
+)
+
+internal fun cloudPath(directory: String?, name: String): String = if (directory == null) name else "$directory/$name"
+
 internal class AndroidCloudFilesSources(
-    private val anchor: ServerProfile, device: String, private val pins: CloudFilePins,
-    private val core: suspend (ServerProfile) -> MobileCore, private val current: () -> Boolean,
+    private val anchor: ServerProfile, private val device: String, private val pins: CloudFilePins,
+    private val core: suspend (ServerProfile) -> MobileCore, override val transfers: CloudTransfers,
+    private val current: () -> Boolean,
 ) : CloudFilesSources {
-    private val owner = device + "/" + anchor.chatgptGatewayScope()
-    private data class Link(val pin: ServerProfile, val source: MobileFileSource)
+    override val owner = device + "/" + anchor.chatgptGatewayScope()
+    /** [limited]: made without the keys, so it can only read and tells nothing about its host. */
+    private class Link(val pin: ServerProfile, val source: MobileFileSource, val limited: Boolean) {
+        fun end() {
+            source.invalidate()
+            source.close()
+        }
+    }
     private val links = mutableMapOf<String, Link>()
     @Volatile private var closed = false
 
@@ -174,30 +221,96 @@ internal class AndroidCloudFilesSources(
     }
     private suspend fun link(id: String): Link {
         val selected = pin(id)
+        // Also mounts the route, so it comes before every use of a source.
         val native = core(selected)
-        return synchronized(links) {
-            requireVisit()
-            if (pin(id) !== selected) fileFailure(CloudFileIssue.Revoked)
-            links[id]?.takeIf { it.pin === selected } ?: run {
-                dropLink(id)
-                Link(selected, native.cloudFileSource(anchor, selected)).also { links[id] = it }
+        synchronized(links) { links[id]?.takeIf { it.pin === selected } }?.let { return it }
+        val made = open(native, selected)
+        var stored = false
+        try {
+            currentCoroutineContext().ensureActive()
+            return synchronized(links) {
+                requireVisit()
+                if (pin(id) !== selected) fileFailure(CloudFileIssue.Revoked)
+                links[id]?.takeIf { it.pin === selected } ?: made.also {
+                    dropLink(id)
+                    links[id] = it
+                    stored = true
+                }
             }
+        } finally {
+            if (!stored) made.end()
         }
     }
+    private suspend fun open(native: MobileCore, selected: ServerProfile): Link {
+        try {
+            return Link(selected, transfers.source(anchor, selected), limited = false)
+        } catch (_: MobileTransferException) {
+            // Reading needs neither the keys nor the stored transfers.
+        } catch (error: IllegalStateException) {
+            if (error is CancellationException) throw error
+        }
+        return Link(selected, native.cloudFileSource(anchor, selected), limited = true)
+    }
     private fun dropLink(id: String, expected: Link? = null) = synchronized(links) {
-        if (expected == null || links[id] === expected) links.remove(id)?.source?.let { it.invalidate(); it.close() }
+        if (expected == null || links[id] === expected) links.remove(id)?.end()
         Unit
+    }
+
+    /** What the end of the core or source looks like. The person did not cancel anything. */
+    private fun ended(id: String, link: Link, error: CloudBrowseException): Exception {
+        if (error is CloudBrowseException.Offline || error is CloudBrowseException.Revoked ||
+            error is CloudBrowseException.Cancelled) dropLink(id, link)
+        return if (error is CloudBrowseException.Cancelled && !closed) CloudFileException(CloudFileIssue.Offline) else error
+    }
+    private fun closedUnder(id: String, link: Link, error: IllegalStateException): Nothing {
+        if (error is CancellationException) throw error
+        dropLink(id, link)
+        fileFailure(if (closed) CloudFileIssue.Cancelled else CloudFileIssue.Offline)
     }
     private suspend fun <T> useSource(id: String, op: suspend (Link) -> T): T = fileCall {
         val active = link(id)
         try {
             op(active).also { checkLink(active) }
         } catch (e: CloudBrowseException) {
-            if (e is CloudBrowseException.Offline || e is CloudBrowseException.Revoked) dropLink(id, active)
-            throw e
+            throw ended(id, active, e)
+        } catch (e: IllegalStateException) {
+            closedUnder(id, active, e)
         }
     }
 
+    /**
+     * For what changes something. An answer is passed on even if the visit ended meanwhile, and
+     * whatever leaves the outcome open is [CloudFileIssue.Unanswered]. [refused]: the meaning of
+     * an operation that the host does not support.
+     */
+    private suspend fun <T> send(id: String, refused: CloudFileIssue, op: suspend (Link) -> T): T = fileCall {
+        val active = link(id)
+        // Nothing is sent for a pin that was forgotten while the link was made.
+        checkLink(active)
+        try {
+            op(active)
+        } catch (_: CloudBrowseException.Unsupported) {
+            fileFailure(refused)
+        } catch (e: CloudBrowseException) {
+            throw ended(id, active, e)
+        } catch (e: IllegalStateException) {
+            closedUnder(id, active, e)
+        } catch (e: CloudFileException) {
+            throw e
+        } catch (_: Exception) {
+            fileFailure(CloudFileIssue.Unanswered)
+        }
+    }
+
+    override suspend fun device() = fileCall {
+        requireVisit()
+        val own = core(anchor).enrollment()
+        val key = own.publicKeyHex
+        if (key.length % 2 != 0 || key.any { Character.digit(it, 16) < 0 }) fileFailure(CloudFileIssue.Invalid)
+        val hash = CloudBlake3()
+        hash.update(ByteArray(key.length / 2) { key.substring(it * 2, it * 2 + 2).toInt(16).toByte() })
+        CloudFileDevice(own.nodeId, hash.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) })
+    }
     override suspend fun sources() = fileCall {
         requireVisit()
         (listOf(anchor) + pins.all(owner).values.filter { it.serverNodeId != anchor.serverNodeId })
@@ -213,14 +326,46 @@ internal class AndroidCloudFilesSources(
         pins.remove(owner, sourceId)
         dropLink(sourceId)
     }
-    override suspend fun exports(sourceId: String) = useSource(sourceId) { link ->
-        link.source.listExports().map { CloudFileExport(it.id, it.label, it.absolutePath) }
+    override suspend fun exports(sourceId: String): List<CloudFileExport> {
+        // The keys may be open again.
+        synchronized(links) { links[sourceId]?.takeIf { it.limited } }?.let { dropLink(sourceId, it) }
+        return useSource(sourceId) { link ->
+            if (link.limited) return@useSource readable(link, CloudFileAccess.Limited)
+            if (!link.source.supportsChanges()) return@useSource readable(link, CloudFileAccess.OldHost)
+            val exports = try {
+                link.source.exportsV2()
+            } catch (_: CloudBrowseException.Locked) {
+                return@useSource readable(link, CloudFileAccess.Limited)
+            }
+            exports.map {
+                CloudFileExport(
+                    it.id, it.label, it.absolutePath,
+                    when {
+                        it.writable -> CloudFileAccess.Writable
+                        it.mayAllowWriting -> CloudFileAccess.MayAllow
+                        else -> CloudFileAccess.ReadOnly
+                    },
+                )
+            }
+        }
     }
-    override suspend fun directory(sourceId: String, exportId: String, directory: String?, hidden: Boolean, cursor: String?) =
-        useSource(sourceId) { link ->
-            val page = link.source.listDirectory(exportId, directory, hidden, cursor)
+    private suspend fun readable(link: Link, access: CloudFileAccess) =
+        link.source.listExports().map { CloudFileExport(it.id, it.label, it.absolutePath, access) }
+
+    override suspend fun directory(
+        sourceId: String, export: CloudFileExport, directory: String?, hidden: Boolean, cursor: String?,
+    ) = useSource(sourceId) { link ->
+        if (export.sealed) {
+            // The host always lists the hidden names that this device may see.
+            val page = link.source.listPath(export.id, directory, cursor)
+            val entries = page.entries.map { cloudSealedEntry(directory, it) }
+            val shown = if (hidden) entries else entries.filterNot { it.label.startsWith(".") }
+            CloudFilePage(shown, page.nextCursor, page.leftOut, concealed = shown.size < entries.size)
+        } else {
+            val page = link.source.listDirectory(export.id, directory, hidden, cursor)
             CloudFilePage(page.entries.map { CloudFileEntry(it.reference, it.label, it.directory, it.size?.toLong(), it.revision) }, page.nextCursor)
         }
+    }
     override suspend fun open(sourceId: String, exportId: String, entry: String, revision: String): CloudFileStream =
         useSource(sourceId) { link ->
             val download = link.source.openFile(exportId, entry, revision)
@@ -233,6 +378,38 @@ internal class AndroidCloudFilesSources(
                 throw error
             }
         }
+
+    override suspend fun text(sourceId: String, path: MobileFilePath) = useSource(sourceId) { link ->
+        try {
+            link.source.readText(path)
+        } catch (_: CloudBrowseException.Unsupported) {
+            fileFailure(CloudFileIssue.NotText)
+        }
+    }
+    override suspend fun stat(sourceId: String, path: MobileFilePath) = useSource(sourceId) { it.source.stat(path) }
+    override suspend fun search(
+        sourceId: String, export: CloudFileExport, path: String?, name: String?, text: String?,
+    ) = useSource(sourceId) { it.source.search(export.id, path, name, text) }
+    override suspend fun trash(sourceId: String, export: CloudFileExport, after: String?) =
+        useSource(sourceId) { it.source.trash(export.id, after) }
+    override suspend fun tree(sourceId: String, path: MobileFilePath) = useSource(sourceId) { it.source.folderFiles(path) }
+
+    override suspend fun change(sourceId: String, change: MobileFileChange) =
+        send(sourceId, CloudFileIssue.NotAllowedHere) { it.source.change(change) }
+    override suspend fun restore(sourceId: String, changeId: String, entry: MobileTrashEntry, to: String?) =
+        send(sourceId, CloudFileIssue.NotAllowedHere) { it.source.restore(changeId, entry, to) }
+    override suspend fun purge(sourceId: String, changeId: String, entry: MobileTrashEntry) =
+        send(sourceId, CloudFileIssue.NotAllowedHere) { it.source.purge(changeId, entry) }
+    override suspend fun allowWriting(sourceId: String, export: CloudFileExport) =
+        send(sourceId, CloudFileIssue.Unsupported) { it.source.allowWriting(export.id) }
+    override suspend fun newChangeId(sourceId: String) = useSource(sourceId) { it.source.newChangeId() }
+
+    override suspend fun preview(sourceId: String, old: String, new: String) =
+        useSource(sourceId) { it.source.previewChange(old, new) }
+    override suspend fun smallest(sourceId: String, old: String, new: String) =
+        useSource(sourceId) { it.source.smallestChange(old, new) }
+    override suspend fun rebase(sourceId: String, base: String, mine: String, theirs: String) =
+        useSource(sourceId) { it.source.rebaseChange(base, mine, theirs) }
 
     override fun close() = synchronized(links) {
         closed = true

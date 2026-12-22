@@ -209,4 +209,23 @@
     <string name="endpoint_reason_interrupted">the turn was interrupted</string>
     <string name="endpoint_reason_failed">the turn failed</string>
     <string name="endpoint_reason_closed">the chat is closed</string>
+    <string name="endpoint_recovery_title">Suggestion</string>
+    <string name="endpoint_recovery_reconnect">Open the session again. Nothing is stopped.</string>
+    <string name="endpoint_recovery_interrupt">Stop the current turn. The turn does not continue afterwards. You can go on writing in the session.</string>
+    <string name="endpoint_recovery_cancel">Stop the job in the list of jobs. You see a preview first. A stopped job cannot continue.</string>
+    <string name="endpoint_recovery_reversible">Can be undone</string>
+    <string name="endpoint_recovery_final">Cannot be undone</string>
+    <string name="endpoint_recovery_by_open">The owner approves it by opening the session.</string>
+    <string name="endpoint_recovery_by_stop">The owner approves it by stopping the turn.</string>
+    <string name="endpoint_recovery_by_jobs">It is approved in the job controls, after a preview.</string>
+    <string name="endpoint_recovery_manual">Nothing is done automatically. You decide and confirm it yourself.</string>
+    <string name="endpoint_recovery_open_session">Open session</string>
+    <string name="endpoint_recovery_stop_turn">Stop turn</string>
+    <string name="endpoint_recovery_stop_confirm">Stop the running turn of this session? It does not continue afterwards.</string>
+    <string name="endpoint_recovery_stop_cancel">Do not stop</string>
+    <string name="endpoint_recovery_open_jobs">Open jobs</string>
+    <string name="endpoint_recovery_check_again">Check again</string>
+    <string name="endpoint_recovery_recovered">It has moved on since the suggestion.</string>
+    <string name="endpoint_recovery_not_recovered">Nothing has moved since the suggestion.</string>
+    <string name="endpoint_recovery_unverified">It is not proven whether it works again.</string>
 </resources>

@@ -99,11 +99,13 @@ pub use alias::{AliasStore, HostAlias};
 pub use assistant_activity::{AssistantActivityConnection, AssistantWorkDriverConnection};
 #[cfg(feature = "onion-files")]
 pub use assistant_conversation::{
-    AssistantConversationConnection, AssistantConversationObservation, AssistantConversationPage,
+    AssistantAttachmentConnection, AssistantConversationConnection,
+    AssistantConversationObservation, AssistantConversationPage,
     AssistantConversationPageWithParts, AssistantConversationV2Connection,
     AssistantConversationV2Page, AssistantHistoryV2Cursor, AssistantHistoryV2Part,
-    AssistantHistoryV2PartCursor, AssistantSubmissionError, AssistantSubmitIntent,
-    AssistantSubmitOutcome, AssistantSubmitStop, AssistantSubmitV2Intent, AssistantTurnOptions,
+    AssistantHistoryV2PartCursor, AssistantRecordedFile, AssistantSubmissionError,
+    AssistantSubmitIntent, AssistantSubmitOutcome, AssistantSubmitStop, AssistantSubmitV2Intent,
+    AssistantTurnOptions, AssistantUpload, AssistantUploadFile, AssistantUploadStep,
     MAX_ASSISTANT_SUBMIT_TEXT_BYTES,
 };
 #[cfg(feature = "onion-files")]

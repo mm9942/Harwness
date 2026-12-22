@@ -2232,7 +2232,14 @@ mod tests {
                         if next == offset + part.len() as u64
                 ));
             }
-            Ok(self.step(AssistantAttachmentPutAction::Finish { upload })?)
+            // Tests run side by side and share the one place for documents.
+            for _ in 0..COMMIT_ATTEMPTS {
+                match self.step(AssistantAttachmentPutAction::Finish { upload }) {
+                    Err(PortError::Busy(_)) => std::thread::sleep(COMMIT_WAIT),
+                    state => return Ok(state?),
+                }
+            }
+            Err("still busy".into())
         }
 
         fn file(

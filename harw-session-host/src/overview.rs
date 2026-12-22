@@ -14,15 +14,18 @@
 use std::sync::Arc;
 
 use harw_job_core::{JobDisposition, JobKind, JobOutcome, JobState, StoredJob};
+use harw_protocol::agent_tree::{AgentRunKind, AgentTerminal, GraphAgent, MAX_TEXT_CHARS};
 use harw_protocol::channel::{JobCursor, JobTable};
 use harw_protocol::session_wire::{
     AgentDefinition, CommandEffect, CommandRunResult, JobDetail, JobHistoryEntry, JobRow,
     JobsListParams, JobsListResult, MAX_OVERVIEW_ROWS,
 };
 use harw_session_store::{CancelRequest, JobListQuery, JobStore, RetryRequest, SessionStoreError};
-use harw_types::{ApprovalActor, TenantId, WorkId};
+use harw_types::{ApprovalActor, SessionId, TenantId, WorkId};
 use jiff::Timestamp;
+use tokio::sync::Semaphore;
 
+use crate::driver::LiveAgent;
 use crate::error::HostError;
 
 mod events;
@@ -62,6 +65,36 @@ const SESSION_KEYS: &[&str] = &[
     "parent_session_id",
     "owner_session",
 ];
+
+/// Input kind and job kind of a durable child agent.
+const AGENT_JOB_KIND: &str = "agent";
+/// Input key of a durable child agent: the chat its tree belongs to.
+const ROOT_SESSION_KEY: &str = "root_session_id";
+/// Ledger reads for agent graphs at the same time.
+static GRAPH_READS: Semaphore = Semaphore::const_new(4);
+
+/// The jobs of one chat.
+pub(crate) struct SessionJobs {
+    /// Active jobs first, then newest first.
+    pub jobs: Vec<SessionJob>,
+    /// The chat may have more jobs.
+    pub truncated: bool,
+}
+
+/// One job of a chat.
+pub(crate) struct SessionJob {
+    pub row: JobRow,
+    /// The child agent this job runs, if it runs one.
+    pub agent: Option<JobAgent>,
+}
+
+/// What a job record says about the child agent it runs.
+pub(crate) struct JobAgent {
+    pub child: String,
+    pub parent: Option<String>,
+    pub role: Option<String>,
+    pub task: Option<String>,
+}
 
 /// The global jobs and agents backend.
 pub struct Overview {
@@ -169,6 +202,79 @@ impl Overview {
         })
     }
 
+    /// The visible jobs of one chat, for its agent graph. `None` without a job
+    /// store. A record that does not name its chat is left out.
+    ///
+    /// # Errors
+    /// [`HostError::Storage`] when the store cannot be read.
+    pub(crate) async fn session_jobs(
+        self: &Arc<Self>,
+        tenant: Option<TenantId>,
+        session: SessionId,
+    ) -> Result<Option<SessionJobs>, HostError> {
+        if self.jobs.is_none() {
+            return Ok(None);
+        }
+        let unavailable = || HostError::Storage("job ledger unavailable".into());
+        let permit = GRAPH_READS.acquire().await.map_err(|_| unavailable())?;
+        let overview = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            overview.scan_session(tenant.as_ref(), session.as_str())
+        })
+        .await
+        .map_err(|_| unavailable())?
+    }
+
+    fn scan_session(
+        &self,
+        tenant: Option<&TenantId>,
+        session: &str,
+    ) -> Result<Option<SessionJobs>, HostError> {
+        let Some(store) = &self.jobs else {
+            return Ok(None);
+        };
+        let now = Timestamp::now();
+        let mut found: Vec<(Timestamp, SessionJob)> = Vec::new();
+        let mut cursor = None;
+        let mut scanned = 0usize;
+        let unread = loop {
+            let page = store.list(&JobListQuery {
+                states: None,
+                holder: None,
+                limit: PAGE,
+                cursor: cursor.clone(),
+            })?;
+            scanned += page.jobs.len();
+            for record in &page.jobs {
+                if !visible(store, tenant, record) || !belongs_to(record, session) {
+                    continue;
+                }
+                let mut row = row_of(record, now);
+                row.session_id = Some(session.to_owned());
+                let agent = agent_of(record, session);
+                found.push((record.submitted_at, SessionJob { row, agent }));
+            }
+            match page.next_cursor {
+                Some(next) if scanned < MAX_SCAN && !page.jobs.is_empty() => cursor = Some(next),
+                rest => break rest.is_some(),
+            }
+        };
+        found.sort_by(|(at, a), (bt, b)| {
+            is_active(&b.row)
+                .cmp(&is_active(&a.row))
+                .then_with(|| bt.cmp(at))
+                .then_with(|| a.row.work_id.cmp(&b.row.work_id))
+        });
+        let limit = MAX_OVERVIEW_ROWS as usize;
+        let truncated = unread || found.len() > limit;
+        found.truncate(limit);
+        Ok(Some(SessionJobs {
+            jobs: found.into_iter().map(|(_, job)| job).collect(),
+            truncated,
+        }))
+    }
+
     /// `jobs.get`: spec summary, status history and output tail of one job.
     ///
     /// # Errors
@@ -270,6 +376,126 @@ impl Overview {
 fn visible(store: &JobStore, caller: Option<&TenantId>, record: &StoredJob) -> bool {
     crate::identity::tenant_admits(caller, Some(record.scope.tenant()))
         && matches!(store.is_ordinary_profile_job(record), Ok(true))
+}
+
+fn input_text<'a>(record: &'a StoredJob, key: &str) -> Option<&'a str> {
+    record.input.get(key).and_then(serde_json::Value::as_str)
+}
+
+fn is_agent(record: &StoredJob) -> bool {
+    matches!(&record.job.kind, JobKind::Custom(kind) if kind == AGENT_JOB_KIND)
+        && input_text(record, "kind") == Some(AGENT_JOB_KIND)
+}
+
+/// Whether the record itself names `session` as its chat.
+fn belongs_to(record: &StoredJob, session: &str) -> bool {
+    let names = |key: &str| input_text(record, key) == Some(session);
+    SESSION_KEYS.iter().any(|key| names(key)) || (is_agent(record) && names(ROOT_SESSION_KEY))
+}
+
+/// The child agent a job of the chat `session` runs. Role and parent come only
+/// from a recovery snapshot of the same child.
+fn agent_of(record: &StoredJob, session: &str) -> Option<JobAgent> {
+    if !is_agent(record) || input_text(record, ROOT_SESSION_KEY) != Some(session) {
+        return None;
+    }
+    let child = input_text(record, "child_id").filter(|id| !id.is_empty())?;
+    let snapshot = record
+        .input
+        .pointer("/recovery/snapshot")
+        .filter(|snapshot| {
+            snapshot.get("child").and_then(serde_json::Value::as_str) == Some(child)
+        });
+    let text = |value: Option<&serde_json::Value>| {
+        value.and_then(|value| text_of(value, MAX_TEXT_CHARS))
+    };
+    Some(JobAgent {
+        child: child.to_owned(),
+        parent: snapshot
+            .and_then(|snapshot| snapshot.get("parent"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        role: text(snapshot.and_then(|snapshot| snapshot.get("role"))),
+        task: text(record.input.get("task")),
+    })
+}
+
+fn is_active(row: &JobRow) -> bool {
+    matches!(row.state.as_str(), "queued" | "running" | "blocked")
+}
+
+/// A reported time in Unix milliseconds; zero means that none is known.
+fn known_time(ms: u64) -> Option<Timestamp> {
+    i64::try_from(ms)
+        .ok()
+        .filter(|ms| *ms > 0)
+        .and_then(|ms| Timestamp::from_millisecond(ms).ok())
+}
+
+/// The child agents of one chat: the live ones, joined with the jobs that run
+/// them, and those that only an active job still names (for example after a
+/// restart). `jobs` is `None` when the ledger says nothing about the chat.
+pub(crate) fn graph_agents(live: Vec<LiveAgent>, jobs: Option<&SessionJobs>) -> Vec<GraphAgent> {
+    let mut backed = Vec::new();
+    for job in jobs.iter().flat_map(|jobs| &jobs.jobs) {
+        if let Some(agent) = &job.agent {
+            backed.push((agent, &job.row));
+        }
+    }
+    let unbacked = if jobs.is_some_and(|jobs| !jobs.truncated) {
+        AgentRunKind::Foreground
+    } else {
+        AgentRunKind::Unknown
+    };
+    let mut agents: Vec<GraphAgent> = live
+        .into_iter()
+        .map(|agent| {
+            let job = backed.iter().find(|(run, _)| run.child == agent.agent_id);
+            let terminal = match agent.state.as_str() {
+                "done" => Some(AgentTerminal::Completed),
+                // The driver reports a stopped agent as failed, too, so no
+                // reason is claimed.
+                "failed" => Some(AgentTerminal::Failed(String::new())),
+                _ => None,
+            };
+            GraphAgent {
+                parent: agent.parent,
+                role: agent.role,
+                kind: job.map_or(unbacked, |_| AgentRunKind::Durable),
+                own_turn_active: agent.state == "running",
+                terminal,
+                task: job.and_then(|(run, _)| run.task.clone()),
+                started_at: known_time(agent.started_ms),
+                job_work_id: job.map(|(_, row)| row.work_id.clone()),
+                last_milestone: agent.current_tool,
+                tokens: None,
+                tool_calls: Some(agent.tool_calls),
+                model: agent.model,
+                id: agent.agent_id,
+            }
+        })
+        .collect();
+    for (run, row) in backed {
+        if !is_active(row) || agents.iter().any(|agent| agent.id == run.child) {
+            continue;
+        }
+        agents.push(GraphAgent {
+            id: run.child.clone(),
+            parent: run.parent.clone(),
+            role: run.role.clone().unwrap_or_else(|| AGENT_JOB_KIND.to_owned()),
+            kind: AgentRunKind::Durable,
+            own_turn_active: row.state == "running",
+            terminal: None,
+            task: run.task.clone(),
+            started_at: row.started_ms.and_then(known_time),
+            job_work_id: Some(row.work_id.clone()),
+            last_milestone: None,
+            tokens: None,
+            tool_calls: None,
+            model: None,
+        });
+    }
+    agents
 }
 
 fn applied(text: String) -> CommandRunResult {
@@ -734,6 +960,156 @@ pub(crate) mod tests {
         assert_eq!(detail.holder, None);
         assert!(detail.history.iter().any(|entry| entry.event == "claimed"));
         assert!(store.get(&id)? == before);
+        Ok(())
+    }
+
+    /// Input of a durable child agent as the runtime stores it.
+    fn child_input(root: Option<&str>, child: &str, parent: &str) -> serde_json::Value {
+        let mut input = serde_json::json!({
+            "kind": "agent",
+            "child_id": child,
+            "task": "Write tests\nprivate second line",
+            "recovery": {"snapshot": {"child": child, "parent": parent, "role": "coder"}},
+        });
+        if let Some(root) = root {
+            input["root_session_id"] = root.into();
+        }
+        input
+    }
+
+    fn agent_kind() -> JobKind {
+        JobKind::Custom("agent".into())
+    }
+
+    #[tokio::test]
+    async fn a_chat_gets_exactly_the_jobs_that_name_it() -> TestResult {
+        use serde_json::json;
+
+        let root = tempfile::tempdir()?;
+        let store = Arc::new(JobStore::new(root.path()));
+        let tenant = TenantId::from_str("fixture");
+        let other = TenantId::from_str("other");
+        for (tenant, id, kind, input) in [
+            (&tenant, "child", agent_kind(), child_input(Some("chat"), "c1", "chat")),
+            (&tenant, "named", JobKind::Worker, json!({"session_id": "chat"})),
+            (&tenant, "elsewhere", agent_kind(), child_input(Some("chat-2"), "c2", "chat")),
+            (&tenant, "old", agent_kind(), child_input(None, "c3", "chat")),
+            (&tenant, "claims", JobKind::Worker, json!({"root_session_id": "chat"})),
+            (&other, "foreign", agent_kind(), child_input(Some("chat"), "c4", "chat")),
+            (
+                &tenant,
+                "personal",
+                JobKind::Custom("intent_cycle".into()),
+                json!({"session_id": "chat", "personal_execution": null}),
+            ),
+        ] {
+            store.admit(&fixture_job(tenant, id, kind, input)?)?;
+        }
+        let overview = Arc::new(Overview::new(Some(Arc::clone(&store)), None));
+        let listed = overview.jobs_list(Some(&tenant), &JobsListParams::default())?;
+        let found = overview
+            .session_jobs(Some(tenant.clone()), SessionId::from_str("chat"))
+            .await?
+            .ok_or("missing ledger")?;
+        assert!(!found.truncated);
+        let ids: Vec<&str> = found.jobs.iter().map(|job| job.row.work_id.as_str()).collect();
+        assert_eq!(ids, ["child", "named"]);
+        assert!(
+            found
+                .jobs
+                .iter()
+                .all(|job| job.row.session_id.as_deref() == Some("chat"))
+        );
+        let agent = found.jobs[0].agent.as_ref().ok_or("missing agent")?;
+        assert_eq!(agent.child, "c1");
+        assert_eq!(agent.parent.as_deref(), Some("chat"));
+        assert_eq!(agent.role.as_deref(), Some("coder"));
+        assert_eq!(agent.task.as_deref(), Some("Write tests"));
+        assert!(found.jobs[1].agent.is_none());
+
+        // The list of all jobs still does not link a child agent to its chat.
+        assert_eq!(
+            overview.jobs_list(Some(&tenant), &JobsListParams::default())?,
+            listed
+        );
+        assert!(
+            listed
+                .jobs
+                .iter()
+                .any(|row| row.work_id == "child" && row.session_id.is_none())
+        );
+        let without = Arc::new(Overview::new(None, None));
+        assert!(
+            without
+                .session_jobs(None, SessionId::from_str("chat"))
+                .await?
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn live_agents_join_their_jobs_and_unknown_jobs_stay_unknown() -> TestResult {
+        let tenant = TenantId::from_str("fixture");
+        let job = |id: &str, child: &str| -> TestResult<SessionJob> {
+            let input = child_input(Some("chat"), child, "chat");
+            let record = fixture_job(&tenant, id, agent_kind(), input)?;
+            Ok(SessionJob {
+                row: row_of(&record, Timestamp::UNIX_EPOCH),
+                agent: agent_of(&record, "chat"),
+            })
+        };
+        let live = |id: &str, state: &str| LiveAgent {
+            agent_id: id.into(),
+            session_id: SessionId::from_str("chat"),
+            parent: Some("chat".into()),
+            role: "worker".into(),
+            model: None,
+            state: state.into(),
+            current_tool: None,
+            started_ms: 0,
+            tool_calls: 2,
+        };
+        let mut finished = job("job-finished", "gone")?;
+        finished.row.state = "succeeded".into();
+        let mut jobs = SessionJobs {
+            jobs: vec![job("job-live", "live")?, job("job-lost", "lost")?, finished],
+            truncated: false,
+        };
+        let agents = graph_agents(
+            vec![live("live", "running"), live("plain", "failed"), live("new", "paused")],
+            Some(&jobs),
+        );
+        let shown: Vec<_> = agents
+            .iter()
+            .map(|agent| (agent.id.as_str(), agent.kind, agent.job_work_id.as_deref()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("live", AgentRunKind::Durable, Some("job-live")),
+                ("plain", AgentRunKind::Foreground, None),
+                ("new", AgentRunKind::Foreground, None),
+                ("lost", AgentRunKind::Durable, Some("job-lost")),
+            ]
+        );
+        assert!(agents[0].own_turn_active);
+        assert_eq!(agents[0].started_at, None);
+        assert_eq!(agents[0].task.as_deref(), Some("Write tests"));
+        assert_eq!(
+            agents[1].terminal,
+            Some(AgentTerminal::Failed(String::new()))
+        );
+        assert!(!agents[2].own_turn_active && agents[2].terminal.is_none());
+        // Admitted, but not started: neither active nor counted.
+        assert!(!agents[3].own_turn_active);
+        assert_eq!(agents[3].tool_calls, None);
+
+        jobs.truncated = true;
+        for jobs in [None, Some(&jobs)] {
+            let agents = graph_agents(vec![live("plain", "running")], jobs);
+            assert_eq!(agents[0].kind, AgentRunKind::Unknown);
+        }
         Ok(())
     }
 }

@@ -133,6 +133,26 @@ pub enum MobilePersonalUiaOwnerCommand {
     SelectMemoryProfile {
         choice: MobileMemoryProfileChoice,
     },
+    /// Rights on the private spaces and entries. Reads only.
+    MemoryGrants,
+    /// Exact terms of one right. Positions are those of the shown list.
+    PreviewMemoryGrant {
+        index: u32,
+        right: MobileMemoryGrantRight,
+        /// None is this device, which gets a right until it is withdrawn.
+        device: Option<u32>,
+        /// None lasts until withdrawn. Only another device can have an end.
+        days: Option<u16>,
+    },
+    /// Approves exactly the shown preview.
+    ConfirmMemoryGrant {
+        /// Whether the owner agreed that the text goes to the shown model.
+        acknowledged: bool,
+    },
+    WithdrawMemoryGrant {
+        index: u32,
+        right: MobileMemoryGrantRight,
+    },
 }
 
 /// Never more than the device's selection allows. Positions are those of
@@ -524,6 +544,61 @@ pub struct MobileMemoryRow {
     pub outreach_revision: Option<u64>,
 }
 
+/// Right of a device. Only `Write` covers a whole space.
+#[derive(Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileMemoryGrantRight {
+    Read,
+    Inference,
+    Outreach,
+    Write,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileMemoryGrantState {
+    Active,
+    Expired,
+    /// The entry or a right below it changed.
+    Ended,
+    ModelChanged,
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct MobileMemoryHeldRight {
+    pub right: MobileMemoryGrantRight,
+    pub state: MobileMemoryGrantState,
+    pub revision: u64,
+    /// None lasts until the owner withdraws it.
+    pub expires_at: Option<String>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+}
+
+/// A space with its write right, or one entry with the other rights.
+#[derive(Clone, uniffi::Record)]
+pub struct MobileMemoryGrantRow {
+    pub space: String,
+    pub fact: Option<String>,
+    pub revision: Option<u64>,
+    /// Whether this device selected the space. A right works only then.
+    pub selected: bool,
+    pub held: Vec<MobileMemoryHeldRight>,
+    /// Rights that this device can ask for itself now.
+    pub available: Vec<MobileMemoryGrantRight>,
+    /// Rights that ended with an edit. They need a new confirmation.
+    pub renew: Vec<MobileMemoryGrantRight>,
+}
+
+/// A right for another device that waits for the confirmation on the host.
+#[derive(Clone, uniffi::Record)]
+pub struct MobileMemoryGrantProposal {
+    pub space: String,
+    pub fact: Option<String>,
+    pub right: MobileMemoryGrantRight,
+    pub device: String,
+    pub expires_at: Option<String>,
+    pub valid_until: String,
+}
+
 /// Neither right implies the other.
 #[derive(Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum MobileSharedMemoryRight {
@@ -798,6 +873,30 @@ pub enum MobilePersonalUiaOwnerResult {
         access: MobileMemoryAccess,
         profile: Box<MobileMemoryProfile>,
     },
+    MemoryGrants {
+        access: MobileMemoryAccess,
+        /// Whether the operator lets this device grant rights at all.
+        can_grant: bool,
+        rows: Vec<MobileMemoryGrantRow>,
+        /// Other Owner devices of the same user.
+        devices: Vec<String>,
+        proposals: Vec<MobileMemoryGrantProposal>,
+        more: bool,
+    },
+    MemoryGrantPreview {
+        space: String,
+        fact: Option<String>,
+        right: MobileMemoryGrantRight,
+        /// None is this device. Another one gets only a proposal.
+        device: Option<String>,
+        expires_at: Option<String>,
+        /// Model that the text goes to. None for reading and writing.
+        provider: Option<String>,
+        model: Option<String>,
+        shared: bool,
+        /// Revision of the right that this one would replace.
+        replaces: Option<u64>,
+    },
     Applied {
         revision: u64,
         replay: bool,
@@ -826,9 +925,10 @@ pub struct MobilePersonalUiaOwnerPage {
     pub review: Option<Arc<MobilePersonalUiaOwnerReview>>,
 }
 
-/// The host can still refuse the answer after it stored a memory profile, so
-/// such a refusal leaves the outcome open. A choice that this device refused
-/// itself reads the same: the owner loads the profile again either way.
+/// The host can still refuse the answer after it stored a memory profile or
+/// a right, so such a refusal leaves the outcome open. A choice that this
+/// device refused itself reads the same: the owner loads the page again
+/// either way.
 #[cfg(feature = "onion")]
 fn refused(status: Status, pins: bool) -> Status {
     match status {
@@ -849,6 +949,8 @@ impl MobilePersonalUiaVisit {
             let pins = matches!(
                 command,
                 MobilePersonalUiaOwnerCommand::SelectMemoryProfile { .. }
+                    | MobilePersonalUiaOwnerCommand::ConfirmMemoryGrant { .. }
+                    | MobilePersonalUiaOwnerCommand::WithdrawMemoryGrant { .. }
             );
             match self.review_owner_request(command, reviewed).await {
                 Ok(page) => return page,

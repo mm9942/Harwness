@@ -57,6 +57,21 @@ impl Sink {
     }
 }
 
+/// The alias of one verified device. A connection and the later view of its
+/// owner derive it from the same fields.
+fn peer_label(
+    sink: &Sink,
+    tenant: &str,
+    node: &str,
+    device: &str,
+    key: &[u8; 32],
+) -> ContentDigest {
+    sink.label(
+        "peer",
+        &[tenant.as_bytes(), node.as_bytes(), device.as_bytes(), key],
+    )
+}
+
 /// Write-only sink for trusted in-process service adapters. The default sink
 /// discards everything, as does a host without a protected local DoD mount.
 #[derive(Clone, Default)]
@@ -108,15 +123,7 @@ impl ApplicationAudit {
         {
             return Self::default();
         }
-        let peer = sink.label(
-            "peer",
-            &[
-                tenant.as_str().as_bytes(),
-                node.as_str().as_bytes(),
-                device.as_str().as_bytes(),
-                &key,
-            ],
-        );
+        let peer = peer_label(sink, tenant.as_str(), node.as_str(), device.as_str(), &key);
         Self(
             Some(Arc::clone(sink)),
             Some(Binding {
@@ -310,6 +317,55 @@ impl ApplicationAudit {
             rows,
         })
     }
+
+    /// Only what this enrolled device did itself, for its owner. `shown` names
+    /// the chats that may appear. Every other row is left out without a trace.
+    ///
+    /// The sequences have gaps then, so this window never belongs into
+    /// `Snapshot.application`. `dropped` only says that something is missing,
+    /// a number would tell how busy other devices are.
+    pub(crate) fn owner_window(
+        &self,
+        member: &crate::membership::VerifiedUserMembership,
+        shown: &[SessionId],
+        host_epoch: u64,
+        snapshot: &Snapshot,
+        targets: &[WorkloadLink],
+    ) -> Option<ApplicationWindow> {
+        let sink = self.0.as_ref()?;
+        if member.key_fingerprint == [0; 32] || !self.matches(Some(&member.tenant)) {
+            return None;
+        }
+        // Matched over all rows first. A claim of another device must still
+        // dispute a workload, although its row is not part of the answer.
+        let mut window = self.window(host_epoch, snapshot.as_of_unix, Some((snapshot, targets)))?;
+        let peer = peer_label(
+            sink,
+            member.tenant.as_str(),
+            member.node.as_str(),
+            member.device.as_str(),
+            &member.key_fingerprint,
+        );
+        let shown: Vec<_> = shown
+            .iter()
+            .map(|id| sink.label("session", &[id.as_str().as_bytes()]))
+            .collect();
+        window.rows.retain(|row| {
+            row.binding.is_some_and(|binding| {
+                binding.peer == peer
+                    && match binding.activity {
+                        Activity::Session { session } | Activity::Work { session, .. } => {
+                            shown.contains(&session)
+                        }
+                        Activity::Terminal { .. } => true,
+                        // It names no chat, job or terminal.
+                        Activity::Peer => false,
+                    }
+            })
+        });
+        window.dropped = u64::from(window.dropped > 0);
+        Some(window)
+    }
 }
 
 /// One workload can have several findings. Release only the newest uniquely
@@ -437,12 +493,12 @@ mod tests {
 #[cfg(test)]
 mod correlation {
     use super::*;
+    use crate::membership::VerifiedUserMembership;
     use harw_protocol::dod::{ExportSource, FindingBasis, FindingRow, LiveContainment, ReadState};
+    use harw_types::{DeviceId, NodeId};
 
-    #[test]
-    fn exact_workload_needs_one_trusted_record_after_start_and_no_dispute() {
-        let target = ContentDigest::of(b"kernel");
-        let record = ContentDigest::of(b"record");
+    /// One observed finding of `target` in a readable export.
+    fn view(target: ContentDigest, record: ContentDigest) -> Snapshot {
         let mut view = Snapshot::no_assignments();
         view.as_of_unix = 90;
         view.source = ExportSource::System;
@@ -477,6 +533,14 @@ mod correlation {
             attribution: None,
             origin: None,
         });
+        view
+    }
+
+    #[test]
+    fn exact_workload_needs_one_trusted_record_after_start_and_no_dispute() {
+        let target = ContentDigest::of(b"kernel");
+        let record = ContentDigest::of(b"record");
+        let mut view = view(target, record);
         let binding = Binding {
             peer: ContentDigest::of(b"peer"),
             activity: Activity::Work {
@@ -515,5 +579,201 @@ mod correlation {
         view.health_stale = Some(false);
         view.findings[0].scope_obfuscated = true;
         assert_eq!(matched(&[row], 81, &view, &[trusted]), None);
+    }
+
+    const HOST: u64 = 3;
+
+    fn tenant(name: &str) -> Result<TenantId, &'static str> {
+        TenantId::try_from_str(name).map_err(|_| "tenant")
+    }
+
+    fn session(name: &str) -> Result<SessionId, &'static str> {
+        SessionId::try_from_str(name).map_err(|_| "session")
+    }
+
+    fn member(tenant_id: &str, device: &str) -> Result<VerifiedUserMembership, &'static str> {
+        Ok(VerifiedUserMembership {
+            user_id: "owner".into(),
+            tenant: tenant(tenant_id)?,
+            device: DeviceId::try_from_str(device).map_err(|_| "device")?,
+            node: NodeId::try_from_str("phone").map_err(|_| "node")?,
+            key_fingerprint: [17; 32],
+            issued_revision: 3,
+        })
+    }
+
+    /// The audit of a connection of this device, without its handshake.
+    fn connected(audit: &ApplicationAudit, member: &VerifiedUserMembership) -> ApplicationAudit {
+        let binding = audit.0.as_deref().map(|sink| Binding {
+            peer: peer_label(
+                sink,
+                member.tenant.as_str(),
+                member.node.as_str(),
+                member.device.as_str(),
+                &member.key_fingerprint,
+            ),
+            activity: Activity::Peer,
+            record: None,
+        });
+        ApplicationAudit(audit.0.clone(), binding)
+    }
+
+    /// As `record_terminal` and `record_work`, with a chosen time.
+    fn put(
+        audit: &ApplicationAudit,
+        activity: impl FnOnce(&Sink) -> Activity,
+        event: ApplicationEvent,
+        key: Option<ContentDigest>,
+    ) {
+        if let (Some(sink), Some(binding)) = (&audit.0, audit.1) {
+            let activity = activity(sink);
+            let binding = Binding {
+                activity,
+                ..binding
+            };
+            audit.append(event, 81, Some(binding), key);
+        }
+    }
+
+    fn terminal(name: &'static [u8]) -> impl FnOnce(&Sink) -> Activity {
+        move |sink| Activity::Terminal {
+            terminal: sink.label("terminal", &[name]),
+            generation: 1,
+        }
+    }
+
+    fn work(id: &SessionId) -> impl FnOnce(&Sink) -> Activity {
+        let raw = id.as_str().to_owned();
+        move |sink| Activity::Work {
+            session: sink.label("session", &[raw.as_bytes()]),
+            work: sink.label("work", &[raw.as_bytes()]),
+        }
+    }
+
+    #[test]
+    fn the_owner_sees_only_the_own_device_and_the_named_chats() -> Result<(), &'static str> {
+        let target = ContentDigest::of(b"kernel");
+        let record = ContentDigest::of(b"record");
+        let view = view(target, record);
+        let links = [(record, target)];
+        let audit = ApplicationAudit::new(Some(tenant("tenant-a")?));
+        let own = member("tenant-a", "phone-1")?;
+        let other = member("tenant-a", "phone-2")?;
+        let (open, hidden) = (session("open")?, session("hidden")?);
+
+        let mine = connected(&audit, &own);
+        mine.record_at(ApplicationEvent::DeviceAdmitted, 80);
+        put(
+            &mine,
+            terminal(b"own"),
+            ApplicationEvent::TerminalOpened,
+            Some(target),
+        );
+        mine.for_session(&open)
+            .record_at(ApplicationEvent::ToolRefused, 82);
+        mine.for_session(&hidden)
+            .record_at(ApplicationEvent::ToolRefused, 82);
+        put(&mine, work(&open), ApplicationEvent::ToolAdmitted, None);
+        put(&mine, work(&hidden), ApplicationEvent::ToolAdmitted, None);
+        let theirs = connected(&audit, &other);
+        put(
+            &theirs,
+            terminal(b"other"),
+            ApplicationEvent::TerminalOpened,
+            None,
+        );
+        theirs
+            .for_session(&open)
+            .record_at(ApplicationEvent::ToolRefused, 82);
+
+        let read = |member: &VerifiedUserMembership, shown: &[SessionId]| {
+            audit.owner_window(member, shown, HOST, &view, &links)
+        };
+        let both = read(&own, &[open.clone(), hidden.clone()]).ok_or("both")?;
+        assert_eq!(both.rows.len(), 5);
+        let window = read(&own, std::slice::from_ref(&open)).ok_or("own")?;
+        // The terminal, the refusal and the work of the shown chat.
+        assert_eq!(
+            window.rows.iter().map(|row| row.sequence).collect::<Vec<_>>(),
+            [2, 3, 5]
+        );
+        // The exact record stays, and nothing else tells of a hidden chat.
+        let linked: Vec<_> = window
+            .rows
+            .iter()
+            .filter_map(|row| row.binding?.record)
+            .collect();
+        assert_eq!(linked, [record]);
+        assert_eq!((window.host_epoch, window.dropped), (HOST, 0));
+        assert_eq!(both.dropped, 0);
+        assert_eq!(both.host_epoch, HOST);
+        assert!(
+            window
+                .rows
+                .iter()
+                .all(|row| both.rows.iter().any(|other| other == row))
+        );
+
+        let foreign = read(&other, std::slice::from_ref(&open)).ok_or("other")?;
+        assert_eq!(foreign.rows.len(), 2);
+        assert!(read(&member("tenant-b", "phone-1")?, std::slice::from_ref(&open)).is_none());
+        let mut unkeyed = own.clone();
+        unkeyed.key_fingerprint = [0; 32];
+        assert!(read(&unkeyed, std::slice::from_ref(&open)).is_none());
+        assert!(
+            ApplicationAudit::default()
+                .owner_window(&own, &[], HOST, &view, &links)
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_claim_of_another_device_still_disputes_the_workload() -> Result<(), &'static str> {
+        let target = ContentDigest::of(b"kernel");
+        let record = ContentDigest::of(b"record");
+        let view = view(target, record);
+        let audit = ApplicationAudit::new(Some(tenant("tenant-a")?));
+        let own = member("tenant-a", "phone-1")?;
+        let opened = ApplicationEvent::TerminalOpened;
+        put(
+            &connected(&audit, &own),
+            terminal(b"own"),
+            opened,
+            Some(target),
+        );
+        put(
+            &connected(&audit, &member("tenant-a", "phone-2")?),
+            terminal(b"other"),
+            opened,
+            Some(target),
+        );
+        let window = audit
+            .owner_window(&own, &[], HOST, &view, &[(record, target)])
+            .ok_or("window")?;
+        assert_eq!(window.rows.len(), 1);
+        assert!(
+            window
+                .rows
+                .iter()
+                .all(|row| row.binding.is_some_and(|binding| binding.record.is_none()))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_owner_learns_only_that_something_was_lost() -> Result<(), &'static str> {
+        let view = view(ContentDigest::of(b"kernel"), ContentDigest::of(b"record"));
+        let audit = ApplicationAudit::new(Some(tenant("tenant-a")?));
+        let own = member("tenant-a", "phone-1")?;
+        for _ in 0..MAX_APPLICATION_EVENTS + 5 {
+            audit.record_at(ApplicationEvent::DeviceRefused, 80);
+        }
+        let window = audit
+            .owner_window(&own, &[], HOST, &view, &[])
+            .ok_or("window")?;
+        assert!(window.rows.is_empty());
+        assert_eq!(window.dropped, 1);
+        Ok(())
     }
 }

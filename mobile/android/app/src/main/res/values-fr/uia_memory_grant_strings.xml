@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_memory_grant_title">Droits sur les mémoires</string>
+    <string name="uia_memory_grant_intro">Les droits de cet appareil durent jusqu’à ce que vous les retiriez. L’assistant ne peut jamais se donner un droit à lui-même.</string>
+    <string name="uia_memory_grant_only_host">Cet appareil peut seulement voir et retirer des droits. Les nouveaux droits s’accordent sur l’hôte.</string>
+    <string name="uia_memory_grant_none">Aucun droit pour l’instant</string>
+    <string name="uia_memory_grant_ended">Terminé, car l’entrée ou un droit dont il dépend a changé</string>
+    <string name="uia_memory_grant_allow">Autoriser %1$s</string>
+    <string name="uia_memory_grant_allow_again">Autoriser de nouveau %1$s</string>
+    <string name="uia_memory_grant_this_device">Pour cet appareil</string>
+    <string name="uia_memory_grant_other_device">Proposer pour un autre appareil</string>
+    <string name="uia_memory_grant_for_device">Pour l’appareil %1$s</string>
+    <string name="uia_memory_grant_proposal">Ce n’est qu’une proposition. Elle prend effet quand vous la confirmez sur l’hôte dans les 7 jours.</string>
+    <string name="uia_memory_grant_waiting">Attend la confirmation sur l’hôte jusqu’à %1$s</string>
+    <string name="uia_memory_grant_inference_effect">Le texte est envoyé à %1$s / %2$s et reste lisible dans la conversation principale.</string>
+    <string name="uia_memory_grant_outreach_effect">Il est aussi utilisé en arrière-plan pour vous contacter.</string>
+    <string name="uia_memory_grant_agree">J’accepte</string>
+    <string name="uia_memory_grant_withdraw_read">Cela met aussi fin aux droits et aux entrées dérivées qui en dépendent.</string>
+    <string name="uia_memory_grant_not_selected">Cet appareil n’a pas sélectionné cette mémoire. Le droit ne prend effet qu’une fois la mémoire sélectionnée.</string>
+    <string name="uia_memory_grant_replaces">Remplace le droit actuel, révision %1$s.</string>
+    <string name="uia_memory_grant_shared">Cette mémoire est partagée.</string>
+</resources>
