@@ -41,6 +41,7 @@ use std::path::{Path, PathBuf};
 
 use harw_dod_client::findings::{MAX_CLOCK_SKEW, parse_lines};
 use harw_dod_client::{ExportSource, FindingLine, FindingsTail};
+use harw_extension_api::contributors::ContextOutput;
 use harw_extension_api::{ContextFragment, ContextProvider, ExtFuture, TurnInputContext};
 use time::OffsetDateTime;
 
@@ -217,6 +218,11 @@ impl SecuritySignalsContextProvider {
 }
 
 impl ContextProvider for SecuritySignalsContextProvider {
+    fn context_outputs(&self) -> Option<&'static [ContextOutput]> {
+        const OUTPUTS: &[ContextOutput] = &[ContextOutput::legacy(SECURITY_SIGNALS_LABEL)];
+        Some(OUTPUTS)
+    }
+
     fn namespace(&self) -> &'static str {
         harw_context::sources::security_signals.namespace
     }

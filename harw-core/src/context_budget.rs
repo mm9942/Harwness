@@ -1401,6 +1401,9 @@ const INSTRUCTION_BLOCK_BEGIN: &str = "=== BEGIN INSTRUCTION BLOCK ===\n";
 const INSTRUCTION_BLOCK_END: &str = "=== END INSTRUCTION BLOCK ===\n";
 const DATA_BLOCK_BEGIN: &str = "=== BEGIN DATA BLOCK ===\n";
 const DATA_BLOCK_END: &str = "=== END DATA BLOCK ===\n";
+/// A nonempty Data block adds this frame once, outside the per-entry cost floor.
+pub(crate) const DATA_BLOCK_FRAME_BYTES: usize =
+    DATA_BLOCK_BEGIN.len() + DATA_BLOCK_NOTICE.len() + "\n\n".len() + DATA_BLOCK_END.len();
 const FRAGMENT_ENTRY_END: &str = "--- end fragment ---\n";
 
 /// Zeichen, die die Darstellung der Blockstruktur verfälschen könnten.

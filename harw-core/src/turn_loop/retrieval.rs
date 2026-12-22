@@ -14,6 +14,7 @@ use harw_extension_api::contributors::{
 use harw_types::{ApprovalActor, ContentDigest, ModelId, ProviderId, SessionId, TurnId};
 
 use crate::activation::SessionActivation;
+use crate::cancel::CancelToken;
 use crate::context_budget::{ContextBudget, parsed_selectors};
 use crate::mode::InteractionMode;
 use crate::session::AgentSession;
@@ -278,7 +279,12 @@ impl Gathered {
     }
 }
 
-pub(super) async fn gather(session: &AgentSession, input: &TurnInputContext) -> Gathered {
+pub(super) async fn gather(
+    session: &AgentSession,
+    input: &TurnInputContext,
+    cancel: Option<&CancelToken>,
+) -> Option<Gathered> {
+    let stopped = || cancel.is_some_and(CancelToken::is_cancelled);
     let scope = CacheScope::for_request(session, input);
     let can_reuse = scope.is_some();
     session.context_cache.set_scope(scope);
@@ -288,7 +294,7 @@ pub(super) async fn gather(session: &AgentSession, input: &TurnInputContext) -> 
     };
 
     if &input.session_id != session.id() {
-        return result;
+        return Some(result);
     }
 
     let activation = session.activation();
@@ -305,6 +311,11 @@ pub(super) async fn gather(session: &AgentSession, input: &TurnInputContext) -> 
     let user_query = session.history().last_user_text();
 
     let project = async |source: &Arc<dyn ContextProvider>| {
+        // A ready first read can cancel the turn in the same poll in
+        // which join! would otherwise start its independent neighbour.
+        if stopped() {
+            return None;
+        }
         let outputs = source.context_outputs().map(|outputs| {
             outputs
                 .iter()
@@ -350,7 +361,11 @@ pub(super) async fn gather(session: &AgentSession, input: &TurnInputContext) -> 
         };
         let mut witness = None;
         let mut cache_miss = None;
-        let mut fragments = match source.context_revision(&request) {
+        let revision = source.context_revision(&request);
+        if stopped() {
+            return None;
+        }
+        let mut fragments = match revision {
             ContextSourceRevision::Unversioned => {
                 session.context_cache.invalidate(&Arc::downgrade(source));
                 let read = source.read_context(&request).await;
@@ -405,19 +420,24 @@ pub(super) async fn gather(session: &AgentSession, input: &TurnInputContext) -> 
     let mut index = 0;
     while let Some(left) = sources.get(index) {
         index += 1;
-        if independent(left)
+        let (first, second) = if independent(left)
             && let Some(right) = sources.get(index)
             && independent(right)
         {
             index += 1;
-            let (first, second) = tokio::join!(biased; project(left), project(right));
-            result.append(session, first);
-            result.append(session, second);
+            tokio::join!(biased; project(left), project(right))
         } else {
-            result.append(session, project(left).await);
+            (project(left).await, None)
+        };
+        // The outer select drops pending reads. Check ready reads here,
+        // before publishing either member of a pair to the cache.
+        if stopped() {
+            return None;
         }
+        result.append(session, first);
+        result.append(session, second);
     }
-    result
+    (!stopped()).then_some(result)
 }
 
 fn matches_projection(fragments: &[Fragment], outputs: &[ContextOutput]) -> bool {

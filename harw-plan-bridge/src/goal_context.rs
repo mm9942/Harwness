@@ -42,7 +42,7 @@
 
 use std::sync::Arc;
 
-use harw_extension_api::contributors::{ContextProvider, ExtFuture};
+use harw_extension_api::contributors::{ContextOutput, ContextProvider, ExtFuture};
 use harw_extension_api::types::{ContextFragment, TurnInputContext};
 use harw_plan::goal::{Goal, GoalId, GoalStatus, GoalStore, evaluate_goal};
 use harw_plan::{PlanId, PlanNodeKind, PlanStore, RevisionId};
@@ -227,6 +227,11 @@ impl GoalContextProvider {
 }
 
 impl ContextProvider for GoalContextProvider {
+    fn context_outputs(&self) -> Option<&'static [ContextOutput]> {
+        const OUTPUTS: &[ContextOutput] = &[ContextOutput::legacy(FRAGMENT_LABEL)];
+        Some(OUTPUTS)
+    }
+
     fn contribute<'a>(&'a self, _ctx: &'a TurnInputContext) -> ExtFuture<'a, Vec<ContextFragment>> {
         // Der Provider liest nur zwei synchrone Stores; es gibt nichts
         // abzuwarten. Das Future ist beim ersten Poll bereits fertig.

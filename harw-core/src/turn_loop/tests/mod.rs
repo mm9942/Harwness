@@ -1012,6 +1012,18 @@ async fn instruction_sources_keep_legacy_activation_and_reject_identity_collisio
     );
     assert_eq!(inspector.skill_ids.len(), 2);
     assert!(workflow_request(&make(true)).await.is_err());
+
+    let mut scoped = make(false);
+    scoped
+        .activation_mut()
+        .disable_instruction_member("harw.skills.bound.v1", "lint");
+    let mut mode = SessionActivation::new(ToolProfile::Full);
+    mode.disable_instruction_member("harw.skills.bound.v2", "style");
+    let activation = mode.intersect(scoped.activation());
+    let scoped = scoped.with_activation(activation);
+    let (request, inspector) = workflow_request_inspected(&scoped).await?;
+    assert_eq!(request.instruction_fragments, ["tone", "style rules"]);
+    assert_eq!(inspector.skill_ids.len(), 1);
     Ok(())
 }
 
@@ -9438,6 +9450,14 @@ fn delayed_tool_description_expires_across_mode_or_provider_round_trip() -> Test
     for mode_switch in [true, false] {
         let (described, receipt) = prepare_tool_discovery(&session, context.clone(), &describe);
         assert!(described.described_tool().is_some() && receipt.is_some());
+        let (tools, projection) = super::discovery::prepare_model_catalog(&session)
+            .map_err(ctx("current discovery projection"))?;
+        let projection = projection.ok_or(TestError::Missing("discovery projection"))?;
+        let resident = tools
+            .iter()
+            .find(|spec| spec.name() == TOOL_DESCRIBE_NAME)
+            .ok_or(TestError::Missing("resident descriptor"))?;
+        assert!(projection.allows_current(&session, resident));
         if mode_switch {
             session.set_mode(crate::mode::InteractionMode::Plan);
             session.set_mode(crate::mode::InteractionMode::Chat);
@@ -9445,6 +9465,12 @@ fn delayed_tool_description_expires_across_mode_or_provider_round_trip() -> Test
             session.set_active_provider(Some(harw_types::ProviderId::from("other")));
             session.set_active_provider(None);
         }
+        assert!(!projection.allows_current(&session, resident));
+        assert!(
+            discovery_next_model_tools(&session)?
+                .iter()
+                .any(|spec| spec.name() == TOOL_DESCRIBE_NAME)
+        );
         let mut result = ToolCallResult::success(serde_json::json!({"name":"fs.read"}));
         finish_tool_discovery(&mut session, receipt, &mut result);
         assert!(!result.is_success());

@@ -176,6 +176,8 @@ pub struct SessionActivation {
     tools_enabled_extra: HashSet<ToolName>,
     /// Instruction-provider labels currently disabled for this session.
     instructions_disabled: BTreeSet<String>,
+    /// Versioned instruction families can also suppress a single stable member.
+    instruction_members_disabled: BTreeSet<(&'static str, String)>,
     /// Context-provider labels currently disabled for this session.
     context_disabled: BTreeSet<String>,
 }
@@ -328,6 +330,23 @@ impl SessionActivation {
         self.instructions_disabled.insert(label.into());
     }
 
+    /// Suppress one named fragment independently of provider and fragment order.
+    /// A disabled family still suppresses all its members.
+    pub fn disable_instruction_member(&mut self, family: &'static str, member: impl Into<String>) {
+        self.instruction_members_disabled
+            .insert((family, member.into()));
+    }
+
+    /// Honor both the family filter and the exact optional member.
+    #[must_use]
+    pub fn is_instruction_source_enabled(&self, family: &str, member: Option<&str>) -> bool {
+        self.is_instructions_enabled(family)
+            && !self
+                .instruction_members_disabled
+                .iter()
+                .any(|(id, name)| *id == family && member == Some(name.as_str()))
+    }
+
     /// Re-enables a previously disabled instructions provider.
     ///
     /// # Arguments
@@ -459,6 +478,11 @@ impl SessionActivation {
         result.instructions_disabled = self
             .instructions_disabled
             .union(&other.instructions_disabled)
+            .cloned()
+            .collect();
+        result.instruction_members_disabled = self
+            .instruction_members_disabled
+            .union(&other.instruction_members_disabled)
             .cloned()
             .collect();
         result.context_disabled = self

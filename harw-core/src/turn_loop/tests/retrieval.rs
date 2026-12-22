@@ -290,6 +290,7 @@ async fn dispatched_worker_check_expires_with_its_owning_model_future() -> TestR
 
 #[derive(Default)]
 struct ReadActivity {
+    cancel_on_read: Option<crate::cancel::CancelToken>,
     active: AtomicUsize,
     peak: AtomicUsize,
     completed: AtomicUsize,
@@ -319,6 +320,11 @@ impl ContextProvider for ParallelSource {
 
     fn contribute<'a>(&'a self, _: &'a TurnInputContext) -> ExtFuture<'a, Vec<ContextFragment>> {
         Box::pin(async move {
+            if let Some(cancel) = &self.activity.cancel_on_read {
+                self.activity.completed.fetch_add(1, Ordering::SeqCst);
+                cancel.cancel(crate::cancel::CancelReason::User);
+                return Vec::new();
+            }
             let count = self.activity.active.fetch_add(1, Ordering::SeqCst) + 1;
             self.activity.peak.fetch_max(count, Ordering::SeqCst);
             tokio::task::yield_now().await;
@@ -380,6 +386,46 @@ async fn read_overlap_requires_two_consenting_complete_sources_and_is_bounded_an
             rows.iter().map(|row| row.body.as_str()).collect::<Vec<_>>(),
             ["ctx.a", "ctx.b", "ctx.c", "ctx.d"]
         );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn immediate_cancellation_skips_the_next_read_and_discards_the_projection() -> TestResult {
+    for independent in [false, true] {
+        let cancel = crate::cancel::CancelToken::new();
+        let activity = Arc::new(ReadActivity {
+            cancel_on_read: Some(cancel.clone()),
+            ..Default::default()
+        });
+        let mut registry = ExtensionRegistryBuilder::default();
+        for name in ["ctx.a", "ctx.b", "ctx.c"] {
+            registry = registry
+                .context_provider(Arc::new(ParallelSource {
+                    name,
+                    independent,
+                    declared: true,
+                    wrong_label: false,
+                    activity: activity.clone(),
+                }))
+                .map_err(ctx("register immediately ready context"))?;
+        }
+        let (events, _) = mpsc::unbounded_channel();
+        let session = AgentSession::new_with_id(
+            SessionId::new(),
+            AgentRole::Assistant,
+            None,
+            registry.build(),
+            events,
+        );
+        let input = TurnInputContext {
+            session_id: session.id().clone(),
+            turn_id: TurnId::new(),
+            metadata: serde_json::Value::Null,
+        };
+        let result = super::super::retrieval::gather(&session, &input, Some(&cancel)).await;
+        assert!(result.is_none());
+        assert_eq!(activity.completed.load(Ordering::SeqCst), 1);
     }
     Ok(())
 }

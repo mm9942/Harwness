@@ -318,7 +318,10 @@ pub(super) async fn assemble_round_request(
         tokio::select! {
             biased;
             _ = control.cancel_token().cancelled() => return Ok(None),
-            gathered = retrieval::gather(session, ctx) => gathered,
+            gathered = retrieval::gather(session, ctx, Some(control.cancel_token())) => match gathered {
+                Some(gathered) => gathered,
+                None => return Ok(None),
+            },
         }
     };
     if let Some(instruction) = continuation {
@@ -565,12 +568,18 @@ pub(super) fn prepare_skill_injection(
 ) -> Option<crate::skill_injection::RoundInjection> {
     let injector = session.skill_injector()?;
     let activation = session.activation();
-    let deliverable = activation.is_context_enabled(harw_catalog::FRAGMENT_SECTION)
+    let section = harw_catalog::FRAGMENT_SECTION;
+    let deliverable = activation.is_context_enabled(section)
+        && session.context_program().is_none_or(|program| {
+            !crate::context_budget::parsed_selectors(program.exclude(), "exclude")
+                .iter()
+                .any(|selector| selector.matches(section))
+        })
         && session
             .spawn_context()
             .and_then(|spawn_context| spawn_context.ceiling.as_ref())
             .is_some_and(|ceiling| {
-                harw_context::SectionName::try_new(harw_catalog::FRAGMENT_SECTION)
+                harw_context::SectionName::try_new(section)
                     .is_ok_and(|section| ceiling.sections.contains(&section))
             });
     if !deliverable {

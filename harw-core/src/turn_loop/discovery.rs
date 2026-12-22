@@ -153,13 +153,21 @@ impl ProgressiveTools {
 
 /// A short-lived projection retained while request context is assembled.
 pub(super) struct DiscoveryProjection {
+    catalog_salt: ItemId,
+    epoch: u64,
     deferred: BTreeSet<String>,
     visible: BTreeMap<String, (Arc<dyn ToolProvider>, ContentDigest)>,
 }
 
 impl DiscoveryProjection {
     pub(super) fn allows_current(&self, session: &AgentSession, spec: &ToolSpec) -> bool {
-        if self.deferred.contains(spec.name()) {
+        // A mode or route can be replaced and restored with identical specs.
+        // Only this visit may use its projected tools and generated handoffs.
+        let current = session.progressive_tools();
+        if self.catalog_salt != current.catalog_salt
+            || self.epoch != current.epoch
+            || self.deferred.contains(spec.name())
+        {
             return false;
         }
         let Some((source, digest)) = self.visible.get(spec.name()) else {
@@ -193,6 +201,8 @@ pub(super) fn prepare_model_catalog(
     }
 
     let mut projection = DiscoveryProjection {
+        catalog_salt: state.catalog_salt.clone(),
+        epoch: state.epoch,
         deferred: BTreeSet::new(),
         visible: BTreeMap::new(),
     };

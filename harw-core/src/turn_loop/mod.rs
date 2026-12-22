@@ -627,7 +627,10 @@ pub async fn gather_context(
     session: &AgentSession,
     ctx: &TurnInputContext,
 ) -> Vec<harw_context::Fragment> {
-    retrieval::gather(session, ctx).await.fragments
+    retrieval::gather(session, ctx, None)
+        .await
+        .map(|gathered| gathered.fragments)
+        .unwrap_or_default()
 }
 
 /// Höchstzahl der Wunsch-Tags, die [`wanted_tags`] aus einem Text liest.
@@ -1059,8 +1062,8 @@ fn extract_thinking_text(reasoning: &OpaqueReasoning) -> Option<String> {
 ///   `"baseline"`. Subsequent non-empty system prompts (if any provider
 ///   returned one and `combined.system_prompt` is already set) would use
 ///   `"extra_<index>"`, but the underlying merge already ignores them.
-/// - Extra `fragments` from each provider use the label
-///   `"fragment_<provider_index>_<fragment_index>"`.
+/// - Fragments honor a provider's stable versioned identity and optional
+///   family member as well as the legacy `fragment_<provider_index>_<fragment_index>`.
 ///
 /// If a label is disabled via [`SessionActivation::disable_instructions`], the
 /// corresponding content is dropped.
@@ -1137,7 +1140,7 @@ async fn load_instructions_inner(
                 result.admit(id, member);
             }
             if !activation.is_instructions_enabled(&label)
-                || id.is_some_and(|id| !activation.is_instructions_enabled(id))
+                || id.is_some_and(|id| !activation.is_instruction_source_enabled(id, member))
             {
                 continue;
             }

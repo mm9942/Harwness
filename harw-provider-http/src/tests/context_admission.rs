@@ -110,6 +110,25 @@ fn legacy_content_requires_explicit_data_admission_across_every_http_serializer(
 }
 
 #[test]
+fn legacy_admission_reserves_the_data_notice_and_frame_before_packing() -> TestResult {
+    let full = request(Some(true), 4096, "framed")?;
+    let bytes = full
+        .data_block
+        .as_ref()
+        .ok_or(TestError::Missing("framed data"))?
+        .len();
+    let short = request(Some(true), bytes - 1, "framed")?;
+    assert!(short.data_block.is_none());
+    assert_eq!(short.context_assembly.omitted_fragment_labels, ["framed"]);
+    assert_eq!(short.context_assembly.estimated_context_bytes, 0);
+    // The estimator rounds an entry up to a multiple of four bytes.
+    let enough = request(Some(true), bytes + 3, "framed")?;
+    assert_eq!(enough.data_block, full.data_block);
+    assert_eq!(enough.context_assembly.estimated_context_bytes, bytes);
+    Ok(())
+}
+
+#[test]
 fn legacy_labels_keep_compatibility_but_malformed_values_fail_closed() -> TestResult {
     let request_with_empty_label = request(Some(true), 4096, "")?;
     assert_eq!(

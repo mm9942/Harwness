@@ -50,7 +50,7 @@
 
 use std::path::PathBuf;
 
-use harw_extension_api::contributors::{ContextProvider, ExtFuture};
+use harw_extension_api::contributors::{ContextOutput, ContextProvider, ExtFuture};
 use harw_extension_api::types::{ContextFragment, TurnInputContext};
 use harw_home::project::ProjectHome;
 
@@ -223,6 +223,11 @@ impl HandoffContextProvider {
 }
 
 impl ContextProvider for HandoffContextProvider {
+    fn context_outputs(&self) -> Option<&'static [ContextOutput]> {
+        const OUTPUTS: &[ContextOutput] = &[ContextOutput::legacy("handoff")];
+        Some(OUTPUTS)
+    }
+
     /// Liefert genau ein Fragment (Label `"handoff"`) mit der zuletzt
     /// geschriebenen Übergabe, oder keines, wenn keine Übergabe existiert.
     ///

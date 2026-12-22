@@ -222,7 +222,8 @@ impl ModelRequest {
     ///
     /// # Errors
     /// A malformed label rejects the entire conversion. Program, ceiling and
-    /// budget failures use the same path as other typed context.
+    /// budget failures use the same path as other typed context. A detail
+    /// projection that still exceeds the framed byte limit fails closed.
     pub fn with_admitted_legacy_context(
         instructions: LoadedInstructions,
         context: Vec<ContextFragment>,
@@ -240,15 +241,34 @@ impl ModelRequest {
                 "invalid legacy context label".to_owned(),
             ));
         }
-        Self::with_context_program(
+        // Every V1 fragment enters the same Data block. Reserve its framing
+        // once in bytes, before converting the entry allowance to cost units.
+        let entry_budget = ContextBudget {
+            max_context_bytes: budget
+                .max_context_bytes
+                .saturating_sub(crate::context_budget::DATA_BLOCK_FRAME_BYTES),
+            ..budget
+        };
+        let request = Self::with_context_program(
             instructions,
             read.fragments,
             history,
             tools,
-            budget,
+            entry_budget,
             program,
             Some(ceiling),
-        )
+        )?;
+        // A reference can be longer than a short Full entry.
+        if request
+            .data_block
+            .as_ref()
+            .is_some_and(|block| block.len() > budget.max_context_bytes)
+        {
+            return Err(ModelError::RequestFailed(
+                "rendered legacy context exceeds the request byte limit".to_owned(),
+            ));
+        }
+        Ok(request)
     }
 
     /// Assemble typed context under the explicitly supplied ceiling, using
