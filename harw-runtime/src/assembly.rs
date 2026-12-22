@@ -131,9 +131,9 @@ pub use personal_uia::persona as personal_persona;
 pub use personal_uia::recall as personal_recall;
 pub use personal_uia::tools as personal_tools;
 pub use personal_uia::{
-    PersonalContextDisclosure, PersonalFileAuthority, PersonalMessageFiles, PersonalTurnAuthority, PersonalTurnCheck, PersonalTurnDisclosure,
-    PersonalTurnFuture, PersonalTurnLease, PersonalTurnMessage, PersonalTurnMeter,
-    PersonalUiaBinding, PersonalUiaComposer,
+    PersonalContextDisclosure, PersonalFileAuthority, PersonalMessageFiles, PersonalTurnAuthority,
+    PersonalTurnCheck, PersonalTurnDisclosure, PersonalTurnFuture, PersonalTurnLease,
+    PersonalTurnMessage, PersonalTurnMeter, PersonalUiaBinding, PersonalUiaComposer,
 };
 
 use crate::approval::ApprovalChain;
@@ -9009,6 +9009,12 @@ impl RuntimeAssembly {
     #[must_use]
     pub const fn spec(&self) -> &RuntimeSpec {
         &self.spec
+    }
+
+    /// Der aufgelöste Home- und Projektkontext dieses Laufs.
+    #[must_use]
+    pub const fn home_context(&self) -> &Arc<harw_home::ResolvedHomeContext> {
+        &self.home_context
     }
 
     /// Das Profil, aus dem **alle** Rechte dieses Laufs folgen.

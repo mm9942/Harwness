@@ -7,7 +7,15 @@
 //! noch dessen Navigationszustand — es lädt und hängt an, sonst nichts.
 //!
 //! # Schlüsseltypen
-//! - [`InputHistoryStore`] — Dateizugriff auf `<harw-home>/input_history`
+//! - [`InputHistoryStore`] — Dateizugriff auf `<harw-home>/input_history`,
+//!   in einem abgeschirmten Projekt auf `input_history` seines Teils
+//!
+//! # Abgeschirmte Projekte
+//! [`InputHistoryStore::for_context`] wählt den Ort nach dem aufgelösten
+//! Projekt-Gedächtnis. Ein abgeschirmtes Projekt liest und schreibt nur die
+//! Historie seines eigenen Teils, nie die des Homes. Vor jedem Zugriff wird der
+//! Teil erneut geprüft; ist er gesperrt oder gelöscht, geschieht nichts, und
+//! sein Verzeichnis entsteht nicht neu. Protokolle nennen den Teil nicht.
 //!
 //! # Format
 //! Eine Zeile je Eintrag, älteste zuerst. Innerhalb eines Eintrags werden
@@ -52,6 +60,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use harw_fsutil::{AtomicWriteOptions, write_atomic};
+use harw_home::{ProjectMemoryContext, ProjectMemoryState, ResolvedHomeContext};
 
 /// Wie oft [`InputHistoryStore::append`] eine inzwischen ersetzte Datei neu
 /// öffnet.
@@ -68,16 +77,34 @@ const MAX_OPEN_ATTEMPTS: u32 = 8;
 /// - `path` (`Option<PathBuf>`): Ziel-Datei, `None` bei unbekanntem Home.
 /// - `cap` (`usize`): wie viele Einträge [`Self::load`] höchstens zurückgibt
 ///   und in der Datei stehen lässt. `0` lässt die Datei unberührt.
-#[derive(Debug, Clone)]
+/// - `part` (`Option<ProjectMemoryContext>`): nur für die Historie eines
+///   abgeschirmten Teils; wird vor jedem Zugriff erneut geprüft.
+#[derive(Clone)]
 pub(crate) struct InputHistoryStore {
     path: Option<PathBuf>,
     cap: usize,
+    part: Option<ProjectMemoryContext>,
+}
+
+// Von Hand, weil Pfad und Kontext einen abgeschirmten Teil nennen würden.
+impl std::fmt::Debug for InputHistoryStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InputHistoryStore")
+            .field("path", &self.path.as_ref().filter(|_| self.part.is_none()))
+            .field("cap", &self.cap)
+            .field("part", &self.part.is_some())
+            .finish()
+    }
 }
 
 impl InputHistoryStore {
     /// Keep a composer's submitted lines in its editor only.
     pub(crate) fn transient(cap: usize) -> Self {
-        Self { path: None, cap }
+        Self {
+            path: None,
+            cap,
+            part: None,
+        }
     }
 
     /// Open history in the home selected by the runtime (including `--home`).
@@ -85,6 +112,58 @@ impl InputHistoryStore {
         Self {
             path: Some(harw_home::paths::input_history_path(home)),
             cap,
+            part: None,
+        }
+    }
+
+    /// Wählt die Historie nach dem aufgelösten Projekt-Gedächtnis.
+    ///
+    /// # Beschreibung
+    /// Ein normales Projekt benutzt die Historie des Homes, ein abgeschirmtes
+    /// nur die seines Teils. Ohne Kontext, gesperrt oder nicht prüfbar bleibt
+    /// die Historie flüchtig: Es gibt keinen Rückfall auf die des Homes.
+    ///
+    /// # Argumente
+    /// - `context` (`Option<&ResolvedHomeContext>`): der Kontext der Montage.
+    /// - `cap` (`usize`): Obergrenze der beim Laden zurückgegebenen Einträge.
+    pub(crate) fn for_context(context: Option<&ResolvedHomeContext>, cap: usize) -> Self {
+        let Some(context) = context else {
+            return Self::transient(cap);
+        };
+        match context.memory.state() {
+            ProjectMemoryState::Ordinary => Self::at_home(&context.home, cap),
+            ProjectMemoryState::Isolated => match context.memory.part_layout() {
+                Some(layout) => Self {
+                    path: Some(layout.input_history),
+                    cap,
+                    part: Some(context.memory.clone()),
+                },
+                None => Self::transient(cap),
+            },
+            ProjectMemoryState::Locked(_) | ProjectMemoryState::Unavailable(_) => {
+                Self::transient(cap)
+            }
+        }
+    }
+
+    // Die Datei, wenn sie jetzt benutzt werden darf.
+    fn usable_path(&self) -> Option<&Path> {
+        if let Some(part) = &self.part
+            && part.recheck().is_err()
+        {
+            tracing::warn!("tui.input_history.part_unavailable");
+            return None;
+        }
+        self.path.as_deref()
+    }
+
+    // Protokolliert einen Dateifehler. Bei einem Teil nur die Fehlerart: Pfad
+    // und Fehlertext würden ihn nennen.
+    fn report(&self, error: &std::io::Error, path: &Path, event: &'static str) {
+        if self.part.is_some() {
+            tracing::warn!(kind = ?error.kind(), "{event}");
+        } else {
+            tracing::warn!(%error, path = %path.display(), "{event}");
         }
     }
 
@@ -108,10 +187,11 @@ impl InputHistoryStore {
             Ok(home) => Self {
                 path: Some(harw_home::paths::input_history_path(&home)),
                 cap,
+                part: None,
             },
             Err(error) => {
                 tracing::warn!(%error, "tui.input_history.home_unavailable");
-                Self { path: None, cap }
+                Self::transient(cap)
             }
         }
     }
@@ -131,14 +211,14 @@ impl InputHistoryStore {
     /// # Rückgabe
     /// Die Einträge in chronologischer Reihenfolge.
     pub(crate) fn load(&self) -> Vec<String> {
-        let Some(path) = self.path.as_ref() else {
+        let Some(path) = self.usable_path() else {
             return Vec::new();
         };
         let raw = match std::fs::read(path) {
             Ok(raw) => raw,
             Err(error) if error.kind() == ErrorKind::NotFound => return Vec::new(),
             Err(error) => {
-                tracing::warn!(%error, path = %path.display(), "tui.input_history.read_failed");
+                self.report(&error, path, "tui.input_history.read_failed");
                 return Vec::new();
             }
         };
@@ -147,7 +227,7 @@ impl InputHistoryStore {
         if surplus > 0
             && let Err(error) = self.compact(path)
         {
-            tracing::warn!(%error, "tui.input_history.compact_failed");
+            self.report(&error, path, "tui.input_history.compact_failed");
         }
         lines
             .into_iter()
@@ -207,7 +287,9 @@ impl InputHistoryStore {
     /// Schreibt den escapten Eintrag als eine Zeile im Anhänge-Modus. Leere
     /// oder rein aus Leerraum bestehende Eingaben werden übersprungen. Ein
     /// Schreibfehler wird protokolliert und sonst ignoriert: die laufende
-    /// Sitzung behält ihre Historie im Speicher.
+    /// Sitzung behält ihre Historie im Speicher. Das Verzeichnis eines
+    /// abgeschirmten Teils wird nie angelegt, denn ein gelöschter Teil darf so
+    /// nicht zurückkommen.
     ///
     /// # Argumente
     /// - `entry` (`&str`): die abgesendete Eingabe im Originaltext.
@@ -220,24 +302,25 @@ impl InputHistoryStore {
         if entry.trim().is_empty() {
             return;
         }
-        let Some(path) = self.path.as_ref() else {
+        let Some(path) = self.usable_path() else {
             return;
         };
-        if let Some(parent) = path.parent()
+        if self.part.is_none()
+            && let Some(parent) = path.parent()
             && let Err(error) = std::fs::create_dir_all(parent)
         {
-            tracing::warn!(%error, path = %parent.display(), "tui.input_history.mkdir_failed");
+            self.report(&error, parent, "tui.input_history.mkdir_failed");
             return;
         }
         match open_for_append(path) {
             Ok(mut file) => {
                 let record = format!("{}\n", encode(entry));
                 if let Err(error) = file.write_all(record.as_bytes()) {
-                    tracing::warn!(%error, path = %path.display(), "tui.input_history.write_failed");
+                    self.report(&error, path, "tui.input_history.write_failed");
                 }
             }
             Err(error) => {
-                tracing::warn!(%error, path = %path.display(), "tui.input_history.open_failed");
+                self.report(&error, path, "tui.input_history.open_failed");
             }
         }
     }
@@ -324,8 +407,14 @@ fn decode(line: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use harw_home::project_registry::{
+        CreateIsolated, PendingOperation, SessionInventory, activate_create, begin_create,
+        begin_delete, prepare_create,
+    };
+    use harw_home::{ProjectRecord, UiaPrincipal};
+
     use super::*;
-    use crate::test_support::{TestResult, ctx};
+    use crate::test_support::{TestError, TestResult, ctx};
 
     #[test]
     fn history_survives_reopening_with_multiline_and_literal_escapes() -> TestResult {
@@ -334,6 +423,7 @@ mod tests {
         let store = InputHistoryStore {
             path: Some(path.clone()),
             cap: 2,
+            part: None,
         };
         store.append("old");
         store.append("first\nsecond \\n");
@@ -342,6 +432,7 @@ mod tests {
         let reopened = InputHistoryStore {
             path: Some(path),
             cap: 2,
+            part: None,
         };
         assert_eq!(reopened.load(), ["first\nsecond \\n", "carriage\rreturn"]);
         Ok(())
@@ -351,6 +442,7 @@ mod tests {
         InputHistoryStore {
             path: Some(path.to_path_buf()),
             cap,
+            part: None,
         }
     }
 
@@ -461,6 +553,115 @@ mod tests {
         let path = directory.path().join("input_history");
         std::fs::write(&path, b"one\nbro\xffken\ntwo\n").map_err(ctx("write history"))?;
         assert_eq!(store(&path, 10).load(), ["one", "bro\u{fffd}ken", "two"]);
+        Ok(())
+    }
+
+    // Ein Home und ein Projektordner, beide unterhalb des Temp-Verzeichnisses.
+    fn world(base: &Path) -> TestResult<(PathBuf, PathBuf)> {
+        let base = std::fs::canonicalize(base).map_err(ctx("test directory"))?;
+        let (home, folder) = (base.join("home"), base.join("work").join("garden"));
+        std::fs::create_dir_all(home.join("profiles/default")).map_err(ctx("home"))?;
+        std::fs::create_dir_all(&folder).map_err(ctx("project folder"))?;
+        Ok((home, folder))
+    }
+
+    fn context(home: &Path, folder: &Path) -> TestResult<ResolvedHomeContext> {
+        let project = harw_home::discover_project(folder, &[]).map_err(ctx("discover"))?;
+        ResolvedHomeContext::new(home, "default".to_owned(), project).map_err(ctx("home context"))
+    }
+
+    fn isolate(home: &Path, folder: &Path) -> TestResult<ProjectRecord> {
+        let request = CreateIsolated {
+            folder: folder.to_path_buf(),
+            name: "Garden".to_owned(),
+            request_id: "request-1".to_owned(),
+            principal: UiaPrincipal::profile_root("default").map_err(ctx("principal"))?,
+            read_general: false,
+            include_unknown_origin: false,
+            read_projects: false,
+            released: false,
+            part_base: home.join("profiles/default"),
+        };
+        let record = begin_create(home, &request, &SessionInventory::complete(Vec::new()))
+            .map_err(ctx("begin create"))?;
+        let Some(PendingOperation::Create { operation, .. }) = &record.pending else {
+            return Err(TestError::Missing("open creation"));
+        };
+        prepare_create(home, &record.id, operation).map_err(ctx("prepare create"))?;
+        activate_create(home, &record.id, operation).map_err(ctx("activate create"))
+    }
+
+    #[test]
+    fn an_ordinary_project_uses_the_history_of_the_home() -> TestResult {
+        let directory = tempfile::tempdir().map_err(ctx("test directory"))?;
+        let (home, folder) = world(directory.path())?;
+        let ordinary = InputHistoryStore::for_context(Some(&context(&home, &folder)?), 10);
+        ordinary.append("shared");
+        assert_eq!(InputHistoryStore::at_home(&home, 10).load(), ["shared"]);
+
+        // Ohne Kontext gibt es keinen Rückfall auf die Datei des Homes.
+        let unknown = InputHistoryStore::for_context(None, 10);
+        unknown.append("lost");
+        assert!(unknown.load().is_empty());
+        assert_eq!(ordinary.load(), ["shared"]);
+        Ok(())
+    }
+
+    #[test]
+    fn an_isolated_project_keeps_its_history_in_its_part() -> TestResult {
+        let directory = tempfile::tempdir().map_err(ctx("test directory"))?;
+        let (home, folder) = world(directory.path())?;
+        let shared = InputHistoryStore::at_home(&home, 10);
+        shared.append("shared");
+        isolate(&home, &folder)?;
+        let context = context(&home, &folder)?;
+        let part = InputHistoryStore::for_context(Some(&context), 1);
+        assert!(part.load().is_empty());
+        part.append("first secret");
+        part.append("secret");
+        assert_eq!(part.load(), ["secret"]);
+        assert_eq!(shared.load(), ["shared"]);
+        let layout = context.memory.part_layout();
+        let layout = layout.ok_or(TestError::Missing("part"))?;
+        let raw = std::fs::read_to_string(&layout.input_history).map_err(ctx("part history"))?;
+        assert_eq!(raw, "secret\n");
+        let shown = format!("{part:?}");
+        assert!(!shown.contains("project-parts"), "{shown}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_deleted_part_is_neither_read_nor_created_again() -> TestResult {
+        let directory = tempfile::tempdir().map_err(ctx("test directory"))?;
+        let (home, folder) = world(directory.path())?;
+        let record = isolate(&home, &folder)?;
+        let context = context(&home, &folder)?;
+        let part = InputHistoryStore::for_context(Some(&context), 10);
+        part.append("secret");
+        let layout = context.memory.part_layout();
+        let root = layout.ok_or(TestError::Missing("part"))?.root;
+
+        // Nur das Verzeichnis fehlt: Es entsteht nicht durch eine Eingabe neu.
+        let aside = root.with_extension("aside");
+        std::fs::rename(&root, &aside).map_err(ctx("move part"))?;
+        part.append("again");
+        assert!(part.load().is_empty() && !root.exists());
+        std::fs::rename(&aside, &root).map_err(ctx("restore part"))?;
+
+        begin_delete(
+            &home,
+            &record.id,
+            &UiaPrincipal::profile_root("default").map_err(ctx("principal"))?,
+            record.revision,
+            &record.name,
+            false,
+        )
+        .map_err(ctx("begin delete"))?;
+        part.append("late");
+        assert!(part.load().is_empty());
+        let raw = std::fs::read_to_string(root.join("input_history")).map_err(ctx("history"))?;
+        assert_eq!(raw, "secret\n");
+        assert!(InputHistoryStore::at_home(&home, 10).load().is_empty());
         Ok(())
     }
 }

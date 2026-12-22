@@ -94,6 +94,10 @@ const CATALOG_SOURCES: &[(&str, &str)] = &[
         include_str!("locales/assistant/uia_memory_grants.json"),
     ),
     (
+        "project_memory",
+        include_str!("locales/project_memory.json"),
+    ),
+    (
         "uia_memory_settings",
         include_str!("locales/assistant/uia_memory_settings.json"),
     ),

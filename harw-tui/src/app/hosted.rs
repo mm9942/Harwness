@@ -4,6 +4,7 @@ pub(crate) mod agents;
 pub(crate) mod attachments;
 mod plan;
 mod plan_status;
+pub(crate) mod projects;
 mod question;
 pub(crate) mod session_commands;
 pub(crate) mod stepup;
@@ -325,6 +326,8 @@ struct View {
     local_access: Option<Arc<dyn access_prompt::AccessSource>>,
     /// The current connection offers the requests.
     wire_access: bool,
+    /// Projects and their memory settings.
+    projects: projects::Projects,
     /// Drafts refused while a worker switch is pending. The switch replaces
     /// both the composer and the transcript, so they are placed afterwards.
     refused: Vec<(AttachmentRef, String)>,
@@ -373,6 +376,7 @@ impl View {
             access: AccessPrompt::default(),
             local_access: None,
             wire_access: false,
+            projects: projects::Projects::default(),
             refused: Vec::new(),
         }
     }
@@ -441,6 +445,7 @@ impl View {
             ));
         }
         title.push_str(&self.attachments.title(app.language));
+        title.push_str(&self.projects.title(app.language));
         app.session_ui.title_override = Some(title);
     }
 
@@ -472,6 +477,10 @@ impl View {
                 self.wire_access = source.is_some();
                 let source = source.or_else(|| self.local_access.clone());
                 self.access.mount(app, source);
+            }
+            DriverEvent::Projects(visit, port) if visit.same(&self.visit) => {
+                self.projects.mount(app, port);
+                self.refresh_title(app);
             }
             DriverEvent::Notice(text) => Self::notice(app, &text),
             DriverEvent::PlanStatus(ticket, snapshot) => self.receive_status(&ticket, snapshot),
@@ -800,10 +809,12 @@ impl View {
         self.close_stepup(app, None);
         self.access.step_aside(app);
         let access = std::mem::take(&mut self.access);
+        let projects = std::mem::take(&mut self.projects).in_flight();
         // The local requests stay behind: they belong to this machine, not to
         // the server that is shown from now on.
         *self = Self::new(source_label(source.as_ref()), visit);
         self.access = access;
+        self.projects = projects;
         self.attachments = attachments::Attachments::at(root);
         #[cfg(any(
             feature = "onion-dod",
@@ -1132,6 +1143,9 @@ impl View {
         if let Some(redraw) = self.access.event(app, &event, input_time) {
             return redraw;
         }
+        if let Some(redraw) = self.projects_event(app, &event, input_time, driver) {
+            return redraw;
+        }
         if let Some(redraw) = scroll_routing::route_scroll_input(app, &event) {
             return redraw;
         }
@@ -1243,6 +1257,7 @@ impl View {
                 self.approval_shown = None;
                 self.stepup_resized();
                 self.access.resized();
+                self.projects_resized();
                 app.viewport.full_redraw.set(true);
                 app.refresh_cell_aspect();
                 true
@@ -1292,6 +1307,9 @@ impl View {
             "/help" => {
                 Self::notice(app, HOSTED_HELP);
                 Self::notice(app, SERVER_VISIBILITY);
+                if let Some(help) = self.projects.help(app.language) {
+                    Self::notice(app, help);
+                }
                 return false;
             }
             "/dod" => {
@@ -1359,6 +1377,10 @@ impl View {
             }
             "/export" => {
                 self.export_command(app, driver, arg.as_deref().unwrap_or_default());
+                return false;
+            }
+            "/project" if self.projects.offered() => {
+                self.project_command(app, arg.as_deref().unwrap_or_default());
                 return false;
             }
             "/sessions" => Action::Discover,
@@ -1729,6 +1751,7 @@ impl View {
         }
         self.stepup_drawn();
         self.access.did_draw();
+        self.projects_drawn();
         if !self.switching {
             self.input_after.get_or_insert_with(Instant::now);
         }
@@ -1833,6 +1856,7 @@ impl View {
             redraw = true;
         }
         redraw |= self.poll_access(app);
+        redraw |= self.projects_tick(app);
         self.sync_spinner(spinner);
         if self.active.is_some()
             || self.rate_limit.is_some()

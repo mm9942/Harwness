@@ -1,11 +1,16 @@
-//! Bausteine der Statuszeile: Modus/Freigabe und aktives Modell.
+//! Bausteine der Statuszeile: Modus/Freigabe, aktives Modell und die Kennung
+//! des Projekt-Gedächtnisses ([`MemoryMark`]).
 //!
 //! Reine Textfunktionen ohne Zustand; `app.rs` setzt die Segmente zur
 //! eigentlichen Statuszeile zusammen.
 
-use crate::i18n::{tr, tr_args};
+use crate::i18n::{tr, tr_args, tr_args_for, tr_for};
+use crate::sanitize::sanitize_inline;
+use harw_config::UiLanguage;
 use harw_core::InteractionMode;
 use harw_extension_api::approval_mode::ApprovalMode;
+use harw_home::{ProjectMemoryContext, UnavailableReason};
+use harw_protocol::project_memory::{ProjectMemoryBadge, ProjectMemoryState};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -309,6 +314,206 @@ pub(crate) fn fit_segments(segments: &[StatusSegment], width: usize) -> String {
             Some(index) => levels[index] += 1,
             None => return fit_width(&text, width),
         }
+    }
+}
+
+/// Kennung eines Gedächtnisses, das nicht das normale ist.
+///
+/// # Beschreibung
+/// Entsteht nur aus einer ausdrücklichen Aussage: aus der Marke des Hosts oder
+/// aus dem aufgelösten lokalen Kontext. Fehlt die Marke, gibt es keine Kennung;
+/// aus dem Fehlen folgt weder „normal" noch „abgeschirmt".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MemoryMark {
+    /// `None`: normales Gedächtnis, nur [`Self::learned_in`] ist zu zeigen.
+    state: Option<MarkState>,
+    /// Leserechte (allgemeines Gedächtnis, andere Projekte). `None`: unbekannt,
+    /// nicht „aus".
+    reads: Option<(bool, bool)>,
+    learned_in: Option<String>,
+}
+
+/// Zustand einer [`MemoryMark`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MarkState {
+    Isolated,
+    Locked,
+    Deleting,
+    Deleted,
+    Unavailable,
+    Unknown,
+}
+
+impl MemoryMark {
+    /// Kennung aus der Aussage des Hosts; `None` für ein normales Gedächtnis,
+    /// dessen neues Wissen auch dort bleibt.
+    pub(crate) fn from_badge(badge: &ProjectMemoryBadge) -> Option<Self> {
+        let state = match badge.state {
+            ProjectMemoryState::Ordinary => None,
+            ProjectMemoryState::Isolated => Some(MarkState::Isolated),
+            ProjectMemoryState::Locked => Some(MarkState::Locked),
+            ProjectMemoryState::Deleting => Some(MarkState::Deleting),
+            ProjectMemoryState::Deleted => Some(MarkState::Deleted),
+            ProjectMemoryState::Unavailable => Some(MarkState::Unavailable),
+            ProjectMemoryState::Unknown => Some(MarkState::Unknown),
+        };
+        let learned_in = badge
+            .learned_in
+            .as_ref()
+            .map(|project| sanitize_inline(&project.label));
+        if state.is_none() && learned_in.is_none() {
+            return None;
+        }
+        Some(Self {
+            state,
+            reads: badge
+                .settings
+                .map(|settings| (settings.read_general, settings.read_projects)),
+            learned_in,
+        })
+    }
+
+    /// Kennung des lokal aufgelösten Projekts; `None` für ein normales.
+    pub(crate) fn from_context(context: &ProjectMemoryContext) -> Option<Self> {
+        let (state, reads) = match context.state() {
+            harw_home::ProjectMemoryState::Ordinary => return None,
+            harw_home::ProjectMemoryState::Isolated => {
+                let reads = context.reads();
+                let projects = reads.project_entries || !reads.sources.is_empty();
+                (MarkState::Isolated, Some((reads.general, projects)))
+            }
+            harw_home::ProjectMemoryState::Locked(_) => (MarkState::Locked, None),
+            harw_home::ProjectMemoryState::Unavailable(UnavailableReason::PartDeleting) => {
+                (MarkState::Deleting, None)
+            }
+            harw_home::ProjectMemoryState::Unavailable(UnavailableReason::PartDeleted) => {
+                (MarkState::Deleted, None)
+            }
+            harw_home::ProjectMemoryState::Unavailable(_) => (MarkState::Unavailable, None),
+        };
+        Some(Self {
+            state: Some(state),
+            reads,
+            learned_in: None,
+        })
+    }
+
+    /// Einzeiliger Text in `language`, Teile mit ` · ` getrennt.
+    pub(crate) fn text(&self, language: UiLanguage) -> String {
+        let say = |key: &str, english: &'static str| tr_for(language, key, english).to_owned();
+        let mut parts = Vec::new();
+        if let Some(state) = self.state {
+            parts.push(match state {
+                MarkState::Isolated => say("project_memory.mark_isolated", "Isolated memory"),
+                MarkState::Locked => say("project_memory.mark_locked", "Folder locked"),
+                MarkState::Deleting => {
+                    say("project_memory.mark_deleting", "Memory is being deleted")
+                }
+                MarkState::Deleted => say("project_memory.mark_deleted", "Memory deleted"),
+                MarkState::Unavailable => {
+                    say("project_memory.mark_unavailable", "Memory unavailable")
+                }
+                MarkState::Unknown => say("project_memory.mark_unknown", "Memory state unknown"),
+            });
+        }
+        if self.state == Some(MarkState::Isolated) {
+            parts.push(match self.reads {
+                None => say("project_memory.mark_reads_unknown", "Read access unknown"),
+                Some((false, false)) => {
+                    say("project_memory.mark_reads_own", "Reads: only this project")
+                }
+                Some((true, false)) => {
+                    say("project_memory.mark_reads_general", "Reads: general memory")
+                }
+                Some((false, true)) => say(
+                    "project_memory.mark_reads_projects",
+                    "Reads: other projects",
+                ),
+                Some((true, true)) => say(
+                    "project_memory.mark_reads_both",
+                    "Reads: general memory and other projects",
+                ),
+            });
+        }
+        if let Some(project) = &self.learned_in {
+            parts.push(tr_args_for(
+                language,
+                "project_memory.mark_learned_in",
+                "Learned here belongs to: {project}",
+                &[("project", project)],
+            ));
+        }
+        parts.join(" · ")
+    }
+}
+
+#[cfg(test)]
+mod memory_mark_tests {
+    use harw_protocol::project_memory::{ProjectMemoryName, ProjectMemorySettings};
+
+    use super::*;
+
+    fn badge(state: ProjectMemoryState) -> ProjectMemoryBadge {
+        ProjectMemoryBadge {
+            state,
+            project_id: None,
+            part_id: None,
+            settings: None,
+            learned_in: None,
+        }
+    }
+
+    fn text(badge: &ProjectMemoryBadge) -> Option<String> {
+        MemoryMark::from_badge(badge).map(|mark| mark.text(UiLanguage::English))
+    }
+
+    #[test]
+    fn an_isolated_project_names_what_it_reads() {
+        let mut isolated = badge(ProjectMemoryState::Isolated);
+        // Ohne Angabe sind die Rechte unbekannt, nicht aus.
+        assert_eq!(
+            text(&isolated).as_deref(),
+            Some("Isolated memory · Read access unknown")
+        );
+        for (read_general, read_projects, reads) in [
+            (false, false, "Reads: only this project"),
+            (true, false, "Reads: general memory"),
+            (false, true, "Reads: other projects"),
+            (true, true, "Reads: general memory and other projects"),
+        ] {
+            isolated.settings = Some(ProjectMemorySettings {
+                read_general,
+                include_unknown_origin: false,
+                read_projects,
+                released: false,
+            });
+            assert_eq!(text(&isolated), Some(format!("Isolated memory · {reads}")));
+        }
+    }
+
+    #[test]
+    fn other_states_are_named_and_normal_memory_has_no_mark() {
+        for (state, expected) in [
+            (ProjectMemoryState::Ordinary, None),
+            (ProjectMemoryState::Locked, Some("Folder locked")),
+            (
+                ProjectMemoryState::Deleting,
+                Some("Memory is being deleted"),
+            ),
+            (ProjectMemoryState::Deleted, Some("Memory deleted")),
+            (ProjectMemoryState::Unavailable, Some("Memory unavailable")),
+            (ProjectMemoryState::Unknown, Some("Memory state unknown")),
+        ] {
+            assert_eq!(text(&badge(state)).as_deref(), expected);
+        }
+        let mut elsewhere = badge(ProjectMemoryState::Ordinary);
+        elsewhere.learned_in = Some(ProjectMemoryName {
+            project_key: "garden".to_owned(),
+            label: "Garden\u{1b}[31m".to_owned(),
+        });
+        let shown = text(&elsewhere).unwrap_or_default();
+        assert!(shown.starts_with("Learned here belongs to: Garden"));
+        assert!(!shown.contains('\u{1b}'));
     }
 }
 

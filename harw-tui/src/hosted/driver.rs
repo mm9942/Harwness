@@ -17,7 +17,7 @@ use harw_protocol::session_wire::{
     AgentsListParams, ApprovalRespondParams, AttachAck, AttachParams, CatalogGetParams,
     CatalogLive, ClientCaps, CommandEffect, CommandEntry, CommandRunParams, CommandRunResult,
     CommandsListParams, ConfigEntry, ConfigGetParams, ConfigResetParams, ConfigSetParams,
-    CreateParams, DEFAULT_TAIL_ITEMS, DISPLAYED_FORK_MAX_ROWS, DisplayedForkRoleV1,
+    CreateInParams, CreateParams, DEFAULT_TAIL_ITEMS, DISPLAYED_FORK_MAX_ROWS, DisplayedForkRoleV1,
     DisplayedForkRowV1, DisplayedForkV1, ForkFrom, HelloAck, HelloParams, HistoryParams,
     HostedState, InterruptParams, MAX_COMMAND_LINE_BYTES, ProjectsParams, RenameParams,
     RespondResult, SESSION_WIRE_MINOR, SessionSummary, SetEffortParams, SetModeParams,
@@ -39,6 +39,7 @@ use crate::app::hosted::agents::AgentsAnswer;
 use crate::app::hosted::attachments::{
     Outcome, SaveTarget, ShownAttachment, StepResult, Transfer, TransferNote,
 };
+use crate::app::hosted::projects::ProjectPort;
 use crate::app::hosted::session_commands::SessionNote;
 use crate::app::hosted::stepup::{ControlNote, SettingsRequest};
 use crate::export::{PageStep, TranscriptFault, TranscriptPages};
@@ -117,6 +118,8 @@ pub(crate) enum Action {
     Review(String),
     Attach(SessionRef),
     New(Option<String>),
+    /// Open the first chat of a project, by the key the server returned.
+    ProjectChat(String, Option<SessionId>),
     Submit(AttachmentRef, Cursor, String),
     /// Upload the files first, then submit the text with them once.
     SubmitFiles(AttachmentRef, Cursor, String, Vec<OpenedMention>),
@@ -194,6 +197,8 @@ pub(crate) enum DriverEvent {
     Control(ControlNote),
     /// This server began or stopped to offer the requests for device access.
     Access(Visit, Option<Arc<dyn AccessSource>>),
+    /// This server began or stopped to offer project memory.
+    Projects(Visit, Option<Arc<ProjectPort>>),
 }
 
 pub(crate) struct Driver {
@@ -501,6 +506,8 @@ struct RemoteSessionOps {
     access: Arc<AccessPort>,
     /// What the View was told last about [`Self::access`].
     access_offered: bool,
+    projects: Arc<ProjectPort>,
+    projects_offered: bool,
     keys: IdempotencyKeys,
     initial: Option<String>,
     attempts: u32,
@@ -523,6 +530,8 @@ impl RemoteSessionOps {
         Self {
             access: AccessPort::new(source.clone()),
             access_offered: false,
+            projects: ProjectPort::new(source.clone()),
+            projects_offered: false,
             source,
             scope,
             updates,
@@ -727,6 +736,7 @@ impl RemoteSessionOps {
         self.connection = None;
         self.successor = None;
         self.access.set(None);
+        self.projects.set(None);
     }
 
     /// Sends requests for device access through the current connection, if its
@@ -741,6 +751,11 @@ impl RemoteSessionOps {
                 .then(|| Arc::clone(&connection.port))
         });
         self.access.set(port);
+        let projects = self.connection.as_ref().and_then(|connection| {
+            harw_protocol::project_memory::negotiated(&connection.hello)
+                .then(|| Arc::clone(&connection.port))
+        });
+        self.projects.set(projects);
     }
 
     /// Tells the View only about a change. The source itself survives a lost
@@ -751,6 +766,13 @@ impl RemoteSessionOps {
             self.access_offered = offered;
             let source = offered.then(|| Arc::clone(&self.access) as Arc<dyn AccessSource>);
             self.emit(DriverEvent::Access(self.scope.clone(), source))
+                .await;
+        }
+        let offered = self.projects.offered();
+        if offered != self.projects_offered {
+            self.projects_offered = offered;
+            let port = offered.then(|| Arc::clone(&self.projects));
+            self.emit(DriverEvent::Projects(self.scope.clone(), port))
                 .await;
         }
     }
@@ -1789,6 +1811,8 @@ impl RemoteSessionOps {
         self.disconnect();
         self.access = AccessPort::new(source.clone());
         self.access_offered = false;
+        self.projects = ProjectPort::new(source.clone());
+        self.projects_offered = false;
         self.source = source;
         self.scope = Visit::new();
         self.initial = None;
@@ -1854,6 +1878,44 @@ impl RemoteSessionOps {
                     self.notice(format!(
                         "Created session {}. Use /sessions to open it after connection recovery.",
                         row.session_id.as_str()
+                    ))
+                    .await;
+                    return Err(error);
+                }
+            }
+            Action::ProjectChat(project_key, session) => {
+                let session = match session {
+                    Some(session) => session,
+                    None => {
+                        if !self
+                            .connection
+                            .as_ref()
+                            .is_some_and(|connection| connection.hello.granted.steer)
+                        {
+                            return Err(PortError::Denied(
+                                "the host did not grant session creation".into(),
+                            ));
+                        }
+                        let id = self.keys.next_key();
+                        self.mutation(&id, "Create", None, || {
+                            port.create_in(CreateInParams {
+                                project_key,
+                                title: None,
+                            })
+                        })
+                        .await?
+                        .session_id
+                    }
+                };
+                let reference = self.reference(session.clone());
+                let running = self.transfer.take();
+                self.end_reading().await;
+                let opened = self.open(reference, false, None).await;
+                self.release(running, TransferNote::Cancelled).await;
+                if let Err(error) = opened {
+                    self.notice(format!(
+                        "Created session {}. Use /sessions to open it after connection recovery.",
+                        session.as_str()
                     ))
                     .await;
                     return Err(error);

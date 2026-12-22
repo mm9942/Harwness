@@ -46,6 +46,7 @@ pub fn chat_features() -> Vec<String> {
         features::AGENT_GRAPH_V1,
         features::MANAGE,
         features::EXACT_TURN_INTERRUPT_V1,
+        features::PROJECT_MEMORY_V1,
         harw_protocol::device_access::FEATURE,
     ]
     .into_iter()

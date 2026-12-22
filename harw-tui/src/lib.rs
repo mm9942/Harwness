@@ -90,6 +90,7 @@ pub mod permissions_view;
 // Runde 5, Teil F: Plan-Freigabe (`plan.exit`), Plan-Vorschlag (`plan.enter`), `/plan …`.
 pub(crate) mod plan_dialog;
 pub(crate) mod process_tree;
+pub(crate) mod project_memory_view;
 // Runde 5, Teil P: Goal-Marke der Statuszeile und Goal-/Schritt-Verlaufszeilen.
 pub(crate) mod goal_marker;
 // PL-97 R1: Renderer der Reasoning-Zellen (Kopfzeile + Markdown-Körper).

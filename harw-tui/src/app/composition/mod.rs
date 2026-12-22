@@ -36,6 +36,7 @@ impl ChatApp {
     #[must_use]
     pub fn new(adapters: Vec<CommandAdapter>, sandbox: SandboxSpec, session_id: SessionId) -> Self {
         Self::with_memory(adapters, sandbox, session_id, None)
+            .with_input_history(InputHistoryStore::open(INPUT_HISTORY_CAP))
     }
 
     /// Wie [`Self::new`], zusätzlich mit Memory-Backend.
@@ -66,17 +67,10 @@ impl ChatApp {
         session_id: SessionId,
         memory: Option<Arc<dyn harw_memory::Memory>>,
     ) -> Self {
-        // Die persistente Historie wird beim Erzeugen in den Editor gespielt,
-        // damit die Pfeiltasten sofort auch Eingaben früherer Sitzungen finden.
-        let input_history = if sandbox.is_some() {
-            InputHistoryStore::open(INPUT_HISTORY_CAP)
-        } else {
-            InputHistoryStore::transient(INPUT_HISTORY_CAP)
-        };
-        let mut input = InputEditor::new();
-        for entry in input_history.load() {
-            input.push_history(entry);
-        }
+        // Die gespeicherte Historie kommt erst mit dem Projekt dazu. Ein Projekt
+        // mit eigenem Gedächtnis liest die gemeinsame Datei nie.
+        let input_history = InputHistoryStore::transient(INPUT_HISTORY_CAP);
+        let input = InputEditor::new();
 
         Self {
             conversation: ConversationUi {
@@ -156,6 +150,7 @@ impl ChatApp {
             },
             session_ui: SessionUi {
                 title_override: None,
+                memory_mark: None,
                 model_switch_allowlist: None,
                 total_usage: TokenUsage::default(),
                 active_mode: InteractionMode::default(),
@@ -276,15 +271,21 @@ impl ChatApp {
         self.interaction.key_bindings = bindings;
     }
 
-    /// Rebinds persistent input history to the runtime-selected Harw home.
-    ///
-    /// `ChatApp::new` has a standalone fallback for tests and embedders. The
-    /// composition root calls this builder before the event loop starts, so
-    /// replacing the editor's initially loaded fallback history is safe and
-    /// makes an explicit `--home` authoritative for both reads and writes.
+    /// Binds the persistent input history and the memory mark to the project of
+    /// this run. The composition root calls it before the event loop starts.
     #[must_use]
-    pub(crate) fn with_home(mut self, home: &std::path::Path) -> Self {
-        let input_history = InputHistoryStore::at_home(home, INPUT_HISTORY_CAP);
+    pub(crate) fn with_home_context(mut self, context: &harw_home::ResolvedHomeContext) -> Self {
+        self.session_ui.memory_mark = crate::status_line::MemoryMark::from_context(&context.memory);
+        self.with_input_history(InputHistoryStore::for_context(
+            Some(context),
+            INPUT_HISTORY_CAP,
+        ))
+    }
+
+    /// `ChatApp::new` uses the shared file as a fallback for tests and
+    /// embedders.
+    #[must_use]
+    fn with_input_history(mut self, input_history: InputHistoryStore) -> Self {
         let mut input = InputEditor::new();
         for entry in input_history.load() {
             input.push_history(entry);

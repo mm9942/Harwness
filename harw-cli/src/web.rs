@@ -159,6 +159,7 @@
 #[cfg(all(target_os = "linux", feature = "onion"))]
 pub(crate) mod assistant;
 mod host_link;
+mod projects;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -386,8 +387,13 @@ pub(crate) fn serve_web(
         Some(Arc::new(assistant::Bridge::new(home.clone())));
     #[cfg(not(all(target_os = "linux", feature = "onion")))]
     let bridge: Option<Arc<dyn harw_web::assistant::BrowserAssistant>> = None;
-    let host_link = host_link::HostLink::for_home(&home, &cwd)
-        .map(|link| -> Arc<dyn SessionHostLink> { Arc::new(link) });
+    let link = host_link::HostLink::for_home(&home, &cwd);
+    let projects = link
+        .clone()
+        .map(|link| -> Arc<dyn harw_web::projects::BrowserProjects> {
+            Arc::new(projects::Projects::new(link))
+        });
+    let host_link = link.map(|link| -> Arc<dyn SessionHostLink> { Arc::new(link) });
     let factory_assembly = Arc::clone(&assembly);
     let context_factory: Arc<harw_web::server::WebContextFactory> =
         Arc::new(move |peer: &PeerCredentials, tier: PermissionTier| {
@@ -399,6 +405,7 @@ pub(crate) fn serve_web(
                 tier,
                 bridge.clone(),
                 host_link.clone(),
+                projects.clone(),
             )
         });
 
@@ -801,6 +808,7 @@ fn apply_system_socket_permissions(path: &Path, gid: Option<u32>) -> Result<(), 
 /// - `bridge`: Brücke zum persönlichen Assistenten, falls eingebaut.
 /// - `host_link`: Verbindung zum Sitzungs-Host. Jeder Peer bekommt sie; wer
 ///   sie benutzen darf, entscheiden die Operationen.
+/// - `projects`: Projekte des Sitzungs-Hosts; nur der Besitzer erreicht sie.
 ///
 /// # Returns
 /// Einen frischen [`OpContext`] mit neuer [`SessionId`]/[`TurnId`].
@@ -815,6 +823,7 @@ fn web_context_for(
     tier: PermissionTier,
     bridge: Option<Arc<dyn harw_web::assistant::BrowserAssistant>>,
     host_link: Option<Arc<dyn SessionHostLink>>,
+    projects: Option<Arc<dyn harw_web::projects::BrowserProjects>>,
 ) -> OpContext {
     let mut services = assembly.services().service_map(ServiceSurface::Web);
     if let Some(bridge) = bridge {
@@ -822,6 +831,9 @@ fn web_context_for(
     }
     if let Some(host_link) = host_link {
         services.insert(host_link);
+    }
+    if let Some(projects) = projects {
+        services.insert(harw_web::projects::ProjectsHttp::new(projects));
     }
     // Only the packaged service's own history; never a store in the harw home.
     #[cfg(target_os = "linux")]
@@ -941,6 +953,7 @@ mod tests {
             PermissionTier::Owner,
             None,
             None,
+            None,
         );
 
         assert!(ctx.service::<Arc<dyn SessionHostLink>>().is_none());
@@ -973,6 +986,7 @@ mod tests {
             &approver,
             peer,
             PermissionTier::Observer,
+            None,
             None,
             None,
         );
@@ -1009,6 +1023,7 @@ mod tests {
             PermissionTier::Owner,
             None,
             Some(link),
+            None,
         );
 
         assert!(ctx.service::<Arc<dyn SessionHostLink>>().is_some());

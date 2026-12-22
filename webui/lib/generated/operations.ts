@@ -93,6 +93,8 @@ export const WEB_ROUTES: readonly WebRouteDescriptor[] = [
   { operation: "permissions", path: "/api/permissions", method: "POST", permission: "Operator", approval: "Always" },
   // Plan verwalten: anlegen, Knoten pflegen, Wellen und Bereitschaft lesen, abgleichen.
   { operation: "plan", path: "/api/plan", method: "POST", permission: "Operator", approval: "Always" },
+  // Zeigt Projekte und ihr Gedächtnis und ändert sie nach einer Bestätigung.
+  { operation: "project.client", path: "/api/projects", method: "POST", permission: "Owner", approval: "None" },
   // Listet alle laufenden Jobs und Kindprozesse.
   { operation: "ps", path: "/api/ps", method: "GET", permission: "Observer", approval: "None" },
   // Recherchiert eine allgemeine Frage (Technik, Markt, Dokumente) über einen read-only Kindagenten.

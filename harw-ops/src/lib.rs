@@ -14,7 +14,7 @@
 //!   registriert (z. B. via `inventory::submit!` durch Extension-Crate).
 //!
 //! # Op-Set
-//! **Grundausstattung** ([`register_all`], 65 Ops): `help`, `status`, `settings`, `proactive`, `quit`,
+//! **Grundausstattung** ([`register_all`], 66 Ops): `help`, `status`, `settings`, `proactive`, `quit`,
 //! `new`, `work`, `work.result`, `ps`, `attach`, `stop`, `diff`, `agent`, `skills`, `plugins`,
 //! `model`, `provider`, `uia-model`, `uia-provider`, `permissions`, `compact`, `budget`,
 //! `memory`, `effort`, `mode`, `context-proposal`, `approval.pending`,
@@ -273,6 +273,7 @@ pub mod plan;
 pub(crate) mod plan_catalog;
 pub mod plugins;
 pub(crate) mod project_memory;
+mod projects;
 pub mod provider;
 pub mod ps;
 pub mod quit;
@@ -365,7 +366,7 @@ macro_rules! register_ops {
 ///
 /// let mut registry = OperationRegistry::new();
 /// harw_ops::register_all(&mut registry);
-/// assert_eq!(registry.len(), 65);
+/// assert_eq!(registry.len(), 66);
 /// assert!(registry.find_by_name("settings").is_some());
 /// assert!(registry.find_by_name("proactive").is_some());
 /// assert!(registry.find_by_name("tool.describe").is_some());
@@ -465,6 +466,7 @@ register_ops! {
         Arc::new(security::SecuritySamplesListOperation),
         Arc::new(security::SecurityVerdictsListOperation),
         Arc::new(assistant::AssistantClientOperation),
+        Arc::new(projects::ProjectClientOperation),
         // Slice B4 (Contract §2 A8): Sitzungs-/Oberflächen-Steuerung wie
         // `mode`/`context-proposal` oben — Grundausstattung, nicht hinter
         // dem `[tools.plan]`-Gate.
@@ -774,6 +776,12 @@ mod tests {
             WebMethod::Post,
             ApprovalPolicy::None,
         ),
+        (
+            "project.client",
+            "/api/projects",
+            WebMethod::Post,
+            ApprovalPolicy::None,
+        ),
         ("help", "/api/help", WebMethod::Get, ApprovalPolicy::None),
         (
             "status",
@@ -985,6 +993,7 @@ mod tests {
                     // Rumpf. Der Web-Server reicht keine Query-Parameter durch.
                     | "agents.graph"
                     | "assistant.client"
+                    | "project.client"
                     | "permissions"
                     | "analyze"
                     | "work_driver.enqueue"
@@ -1035,6 +1044,7 @@ mod tests {
             ("security.samples.list", PermissionTier::Operator),
             ("security.verdicts.list", PermissionTier::Operator),
             ("assistant.client", PermissionTier::Operator),
+            ("project.client", PermissionTier::Owner),
             ("work_driver.enqueue", PermissionTier::Operator),
             ("work_driver.status", PermissionTier::Observer),
             ("work_driver.stop", PermissionTier::Operator),
@@ -1111,7 +1121,7 @@ mod tests {
         let mut reg = OperationRegistry::new();
         register_all(&mut reg);
         assert_eq!(reg.len(), super::BASE_OP_COUNT);
-        assert_eq!(reg.len(), 65);
+        assert_eq!(reg.len(), 66);
         for name in [
             "settings",
             "proactive",

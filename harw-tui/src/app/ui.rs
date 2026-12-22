@@ -227,6 +227,8 @@ pub(crate) struct SessionUi {
     /// Kurz-Digest des kompilierten Agenten). `None` zeigt keinen
     /// zusätzlichen Titel. Siehe [`ChatApp::with_title_override`].
     pub(super) title_override: Option<String>,
+    /// Memory of an isolated or locked project; None makes no statement.
+    pub(super) memory_mark: Option<crate::status_line::MemoryMark>,
     /// R10 Welle 3B: erlaubte `/model switch`-Ziele (`provider`, `model`),
     /// wenn `Some` — ein Ziel außerhalb der Liste wird abgelehnt, statt
     /// dispatcht zu werden. `None` lässt `/model switch` uneingeschränkt.

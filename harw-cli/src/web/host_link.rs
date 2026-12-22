@@ -12,7 +12,9 @@
 //! der Host nimmt nur wenige zugleich an, und solange dieser Server an einem
 //! Chat hängt, erscheint er dort als anwesend. Die UID der Gegenstelle wird
 //! geprüft, bevor ein Byte geschrieben ist. Verlangt wird nur das Leserecht,
-//! für eine Antwort zusätzlich `approve`, nie Steuern oder Verwalten.
+//! für eine Antwort zusätzlich `approve`, für Projekte (`super::projects`)
+//! zusätzlich `steer`, nie Verwalten. Für Projekte bleibt eine Verbindung bis
+//! zur zweiten Bestätigung des Besitzers offen.
 //!
 //! # Antworten
 //! `approval.respond` trägt keinen Chat. Deshalb sucht
@@ -106,7 +108,7 @@ impl HostLink {
         }
     }
 
-    async fn connect(&self, caps: ClientCaps, wanted: &[&str]) -> Result<Connection> {
+    pub(super) async fn connect(&self, caps: ClientCaps, wanted: &[&str]) -> Result<Connection> {
         let slot = Arc::clone(&self.slots)
             .acquire_owned()
             .await
@@ -288,8 +290,8 @@ impl SessionHostLink for HostLink {
 }
 
 /// Eine Verbindung samt ihrem Platz; beide enden mit diesem Wert.
-struct Connection {
-    port: RemotePort,
+pub(super) struct Connection {
+    pub(super) port: RemotePort,
     _slot: OwnedSemaphorePermit,
 }
 

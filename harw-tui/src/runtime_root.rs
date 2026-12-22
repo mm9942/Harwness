@@ -1384,7 +1384,7 @@ fn build_root_runtime(
         assembly.memory().cloned(),
     )
     .with_runtime(Arc::clone(assembly))
-    .with_home(&assembly.spec().home)
+    .with_home_context(assembly.home_context())
     .with_verbose_tools(verbose_tools)
     .with_session_controller(controller)
     .with_project_root(assembly.project().project_root.display().to_string())

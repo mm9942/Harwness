@@ -711,9 +711,14 @@ async fn handle(
         )),
         RouteDecision::Execute { route, caller_tier } => {
             let is_assistant = route.operation_name() == crate::assistant::OPERATION;
-            let browser_headers = if is_assistant {
+            let is_projects = route.operation_name() == crate::projects::OPERATION;
+            let browser_headers = if is_assistant || is_projects {
                 if request.uri().query().is_some() {
-                    return Ok(forbidden_response("assistant_origin"));
+                    return Ok(forbidden_response(if is_projects {
+                        "projects_origin"
+                    } else {
+                        "assistant_origin"
+                    }));
                 }
                 Some(request.headers().clone())
             } else {
@@ -733,6 +738,23 @@ async fn handle(
                 Ok(ctx) => ctx,
                 Err(response) => return Ok(response),
             };
+            if is_projects && let Some(headers) = &browser_headers {
+                let Some(http) = ctx.service::<crate::projects::ProjectsHttp>() else {
+                    return Ok(json_response(
+                        StatusCode::NOT_IMPLEMENTED,
+                        &serde_json::json!({"error":"projects_unsupported"}),
+                    ));
+                };
+                if !http.bind(headers) {
+                    return Ok(forbidden_response("projects_origin"));
+                }
+                // Project names never reach the event stream or a cache.
+                let mut response = op_result_response(route.invoke(&ctx, args).await);
+                response
+                    .headers_mut()
+                    .insert(CACHE_CONTROL, HeaderValue::from_static("no-store, private"));
+                return Ok(response);
+            }
             if let Some(headers) = browser_headers {
                 let (Some(http), Some(identity)) =
                     (ctx.service::<crate::assistant::AssistantHttp>(), resolved)

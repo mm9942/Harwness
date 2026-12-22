@@ -539,6 +539,12 @@ pub(super) fn render_viewport_scoped(
         .title_override()
         .map(|title| format!(" {title} │"))
         .unwrap_or_default();
+    let memory_suffix = app
+        .session_ui
+        .memory_mark
+        .as_ref()
+        .map(|mark| format!(" | {}", mark.text(app.language)))
+        .unwrap_or_default();
     let mut segments = vec![
         Seg::optional(255, title_suffix),
         Seg::new(
@@ -564,6 +570,7 @@ pub(super) fn render_viewport_scoped(
             200,
             vec![format!(" | {model_segment}"), format!(" | {model_short}")],
         ),
+        Seg::optional(210, memory_suffix),
         usage_segment(&usage),
         Seg::new(20, vec![context_suffix, context_short, String::new()]),
         Seg::optional(60, agents_suffix),
