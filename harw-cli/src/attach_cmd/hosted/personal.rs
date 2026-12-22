@@ -24,7 +24,7 @@ use std::{
 
 use clap::{Args, Subcommand, ValueEnum};
 use harw_tui::hosted::personal::slots::{Domain, notices};
-use harw_tui::hosted::personal::{AssistantConnector, Command, DocumentReader, OptionRow, View};
+use harw_tui::hosted::personal::{AssistantConnector, Command, DocumentReader, OptionRow, TurnChoice, View};
 use harwness_sdk::{
     AssistantAvailability, AssistantCapability as Capability, AssistantCycleConfirmation,
     AssistantPermissionsReply, AssistantPresentationClient,
@@ -1082,14 +1082,34 @@ impl Chat {
             }
             let result = match command {
                 Command::Submit { text, review } => {
-                    Box::pin(self.submit_shown(&text, &review, commands, views)).await
+                    let choice = TurnChoice::default();
+                    Box::pin(self.submit_shown(&text, &review, choice, commands, views)).await
                 }
                 Command::SubmitWithFacts {
                     text,
                     facts,
                     review,
                 } => {
-                    Box::pin(self.submit_with_facts(&text, &facts, &review, commands, views)).await
+                    let choice = TurnChoice::default();
+                    Box::pin(
+                        self.submit_with_facts(&text, &facts, &review, choice, commands, views),
+                    )
+                    .await
+                }
+                Command::SubmitChosen {
+                    text,
+                    facts,
+                    choice,
+                    review,
+                } => {
+                    if facts.is_empty() {
+                        Box::pin(self.submit_shown(&text, &review, choice, commands, views)).await
+                    } else {
+                        Box::pin(
+                            self.submit_with_facts(&text, &facts, &review, choice, commands, views),
+                        )
+                        .await
+                    }
                 }
                 command => self.execute(command).await,
             };
@@ -1161,6 +1181,7 @@ impl Chat {
             Command::Continue(index) => self.more(index).await?,
             Command::Submit { text, review } => self.submit(&text, &review, None).await?,
             Command::Setup => self.setup().await?,
+            Command::SetupRecheck { step } => self.setup_recheck(step).await?,
             Command::Notebook(request) => self.notebook(request).await?,
             Command::SuggestNote {
                 item,

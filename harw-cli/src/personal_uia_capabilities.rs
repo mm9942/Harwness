@@ -158,12 +158,24 @@ pub(crate) fn list(
     } else {
         Vec::new()
     };
+    let check = if mounted.is_none() && conversation {
+        crate::personal_uia_workbench::Investigator::local(&target)
+            .and_then(|checks| checks.offer())
+    } else {
+        None
+    };
     let (mut capabilities, missing) = match &mounted {
         Some(mount) => inventory(mount)?,
         None => (
             offers
                 .iter()
-                .filter_map(|offer| personal_tool(&crate::personal_uia_chat_tools::spec(offer)))
+                .map(crate::personal_uia_chat_tools::spec)
+                .chain(
+                    check
+                        .as_ref()
+                        .map(crate::personal_uia_chat_tools::investigation_spec),
+                )
+                .filter_map(|spec| personal_tool(&spec))
                 .collect(),
             conversation_reason(target.record().model_route.as_ref()),
         ),
@@ -338,9 +350,7 @@ pub(crate) fn work(
             })
         }));
     // Requests for device access, when this machine hosts the gateway.
-    if let Some(access) =
-        crate::chat::access_source::for_profile(&home, target.profile_name())
-    {
+    if let Some(access) = crate::chat::access_source::for_profile(&home, target.profile_name()) {
         sources = sources.with_access_requests(access);
     }
     if let Some(endpoint) = endpoint {
@@ -1055,8 +1065,20 @@ mod remote {
             if self.record.model_route.is_none() {
                 return Vec::new();
             }
-            Asker::new(&self.source.home, self.admission, self.record)
-                .map_or_else(Vec::new, |asker| asker.offers().iter().map(spec).collect())
+            let (home, admission, record) = (&self.source.home, self.admission, self.record);
+            let peers =
+                Asker::new(home, admission, record).map_or_else(Vec::new, |asker| asker.offers());
+            let check = crate::personal_uia_workbench::Investigator::new(home, admission, record)
+                .and_then(|checks| checks.offer());
+            peers
+                .iter()
+                .map(spec)
+                .chain(
+                    check
+                        .as_ref()
+                        .map(crate::personal_uia_chat_tools::investigation_spec),
+                )
+                .collect()
         }
 
         fn current(&self) -> Result<(), HostError> {

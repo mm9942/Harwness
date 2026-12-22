@@ -862,8 +862,7 @@ fn execute(
         Action::Custody(_) => backup::review(rotation.ok_or_else(unavailable)?),
         Action::Backup(_) => {
             let loaded = restore.ok_or_else(unavailable)?;
-            let (merged, outcome) =
-                backup::merge(context, namespace, state, loaded, next, commit)?;
+            let (merged, outcome) = backup::merge(context, namespace, state, loaded, next, commit)?;
             state = merged;
             outcome
         }

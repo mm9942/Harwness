@@ -40,7 +40,8 @@
 //! | `palace` | bestehendes Ziel: nur Hinweis auf `/palace promote <ziel>`; sonst wie `topic` |
 //! | `diary_reflection` | `harw_knowledge::diary::record_dream_reflection` (Agent = Ziel, sonst `root`) |
 //! | `skill_idea` / `agent_idea` | Lern-Vorschlag über den `/learn`-Weg (Skill: zusätzlich `SkillProposalStore`); nie live |
-//! | `follow_up` / `maintenance` | nur Status (nichts wird gelöscht) |
+//! | `follow_up` | mit [`FollowUpSink`] ein Vorschlag, den der Eigentümer noch bestätigt; sonst nur Status |
+//! | `maintenance` | nur Status (nichts wird gelöscht) |
 //!
 //! Nach jeder Entscheidung und nach `run` meldet die Op
 //! `AgentEventKind::Knowledge` (`publish_knowledge`, Fläche `dream` mit der
@@ -216,12 +217,19 @@ async fn dispatch(ctx: &OpContext, args: &DreamArgs) -> Result<OpOutput, OpError
             } else {
                 project_memory::resolve(ctx)?
             };
+            let isolated = scope.is_some_and(|scope| scope.is_isolated());
+            // Die Ablage gehört zum Profil, nicht zum isolierten Projekt.
+            let follow_ups = ctx
+                .service::<Arc<dyn FollowUpSink>>()
+                .filter(|_| !isolated)
+                .cloned();
             let env = DreamReviewEnv {
                 author: caller_agent(ctx),
                 learn: &learn,
                 skills: &skills,
+                follow_ups: follow_ups.as_deref(),
                 now: Timestamp::now(),
-                isolated: scope.is_some_and(|scope| scope.is_isolated()),
+                isolated,
             };
             let reviewed = run_review_as(&store, &caller.viewer, parsed.rest(), &env)?;
             for (area, id) in &reviewed.touched {
@@ -763,6 +771,17 @@ fn describe_next(
 // /dream review
 // ---------------------------------------------------------------------------
 
+/// Nimmt einen angenommenen offenen Faden auf.
+pub trait FollowUpSink: Send + Sync {
+    /// Macht daraus einen Vorschlag, den der Eigentümer noch bestätigt.
+    /// Dieselbe Quelle ändert beim zweiten Mal nichts. Rückgabe ist die Notiz
+    /// zur Entscheidung.
+    ///
+    /// # Fehler
+    /// Bei jedem Fehler bleibt der Vorschlag im Bericht offen.
+    fn propose(&self, source: &str, text: &str) -> Result<String, OpError>;
+}
+
 /// Dienste der Review-Entscheidung (injizierbar für Tests).
 pub struct DreamReviewEnv<'a> {
     /// Autor der Schreibpfade (Topic-Frontmatter).
@@ -771,6 +790,8 @@ pub struct DreamReviewEnv<'a> {
     pub learn: &'a dyn Fn() -> Result<Arc<LearnProposalStore>, OpError>,
     /// Skill-Vorschlagsablage (für `skill_idea`).
     pub skills: &'a dyn Fn() -> Result<Arc<SkillProposalStore>, OpError>,
+    /// Ablage für `follow_up`. Ohne sie wird der Faden nur vermerkt.
+    pub follow_ups: Option<&'a dyn FollowUpSink>,
     /// Entscheidungszeitpunkt.
     pub now: Timestamp,
     /// Das Projekt hat ein isoliertes Gedächtnis: `agent_idea` zielt auf
@@ -969,10 +990,16 @@ fn accept(
                 Vec::new(),
             ))
         }
-        DreamSuggestionKind::FollowUp | DreamSuggestionKind::Maintenance => Ok((
-            "vermerkt (kein Schreibpfad; nichts wurde geändert)".to_owned(),
-            Vec::new(),
-        )),
+        DreamSuggestionKind::FollowUp | DreamSuggestionKind::Maintenance => {
+            let sink = env
+                .follow_ups
+                .filter(|_| suggestion.kind == DreamSuggestionKind::FollowUp);
+            let note = match sink {
+                Some(sink) => sink.propose(&source, &suggestion.text)?,
+                None => "vermerkt (kein Schreibpfad; nichts wurde geändert)".to_owned(),
+            };
+            Ok((note, Vec::new()))
+        }
     }
 }
 
@@ -1387,7 +1414,7 @@ mod tests {
 
     // ── run / status / review ──────────────────────────────────────────────
 
-    use super::{DreamReviewEnv, ReviewOutcome, run_review_as, run_status};
+    use super::{DreamReviewEnv, FollowUpSink, ReviewOutcome, run_review_as, run_status};
     use crate::dream_run::{
         DreamFuture, DreamLauncher, DreamReasoner, DreamRunError, DreamRunOutcome, DreamRunRequest,
         DreamSettings, DreamTrigger, run_dream as run_core,
@@ -1463,10 +1490,31 @@ mod tests {
             .map_err(|error| TestError::Unexpected(error.to_string()))
     }
 
+    /// Merkt sich jeden Faden oder lehnt ihn ab.
+    #[derive(Default)]
+    struct Sink {
+        refuses: bool,
+        proposed: std::sync::Mutex<Vec<(String, String)>>,
+    }
+
+    impl FollowUpSink for Sink {
+        fn propose(&self, source: &str, text: &str) -> Result<String, OpError> {
+            if self.refuses {
+                return Err(OpError::Execution("Ablage geschlossen".to_owned()));
+            }
+            self.proposed
+                .lock()
+                .map_err(|_| OpError::Execution("vergiftet".to_owned()))?
+                .push((source.to_owned(), text.to_owned()));
+            Ok("wartet auf Bestätigung".to_owned())
+        }
+    }
+
     struct Env {
         _temp: tempfile::TempDir,
         learn: Arc<LearnProposalStore>,
         skills: Arc<SkillProposalStore>,
+        follow_ups: Option<Sink>,
         isolated: bool,
     }
 
@@ -1476,6 +1524,7 @@ mod tests {
             Ok(Self {
                 learn: Arc::new(LearnProposalStore::new(temp.path().join("learn/proposals"))),
                 skills: Arc::new(SkillProposalStore::new(temp.path().join("skills"))),
+                follow_ups: None,
                 isolated: false,
                 _temp: temp,
             })
@@ -1492,6 +1541,7 @@ mod tests {
                 author: AgentId::new("operator"),
                 learn: &learn,
                 skills: &skills,
+                follow_ups: self.follow_ups.as_ref().map(|sink| sink as &dyn FollowUpSink),
                 now: jiff::Timestamp::from_second(1_758_720_000)
                     .map_err(|error| OpError::Execution(error.to_string()))?,
                 isolated: self.isolated,
@@ -1707,6 +1757,90 @@ mod tests {
         ));
         let empty = env.review(&store, &[]).map_err(ctx("review empty"))?;
         assert_eq!(empty.output.text, "Keine offenen Traumvorschläge.\n");
+        std::fs::remove_dir_all(store.root()).ok();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_accepted_follow_up_reaches_the_sink_and_stays_pending_on_failure() -> TestResult {
+        let store = temporary_store("review-follow-up")?;
+        let work = dreamed(&store).await?.work_id;
+        let mut env = Env {
+            follow_ups: Some(Sink {
+                refuses: true,
+                ..Sink::default()
+            }),
+            ..Env::new()?
+        };
+        assert!(matches!(
+            env.review(&store, &[&work, "accept", "p6"]),
+            Err(OpError::Execution(_))
+        ));
+        let status = |id: &str| -> TestResult<DreamSuggestionStatus> {
+            read_report_data(&store, "2025-09-24", &work)
+                .map_err(ctx("sidecar"))?
+                .and_then(|data| data.suggestions.into_iter().find(|row| row.id == id))
+                .map(|row| row.status)
+                .ok_or(TestError::Missing("suggestion"))
+        };
+        assert_eq!(status("p6")?, DreamSuggestionStatus::Pending);
+
+        env.follow_ups = Some(Sink::default());
+        let accepted = env
+            .review(&store, &[&work, "accept", "p6"])
+            .map_err(ctx("accept follow-up"))?;
+        let data = accepted.output.data.ok_or(TestError::Missing("decision"))?;
+        assert_eq!(data["decision"]["note"], "wartet auf Bestätigung");
+        assert_eq!(status("p6")?, DreamSuggestionStatus::Accepted);
+        let sink = env.follow_ups.as_ref().ok_or(TestError::Missing("sink"))?;
+        let proposed = sink
+            .proposed
+            .lock()
+            .map_err(|_| TestError::Missing("proposed"))?;
+        assert_eq!(
+            *proposed,
+            vec![(format!("dream:{work}/p6"), "Deploy prüfen".to_owned())]
+        );
+        std::fs::remove_dir_all(store.root()).ok();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_follow_up_without_a_sink_and_maintenance_are_only_noted() -> TestResult {
+        let store = temporary_store("review-noted")?;
+        let work = dreamed(&store).await?.work_id;
+        let mut suggestion = read_report_data(&store, "2025-09-24", &work)
+            .map_err(ctx("sidecar"))?
+            .and_then(|data| data.suggestions.into_iter().find(|row| row.id == "p6"))
+            .ok_or(TestError::Missing("suggestion"))?;
+        let env = Env::new()?;
+        let learn = || Ok(Arc::clone(&env.learn));
+        let skills = || Ok(Arc::clone(&env.skills));
+        let sink = Sink::default();
+        let mut review = DreamReviewEnv {
+            author: AgentId::new("operator"),
+            learn: &learn,
+            skills: &skills,
+            follow_ups: None,
+            now: at(1_758_720_000)?,
+            isolated: false,
+        };
+        let noted = "vermerkt (kein Schreibpfad; nichts wurde geändert)";
+        let (note, touched) = super::accept(&store, &review, &work, "2025-09-24", &suggestion)
+            .map_err(ctx("without sink"))?;
+        assert_eq!(note, noted);
+        assert!(touched.is_empty());
+        suggestion.kind = harw_knowledge::dream::DreamSuggestionKind::Maintenance;
+        review.follow_ups = Some(&sink);
+        let (note, _) = super::accept(&store, &review, &work, "2025-09-24", &suggestion)
+            .map_err(ctx("maintenance"))?;
+        assert_eq!(note, noted);
+        assert!(
+            sink.proposed
+                .lock()
+                .map_err(|_| TestError::Missing("proposed"))?
+                .is_empty()
+        );
         std::fs::remove_dir_all(store.root()).ok();
         Ok(())
     }

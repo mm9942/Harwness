@@ -2,55 +2,258 @@
 
 use std::{
     num::NonZeroU16,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
 use harw_protocol::uia::{
-    AssistantHistoryMessage, AssistantHistoryRole, MAX_ASSISTANT_HISTORY_PAGE_MESSAGES,
-    MAX_ASSISTANT_HISTORY_TEXT_BYTES,
+    AssistantHistoryMessage, AssistantHistoryRole, AssistantHistoryV2Message,
+    MAX_ASSISTANT_HISTORY_PAGE_MESSAGES, MAX_ASSISTANT_HISTORY_TEXT_BYTES,
 };
 use harw_session_remote::{
-    AssistantHistoryConnection, AssistantHistoryCursor, AssistantHistoryPartCursor,
+    AssistantConversationV2Page, AssistantHistoryConnection, AssistantHistoryCursor,
+    AssistantHistoryPageWithParts, AssistantHistoryPartCursor, AssistantHistoryV2Cursor,
+    AssistantHistoryV2PartCursor, ConnectCancellation, ConnectFailureKind,
 };
 use harw_types::{ItemId, SessionId};
 
 use super::{
-    ConversationLane, MobileError, MobilePersonalUiaConversationPage, MobilePersonalUiaHistoryPage,
-    MobilePersonalUiaMessage, MobilePersonalUiaMessageRole, MobilePersonalUiaVisit,
-    PersonalUiaCarrier, PersonalUiaLane, unavailable,
+    ChoiceLane, ConversationLane, MobileError, MobilePersonalUiaConversationPage,
+    MobilePersonalUiaHistoryPage, MobilePersonalUiaMessage, MobilePersonalUiaMessageRole,
+    MobilePersonalUiaVisit, PersonalUiaCarrier, PersonalUiaLane, PersonalUiaReader, unavailable,
 };
+
+/// The negotiated conversation version. Only the second carries a choice.
+pub(super) enum Sender {
+    First(ConversationLane),
+    Second(ChoiceLane),
+}
+
+impl Sender {
+    fn can_submit(&self) -> bool {
+        match self {
+            Self::First(connection) => connection.can_submit(),
+            Self::Second(connection) => connection.can_submit(),
+        }
+    }
+
+    pub(super) fn can_stop_submit(&self) -> bool {
+        match self {
+            Self::First(connection) => connection.can_stop_submit(),
+            Self::Second(connection) => connection.can_stop_submit(),
+        }
+    }
+}
 
 enum Channel {
     History(PersonalUiaCarrier<AssistantHistoryConnection>),
-    Conversation(ConversationLane),
+    Conversation(Sender),
+}
+
+// A cursor belongs to the connection that issued it. One of the other version
+// is an error and never a read from the start.
+enum PageCursor {
+    First(AssistantHistoryCursor),
+    Second(AssistantHistoryV2Cursor),
+}
+
+impl PageCursor {
+    fn first(cursor: Option<&Self>) -> Result<Option<&AssistantHistoryCursor>, MobileError> {
+        match cursor {
+            None => Ok(None),
+            Some(Self::First(cursor)) => Ok(Some(cursor)),
+            Some(Self::Second(_)) => Err(unavailable()),
+        }
+    }
+
+    fn second(cursor: Option<&Self>) -> Result<Option<&AssistantHistoryV2Cursor>, MobileError> {
+        match cursor {
+            None => Ok(None),
+            Some(Self::Second(cursor)) => Ok(Some(cursor)),
+            Some(Self::First(_)) => Err(unavailable()),
+        }
+    }
+}
+
+enum PartCursor {
+    First(AssistantHistoryPartCursor),
+    Second(AssistantHistoryV2PartCursor),
+}
+
+/// One page of either version, before its local handles are made.
+struct ReadPage {
+    messages: Vec<AssistantHistoryMessage>,
+    continuations: Vec<Option<PartCursor>>,
+    next: Option<PageCursor>,
+    recorded_at: Option<Vec<jiff::Timestamp>>,
+}
+
+impl ReadPage {
+    fn first(
+        page: AssistantHistoryPageWithParts,
+        recorded_at: Option<Vec<jiff::Timestamp>>,
+    ) -> Self {
+        Self {
+            messages: page.messages,
+            continuations: page
+                .continuations
+                .into_iter()
+                .map(|cursor| cursor.map(PartCursor::First))
+                .collect(),
+            next: page.next.map(PageCursor::First),
+            recorded_at,
+        }
+    }
+
+    fn second(page: AssistantConversationV2Page) -> Self {
+        Self {
+            recorded_at: recorded_times(&page.messages),
+            messages: page
+                .messages
+                .into_iter()
+                .map(|row| AssistantHistoryMessage {
+                    id: row.id,
+                    role: row.role,
+                    text: row.text,
+                    truncated: row.truncated,
+                })
+                .collect(),
+            continuations: page
+                .continuations
+                .into_iter()
+                .map(|cursor| cursor.map(PartCursor::Second))
+                .collect(),
+            next: page.next.map(PageCursor::Second),
+        }
+    }
+}
+
+/// The page takes all times or none, so one unknown time leaves all unknown.
+fn recorded_times(rows: &[AssistantHistoryV2Message]) -> Option<Vec<jiff::Timestamp>> {
+    rows.iter().map(|row| row.recorded_at).collect()
+}
+
+enum DialFailure {
+    Older,
+    Other(MobileError),
+}
+
+impl From<MobileError> for DialFailure {
+    fn from(error: MobileError) -> Self {
+        Self::Other(error)
+    }
+}
+
+/// An older host refuses the unknown hello, or a partial negotiation leaves
+/// the route unsupported. Nothing else proves an older server, a network
+/// fault in particular does not.
+fn older_server(kind: ConnectFailureKind) -> bool {
+    matches!(
+        kind,
+        ConnectFailureKind::AuthorityDenied | ConnectFailureKind::UnsupportedRoute
+    )
+}
+
+/// The dialer retires the second version while the managed enrollment and the
+/// link disagree, but the first version still works. That is no older server.
+fn first_version_only(reader: &PersonalUiaReader) -> bool {
+    #[cfg(all(unix, feature = "android-vpn"))]
+    {
+        reader
+            .shared
+            .dialer
+            .managed_for(&reader.profile, &reader.local)
+            .is_some()
+            != reader.link.backend.managed_rollover()
+    }
+    #[cfg(not(all(unix, feature = "android-vpn")))]
+    {
+        let _ = reader;
+        false
+    }
+}
+
+/// Dial the second version first. Only its answered refusal leads to the first
+/// one and is remembered for this visit. Every other failure ends the read.
+async fn open_sender(
+    reader: &PersonalUiaReader,
+    first_version: &AtomicBool,
+    deadline: tokio::time::Instant,
+    cancellation: &ConnectCancellation,
+) -> Result<Sender, MobileError> {
+    if !first_version.load(Ordering::Acquire) && !first_version_only(reader) {
+        let dial = reader.shared.dialer.connect_assistant_conversation_v2(
+            &reader.route,
+            &reader.profile,
+            &reader.local,
+            reader.link.backend.managed_rollover(),
+            deadline,
+            cancellation,
+        );
+        let opened = PersonalUiaCarrier::open_classified(
+            &reader.shared,
+            || reader.current(),
+            dial,
+            |error| {
+                if older_server(error.kind()) {
+                    DialFailure::Older
+                } else {
+                    DialFailure::Other(unavailable())
+                }
+            },
+        )
+        .await;
+        // A refused dial has already returned its carrier slot here.
+        match opened {
+            Ok(connection) => return Ok(Sender::Second(connection)),
+            Err(DialFailure::Other(error)) => return Err(error),
+            Err(DialFailure::Older) => first_version.store(true, Ordering::Release),
+        }
+    }
+    reader
+        .carrier(reader.shared.dialer.connect_assistant_conversation(
+            &reader.route,
+            &reader.profile,
+            &reader.local,
+            deadline,
+            cancellation,
+        ))
+        .await
+        .map(Sender::First)
 }
 
 pub(super) struct HistoryLane {
     channel: Channel,
-    before: Option<AssistantHistoryCursor>,
-    parts: PageParts<AssistantHistoryPartCursor>,
+    before: Option<PageCursor>,
+    parts: PageParts<PartCursor>,
     // Only the explicit newest conversation page can grant this. A part
     // response must never turn a read-only or older page into a composer.
     submit_reviewed: bool,
 }
 
 impl HistoryLane {
-    pub(super) fn sender(&self) -> Result<&ConversationLane, MobileError> {
+    pub(super) fn sender(&self) -> Result<&Sender, MobileError> {
         match &self.channel {
-            Channel::Conversation(connection) if self.submit_reviewed => Ok(connection),
+            Channel::Conversation(sender) if self.submit_reviewed => Ok(sender),
             _ => Err(unavailable()),
         }
     }
 
     pub(super) fn can_submit(&self) -> bool {
-        self.sender()
-            .is_ok_and(|connection| connection.can_submit())
+        self.sender().is_ok_and(Sender::can_submit)
     }
 
-    pub(super) fn into_sender(self) -> Result<ConversationLane, MobileError> {
+    /// Whether the next message can carry a purpose and a restriction.
+    fn supports_choice(&self) -> bool {
+        self.can_submit() && matches!(self.sender(), Ok(Sender::Second(_)))
+    }
+
+    pub(super) fn into_sender(self) -> Result<Sender, MobileError> {
         match self.channel {
-            Channel::Conversation(connection) if self.submit_reviewed => Ok(connection),
+            Channel::Conversation(sender) if self.submit_reviewed => Ok(sender),
             _ => Err(unavailable()),
         }
     }
@@ -277,6 +480,7 @@ impl MobilePersonalUiaVisit {
         let history = Arc::clone(&self.history);
         let revision = self.config_revision;
         let cycle = Arc::clone(&self.cycle);
+        let first_version = Arc::clone(&self.first_version);
         self.invalidate_inbox_page();
         self.invalidate_note_page();
         let ((history, lane, through, notes), _slot) = self
@@ -299,14 +503,7 @@ impl MobilePersonalUiaVisit {
                         drop(history.lock().map_err(|_| unavailable())?.take());
                         let channel = if interactive {
                             Channel::Conversation(
-                                reader
-                                    .carrier(reader.shared.dialer.connect_assistant_conversation(
-                                        &reader.route,
-                                        &reader.profile,
-                                        &reader.local,
-                                        deadline,
-                                        &cancellation,
-                                    ))
+                                open_sender(&reader, &first_version, deadline, &cancellation)
                                     .await?,
                             )
                         } else {
@@ -329,36 +526,53 @@ impl MobilePersonalUiaVisit {
                     }
                     let limit = NonZeroU16::new(MAX_ASSISTANT_HISTORY_PAGE_MESSAGES)
                         .ok_or_else(unavailable)?;
-                    let (page, can_submit, recorded_at) = match &mut channel {
+                    let (page, can_submit) = match &mut channel {
                         Channel::History(connection) => {
                             let page = connection
                                 .history_with_observations(
                                     &reader.expected,
                                     revision,
-                                    before.as_ref(),
+                                    PageCursor::first(before.as_ref())?,
                                     limit,
                                     &cancellation,
                                 )
                                 .await
                                 .map_err(|_| unavailable())?;
-                            (page.page, false, page.recorded_at)
+                            (ReadPage::first(page.page, page.recorded_at), false)
                         }
-                        Channel::Conversation(connection) => {
+                        Channel::Conversation(Sender::First(connection)) => {
                             let page = connection
                                 .history_with_observations(
                                     &reader.expected,
                                     revision,
-                                    before.as_ref(),
+                                    PageCursor::first(before.as_ref())?,
                                     limit,
                                     &cancellation,
                                 )
                                 .await
                                 .map_err(|_| unavailable())?;
+                            let can_submit =
+                                !older && page.page.can_submit && connection.can_submit();
                             (
-                                page.page.history,
-                                !older && page.page.can_submit && connection.can_submit(),
-                                page.recorded_at,
+                                ReadPage::first(page.page.history, page.recorded_at),
+                                can_submit,
                             )
+                        }
+                        Channel::Conversation(Sender::Second(connection)) => {
+                            // The personal chat is the canonical conversation, not a thread.
+                            let page = connection
+                                .history(
+                                    &reader.expected,
+                                    revision,
+                                    None,
+                                    PageCursor::second(before.as_ref())?,
+                                    limit,
+                                    &cancellation,
+                                )
+                                .await
+                                .map_err(|_| unavailable())?;
+                            let can_submit = !older && page.can_submit && connection.can_submit();
+                            (ReadPage::second(page), can_submit)
                         }
                     };
                     if cancellation.is_cancelled() {
@@ -389,7 +603,7 @@ impl MobilePersonalUiaVisit {
                         interactive,
                         page.messages,
                         page.continuations,
-                        recorded_at,
+                        page.recorded_at,
                     )?;
                     if let Some(position) = linked {
                         messages
@@ -416,6 +630,7 @@ impl MobilePersonalUiaVisit {
                 },
             )
             .await?;
+        let choice = lane.supports_choice();
         let can_submit = self.publish_history(lane)?;
         *self.inbox_page.lock().map_err(|_| unavailable())? = through.map(Arc::new);
         publish(&self.visible_notes, Some(Arc::new(notes)), || {
@@ -424,6 +639,7 @@ impl MobilePersonalUiaVisit {
         Ok(MobilePersonalUiaConversationPage {
             history,
             can_submit,
+            choice_supported: choice && can_submit,
         })
     }
 
@@ -454,33 +670,46 @@ impl MobilePersonalUiaVisit {
                     if !reader.current() {
                         return Err(MobileError::Disconnected);
                     }
-                    let part = match &lane.channel {
-                        Channel::History(connection) => {
-                            connection
+                    let (message, next) = match (&lane.channel, &pending.cursor) {
+                        (Channel::History(connection), PartCursor::First(cursor)) => {
+                            let part = connection
+                                .history_part(&reader.expected, revision, cursor, &cancellation)
+                                .await
+                                .map_err(|_| unavailable())?;
+                            (part.message, part.next.map(PartCursor::First))
+                        }
+                        (
+                            Channel::Conversation(Sender::First(connection)),
+                            PartCursor::First(cursor),
+                        ) => {
+                            let part = connection
+                                .history_part(&reader.expected, revision, cursor, &cancellation)
+                                .await
+                                .map_err(|_| unavailable())?;
+                            (part.message, part.next.map(PartCursor::First))
+                        }
+                        (
+                            Channel::Conversation(Sender::Second(connection)),
+                            PartCursor::Second(cursor),
+                        ) => {
+                            let part = connection
                                 .history_part(
                                     &reader.expected,
                                     revision,
-                                    &pending.cursor,
+                                    None,
+                                    cursor,
                                     &cancellation,
                                 )
                                 .await
+                                .map_err(|_| unavailable())?;
+                            (part.message, part.next.map(PartCursor::Second))
                         }
-                        Channel::Conversation(connection) => {
-                            connection
-                                .history_part(
-                                    &reader.expected,
-                                    revision,
-                                    &pending.cursor,
-                                    &cancellation,
-                                )
-                                .await
-                        }
-                    }
-                    .map_err(|_| unavailable())?;
+                        _ => return Err(unavailable()),
+                    };
                     if cancellation.is_cancelled() {
                         return Err(MobileError::Disconnected);
                     }
-                    let message = lane.parts.advance(pending, part.message, part.next)?;
+                    let message = lane.parts.advance(pending, message, next)?;
                     Ok((message, lane))
                 },
             )
@@ -501,6 +730,46 @@ mod tests {
             text: "section".into(),
             truncated,
         }
+    }
+
+    #[test]
+    fn only_an_answered_refusal_is_an_older_server() {
+        assert!(older_server(ConnectFailureKind::AuthorityDenied));
+        assert!(older_server(ConnectFailureKind::UnsupportedRoute));
+        for kind in [
+            ConnectFailureKind::Configuration,
+            ConnectFailureKind::MissingRoute,
+            ConnectFailureKind::UnknownPeer,
+            ConnectFailureKind::PinMismatch,
+            ConnectFailureKind::AuthorityRevoked,
+            ConnectFailureKind::Protocol,
+            ConnectFailureKind::Unavailable,
+            ConnectFailureKind::Timeout,
+            ConnectFailureKind::Cancelled,
+            ConnectFailureKind::InsufficientTransport,
+        ] {
+            assert!(!older_server(kind));
+        }
+    }
+
+    #[test]
+    fn one_unknown_time_leaves_all_times_of_a_page_unknown() {
+        let row = |recorded_at| AssistantHistoryV2Message {
+            id: ItemId::from_str("row"),
+            role: AssistantHistoryRole::Assistant,
+            text: "section".into(),
+            truncated: false,
+            recorded_at,
+            turn: None,
+            attachment_count: 0,
+            attachments: Vec::new(),
+        };
+        let time = jiff::Timestamp::UNIX_EPOCH;
+        assert_eq!(
+            recorded_times(&[row(Some(time)), row(Some(time))]),
+            Some(vec![time, time])
+        );
+        assert_eq!(recorded_times(&[row(Some(time)), row(None)]), None);
     }
 
     #[test]

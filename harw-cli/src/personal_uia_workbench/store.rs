@@ -607,6 +607,8 @@ impl Target {
         keep: &BTreeSet<String>,
     ) -> Result<(), HostError> {
         let dir = open_private(&self.instance_dir())?;
+        // A separate file, which can exist without a notebook.
+        super::diagnosis::retire(&dir)?;
         let scope = super::notebook_scope(record)?;
         let Some(mut session) = Session::existing(&dir, scope)? else {
             return Ok(());

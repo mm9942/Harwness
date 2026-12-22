@@ -97,6 +97,17 @@ pub struct UiaProfile {
     pub active: bool,
 }
 
+/// What an ordinary chat on this phone may use of its memories. Memories of a
+/// server are never available there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileLocalMemoryProfile {
+    /// Memories of this phone that the user attached to a message.
+    #[default]
+    LocalIndependent,
+    /// None, not even attached ones.
+    NoMemory,
+}
+
 /// Typed persona values of the setup form. An empty field is not stated.
 #[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
 pub struct UiaPersonaSetup {
@@ -631,6 +642,24 @@ impl UiaStore {
         write_assign(&self.home, &assign)
     }
 
+    /// What this chat may use of the memories on this phone.
+    pub fn memory_profile_for_session(
+        &self,
+        session_id: String,
+    ) -> Result<MobileLocalMemoryProfile, MobileError> {
+        chat_memory_profile(&self.home, &session_id)
+    }
+
+    /// Pins the memory profile of one chat. A new model, UIA or project never
+    /// changes it. Memories already attached to the next message are dropped.
+    pub fn set_session_memory_profile(
+        &self,
+        session_id: String,
+        profile: MobileLocalMemoryProfile,
+    ) -> Result<(), MobileError> {
+        set_chat_memory_profile(&self.home, &session_id, profile)
+    }
+
     /// Standard-UIA eines Projekts; neue Chats in diesem Projekt starten damit. `None` = keine eigene.
     pub fn project_default_uia(
         &self,
@@ -1163,7 +1192,14 @@ struct Assignments {
     /// Model and effort by UIA id, for chats without their own model.
     #[serde(default)]
     uia_models: BTreeMap<String, UiaModel>,
+    /// Memory profile by session. Missing means the default, so older files
+    /// and backups stay valid. An unknown value is an error, never a default.
+    #[serde(default)]
+    profiles: BTreeMap<String, String>,
 }
+
+const PROFILE_NO_MEMORY: &str = "no_memory";
+const PROFILE_LOCAL: &str = "local_independent";
 
 fn assign_path(home: &AppHome) -> PathBuf {
     home.profile_dir().join(ASSIGN_FILE)
@@ -1550,6 +1586,65 @@ pub(crate) fn set_chat_model(
     write_assign(home, &assign)
 }
 
+fn chat_memory_profile(
+    home: &AppHome,
+    session_id: &str,
+) -> Result<MobileLocalMemoryProfile, MobileError> {
+    check_key(session_id)?;
+    match read_assign_checked(home)?
+        .profiles
+        .get(session_id)
+        .map(String::as_str)
+    {
+        None | Some(PROFILE_LOCAL) => Ok(MobileLocalMemoryProfile::LocalIndependent),
+        Some(PROFILE_NO_MEMORY) => Ok(MobileLocalMemoryProfile::NoMemory),
+        Some(_) => Err(rejected(
+            "Das Erinnerungsprofil dieses Chats ist nicht lesbar.",
+        )),
+    }
+}
+
+/// Whether this chat may use attached memories. An error is never a yes.
+#[cfg_attr(not(feature = "local-host"), allow(dead_code))]
+pub(crate) fn chat_uses_memory(home: &AppHome, session_id: &str) -> Result<bool, MobileError> {
+    Ok(chat_memory_profile(home, session_id)? != MobileLocalMemoryProfile::NoMemory)
+}
+
+fn set_chat_memory_profile(
+    home: &AppHome,
+    session_id: &str,
+    profile: MobileLocalMemoryProfile,
+) -> Result<(), MobileError> {
+    check_key(session_id)?;
+    {
+        let _guard = ASSIGNMENT_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut assign = read_assign_checked(home)?;
+        match profile {
+            MobileLocalMemoryProfile::NoMemory => {
+                if !assign.profiles.contains_key(session_id)
+                    && assign.profiles.len() >= MAX_ASSIGNMENTS
+                {
+                    return Err(rejected("Zu viele Chat-Erinnerungsprofile."));
+                }
+                assign
+                    .profiles
+                    .insert(session_id.to_owned(), PROFILE_NO_MEMORY.to_owned());
+            }
+            MobileLocalMemoryProfile::LocalIndependent => {
+                assign.profiles.remove(session_id);
+            }
+        }
+        write_assign(home, &assign)?;
+    }
+    #[cfg(feature = "local-host")]
+    if profile == MobileLocalMemoryProfile::NoMemory {
+        crate::device_memory::turn::clear(session_id);
+    }
+    Ok(())
+}
+
 pub(crate) fn chat_direct_vision(home: &AppHome, session_id: &str) -> Result<bool, MobileError> {
     check_key(session_id)?;
     Ok(!read_assign_checked(home)?
@@ -1598,6 +1693,61 @@ fn direct_vision_default_and_caption_override_are_independent()
         chat_model(&reopened, "two")?.as_deref(),
         Some("local-gguf/qwen")
     );
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn memory_profile_of_a_chat_survives_reopen_model_and_uia_changes()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use MobileLocalMemoryProfile::{LocalIndependent, NoMemory};
+    let dir = tempfile::tempdir()?;
+    let home = AppHome::open(dir.path())?;
+    // Written before there were profiles.
+    std::fs::write(
+        assign_path(&home),
+        br#"{"sessions":{"one":"uia-legacy"},"projects":{}}"#,
+    )?;
+    let store = UiaStore::new(dir.path().to_string_lossy().into_owned())?;
+    let profile = |id: &str| store.memory_profile_for_session(id.into());
+    assert_eq!(profile("one")?, LocalIndependent);
+    store.set_session_memory_profile("one".into(), NoMemory)?;
+    set_chat_model(&home, "one", Some("local-gguf/own-qwen".into()))?;
+    store.set_session_uia("one".into(), None)?;
+    let reopened = UiaStore::new(dir.path().to_string_lossy().into_owned())?;
+    assert_eq!(
+        reopened.memory_profile_for_session("one".into())?,
+        NoMemory
+    );
+    assert_eq!(profile("two")?, LocalIndependent);
+    assert!(!chat_uses_memory(&home, "one")? && chat_uses_memory(&home, "two")?);
+
+    store.set_session_memory_profile("one".into(), LocalIndependent)?;
+    assert!(read_assign_checked(&home)?.profiles.is_empty());
+    assert_eq!(
+        chat_model(&home, "one")?.as_deref(),
+        Some("local-gguf/own-qwen")
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn an_unknown_memory_profile_is_an_error_and_never_the_default()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let dir = tempfile::tempdir()?;
+    let home = AppHome::open(dir.path())?;
+    std::fs::write(
+        assign_path(&home),
+        br#"{"profiles":{"one":"future","two":"local_independent"}}"#,
+    )?;
+    assert!(chat_memory_profile(&home, "one").is_err() && chat_uses_memory(&home, "one").is_err());
+    assert!(chat_uses_memory(&home, "two")?);
+    std::fs::write(assign_path(&home), b"invalid")?;
+    assert!(chat_uses_memory(&home, "two").is_err());
+    let refused = set_chat_memory_profile(&home, "two", MobileLocalMemoryProfile::NoMemory);
+    assert!(refused.is_err());
+    assert_eq!(std::fs::read(assign_path(&home))?, b"invalid");
     Ok(())
 }
 

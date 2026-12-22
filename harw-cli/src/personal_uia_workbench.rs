@@ -45,6 +45,9 @@ use crate::{
 pub(crate) use commands::NotebookArgs;
 #[cfg(test)]
 pub(crate) use commands::fixture;
+pub(crate) use diagnosis::{
+    InvestigationOffer, InvestigationRequest, Investigator, Refused, Symptom,
+};
 #[cfg(test)]
 pub(crate) use jobs::reserve_for_restart;
 pub(crate) use scheduler::{RECORDED_AGE, Recorded, RecordedContent, tick, with_recorded};

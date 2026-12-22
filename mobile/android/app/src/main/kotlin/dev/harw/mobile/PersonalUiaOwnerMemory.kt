@@ -59,7 +59,8 @@ private const val MaxMemoryPicks = 8
 /** Whether the command can change an entry or a right that an attached entry relies on. */
 internal fun Command.changesMemory(): Boolean = when (this) {
     is Command.Create, is Command.Update, is Command.Forget, is Command.Revoke, is Command.Select,
-    is Command.CreateShared, Command.ConfirmSharedGrant, is Command.WithdrawShared -> true
+    is Command.CreateShared, Command.ConfirmSharedGrant, is Command.WithdrawShared,
+    is Command.SelectMemoryProfile -> true
     else -> false
 }
 
@@ -242,6 +243,10 @@ internal fun MemorySources(result: Outcome.Sources, actions: OwnerActions) {
     if (result.access.share) OutlinedButton(enabled = !changed, onClick = {
         actions.load(Command.SharedMemory)
     }) { Text(stringResource(R.string.shared_memory_title)) }
+    if (result.access.share) OutlinedButton(enabled = !changed, onClick = {
+        actions.load(Command.MemoryProfile)
+    }) { Text(stringResource(R.string.uia_memory_profile_title)) }
+    else Text(stringResource(R.string.uia_memory_profile_older))
     OutlinedTextField(
         value = query, onValueChange = { query = it }, singleLine = true,
         modifier = Modifier.fillMaxWidth(), enabled = !changed,

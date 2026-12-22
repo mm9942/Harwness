@@ -140,18 +140,24 @@ impl<'a> Binding<'a> {
 
 /// The store with its lock held.
 pub(super) struct Store<'a> {
+    home: &'a AppHome,
     dir: PathBuf,
     keystore: &'a dyn PlatformKeystore,
     _guard: MutexGuard<'static, ()>,
 }
 
 impl<'a> Store<'a> {
-    pub(super) fn open(home: &AppHome, keystore: &'a dyn PlatformKeystore) -> Self {
+    pub(super) fn open(home: &'a AppHome, keystore: &'a dyn PlatformKeystore) -> Self {
         Self {
+            home,
             dir: home.device_memory_dir(),
             keystore,
             _guard: STORE_LOCK.lock().unwrap_or_else(PoisonError::into_inner),
         }
+    }
+
+    pub(super) fn home(&self) -> &AppHome {
+        self.home
     }
 
     pub(super) fn rows(

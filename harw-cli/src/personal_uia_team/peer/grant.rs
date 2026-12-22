@@ -3,7 +3,7 @@
 use std::num::{NonZeroU32, NonZeroU64};
 
 use harw_core::admission::{IdempotencyKey, idempotent_work_id};
-use harw_plan::PlanId;
+use harw_plan::{Goal, GoalId, GoalStatus, PlanId};
 use harw_plan_bridge::team_contribution::{
     ContributionRequest, ContributionSpec, MAX_ARTIFACT_BYTES, MAX_TEAM_BYTES, MAX_WORK_TOKENS,
     MAX_WORK_WALL_SECS, ReturnSchema, TeamError, TeamPeer, TeamResult,
@@ -21,6 +21,9 @@ use super::Side;
 
 pub(super) const MAX_PARALLEL: usize = 8;
 pub(super) const MAX_LEASE_SECS: i64 = 300;
+/// A goal has neither a plan nor a step. The request names these instead.
+pub(super) const GOAL_PLAN: &str = "goal";
+pub(super) const GOAL_STEP: &str = "goal";
 
 #[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -70,6 +73,9 @@ pub(super) struct Grant {
     /// Present exactly for an analysis or review.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<WorkLimits>,
+    /// The goal that is handed over. None is the plan step in `request`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<GoalId>,
 }
 
 fn label(value: &str) -> bool {
@@ -145,6 +151,15 @@ impl Grant {
                 return Err(TeamError::Denied);
             }
         }
+        if let Some(goal) = &self.goal
+            && (self.purpose != Purpose::AssistantWorkV1
+                || !label(goal.as_str())
+                || r.plan_id.as_str() != GOAL_PLAN
+                || r.step.as_str() != GOAL_STEP
+                || r.plan_revision.value() == 0)
+        {
+            return Err(TeamError::Denied);
+        }
         match self.purpose {
             Purpose::TextReviewV1 if r.work.is_none() && self.limits.is_none() => Ok(()),
             Purpose::TextReviewV1 => Err(TeamError::Denied),
@@ -175,6 +190,31 @@ impl Grant {
             || !terms.valid()
             || terms.refusal(&recipient).is_some()
             || terms.ancestry.iter().any(|step| step.requester == issuer)
+        {
+            return Err(TeamError::Denied);
+        }
+        Ok(())
+    }
+
+    /// Whether this is still the goal that the owner approved. Recorded
+    /// evidence raises its revision, so only the start requires the exact one.
+    pub fn check_goal(&self, goal: &Goal, starting: bool) -> TeamResult<()> {
+        let spec = self.work().ok_or(TeamError::Denied)?;
+        let tenant = &self.request.issuer.instance.key.scope.tenant;
+        let statement = goal.statement.trim();
+        let open = if starting {
+            goal.status == GoalStatus::Active
+                && goal.revision == self.request.plan_revision.value()
+        } else {
+            !matches!(goal.status, GoalStatus::Abandoned | GoalStatus::Superseded)
+        };
+        let criteria = goal.acceptance_criteria.iter().map(|row| &row.description);
+        if self.goal.as_ref() != Some(&goal.id)
+            || goal.tenant.as_ref().is_some_and(|owner| owner != tenant)
+            || !open
+            || statement.is_empty()
+            || !spec.brief.starts_with(statement)
+            || !spec.criteria.iter().eq(criteria)
         {
             return Err(TeamError::Denied);
         }
@@ -269,16 +309,29 @@ impl Grant {
     // slot for an already selected source contribution and occurrence.
     pub fn logical_key(&self) -> TeamResult<ContentDigest> {
         let r = &self.request;
-        digest(&(
-            "harw.peer-work.occurrence/v1",
-            &r.issuer.instance.key,
-            &r.team_id,
-            &r.project,
-            &r.plan_id,
-            &r.step,
-            r.contribution_revision,
-            r.occurrence,
-        ))
+        match &self.goal {
+            None => digest(&(
+                "harw.peer-work.occurrence/v1",
+                &r.issuer.instance.key,
+                &r.team_id,
+                &r.project,
+                &r.plan_id,
+                &r.step,
+                r.contribution_revision,
+                r.occurrence,
+            )),
+            Some(goal) => digest(&(
+                "harw.peer-work.goal-occurrence/v1",
+                &r.issuer.instance.key,
+                &r.team_id,
+                &r.project,
+                &r.plan_id,
+                &r.step,
+                r.contribution_revision,
+                r.occurrence,
+                goal,
+            )),
+        }
     }
 
     pub fn actor(&self) -> TeamResult<ApprovalActor> {

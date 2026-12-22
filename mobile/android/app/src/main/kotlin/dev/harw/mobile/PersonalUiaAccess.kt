@@ -379,7 +379,9 @@ internal class PersonalUiaAccess(
             }
             val page = visit.conversation(older)
             if (!current() || visit.presentation() == null) return null
-            val permit = if (!older && page.canSubmit && canSubmitNow()) PersonalUiaComposerPermit() else null
+            val permit = if (!older && page.canSubmit && canSubmitNow()) {
+                PersonalUiaComposerPermit(choiceSupported = page.choiceSupported)
+            } else null
             succeeded = true
             return PersonalUiaHistoryView(page.history, interactive, permit, slot)
         } finally {
@@ -420,8 +422,12 @@ internal class PersonalUiaAccess(
 
     fun canSubmitNow(): Boolean = current() && visit.canSubmit()
 
-    fun prepareSubmit(text: String): MobilePersonalUiaPendingSend? =
-        if (canSubmitNow()) visit.prepareSubmit(text) else null
+    /** A connection that cannot carry the choice refuses it. The message never leaves without it. */
+    fun prepareSubmit(text: String, choice: PersonalUiaTurnChoice): MobilePersonalUiaPendingSend? = when {
+        !canSubmitNow() -> null
+        choice.isDefault -> visit.prepareSubmit(text)
+        else -> visit.prepareSubmitWith(text, choice.purpose, choice.restriction)
+    }
 
     fun retire() {
         requestedSuggestion.value = null

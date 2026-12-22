@@ -3,9 +3,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
-  appendPart, directory, isToken, readLifecycle, readPage,
+  appendPart, directory, isToken, readLifecycle, readPage, readTurn,
   type Action, type Activity, type Cycle, type Entry, type Failure,
-  type History, type Lifecycle, type Session, type Settings,
+  type History, type Lifecycle, type Session, type Settings, type Turn,
 } from "@/lib/assistant";
 import { readManagement, type Management } from "@/lib/assistantManagement";
 import { readNotebook, type Notebook } from "@/lib/assistantNotebook";
@@ -15,10 +15,10 @@ import { readSessionContext, type SessionContext } from "@/lib/sessionContext";
 import { callAssistant } from "@/lib/webClient";
 
 export type Notice = Failure | "idle" | "completed" | "user_committed" | "applied" | "admitted"
-  | "stopped" | "withdrawn_message" | "queue_full" | "failed" | "facts_changed";
+  | "stopped" | "withdrawn_message" | "queue_full" | "failed" | "facts_changed" | "choice_unsupported";
 // Certain outcomes of one send. Anything else needs a receipt check.
 const deliveries: readonly Notice[] = ["completed", "user_committed", "stopped", "withdrawn_message", "queue_full", "failed",
-  "facts_changed"];
+  "facts_changed", "choice_unsupported"];
 export type State = {
   session?: Session;
   notice?: Notice;
@@ -31,6 +31,8 @@ export type State = {
   setup?: Setup;
   incidents?: Incidents;
   history?: History;
+  // What the host applied to the newest reply.
+  turn?: Turn;
   settings?: Settings;
   lifecycle?: Lifecycle;
   persona?: { name: string; revision: string };
@@ -264,10 +266,14 @@ export function useAssistant() {
           case "discover":
             next.entries = directory(data);
             break;
-          case "history":
+          case "history": {
+            const newest = next.history?.messages.at(-1)?.id;
             next.history = readPage(data, sent.before ? next.history : undefined);
+            // The report belongs to the reply it came with.
+            if (newest !== undefined && newest !== next.history.messages.at(-1)?.id) next.turn = undefined;
             next.expanded = !!sent.before;
             break;
+          }
           case "history_part":
             if (!next.history) throw Error();
             next.history = appendPart(data, next.history, sent.cursor);
@@ -275,9 +281,9 @@ export function useAssistant() {
             break;
           case "send":
           case "receipt": {
-            const delivery = (data as { delivery: string }).delivery;
+            const { delivery, turn } = data as { delivery: string; turn?: unknown };
             outcome = deliveries.find(name => name === delivery) ?? "unknown";
-            next = { session, notice: outcome };
+            next = { session, notice: outcome, turn: outcome === "completed" ? readTurn(turn) : undefined };
             if (readable(session)) command = { action: "history" };
             break;
           }

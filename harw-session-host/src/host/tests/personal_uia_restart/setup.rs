@@ -59,6 +59,7 @@ impl AssistantSetupProvider for Provider {
         Ok(AssistantSetupProjection {
             handoff: Some(AssistantSetupHandoff {
                 handed_off_at: Timestamp::UNIX_EPOCH,
+                steps: None,
                 health: None,
                 proposal: Some(harw_protocol::uia::AssistantSetupProposal::SelectUia {
                     expires_at: Timestamp::from_second(Timestamp::now().as_second() + 120)
@@ -104,6 +105,8 @@ async fn setup_requires_selected_enrollment_and_grant_through_final_write() -> T
         definition: record.definition.clone(),
         config_revision: record.config_revision,
         include_proposal: false,
+        include_steps: false,
+        recheck: None,
     };
     let phone = persona_revision::observer(&fx.host, &owner, 910, Some(gate.clone())).await?;
     let mut revision = None;

@@ -222,6 +222,11 @@ impl Plan {
         let source = notes
             .resolve(&self.source)
             .ok_or("Die Notizrevision ist nicht mehr aktiv.")?;
+        if notes.source_forgotten(&self.source.id) {
+            return Err(
+                "Eine Quelle dieser Notiz wurde entfernt. Zuerst die Verknüpfung prüfen oder lösen.",
+            );
+        }
         if !valid_text(&self.timezone, 80, false)
             || TimeZone::get(&self.timezone).is_err()
             || self.expires_at <= now
@@ -734,16 +739,34 @@ impl Entry {
         }
     }
 
-    /// Whether the reviewed source may still be used.
+    /// Whether the reviewed source may still be used. A removed basis of the
+    /// note also stops a detached schedule.
     #[must_use]
     pub fn source_live(&self, notes: &Notebook) -> bool {
-        self.detached.is_some() || notes.resolve(&self.plan.source).is_some()
+        (self.detached.is_some() || notes.resolve(&self.plan.source).is_some())
+            && !notes.source_forgotten(&self.plan.source.id)
+    }
+
+    /// Whether the schedule stops or stopped because a source of its note was
+    /// removed, and not because the note was edited.
+    #[must_use]
+    pub fn source_forgotten(&self, notes: &Notebook) -> bool {
+        let source = &self.plan.source;
+        notes.source_forgotten(&source.id)
+            && (self.status == Status::SourceChanged || self.status.active())
+            && (self.detached.is_some()
+                || notes
+                    .get(&source.id)
+                    .is_some_and(|note| note.current.receipt == source.receipt))
     }
 
     /// The exact reviewed text. None for a detached schedule that never
     /// uses it, or once the source is gone.
     #[must_use]
     pub fn source_text<'a>(&'a self, notes: &'a Notebook) -> Option<&'a str> {
+        if !self.source_live(notes) {
+            return None;
+        }
         match &self.detached {
             Some(detached) => detached.text.as_deref(),
             None => notes
@@ -1242,7 +1265,10 @@ mod tests;
 mod link_tests {
     use super::*;
     use crate::test_support::{TestError, TestResult, ctx};
-    use harw_knowledge::workbench::assistant::{AssistantScope, NoteChange, NoteContent};
+    use harw_knowledge::workbench::assistant::{
+        AssistantScope, NoteChange, NoteContent,
+        link::{Standing, Target},
+    };
 
     fn at(seconds: i64) -> Timestamp {
         Timestamp::UNIX_EPOCH + SignedDuration::from_secs(seconds)
@@ -1406,6 +1432,127 @@ mod link_tests {
         entry.release_source();
         assert_eq!(entry.source_text(&row.notes), None);
         assert!(entry.detached.is_some());
+        Ok(())
+    }
+
+    /// A linked fact that the lookup reports as removed for good.
+    fn forget(row: &mut Fixture, basis: bool) -> TestResult<NoteRef> {
+        let linked = row.change(
+            1,
+            NoteChange::Link {
+                target: Target::Memory {
+                    space: "home".into(),
+                    fact: "train".into(),
+                },
+                basis,
+                revision: 1,
+                pin: None,
+            },
+        )?;
+        assert!(row.notes.settle_links(|_| Standing::Gone));
+        Ok(linked)
+    }
+
+    fn again(row: &Fixture, source: NoteRef) -> TestResult<Plan> {
+        Ok(Plan {
+            id: WorkId::from_str("two"),
+            source,
+            ..row.entry()?.plan.clone()
+        })
+    }
+
+    #[test]
+    fn a_forgotten_basis_stops_a_plain_schedule_and_a_new_one() -> TestResult {
+        let mut row = Fixture::new()?;
+        row.agenda = Agenda::default();
+        let linked = row.change(
+            1,
+            NoteChange::Link {
+                target: Target::Memory {
+                    space: "home".into(),
+                    fact: "train".into(),
+                },
+                basis: true,
+                revision: 1,
+                pin: None,
+            },
+        )?;
+        let plan = Plan {
+            id: row.id.clone(),
+            source: linked,
+            action: Action::Reminder,
+            due_at: at(10),
+            timezone: "UTC".into(),
+            expires_at: at(86400),
+            recurrence: None,
+            quiet_hours: None,
+        };
+        let register = |agenda: &mut Agenda, notes: &Notebook, plan: Plan| {
+            let approval = ContentDigest::of(b"owner confirm");
+            agenda.register(plan, notes, binding(), approval, at(1), at(86400))
+        };
+        register(&mut row.agenda, &row.notes, plan.clone()).map_err(ctx("register"))?;
+        assert!(row.entry()?.source_live(&row.notes));
+        assert!(!row.entry()?.source_forgotten(&row.notes));
+        // A changed source is only shown and stops nothing.
+        assert!(row.notes.settle_links(|_| Standing::Live(2)));
+        assert!(row.entry()?.source_live(&row.notes));
+        assert!(row.notes.settle_links(|_| Standing::Gone));
+        assert!(!row.entry()?.source_live(&row.notes));
+        assert!(row.entry()?.source_forgotten(&row.notes));
+        assert_eq!(row.entry()?.source_text(&row.notes), None);
+        assert!(
+            row.agenda
+                .reserve(&row.id, &binding(), &row.notes, at(10))
+                .is_err()
+        );
+        let mut other = plan;
+        other.id = WorkId::from_str("two");
+        assert!(register(&mut row.agenda, &row.notes, other.clone()).is_err());
+        // Without the lost basis new schedules are possible again.
+        other.source = row.change(2, NoteChange::Unlink { index: 0 })?;
+        assert!(register(&mut row.agenda, &row.notes, other).is_ok());
+        assert!(!row.entry()?.source_live(&row.notes));
+        assert!(!row.entry()?.source_forgotten(&row.notes));
+        Ok(())
+    }
+
+    #[test]
+    fn a_forgotten_basis_also_stops_a_detached_schedule() -> TestResult {
+        for basis in [true, false] {
+            let mut row = Fixture::new()?;
+            let linked = forget(&mut row, basis)?;
+            let reviewed = row.reviewed.clone();
+            row.agenda
+                .resolve_links(
+                    Some((&reviewed, "Buy the ticket")),
+                    &linked,
+                    LinkChoice::Detach,
+                    at(1),
+                )
+                .map_err(ctx("detach"))?;
+            assert_eq!(row.entry()?.source_live(&row.notes), !basis);
+            assert_eq!(row.entry()?.source_forgotten(&row.notes), basis);
+            assert_eq!(row.entry()?.source_text(&row.notes).is_some(), !basis);
+            let plan = again(&row, linked)?;
+            assert_eq!(plan.validate(&row.notes, at(1), at(86400)).is_ok(), !basis);
+            // A deletion of the note itself was decided with the detachment.
+            row.change(2, NoteChange::Delete)?;
+            assert!(row.entry()?.source_live(&row.notes));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_edited_note_is_not_reported_as_a_forgotten_source() -> TestResult {
+        let mut row = Fixture::new()?;
+        let linked = forget(&mut row, true)?;
+        row.agenda
+            .resolve_links(None, &linked, LinkChoice::Cancel, at(1))
+            .map_err(ctx("cancel"))?;
+        assert_eq!(row.entry()?.status, Status::SourceChanged);
+        // The schedule used the revision before the link.
+        assert!(!row.entry()?.source_forgotten(&row.notes));
         Ok(())
     }
 

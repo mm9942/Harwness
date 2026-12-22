@@ -51,6 +51,13 @@
 //! [`CoreRuntime::session_limits`] answers from its own table and never waits
 //! for a running turn.
 //!
+//! # Titles
+//! A factory may hand in a [`TitleJob`]. [`HarwCoreRuntime`] calls it at most
+//! once per core: after the first completed turn of a chat that began with a
+//! person's message ([`CoreRuntime::note_prompt_origin`]). A core of a chat
+//! that already has messages never calls it. The job runs on its own; no turn
+//! waits for it.
+//!
 //! # Child agents
 //! Only the core that is published for a session records its spawner, gets the
 //! approval broker and the result watcher, and opens the recovery of its child
@@ -68,8 +75,8 @@
 //! locks. The synchronous methods run under the host's slot lock, which the
 //! sinks take too, so they never emit.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -90,7 +97,7 @@ use harw_core::{
     TurnTokenBudget, compact_session_now, run_turn_durable,
 };
 use harw_protocol::approvals::ApprovalKind;
-use harw_protocol::items::TurnItem;
+use harw_protocol::items::{ContentPart, TurnItem};
 use harw_protocol::{AgentOrchestrationStatus, ApprovalRequest, SessionEvent, TurnEvent};
 use harw_session_host::HostError;
 use harw_session_host::driver::{
@@ -298,6 +305,11 @@ pub trait CoreRuntime: Send + Sync + 'static {
     /// with that leg's sink; the runtime keeps using the most recent sink
     /// until the next call. Default: ignored.
     fn bind_live_sink(&self, _session_id: &SessionId, _sink: Arc<dyn EventSink>) {}
+
+    /// Whether a person wrote the message of the turn that starts next. The
+    /// driver says it before every user turn, never for a background turn.
+    /// Default: ignored.
+    fn note_prompt_origin(&self, _session_id: &SessionId, _human: bool) {}
 
     /// Child agents admitted below any hosted session. Default: none.
     fn live_agents(&self) -> Vec<LiveAgent> {
@@ -1132,6 +1144,8 @@ impl TurnDriver for CoreTurnDriver {
             core_input.file_context = input.file_context;
             self.runtime
                 .bind_live_sink(&input.session_id, Arc::clone(&sink));
+            self.runtime
+                .note_prompt_origin(&input.session_id, input.title_seed_human);
             let leg = self.runtime.run_turn(&input.session_id, core_input, tx);
             let result = Self::pump(leg, rx, &mut cancel, &token, retry, &sink).await;
             self.settle(&input.session_id, &sink, result)
@@ -1350,6 +1364,18 @@ pub struct SessionWiring {
     pub agent: Option<String>,
 }
 
+/// What a title job gets after the first completed turn. No `Debug`: it holds
+/// chat text.
+pub struct TitlePrompt {
+    /// Text of the first user message, without files and images.
+    pub first_message: String,
+    /// Model selected inside the session; `None` = the provider's own.
+    pub model: Option<String>,
+}
+
+/// Starts the title job of one session. It must not block.
+pub type TitleJob = Box<dyn FnOnce(TitlePrompt) + Send + Sync>;
+
 /// One assembled core session.
 pub struct CoreSession {
     /// The session, built with the id and [`SessionWiring`] it was given.
@@ -1363,6 +1389,9 @@ pub struct CoreSession {
     pub spawner: Option<Arc<harw_core::ManagedAgentSpawner>>,
     /// Ledger of the session's child jobs, if it has one.
     pub agent_jobs: Option<Arc<JobStore>>,
+    /// Names the chat after its first completed turn; `None` = the chat never
+    /// names itself.
+    pub title_job: Option<TitleJob>,
 }
 
 /// Gateway-supplied assembly of one core session (registry, sandbox,
@@ -1439,6 +1468,8 @@ struct Slot {
     factory_percent: Option<u8>,
     /// The user's limits this core works with.
     limits: SessionLimits,
+    /// The chat began with a person's message and no turn has completed yet.
+    title_due: bool,
 }
 
 /// Operator selections of this process, waiting for the next turn start.
@@ -1633,6 +1664,8 @@ pub struct HarwCoreRuntime {
     /// Finished results outside the current mailboxes, until a turn has taken
     /// them.
     carried: Arc<Carried>,
+    /// Sessions whose next turn starts with a person's message. Leaf lock.
+    human_prompts: Mutex<HashSet<SessionId>>,
 }
 
 impl std::fmt::Debug for HarwCoreRuntime {
@@ -1659,7 +1692,16 @@ impl HarwCoreRuntime {
             child_approvals: Arc::default(),
             agents: Mutex::new(HashMap::new()),
             carried: Arc::default(),
+            human_prompts: Mutex::new(HashSet::new()),
         }
+    }
+
+    /// Whether a person wrote the message of the turn that starts now. The
+    /// note holds for one turn.
+    fn take_prompt_origin(&self, session: &SessionId) -> bool {
+        self.human_prompts
+            .lock()
+            .is_ok_and(|mut prompts| prompts.remove(session))
     }
 
     fn note_spawner(
@@ -2084,13 +2126,7 @@ impl HarwCoreRuntime {
         let current = slot.core.session.mode();
         // A transcript must not start with a state record, and an exact
         // rewrite owns the transcript shape: both wait for the turn's end.
-        let has_user_message = slot
-            .core
-            .session
-            .history()
-            .items()
-            .iter()
-            .any(|item| matches!(item, TurnItem::UserMessage(_)));
+        let has_user_message = has_user_message(&slot.core.session);
         if current == slot.persisted_mode || rewrites_history || !has_user_message {
             return Ok(());
         }
@@ -2139,6 +2175,9 @@ impl HarwCoreRuntime {
                 let usage = std::mem::replace(&mut view.usage, TurnUsage::Unknown);
                 view.usage = usage.ended();
             });
+        }
+        if matches!(result, Ok(CoreOutcome::Completed)) && std::mem::take(&mut slot.title_due) {
+            start_title(&mut slot.core);
         }
         result
     }
@@ -2292,6 +2331,7 @@ impl HarwCoreRuntime {
                     ceiling,
                     factory_percent: policy.and_then(|policy| policy.user_threshold_percent()),
                     limits: SessionLimits::default(),
+                    title_due: false,
                 }))))
             }
         };
@@ -2484,6 +2524,52 @@ fn leg_error(error: CoreError) -> DriverBridgeError {
     DriverBridgeError::Model { cause, reason }
 }
 
+fn has_user_message(session: &AgentSession) -> bool {
+    session
+        .history()
+        .items()
+        .iter()
+        .any(|item| matches!(item, TurnItem::UserMessage(_)))
+}
+
+/// Hand the first user message to the title job, at most once per core. A
+/// message without text (only files or images) starts none.
+fn start_title(core: &mut CoreSession) {
+    let Some(job) = core.title_job.take() else {
+        return;
+    };
+    let first_message = core
+        .session
+        .history()
+        .items()
+        .iter()
+        .find_map(|item| match item {
+            TurnItem::UserMessage(message) => Some(
+                message
+                    .content
+                    .iter()
+                    .filter_map(|part| match part {
+                        ContentPart::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            ),
+            _ => None,
+        })
+        .unwrap_or_default();
+    if first_message.trim().is_empty() {
+        return;
+    }
+    job(TitlePrompt {
+        first_message,
+        model: core
+            .session
+            .active_model()
+            .map(|model| model.as_str().to_owned()),
+    });
+}
+
 /// Map the end of a leg and persist a mode the finished turn left behind.
 ///
 /// A parked leg is not a turn end. After a store error or a rejected turn the
@@ -2600,6 +2686,7 @@ impl CoreRuntime for HarwCoreRuntime {
         }
         self.carried.forget(session_id);
         drop(admissions);
+        self.take_prompt_origin(session_id);
         self.selections()?.remove(session_id);
         if let Ok(mut views) = self.limits_view.lock() {
             views.remove(session_id);
@@ -2736,6 +2823,15 @@ impl CoreRuntime for HarwCoreRuntime {
             input
                 .background_results
                 .extend(carried.into_iter().map(|handoff| handoff.result));
+            // A failed or stopped first turn leaves the title due: the first
+            // turn that completes counts.
+            if !input.background_only
+                && self.take_prompt_origin(session_id)
+                && guard.core.title_job.is_some()
+                && !has_user_message(&guard.core.session)
+            {
+                guard.title_due = true;
+            }
             self.start_turn(session_id, &mut guard, input.rewind_before.is_some())
                 .await?;
             input.control = self.begin_turn_budget(session_id, &guard, input.control);
@@ -3052,6 +3148,16 @@ impl CoreRuntime for HarwCoreRuntime {
         self.link(session_id).bind(sink);
     }
 
+    fn note_prompt_origin(&self, session_id: &SessionId, human: bool) {
+        if let Ok(mut prompts) = self.human_prompts.lock() {
+            if human {
+                prompts.insert(session_id.clone());
+            } else {
+                prompts.remove(session_id);
+            }
+        }
+    }
+
     fn supports_agent_selection(&self) -> bool {
         true
     }
@@ -3250,6 +3356,7 @@ mod admission_races {
                 store: Arc::clone(&self.0) as Arc<dyn StateStore>,
                 spawner: None,
                 agent_jobs: None,
+                title_job: None,
             })
         }
     }
@@ -3416,6 +3523,7 @@ mod child_agents {
                 store: Arc::clone(&self.store),
                 spawner: Some(spawner),
                 agent_jobs: None,
+                title_job: None,
             })
         }
     }
@@ -4088,6 +4196,7 @@ mod live_events {
                 store: Arc::new(InstantStore),
                 spawner: None,
                 agent_jobs: None,
+                title_job: None,
             })
         }
     }
@@ -4296,6 +4405,7 @@ mod live_events {
                 store: Arc::clone(&self.0) as Arc<dyn StateStore>,
                 spawner: None,
                 agent_jobs: None,
+                title_job: None,
             })
         }
     }
@@ -4916,6 +5026,7 @@ mod live_events {
                 store: Arc::clone(&self.store),
                 spawner,
                 agent_jobs: None,
+                title_job: None,
             })
         }
     }
@@ -5345,6 +5456,141 @@ mod live_events {
             TurnDriver::session_limits(&driver, &session),
             Err(HostError::NotImplemented(_))
         ));
+        Ok(())
+    }
+
+    /// Fails its first call, then answers.
+    struct FlakyModel(AtomicBool);
+
+    impl ModelProvider for FlakyModel {
+        fn respond<'a>(&'a self, _: harw_core::ModelRequest) -> harw_core::ModelFuture<'a> {
+            let failed = self.0.swap(true, Ordering::SeqCst);
+            Box::pin(async move {
+                if failed {
+                    Ok(harw_core::ModelResponse::text("ok"))
+                } else {
+                    Err(ModelError::Auth {
+                        message: "token expired".to_owned(),
+                    })
+                }
+            })
+        }
+    }
+
+    /// First messages the title jobs were called with.
+    type Prompts = Arc<Mutex<Vec<String>>>;
+
+    /// Every built core gets a title job that only records its prompt.
+    struct TitleFactory {
+        inner: SharedStoreFactory,
+        prompts: Prompts,
+        flaky: bool,
+    }
+
+    impl CoreSessionFactory for TitleFactory {
+        fn build(
+            &self,
+            session_id: &SessionId,
+            title: Option<&str>,
+            wiring: SessionWiring,
+        ) -> Result<CoreSession, DriverBridgeError> {
+            let mut core = self.inner.build(session_id, title, wiring)?;
+            if self.flaky {
+                core.model = Arc::new(FlakyModel(AtomicBool::new(false)));
+            }
+            let prompts = Arc::clone(&self.prompts);
+            core.title_job = Some(Box::new(move |prompt: TitlePrompt| {
+                if let Ok(mut prompts) = prompts.lock() {
+                    prompts.push(prompt.first_message);
+                }
+            }));
+            Ok(core)
+        }
+    }
+
+    fn titled_runtime(root: &std::path::Path, flaky: bool) -> (HarwCoreRuntime, Prompts) {
+        let prompts = Prompts::default();
+        let factory = TitleFactory {
+            inner: SharedStoreFactory(Arc::default()),
+            prompts: Arc::clone(&prompts),
+            flaky,
+        };
+        (HarwCoreRuntime::new(Arc::new(factory), root), prompts)
+    }
+
+    fn started(prompts: &Prompts) -> Vec<String> {
+        prompts
+            .lock()
+            .map_or_else(|_| Vec::new(), |prompts| prompts.clone())
+    }
+
+    #[tokio::test]
+    async fn the_first_completed_human_turn_starts_one_title_job() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (runtime, prompts) = titled_runtime(dir.path(), false);
+        let sid = SessionId::new();
+        runtime.note_prompt_origin(&sid, true);
+        turn(&runtime, &sid).await?;
+        assert_eq!(started(&prompts), ["hello"]);
+        runtime.note_prompt_origin(&sid, true);
+        turn(&runtime, &sid).await?;
+        assert_eq!(started(&prompts), ["hello"]);
+
+        // A rebuilt core of a chat with messages has a job it never calls.
+        runtime.forget_session(&sid)?;
+        runtime.note_prompt_origin(&sid, true);
+        turn(&runtime, &sid).await?;
+        assert_eq!(started(&prompts), ["hello"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_first_message_of_an_agent_starts_no_title_job() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (runtime, prompts) = titled_runtime(dir.path(), false);
+        let sid = SessionId::new();
+        runtime.note_prompt_origin(&sid, false);
+        turn(&runtime, &sid).await?;
+        // A person who joins later did not start the chat.
+        runtime.note_prompt_origin(&sid, true);
+        turn(&runtime, &sid).await?;
+        assert!(started(&prompts).is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_first_turn_leaves_the_title_to_the_next_one() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (runtime, prompts) = titled_runtime(dir.path(), true);
+        let sid = SessionId::new();
+        runtime.note_prompt_origin(&sid, true);
+        assert!(turn(&runtime, &sid).await.is_err());
+        assert!(started(&prompts).is_empty());
+        runtime.note_prompt_origin(&sid, true);
+        turn(&runtime, &sid).await?;
+        assert_eq!(started(&prompts), ["hello"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_driver_passes_on_who_wrote_the_first_message() -> TestResult {
+        for (human, expected) in [(true, 1), (false, 0)] {
+            let dir = tempfile::tempdir()?;
+            let (runtime, prompts) = titled_runtime(dir.path(), false);
+            let driver = CoreTurnDriver::with_runtime(
+                CoreDriverConfig::new(dir.path().to_path_buf()),
+                Arc::new(runtime),
+            )?;
+            let cancel = tokio::sync::watch::channel(false).1;
+            let input = TurnInput {
+                title_seed_human: human,
+                ..leg_input(&SessionId::new())
+            };
+            let sink: Arc<dyn EventSink> = Arc::new(RecordingSink::default());
+            let outcome = TurnDriver::run_turn(&driver, input, cancel, sink).await?;
+            assert!(matches!(outcome, TurnOutcome::Completed));
+            assert_eq!(started(&prompts).len(), expected);
+        }
         Ok(())
     }
 }

@@ -71,7 +71,8 @@ pub(super) struct GrantedEndpoint {
     pub(super) pin: EndpointPin,
 }
 
-/// The approval of exactly one recording.
+/// The approval of exactly one recording. The check of the shared session
+/// right before it belongs to this approval, not to the budget of reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CapturePermit {
@@ -863,6 +864,20 @@ fn withdraw(directory: &File, scope: ContentDigest, confirm: Option<&str>) -> Re
     state.grant = None;
     held.save(&state, &|| true)?;
     Ok(json!({"state":"withdrawn"}))
+}
+
+/// A retired assistant keeps no permission. Without a file nothing is written.
+pub(super) fn retire(directory: &File) -> Result<()> {
+    if load(directory)?.is_none_or(|state| state.grant.is_none()) {
+        return Ok(());
+    }
+    let held = Held::open_soon(directory)?;
+    let Some(mut state) = load(directory)?.filter(|state| state.grant.is_some()) else {
+        return Ok(());
+    };
+    state.revision = state.next()?.get();
+    state.grant = None;
+    held.save(&state, &|| true)
 }
 
 fn show(directory: &File, scope: ContentDigest, now: Timestamp) -> Result<Value> {

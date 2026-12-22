@@ -343,6 +343,7 @@ mod tests {
             team_parallel: NonZeroU32::MIN,
             allow_origin_cancel: true,
             limits: None,
+            goal: None,
         })
     }
 

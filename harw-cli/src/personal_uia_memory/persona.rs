@@ -129,6 +129,11 @@ enum PersonaAction {
         /// Covers lessons that are accepted later.
         #[arg(long, requires = "until_revoked")]
         include_lessons: bool,
+        /// Also disclose accepted notes of these fields, comma-separated names from
+        /// `learning note fields`. Only notes marked with --share-with-model. Covers notes that
+        /// are accepted later. Lessons need --include-lessons.
+        #[arg(long, value_delimiter = ',', requires = "until_revoked")]
+        include_notes: Vec<String>,
         /// The provider may receive the fields and repeat them in canonical replies.
         #[arg(long)]
         allow_canonical_readership: bool,
@@ -445,6 +450,7 @@ pub(crate) fn run_json(global: &GlobalArgs, args: PersonaArgs) -> Result<Value, 
             until_revoked,
             purposes,
             include_lessons,
+            include_notes,
             allow_canonical_readership,
             confirm,
         } => {
@@ -469,6 +475,7 @@ pub(crate) fn run_json(global: &GlobalArgs, args: PersonaArgs) -> Result<Value, 
                     &target,
                     purposes,
                     *include_lessons,
+                    include_notes.iter().cloned().collect(),
                     confirm.as_deref(),
                 );
             }
@@ -563,12 +570,14 @@ fn language(home: &Path) -> harw_config::UiLanguage {
 }
 
 /// Preview or confirm the approval that ordinary messages use until it is
-/// revoked. It covers the categories shown here and none that appear later.
+/// revoked. It covers the categories shown here and none that appear later. A
+/// new grant replaces the whole set, so leaving out the notes withdraws them.
 fn grant_standing(
     home: &Path,
     target: &Target,
     purposes: BTreeSet<PreferenceScope>,
     include_lessons: bool,
+    notes: BTreeSet<String>,
     confirmation: Option<&str>,
 ) -> Result<Value, String> {
     target
@@ -585,6 +594,26 @@ fn grant_standing(
                 ));
             }
             catalog.require_active()?;
+            if !personal_uia_persona::learning::lessons::approved_fields().is_disjoint(&notes) {
+                return Err(HostError::Denied(
+                    tr_for(
+                        language(home),
+                        "personal.persona_standing_lessons",
+                        "Lessons have their own option. Use --include-lessons instead of naming lessons_learned in --include-notes.",
+                    )
+                    .into(),
+                ));
+            }
+            if !personal_uia_persona::learning::note_fields_exist(directory, catalog, &notes)? {
+                return Err(HostError::Denied(
+                    tr_for(
+                        language(home),
+                        "personal.note_field_unknown",
+                        "This note field does not exist.",
+                    )
+                    .into(),
+                ));
+            }
             let (base, config) = installed_base(home, target, catalog)?;
             let snapshot = personal_uia_persona::current(directory, catalog)?;
             let now = Timestamp::now();
@@ -609,6 +638,7 @@ fn grant_standing(
             if include_lessons {
                 fields.extend(personal_uia_persona::learning::lessons::approved_fields());
             }
+            fields.extend(notes);
             let processor = installed_processor(&config, catalog)?;
             let send = target.current_send_grant()?;
             let current = storage::load_standing(directory, &member.device)?;
@@ -1128,9 +1158,10 @@ mod tests {
                 until_revoked: false,
                 purposes,
                 include_lessons: false,
+                include_notes,
                 allow_canonical_readership: true,
                 confirm: None,
-            }) if expires_at == DEADLINE && purposes.is_empty()
+            }) if expires_at == DEADLINE && purposes.is_empty() && include_notes.is_empty()
         ));
         // Without a date this is still a grant for one purpose, never the
         // standing approval.
@@ -1165,6 +1196,22 @@ mod tests {
         ] {
             assert!(parse(&rejected).is_err());
         }
+    }
+
+    #[test]
+    fn only_a_standing_grant_names_note_fields() {
+        let notes = ["--include-notes", "strengths,own_travel"];
+        let standing = ["grant", "--until-revoked", "--purposes", "converse"];
+        for (more, lessons) in [(None, false), (Some("--include-lessons"), true)] {
+            let tail: Vec<_> = standing.into_iter().chain(notes).chain(more).collect();
+            assert!(matches!(
+                parse(&tail),
+                Ok(PersonaAction::Grant { until_revoked: true, include_lessons, include_notes, .. })
+                    if include_lessons == lessons && include_notes == ["strengths", "own_travel"]
+            ));
+        }
+        assert!(parse(&[["grant"].as_slice(), notes.as_slice()].concat()).is_err());
+        assert!(parse(&[standing.as_slice(), &["--include-notes"]].concat()).is_err());
     }
 
     #[test]

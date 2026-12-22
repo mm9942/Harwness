@@ -68,6 +68,12 @@ pub enum AssistantCommand {
         /// Handles of remembered facts for this message. An older page omits them.
         #[serde(default)]
         facts: Vec<String>,
+        /// Wire words of the chosen purpose and restriction. The bridge refuses
+        /// every unknown one. An older page omits both.
+        #[serde(default)]
+        purpose: Option<String>,
+        #[serde(default)]
+        restriction: Option<String>,
     },
     Receipt {
         restart: bool,

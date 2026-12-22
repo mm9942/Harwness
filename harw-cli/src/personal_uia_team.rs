@@ -962,7 +962,8 @@ pub(crate) fn incident_reviews(target: &Target) -> TeamResult<Vec<TeamContributi
     Ok(view.map(|view| view.contributions).unwrap_or_default())
 }
 
-/// The first number which no grant and no contribution has used yet.
+/// One above every number of a grant or a contribution. A gap is not filled,
+/// because a grant above it may never have got its contribution.
 pub(crate) fn next_incident_occurrence(target: &Target) -> TeamResult<NonZeroU64> {
     let view = existing_ledger(target)?
         .map(|store| incident_view(&store, &target.record().instance.scope))
@@ -978,18 +979,15 @@ fn free_occurrence(view: Option<&TeamLedgerView>) -> TeamResult<NonZeroU64> {
     if view.grants.len().max(view.contributions.len()) >= MAX_INCIDENT_REVIEWS {
         return Err(TeamError::Budget);
     }
-    let used = |number: NonZeroU64| {
-        view.grants.iter().any(|row| row.grant.occurrence == number)
-            || view
-                .contributions
-                .iter()
-                .any(|row| row.receipt.request.occurrence == number)
-    };
-    // Every number is used at most once by a grant and once by its work.
-    (1..=2 * MAX_INCIDENT_REVIEWS as u64)
-        .filter_map(NonZeroU64::new)
-        .find(|number| !used(*number))
-        .ok_or(TeamError::Budget)
+    let granted = view.grants.iter().map(|row| row.grant.occurrence);
+    let worked = view
+        .contributions
+        .iter()
+        .map(|row| row.receipt.request.occurrence);
+    match granted.chain(worked).max() {
+        None => Ok(NonZeroU64::MIN),
+        Some(highest) => highest.checked_add(1).ok_or(TeamError::Budget),
+    }
 }
 
 /// One second opinion which the owner has approved in the state of the
@@ -1015,6 +1013,8 @@ pub(crate) struct IncidentTask<'a> {
 /// nothing is tried again under another number.
 pub(crate) fn start_incident_review(task: &IncidentTask<'_>) -> TeamResult<&'static str> {
     let (issuer, recipient) = (task.issuer, task.reviewer);
+    // The worker runs in another directory, where a relative path would miss.
+    let home = std::path::absolute(task.home).map_err(|_| TeamError::Evidence)?;
     let storage = team_storage(issuer, true)?;
     let (plans, plan_revision) = incident_plan(issuer)?;
     let peer = |record: &PersonalUiaRecord| TeamPeer {
@@ -1099,7 +1099,7 @@ pub(crate) fn start_incident_review(task: &IncidentTask<'_>) -> TeamResult<&'sta
         contribution::submit_contribution(&submission, &request)
     })?;
     let place = contribution::Launch {
-        home: task.home,
+        home: &home,
         remote_dir: issuer.remote_dir(),
         profile: task.profile,
         device: task.device,
@@ -2134,6 +2134,11 @@ mod tests {
             free_occurrence(Some(&view)),
             Err(TeamError::Budget)
         ));
+
+        // Number 1 never reached the ledger and 3 never got its work.
+        view.grants
+            .retain(|row| matches!(row.grant.occurrence.get(), 2 | 3));
+        assert_eq!(free_occurrence(Some(&view))?.get(), 4);
         Ok(())
     }
 

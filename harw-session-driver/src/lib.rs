@@ -26,7 +26,8 @@ mod retry;
 
 pub use bridge::{
     CoreDriverConfig, CoreEvent, CoreEvents, CoreFuture, CoreRuntime, CoreSession,
-    CoreSessionFactory, CoreTurnDriver, HarwCoreRuntime, ParkedApproval, SessionWiring,
+    CoreSessionFactory, CoreTurnDriver, HarwCoreRuntime, ParkedApproval, SessionWiring, TitleJob,
+    TitlePrompt,
 };
 
 /// Failures while building or running the bridge.

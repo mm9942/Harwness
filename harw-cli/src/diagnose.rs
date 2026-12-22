@@ -1,7 +1,10 @@
 //! Explicit, short-lived, operator-only endpoint diagnostics.
 
 mod client;
-pub(crate) use client::review::{AuthorizedEndpoint, OwnerRead, ReviewVisit};
+pub(crate) use client::review::{
+    AuthorizedEndpoint, CLEANUP, CaptureFit, CaptureOutcome, EndpointPin, Failure,
+    InvestigationVisit, OwnerRead, ReviewVisit,
+};
 pub(crate) use client::session_coverage;
 mod console;
 pub(crate) mod server;

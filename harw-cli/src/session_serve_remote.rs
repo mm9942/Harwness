@@ -1837,6 +1837,17 @@ fn private_writer_paths(config: &RemoteServeConfig) -> Result<(PathBuf, PathBuf)
     }
 }
 
+/// Memory and chats of projects with their own memory lie in the Harwness
+/// home. The publisher keeps that whole home private because it finds it from
+/// the place of its own store, `<home>/profiles/<profile>/session-host/remote/..`.
+/// Anywhere else the version that searches and changes files is not offered.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+fn cloud_files_hide_home(config: &RemoteServeConfig) -> bool {
+    let state = config.state_dir.as_path();
+    state.file_name() == Some(std::ffi::OsStr::new(crate::session_serve::STATE_DIR_NAME))
+        && state.parent().and_then(Path::parent) == Some(config.home.join("profiles").as_path())
+}
+
 /// Install each optional capability only after custody and profile scope are
 /// validated. A bad key cannot turn a healthy gateway into an outage or cause
 /// a fallback to plaintext, another service's key, or the local host.
@@ -2029,8 +2040,27 @@ async fn start_remote_composed(
             } else {
                 host.install_cloud_files(&files, local.node_id().as_str())
             };
-            if install.is_err() {
-                tracing::warn!("Cloud Files unavailable: could not open configured publisher");
+            match install {
+                Err(_) => {
+                    tracing::warn!("Cloud Files unavailable: could not open configured publisher");
+                }
+                Ok(()) if !cloud_files_hide_home(config) => {
+                    tracing::warn!(
+                        "Cloud Files offer reading only: the store is outside this Harwness home"
+                    );
+                }
+                Ok(()) => {
+                    let key = node_key_fingerprint(&local.identity.public_key);
+                    let started = key.is_some_and(|key| {
+                        host.start_sealed_files(&files, local.node_id().clone(), key)
+                            .is_ok()
+                    });
+                    if !started {
+                        tracing::warn!(
+                            "Cloud Files offer reading only: file keys or store are not available"
+                        );
+                    }
+                }
             }
         }
     }
@@ -2644,6 +2674,20 @@ mod tests {
         let mut config = RemoteServeConfig::new(path, path, path);
         config.injected_peer_trust = true;
         config
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    #[test]
+    fn sealed_files_need_a_store_inside_the_harwness_home() {
+        let home = Path::new("/home/user/.harw");
+        let hidden = |state: &str| {
+            let config = RemoteServeConfig::new(Path::new(state), home, home);
+            cloud_files_hide_home(&config)
+        };
+        assert!(hidden("/home/user/.harw/profiles/p/session-host"));
+        assert!(!hidden("/home/user/.harw/profiles/p/other"));
+        assert!(!hidden("/home/user/.harw/profiles/session-host"));
+        assert!(!hidden("/home/user/elsewhere/profiles/p/session-host"));
     }
 
     pub(super) struct SeedSigner(pub(super) PqdsaKeyPair);

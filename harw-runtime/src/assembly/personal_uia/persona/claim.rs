@@ -23,7 +23,9 @@ pub const MAX_REASON_CHARS: u16 = 200;
 pub const MAX_PROJECT_CHARS: u16 = 80;
 pub const MAX_SOURCES: usize = 4;
 
-const MAX_SECTION_BYTES: usize = 4096;
+/// All data sections of a turn share one context limit, and a section that no
+/// longer fits refuses the whole turn. The longest single note still fits here.
+const MAX_SECTION_BYTES: usize = 2048;
 
 /// Fixed text before the notes of a model section.
 const MODEL_GUIDANCE: &str = concat!(
@@ -537,6 +539,12 @@ mod tests {
                 .as_str()
                 .is_some_and(|text| text.starts_with("15 "))
         );
+
+        // The longest text in the widest characters fits alone.
+        let longest = note("lessons_learned", &"𠮷".repeat(usize::from(MAX_CLAIM_CHARS)));
+        let body = model_section([&longest], &approved, PreferenceScope::Converse, Timestamp::MAX)
+            .ok_or("longest")?;
+        assert!(body.contains(&longest.text) && body.len() <= MAX_SECTION_BYTES);
         Ok(())
     }
 }

@@ -10,7 +10,11 @@ use harw_types::{ContentDigest, WorkId};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
-use super::assistant::{AssistantScope, valid_id, valid_text};
+use super::assistant::{
+    AssistantScope,
+    link::{self, Link, LinkEdit},
+    valid_id, valid_text,
+};
 
 pub const MAX_TOPICS: usize = 32;
 pub const MAX_QUESTIONS: usize = 8;
@@ -221,6 +225,9 @@ pub struct ResearchTopic {
     pub stopping: Vec<String>,
     /// In the order they were added.
     pub evidence: Vec<EvidenceRef>,
+    /// Omitted while empty, so that older notebooks load unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<Link>,
     receipts: Vec<Receipt>,
 }
 
@@ -242,6 +249,7 @@ impl ResearchTopic {
             next_review_at: None,
             stopping: Vec::new(),
             evidence: Vec::new(),
+            links: Vec::new(),
             receipts: Vec::new(),
         }
     }
@@ -486,6 +494,10 @@ impl Topics {
         self.0.iter()
     }
 
+    pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = &mut ResearchTopic> {
+        self.0.iter_mut()
+    }
+
     #[must_use]
     pub fn get(&self, id: &WorkId) -> Option<&ResearchTopic> {
         self.0.iter().find(|topic| &topic.id == id)
@@ -542,6 +554,29 @@ impl Topics {
                 at,
             });
             Ok(())
+        })
+    }
+
+    /// Links have their own receipt, so earlier topic receipts stay valid.
+    pub(super) fn link(
+        &mut self,
+        scope: AssistantScope,
+        id: &WorkId,
+        expected: u64,
+        edit: LinkEdit,
+        now: Timestamp,
+    ) -> Result<TopicReceipt, TopicRefusal> {
+        let receipt = command("harw.assistant.topic-link/v1", scope, id, expected, &edit)?;
+        self.commit(id, expected, receipt, now, Reach::Open, |topic, _| {
+            match edit {
+                LinkEdit::Set {
+                    target,
+                    revision,
+                    pin,
+                } => link::set(&mut topic.links, target, revision, pin, false),
+                LinkEdit::Remove { index } => link::remove(&mut topic.links, index),
+            }
+            .map_err(TopicRefusal::Refused)
         })
     }
 
@@ -683,7 +718,7 @@ fn valid_reason(reason: &str) -> Result<(), TopicRefusal> {
 }
 
 /// Work IDs of the host also contain dots and colons.
-fn valid_work(id: &WorkId) -> bool {
+pub(super) fn valid_work(id: &WorkId) -> bool {
     let name = id.as_str();
     (1..=192).contains(&name.len())
         && name

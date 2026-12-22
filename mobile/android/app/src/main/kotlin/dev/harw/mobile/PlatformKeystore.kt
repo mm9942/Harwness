@@ -183,9 +183,8 @@ private class WrappedAndroidKeystore(
             try {
                 val blob = file.readBoundedOrNull(maxBlobBytes) ?: throw KeystoreException.Missing()
                 if (blob.size <= 1 + IvBytes + TagBytes || blob[0] != FormatVersion) throw KeystoreException.Corrupt()
-                val key = existingKey() ?: if (domain == WrappedKeyDomain.FleetHub) {
-                    throw KeystoreException.Corrupt()
-                } else throw KeystoreException.Unavailable()
+                // A key that no longer exists is not a passing failure: nothing can open this slot again.
+                val key = existingKey() ?: throw KeystoreException.Corrupt()
                 val decryptor = Cipher.getInstance(Transformation)
                 decryptor.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TagBytes * 8, blob, 1, IvBytes))
                 decryptor.updateAAD(domain.aad(slot))
@@ -193,8 +192,7 @@ private class WrappedAndroidKeystore(
             } catch (_: AEADBadTagException) {
                 throw KeystoreException.Corrupt()
             } catch (_: KeyPermanentlyInvalidatedException) {
-                if (domain == WrappedKeyDomain.FleetHub) throw KeystoreException.Corrupt()
-                throw KeystoreException.Unavailable()
+                throw KeystoreException.Corrupt()
             } catch (_: GeneralSecurityException) {
                 throw KeystoreException.Unavailable()
             } catch (_: ProviderException) {

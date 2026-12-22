@@ -75,8 +75,11 @@ pub use scheduling::{
     AssistantSchedulingRequest, AssistantSchedulingResult,
 };
 pub use setup::{
-    AssistantSetupHandoff, AssistantSetupHealth, AssistantSetupProposal, AssistantSetupReply,
-    AssistantSetupRequest,
+    AssistantSetupHandoff, AssistantSetupHealth, AssistantSetupPlanState, AssistantSetupProposal,
+    AssistantSetupReply, AssistantSetupRequest, AssistantSetupStep, AssistantSetupStepAction,
+    AssistantSetupStepId, AssistantSetupStepReason, AssistantSetupStepState,
+    AssistantSetupStepTarget, AssistantSetupSteps, AssistantSetupTopology,
+    MAX_ASSISTANT_SETUP_STEPS,
 };
 pub use workbench::{
     ASSISTANT_NOTE_BYTES, ASSISTANT_WORKBENCH_PAGE, AssistantNoteAuthor, AssistantNoteRow,

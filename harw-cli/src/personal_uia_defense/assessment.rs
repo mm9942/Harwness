@@ -15,6 +15,7 @@ use harw_protocol::dod::{
 };
 use harw_runtime::dod_watch::{
     IncidentError, IncidentFacts, IncidentOwner, OwnedIncident, append_candidate, hand_over,
+    record_containment,
     read_incident, read_incidents, record_incident,
 };
 use harw_session_host::HostError;
@@ -629,7 +630,10 @@ pub(super) fn show_incident(locked: &Locked<'_>, id: &str) -> Result<Value> {
     let record = named(locked, id)?;
     Ok(json!({
         "state":"recorded", "incident":record.view(now()),
-        "recovery":recovery::view(locked, Some(&record)), "defense_authority":false,
+        "recovery":recovery::view(locked, Some(&record)),
+        "containment_plan":record.containment_plan.as_ref()
+            .map(|plan| containment::view(plan, record.facts, now())),
+        "defense_authority":false,
     }))
 }
 
@@ -854,13 +858,16 @@ pub(super) fn present(
         let revision = incident.record().revision;
         let candidate = hand_over(&mut incident, revision, id, now()).map_err(incident_error)?;
         result["proposal"]["candidate"] = json!(candidate);
-        result["incident"] = json!(incident.record().view(now()));
+        // The proposal is stored already, so a failure here is only shown.
+        let revision = incident.record().revision;
         result["containment_plan"] = plan.map_or(Value::Null, |plan| {
+            let (plan, stored) = record_containment(&mut incident, revision, plan.clone())
+                .map_or((plan, false), |kept| (kept, true));
             let mut view = containment::view(&plan, incident.record().facts, now());
-            // Nothing keeps the plan yet, only the proposal is in the record.
-            view["stored"] = json!(false);
+            view["stored"] = json!(stored);
             view
         });
+        result["incident"] = json!(incident.record().view(now()));
         return Ok(result);
     }
     // Stored first, so that the record shown below contains the entry.

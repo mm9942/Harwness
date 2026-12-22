@@ -610,6 +610,7 @@ fn exports(target: &Target) -> Result<Vec<Holding>, HostError> {
             "transcripts" => "transcripts",
             "conversation-checkpoint-v1.sealed" => "conversation_checkpoint",
             "personal-notebook.v1" => "notebook",
+            "diagnosis-requester.json" => "diagnosis_permission",
             "notebook-runtime" => "notebook_receipts",
             "memory-disclosures" => "memory_disclosures",
             "requested-reminders-v1.sealed" => "reminder_inbox",

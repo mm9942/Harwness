@@ -91,11 +91,7 @@ fn seed_generation(name: &OsStr) -> Option<u32> {
 /// Write a new private file and never replace one. A failed write leaves
 /// nothing behind.
 pub(super) fn write_new(directory: &File, name: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut file = open_beneath(
-        directory.as_fd(),
-        name,
-        OpenMode::write_create_new(0o600),
-    )?;
+    let mut file = open_beneath(directory.as_fd(), name, OpenMode::write_create_new(0o600))?;
     let written = ensure_private_regular(&file)
         .and_then(|()| file.write_all(bytes))
         .and_then(|()| file.sync_all())
@@ -241,11 +237,7 @@ fn recorded_id(purpose: &str, record: &SecretRecord) -> Result<String, HostError
         .ok_or_else(locked)
 }
 
-fn wrapper(
-    key_id: String,
-    generation: u32,
-    seed: &Seed,
-) -> Result<LocalHpkeDekWrapper, HostError> {
+fn wrapper(key_id: String, generation: u32, seed: &Seed) -> Result<LocalHpkeDekWrapper, HostError> {
     LocalHpkeDekWrapper::new(
         key_id,
         generation,

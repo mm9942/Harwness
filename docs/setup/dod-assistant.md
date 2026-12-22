@@ -114,8 +114,8 @@ harw dod assistant "${scope[@]}" recommend "${event[@]}"
 ```
 
 - **Observe** returns normalized incident metadata and the available control observations. The local verified record, dispatcher view, rule and current enrollment must match. Sensor text, process arguments and verdict rationale stay out of the assistant projection.
-- **Orient** adds available terminal triage, original operator question and historical defense receipt. Treat a gap, stale receipt or unavailable reading as unknown. Compare the requested freeze, kernel readback, Warden marker, checked hold deadline and the two network directions separately. A time-stamped Warden network observation can age out. It gives no evidence about files, device access, inherited handles or earlier effects.
-- **Recommend** returns a short-lived proposal for an independent human review. Review the original evidence with `harw dod inbox`. The proposal expires within 30 seconds or at grant expiry, whichever comes first.
+- **Orient** adds available terminal triage, original operator question and historical defense receipt. Treat a gap, stale receipt or unavailable reading as unknown. Compare the requested freeze, kernel readback, Warden marker, checked hold deadline and the two network directions separately. A time-stamped Warden network observation can age out. It gives no evidence about device access, inherited handles or earlier effects. File restrictions are shown only from the launch report of a running Harw job in exactly this cgroup, and are otherwise unknown.
+- **Recommend** returns a short-lived proposal for an independent human review. Review the original evidence with `harw dod inbox`. The proposal expires within 30 seconds or at grant expiry, whichever comes first. For a finding of severity high or critical it also returns a containment plan: the kind of target, how many tasks it contains, protected targets, which protections are applied, not applied or unknown, and the state of each step. A shared, protected, unsupported or unknown target gets no step to approve. Approval happens only with `harw-dod-approve` in the terminal of the enrolled approver.
 - **Recover** shows the recovery plan of the incident, what is still missing and which step you can approve next. Preserve holds and reconcile the original receipt first. The assistant performs none of the steps.
 
 To see the stored record of one incident with its proposals, take the ID from the `incident` field of `observe`, `orient`, `recommend` or `recover`. This command changes nothing.
@@ -123,6 +123,16 @@ To see the stored record of one incident with its proposals, take the ID from th
 ```sh
 harw dod assistant "${scope[@]}" incident --id "$INCIDENT"
 ```
+
+## Ask a second assistant
+
+`review authorize` lets another of your assistants look at one incident. Without `--confirm` it only shows what the second assistant would receive. `review show` prints the stored opinion and `review revoke` withdraws an open request.
+
+- The second assistant sees only the evidence shown in the preview, and the first conclusion only with `--include-conclusion`.
+- A different opinion changes nothing by itself.
+- One owner ledger holds at most 256 reviews. After that, `review authorize` refuses.
+- Accepted work that has not started does not survive a gateway restart. Authorize it again.
+- An older Harwness version cannot read an incident record that holds a review or a containment plan.
 
 ## Run a bounded analysis
 

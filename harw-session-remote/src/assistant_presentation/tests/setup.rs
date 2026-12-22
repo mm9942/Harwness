@@ -24,6 +24,8 @@ fn request() -> TestResult<AssistantSetupRequest> {
         definition: row.definition,
         config_revision: row.config_revision,
         include_proposal: false,
+        include_steps: false,
+        recheck: None,
     })
 }
 
@@ -39,6 +41,7 @@ fn reply(request: &AssistantSetupRequest) -> TestResult<AssistantSetupReply> {
         handoff: Some(AssistantSetupHandoff {
             handed_off_at: observed,
             proposal: None,
+            steps: None,
             health: Some(AssistantSetupHealth {
                 observed_at: observed,
                 local_configuration_valid: true,

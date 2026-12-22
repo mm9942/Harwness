@@ -6,16 +6,16 @@ use std::{
     os::unix::fs::PermissionsExt as _,
 };
 
-use harw_plan::{PlanId, RevisionId, TaskId};
+use harw_plan::{Criterion, Goal, GoalStatus, PlanId, RevisionId, TaskId};
 use harw_plan_bridge::team_contribution::{
     ApprovedArtifact, ContributionRequest, ContributionSpec, ReturnSchema, TeamPeer,
 };
 use harw_protocol::{
-    internal_probe::peer_work::{DeclineReason, EgressTarget, PeerEgress},
+    internal_probe::peer_work::{DeclineReason, EgressTarget, PeerEgress, Placement, WorkUse},
     uia::{
         AssistantCheckOutcome, AssistantContributionCheck, AssistantContributionKind,
         AssistantInstanceId, AssistantInstanceKey, AssistantInstanceRef, AssistantScope,
-        CoordinatorRef,
+        AssistantWorkOutcome, CoordinatorRef,
     },
 };
 use harw_session_store::{JobListQuery, JobStore};
@@ -25,8 +25,9 @@ use jiff::{SignedDuration, Timestamp};
 use super::super::{RecordStore, open_private};
 use super::{
     authority::admits_epoch,
-    grant::{Purpose, WorkLimits},
-    journal::Binding,
+    grant::{GOAL_PLAN, GOAL_STEP, Purpose, WorkLimits},
+    journal::{Binding, Handover},
+    outbox::{Next, next},
     *,
 };
 
@@ -96,6 +97,7 @@ fn grant() -> TestResult<Grant> {
         team_parallel: NonZeroU32::new(2).ok_or("parallelism")?,
         allow_origin_cancel: true,
         limits: None,
+        goal: None,
     })
 }
 
@@ -1020,7 +1022,14 @@ fn an_entry_from_before_model_work_still_loads() -> TestResult {
     journal.entry_mut(index)?.receipt = Some(Receipt::new(grant.ticket()?, failed)?);
     let mut value = serde_json::to_value(journal.entry(index)?)?;
     let text = value.to_string();
-    for key in ["\"limits\"", "\"work\"", "\"used\"", "\"output\""] {
+    for key in [
+        "\"limits\"",
+        "\"work\"",
+        "\"used\"",
+        "\"output\"",
+        "\"goal\"",
+        "\"handover\"",
+    ] {
         assert!(!text.contains(key), "{key}");
     }
     let fields = value.as_object_mut().ok_or("entry")?;
@@ -1029,5 +1038,376 @@ fn an_entry_from_before_model_work_still_loads() -> TestResult {
     let old: Entry = serde_json::from_value(value)?;
     assert!(old.grant == grant && old.status() == failed);
     assert_eq!(old.charged(), 64);
+    Ok(())
+}
+
+/// The goal of [`goal_grant`], as its store has it.
+fn goal() -> Goal {
+    Goal {
+        id: GoalId::new("one-date"),
+        revision: 3,
+        statement: " Compare both notes.\n".into(),
+        non_goals: Vec::new(),
+        invariants: Vec::new(),
+        acceptance_criteria: vec![Criterion {
+            description: "Dates agree".into(),
+            verification: Vec::new(),
+        }],
+        constraints: Vec::new(),
+        open_questions: Vec::new(),
+        status: GoalStatus::Active,
+        plan_id: None,
+        plan_revision: None,
+        evidence: Vec::new(),
+        created_at: time::OffsetDateTime::UNIX_EPOCH,
+        updated_at: time::OffsetDateTime::UNIX_EPOCH,
+        tenant: None,
+    }
+}
+
+fn goal_grant() -> TestResult<Grant> {
+    let mut grant = work_grant()?;
+    grant.goal = Some(goal().id);
+    grant.request.plan_id = PlanId::parse(GOAL_PLAN)?;
+    grant.request.step = TaskId::new(GOAL_STEP);
+    grant.request.plan_revision = RevisionId::new(3);
+    grant.request.work.as_mut().ok_or("work")?.brief =
+        "Compare both notes. Name each difference.".into();
+    Ok(grant)
+}
+
+#[test]
+fn only_an_analysis_or_review_names_exactly_one_goal() -> TestResult {
+    let approved = goal_grant()?;
+    approved.validate()?;
+    let mut text = approved.clone();
+    text.purpose = Purpose::TextReviewV1;
+    text.request.work = None;
+    text.limits = None;
+    let mut plan = approved.clone();
+    plan.request.plan_id = PlanId::parse("release")?;
+    let mut step = approved.clone();
+    step.request.step = TaskId::new("evidence");
+    let mut unlabelled = approved.clone();
+    unlabelled.goal = Some(GoalId::new("../one"));
+    let mut unborn = approved.clone();
+    unborn.request.plan_revision = RevisionId::new(0);
+    for refused in [text, plan, step, unlabelled, unborn] {
+        assert!(matches!(refused.validate(), Err(TeamError::Denied)));
+    }
+
+    let mut other = approved.clone();
+    other.goal = Some(GoalId::new("another"));
+    assert_ne!(other.logical_key()?, approved.logical_key()?);
+    let mut unnamed = approved.clone();
+    unnamed.goal = None;
+    assert_ne!(unnamed.logical_key()?, approved.logical_key()?);
+    // A newer revision is the same occurrence, but no longer the same request.
+    let mut newer = approved.clone();
+    newer.request.plan_revision = RevisionId::new(4);
+    assert_eq!(newer.logical_key()?, approved.logical_key()?);
+    assert_ne!(newer.ticket()?.operation, approved.ticket()?.operation);
+    let value = serde_json::to_value(&approved)?;
+    assert_eq!(value["goal"], json!("one-date"));
+    assert!(serde_json::from_value::<Grant>(value)? == approved);
+    Ok(())
+}
+
+#[test]
+fn a_goal_is_handed_over_only_as_it_was_approved() -> TestResult {
+    let grant = goal_grant()?;
+    for starting in [true, false] {
+        grant.check_goal(&goal(), starting)?;
+        assert!(work_grant()?.check_goal(&goal(), starting).is_err());
+    }
+    let mut owned = goal();
+    owned.tenant = Some(TenantId::from_str("tenant"));
+    grant.check_goal(&owned, true)?;
+
+    // Evidence raises the revision while the work is under way.
+    let mut newer = goal();
+    newer.revision = 4;
+    let mut achieved = goal();
+    achieved.status = GoalStatus::Achieved;
+    let mut draft = goal();
+    draft.status = GoalStatus::Draft;
+    for later in [newer, achieved, draft] {
+        assert!(grant.check_goal(&later, true).is_err());
+        grant.check_goal(&later, false)?;
+    }
+
+    let mut foreign = goal();
+    foreign.tenant = Some(TenantId::from_str("another"));
+    let mut renamed = goal();
+    renamed.id = GoalId::new("another");
+    let mut abandoned = goal();
+    abandoned.status = GoalStatus::Abandoned;
+    let mut superseded = goal();
+    superseded.status = GoalStatus::Superseded;
+    let mut changed = goal();
+    changed.statement = "Compare all notes.".into();
+    let mut empty = goal();
+    empty.statement = " ".into();
+    let mut more = goal();
+    more.acceptance_criteria.push(Criterion {
+        description: "Names agree".into(),
+        verification: Vec::new(),
+    });
+    let mut fewer = goal();
+    fewer.acceptance_criteria.clear();
+    for refused in [
+        foreign, renamed, abandoned, superseded, changed, empty, more, fewer,
+    ] {
+        for starting in [true, false] {
+            assert!(matches!(
+                grant.check_goal(&refused, starting),
+                Err(TeamError::Denied)
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_unknown_outcome_is_looked_up_and_never_sent_again() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let grant = work_grant()?;
+    let deadline = grant.work().ok_or("work")?.deadline;
+    let now = Timestamp::now();
+    let mut journal = open(temp.path(), &grant, Side::Origin, true)?;
+    let index = approve(&mut journal, &grant, Side::Origin)?;
+    let ticket = grant.ticket()?;
+    let placement = Placement {
+        lease_epoch: NonZeroU64::MIN,
+        lease_commitment: ContentDigest::of(b"lease"),
+        expires_at: deadline,
+    };
+    let used = WorkUse {
+        tokens: None,
+        wall_secs: 1,
+    };
+    let request = Some(Next::Request);
+    let lookup = Some(Next::Reconcile);
+    // Now, now with a nudge, and after the deadline.
+    for (status, expected) in [
+        (State::Unseen, [request, request, None]),
+        (State::Waiting, [request, request, None]),
+        (State::Reserved, [lookup, request, lookup]),
+        (State::Running { placement }, [lookup; 3]),
+        (State::Uncertain { placement }, [lookup; 3]),
+        (State::CancelledBeforeAdmission, [None; 3]),
+        (
+            State::Cancelled {
+                placement: None,
+                started: false,
+            },
+            [None; 3],
+        ),
+        (
+            State::Failed {
+                placement,
+                used: Some(used),
+            },
+            [None; 3],
+        ),
+        (
+            State::Declined {
+                reason: DeclineReason::NoModel,
+            },
+            [None; 3],
+        ),
+        (
+            State::Completed {
+                placement,
+                result: ContentDigest::of(b"result"),
+                bytes: 1,
+                used,
+            },
+            [None; 3],
+        ),
+    ] {
+        let row = journal.entry_mut(index)?;
+        row.receipt = Some(Receipt::new(ticket.clone(), status)?);
+        for ((time, nudge), expected) in [(now, false), (now, true), (deadline, true)]
+            .into_iter()
+            .zip(expected)
+        {
+            row.awaiting_receipt = None;
+            row.cancel_requested = false;
+            assert_eq!(next(row, time, nudge), expected, "{status:?}");
+            let open = !status.terminal();
+            row.awaiting_receipt = Some(Action::Admit);
+            assert_eq!(next(row, time, nudge), lookup.filter(|_| open));
+            row.awaiting_receipt = Some(Action::Cancel);
+            row.cancel_requested = true;
+            let cancel = Some(Next::Cancel).filter(|_| open);
+            assert_eq!(next(row, time, nudge), cancel);
+            row.revoked = true;
+            assert_eq!(next(row, time, nudge), None);
+            row.revoked = false;
+        }
+    }
+    let row = journal.entry_mut(index)?;
+    row.receipt = None;
+    row.cancel_requested = false;
+    row.awaiting_receipt = None;
+    assert_eq!(next(row, now, false), request);
+    row.side = Side::Recipient;
+    assert_eq!(next(row, now, false), None);
+    row.side = Side::Origin;
+    row.grant = self::grant()?;
+    assert_eq!(next(row, now, false), None);
+    Ok(())
+}
+
+#[test]
+fn a_lost_reply_is_looked_up_and_a_late_copy_starts_nothing() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let grant = goal_grant()?;
+    let accept = accept("")?;
+    let origin = temp.path().join("origin");
+    let now = Timestamp::now();
+    let mut source = open(&origin, &grant, Side::Origin, true)?;
+    let a = approve(&mut source, &grant, Side::Origin)?;
+    assert!(source.hand_over(a, Path::new("project"), &|| true).is_err());
+    drop(source);
+    let mut source = open(&origin, &grant, Side::Origin, false)?;
+    assert!(source.hand_over(a, temp.path(), &|| true)?);
+    assert!(!source.hand_over(a, &origin, &|| true)?);
+    let row = source.entry(a)?;
+    let marker = row.handover.as_ref().ok_or("marker")?;
+    assert_eq!(marker.root, temp.path());
+    // The marker alone neither reserves nor claims that something was sent.
+    assert!(!row.reserved && row.awaiting_receipt.is_none() && row.charged() == 0);
+    assert_eq!(next(row, now, false), Some(Next::Request));
+
+    source.prepare(a, Action::Admit, &|| true)?;
+    drop(source);
+    let mut source = open(&origin, &grant, Side::Origin, false)?;
+    assert_eq!(next(source.entry(a)?, now, true), Some(Next::Reconcile));
+    assert!(source.prepare(a, Action::Admit, &|| true).is_err());
+
+    let mut target = open(
+        &temp.path().join("recipient"),
+        &grant,
+        Side::Recipient,
+        true,
+    )?;
+    let b = approve(&mut target, &grant, Side::Recipient)?;
+    let unseen = run(&mut target, b, Action::Inspect)?;
+    assert_eq!(unseen.status, State::Unseen);
+    source.record(a, unseen, &|| true)?;
+    // Unseen refunds nothing.
+    assert_eq!(source.entry(a)?.charged(), 96);
+    assert_eq!(next(source.entry(a)?, now, false), Some(Next::Request));
+    source.prepare(a, Action::Admit, &|| true)?;
+    let first = offer(&mut target, b, Some(&accept))?;
+    assert_eq!(first.status, State::Reserved);
+    // The first copy arrives after the second one.
+    assert_eq!(offer(&mut target, b, Some(&accept))?, first);
+    assert_eq!(job_count(&target)?, 1);
+    source.record(a, first, &|| true)?;
+    assert_eq!(next(source.entry(a)?, now, false), Some(Next::Reconcile));
+    Ok(())
+}
+
+#[test]
+fn a_stop_reports_what_the_other_gateway_answered() -> TestResult {
+    let accept = accept("")?;
+    for finished in [true, false] {
+        let temp = tempfile::tempdir()?;
+        let grant = work_grant()?;
+        let issuer = &grant.request.issuer.instance.key;
+        let work = grant.ticket()?.work_id;
+        let origin = temp.path().join("origin");
+        let can_stop = || stoppable(&origin, issuer, &work);
+        let outcome = || stop_outcome(&origin, issuer, &work);
+        let mut source = open(&origin, &grant, Side::Origin, true)?;
+        let a = approve(&mut source, &grant, Side::Origin)?;
+        assert_eq!(can_stop()?, None);
+        source.prepare(a, Action::Admit, &|| true)?;
+        assert_eq!(can_stop()?, Some(false));
+        let mut target = open(
+            &temp.path().join("recipient"),
+            &grant,
+            Side::Recipient,
+            true,
+        )?;
+        let b = approve(&mut target, &grant, Side::Recipient)?;
+        source.record(a, offer(&mut target, b, Some(&accept))?, &|| true)?;
+        assert_eq!(can_stop()?, Some(false));
+        assert_eq!(outcome()?, AssistantWorkOutcome::Unconfirmed);
+        let mut other = issuer.clone();
+        other.instance_id = AssistantInstanceId::parse("third")?;
+        assert_eq!(stoppable(&origin, &other, &work)?, None);
+
+        if finished {
+            let claim = work::begin(&mut target, b, &|| true)?.ok_or("claim")?;
+            source.record(a, run(&mut target, b, Action::Inspect)?, &|| true)?;
+            assert_eq!(can_stop()?, Some(true));
+            work::settle(
+                &mut target,
+                b,
+                &claim,
+                Some(finding()),
+                Some(10),
+                1,
+                &|| true,
+            )?;
+        }
+        source.prepare(a, Action::Cancel, &|| true)?;
+        // Without an answer this is a request and no stop.
+        assert_eq!(outcome()?, AssistantWorkOutcome::Requested);
+        assert_eq!(can_stop()?, None);
+        source.record(a, run(&mut target, b, Action::Cancel)?, &|| true)?;
+        if finished {
+            assert_eq!(outcome()?, AssistantWorkOutcome::AlreadyTerminal);
+            assert!(source.result(a)? == Some(finding()));
+        } else {
+            assert_eq!(outcome()?, AssistantWorkOutcome::Cancelled);
+            assert_eq!(source.entry(a)?.charged(), 0);
+        }
+        assert_eq!(next(source.entry(a)?, Timestamp::now(), true), None);
+        assert!(source.hand_over(a, temp.path(), &|| true).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn only_the_origin_of_model_work_hands_it_over() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let handover = || Handover {
+        root: temp.path().to_owned(),
+        requested_at: Timestamp::now(),
+    };
+    for (name, grant, side) in [
+        ("recipient", work_grant()?, Side::Recipient),
+        ("text", grant()?, Side::Origin),
+    ] {
+        let mut journal = open(&temp.path().join(name), &grant, side, true)?;
+        let index = approve(&mut journal, &grant, side)?;
+        assert!(matches!(
+            journal.hand_over(index, temp.path(), &|| true),
+            Err(TeamError::Denied)
+        ));
+        assert!(journal.entry(index)?.handover.is_none());
+        journal.entry_mut(index)?.handover = Some(handover());
+        assert!(matches!(
+            journal.save(&|| true),
+            Err(TeamError::InvalidLedger)
+        ));
+    }
+
+    let mut grant = work_grant()?;
+    grant.allow_origin_cancel = false;
+    let path = temp.path().join("fixed");
+    let mut journal = open(&path, &grant, Side::Origin, true)?;
+    let index = approve(&mut journal, &grant, Side::Origin)?;
+    journal.prepare(index, Action::Admit, &|| true)?;
+    let issuer = &grant.request.issuer.instance.key;
+    let work = grant.ticket()?.work_id;
+    assert_eq!(stoppable(&path, issuer, &work)?, None);
+    journal.entry_mut(index)?.revoked = true;
+    assert!(journal.hand_over(index, temp.path(), &|| true).is_err());
     Ok(())
 }

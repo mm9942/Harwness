@@ -15,6 +15,7 @@ mod projection;
 pub(crate) use projection::{AssignedSource, Reader as AssignedReader};
 mod recovery;
 pub(crate) mod remote;
+pub(crate) mod reviewer;
 mod state;
 
 use std::path::PathBuf;
@@ -43,7 +44,7 @@ use crate::{
     cli::{
         DodAssignmentTerms, DodAssistantAction as Action, DodAssistantArgs, DodDecisionUse,
         DodEvidenceAction, DodOccurrence, DodPreferenceAction as Preference, DodReview,
-        DodSeverity, DodSharingAccess, GlobalArgs,
+        DodReviewerAction, DodSeverity, DodSharingAccess, GlobalArgs,
     },
     dod_cmd::{EXIT_OK, EXIT_REFUSED, Outcome},
     personal_uia_grant::Target,
@@ -127,6 +128,9 @@ fn withdrawal(action: &Action) -> bool {
             | Action::Evidence {
                 action: DodEvidenceAction::Delete { .. }
             }
+            | Action::Review {
+                action: DodReviewerAction::Revoke { .. }
+            }
     )
 }
 
@@ -197,6 +201,9 @@ impl<'a> Session<'a> {
             Action::Show
             | Action::Evidence {
                 action: DodEvidenceAction::List,
+            }
+            | Action::Review {
+                action: DodReviewerAction::Show { .. },
             } => Reach::Stale,
             _ => Reach::Current,
         };
@@ -280,6 +287,7 @@ impl<'a> Session<'a> {
             Action::Analyze { occurrence, review } => analysis::run(self, occurrence, review),
             Action::Evidence { action } => custody::run(self, action),
             Action::Recovery { action } => recovery::run(self, action),
+            Action::Review { action } => reviewer::run(self, action),
             Action::Incident { id } => {
                 self.locked(|locked| assessment::show_incident(&locked, id))
             }

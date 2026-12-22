@@ -58,6 +58,35 @@ function manageResponses(...bodies: unknown[]) {
   return fetch;
 }
 
+function choice(label: "Zweck" | "Einschränkung") {
+  const field = Array.from(container.querySelectorAll("label")).find(row => row.textContent?.startsWith(label));
+  const select = field?.querySelector("select");
+  if (!select) throw Error("Auswahl fehlt: " + label);
+  return select;
+}
+
+function choose(label: "Zweck" | "Einschränkung", value: string) {
+  const select = choice(label);
+  act(() => {
+    select.value = value;
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+}
+
+function composer() {
+  const input = container.querySelector("textarea");
+  if (!input) throw Error("Texteingabe fehlt");
+  return input;
+}
+
+function write(text: string) {
+  const input = composer();
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(input, text);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
 describe("Gerätegebundene Webansicht", () => {
   it("übernimmt nur einen ausdrücklich bestätigten vollständigen Gesprächsbeitrag in das Notizbuch", async () => {
     const review = "b".repeat(64), id = "turn-" + "c".repeat(64);
@@ -612,5 +641,74 @@ describe("Gerätegebundene Webansicht", () => {
     expect(container.textContent).toContain("Erfassung stoppen");
     await press("Erfassung stoppen");
     expect(container.textContent).not.toContain("phone");
+  });
+
+  it("sendet Zweck und Einschränkung mit und zeigt das Angewendete nur zur neuesten Antwort", async () => {
+    const newer = { ...history, messages: [...history.messages, { ...history.messages[0], id: "n", text: "zweite Antwort", opening: false }] };
+    const fetch = manageResponses(
+      { delivery: "completed", turn: { purposes: ["converse", "research"], restriction: "discuss_only" } },
+      history, history, newer,
+    );
+    render();
+    await press("Sitzung fortsetzen");
+    choose("Zweck", "research");
+    choose("Einschränkung", "discuss_only");
+    write("Welche Quellen gibt es?");
+    await press("Senden");
+    expect(JSON.parse(String(fetch.mock.calls[2]?.[1]?.body))).toEqual({
+      selection, command: {
+        action: "send", text: "Welche Quellen gibt es?", head, purpose: "research", restriction: "discuss_only",
+      },
+    });
+    const applied = "Angewendet: Gespräch, Recherchieren · Nur besprechen";
+    expect(container.textContent).toContain(applied);
+    expect(choice("Zweck").value).toBe("research");
+    expect(choice("Einschränkung").value).toBe("discuss_only");
+    await press("Neueste laden");
+    expect(container.textContent).toContain(applied);
+    await press("Neueste laden");
+    expect(container.textContent).toContain("zweite Antwort");
+    expect(container.textContent).not.toContain("Angewendet");
+  });
+
+  it("lässt die Anfrage ohne Auswahl unverändert", async () => {
+    const fetch = manageResponses({ delivery: "completed" }, history);
+    render();
+    await press("Sitzung fortsetzen");
+    write("Guten Morgen");
+    await press("Senden");
+    expect(JSON.parse(String(fetch.mock.calls[2]?.[1]?.body))).toEqual({
+      selection, command: { action: "send", text: "Guten Morgen", head },
+    });
+    expect(container.textContent).toContain("Nachricht und Antwort sind gespeichert.");
+    expect(container.textContent).not.toContain("Angewendet");
+  });
+
+  it("gibt den Text zurück, wenn der Dienst die Auswahl nicht anwendet, und sendet nichts erneut", async () => {
+    const fetch = manageResponses({ delivery: "choice_unsupported" }, history);
+    render();
+    await press("Sitzung fortsetzen");
+    choose("Einschränkung", "no_tools");
+    write("Nur eine Idee");
+    await press("Senden");
+    expect(container.textContent).toContain("Es wurde nichts gesendet");
+    expect(composer().value).toBe("");
+    expect(fetch).toHaveBeenCalledTimes(4);
+    await press("Nicht gesendeten Text übernehmen");
+    expect(composer().value).toBe("Nur eine Idee");
+    expect(choice("Einschränkung").value).toBe("no_tools");
+    expect(fetch.mock.calls.map(call => JSON.parse(String(call[1]?.body)).command.action))
+      .toEqual(["resume", "history", "send", "history"]);
+  });
+
+  it("behält die bestätigte Zustellung bei einer unlesbaren Angabe zur Auswahl", async () => {
+    manageResponses({ delivery: "completed", turn: { purposes: "x" } }, history);
+    render();
+    await press("Sitzung fortsetzen");
+    choose("Zweck", "plan");
+    write("Plane den Tag");
+    await press("Senden");
+    expect(container.textContent).toContain("Nachricht und Antwort sind gespeichert.");
+    expect(container.textContent).not.toContain("Angewendet");
   });
 });

@@ -118,6 +118,7 @@ pub use identity::{
     gateway_caps_for_tier,
 };
 pub use index::{ProfileIndex, ProfileRow, ProfileShare, ShareMode, ShareSettings};
+pub use listeners::{LOCAL_OWNER_DEVICE_PREFIX, LocalOwnerAuthority, LocalOwnerProof};
 pub use ops::{OpsCaller, OpsPort, OpsRun, OpsSession, SessionAction, tier_for_caps};
 pub use record::CreateOutcome;
 #[cfg(feature = "read-only-workspace-tools")]

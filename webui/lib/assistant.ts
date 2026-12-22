@@ -10,10 +10,11 @@ export type Action =
   | { action: "history"; before?: string }
   | { action: "history_part"; cursor: string }
   | { action: "mark_read"; head: string }
-  | { action: "send"; text: string; head: string; recover?: boolean; facts?: string[] }
+  | { action: "send"; text: string; head: string; recover?: boolean; facts?: string[]; purpose?: string; restriction?: string }
   | { action: "receipt"; restart: boolean }
   | { action: "settings" | "persona" | "activity" | "export_source" | "preview_cycle" }
-  | { action: "lifecycle" | "setup" | "assigned_incidents" }
+  | { action: "lifecycle" | "assigned_incidents" }
+  | { action: "setup"; recheck?: string }
   | { action: "original_question"; review: string }
   | { action: "manage"; operation: import("./assistantManagement").ManagementCommand }
   | { action: "notebook"; operation: import("./assistantNotebook").NotebookCommand }
@@ -82,6 +83,9 @@ export type Activity = {
   attempt?: string;
   result?: { verified: number; owner_acceptance: boolean; attempt: string; sequence: string };
 };
+
+// What the host applied to one reply.
+export type Turn = { purposes: string[]; restriction: string | null };
 
 export type Failure =
   | "login_required" | "expired" | "signed_out" | "cleanup_failed" | "withdrawn" | "changed"
@@ -203,6 +207,17 @@ export function directory(data: unknown): Entry[] {
     || new Set(rows.map(row => row.view.instance)).size !== rows.length
     || new Set(rows.map(row => row.choice)).size !== rows.length) throw Error();
   return rows;
+}
+
+// It only describes a delivery that is already certain. An unreadable report
+// is left out and never throws. Unknown words stay as the host sent them.
+export function readTurn(value: unknown): Turn | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const { purposes, restriction } = value as Partial<Turn>;
+  if (!Array.isArray(purposes) || purposes.length < 1 || purposes.length > 4
+    || purposes.some(word => typeof word !== "string")
+    || (restriction != null && typeof restriction !== "string")) return undefined;
+  return { purposes, restriction: restriction ?? null };
 }
 
 // An older gateway omits the work state.

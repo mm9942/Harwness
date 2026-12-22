@@ -188,6 +188,13 @@ pub const AUTO_APPROVED_TOOLS: &[&str] = &[
     "device_list",
     "device_read",
     "device_search",
+    // Lesende Werkzeuge auf den Hosts der Nutzerin (`harw-tool-hosts`): was
+    // dieses Gerät dort sieht, entscheidet der Host mit seinen eigenen
+    // Freigaben, nicht diese Liste. Ändern, Kopieren und Befehle fragen.
+    "hosts.list",
+    "hosts.find",
+    "hosts.read",
+    "hosts.status",
     // Lesende Dateisystem-Werkzeuge (`harw-tool-fs`).
     //
     // `fs.search` bleibt vorerst auto-freigegeben: der Symlink-Escape-Befund
@@ -532,6 +539,13 @@ pub const AUTO_APPROVED_TOOLS: &[&str] = &[
 /// Allow- oder Deny-Regel. Unter `FullAccess` fragt nichts; die Prüfung der
 /// Laufzeit (`AgentSpawner::review_grant`) läuft trotzdem vorher, und eine
 /// Deny-Regel lehnt weiterhin ab.
+///
+/// # `hosts.run` / `hosts.purge`
+/// Startet einen Befehl auf einem anderen Host bzw. löscht dort endgültig
+/// (`harw-tool-hosts`). Unter `ask`/`auto` fragt jeder Aufruf, eine Allow-Regel
+/// überspringt das nie. Unter `FullAccess` fragt diese Liste nicht; eine freie
+/// Shell-Zeile braucht aber in jedem Modus zusätzlich die Bestätigung eines
+/// Menschen über `HostFiles::confirm_expression`.
 pub const ALWAYS_ASK_TOOLS: &[&str] = &[
     "agents.write_uia",
     "agents.commit_proposal",
@@ -569,6 +583,10 @@ pub const ALWAYS_ASK_TOOLS: &[&str] = &[
     // Android app: one Termux command on the phone (`mobile/rust/src/device_tools.rs`).
     // The owner confirms every call; an allow rule never skips the question.
     "termux_run",
+    // A command on another host, and permanent deletion there
+    // (`harw-tool-hosts`): an allow rule never skips the question.
+    "hosts.run",
+    "hosts.purge",
 ];
 
 /// Werkzeuge, die nie Teil eines befristeten Rechts sein dürfen, auch nicht
@@ -1315,6 +1333,10 @@ mod tests {
     /// (Begründung bei [`AUTO_APPROVED_TOOLS`]).
     const NON_PAUSING_ORCHESTRATION_OPERATIONS: &[&str] = crate::profile::ORCHESTRATION_TOOLS;
 
+    /// Die lesenden Werkzeuge aus `harw-tool-hosts`. Als Literale: dieses
+    /// Crate hängt nicht von den Host-Werkzeugen ab.
+    const HOST_READ_TOOLS: [&str; 4] = ["hosts.list", "hosts.find", "hosts.read", "hosts.status"];
+
     #[test]
     fn auto_approved_tools_are_a_subset_of_the_read_only_surface() {
         // Umkehrung der früheren Deckungsprüfung: nicht „jedes Profil-Werkzeug
@@ -1322,6 +1344,15 @@ mod tests {
         // nachweislich read-only sein“.
         let mut read_only_surface: Vec<&str> = READ_ONLY_ROOT_OPERATIONS.to_vec();
         read_only_surface.push("agents.catalog");
+        // Lesende Geräte-Werkzeuge der Handy-App und lesende Host-Werkzeuge
+        // (`harw-tool-hosts`), jeweils nur in freigegebenen Ordnern.
+        read_only_surface.extend_from_slice(&[
+            "device_roots",
+            "device_list",
+            "device_read",
+            "device_search",
+        ]);
+        read_only_surface.extend_from_slice(&HOST_READ_TOOLS);
         read_only_surface.extend_from_slice(NON_PAUSING_ORCHESTRATION_OPERATIONS);
         // Lesende Wissenswerkzeuge (Plan Teil D): von der Composition-Root
         // registriert, nicht über ein Profil — die Rechteklasse jedes Namens
@@ -1395,6 +1426,80 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Freigabeklasse der zehn Host-Werkzeuge: Lesen läuft unter `auto` ohne
+    /// Rückfrage, Änderungen und Kopien gehen den normalen Weg, `hosts.run` und
+    /// `hosts.purge` fragen unter `ask`/`auto` auch gegen eine Allow-Regel.
+    /// Unter `FullAccess` fragt nichts, eine Deny-Regel lehnt ab.
+    #[test]
+    fn host_tools_have_their_approval_class() -> TestResult {
+        use harw_extension_api::allow_rules::{ApprovalRule, RuleDecision, RuleScope};
+
+        let review = |tool: &str, mode: ApprovalMode, rule: Option<RuleDecision>| {
+            let rules = AllowRuleSet::new();
+            if let Some(decision) = rule {
+                rules.add(ApprovalRule {
+                    tool: tool.to_owned(),
+                    pattern: None,
+                    decision,
+                    scope: RuleScope::Global,
+                });
+            }
+            let policy = DefaultApprovalPolicy::with_rules(ApprovalModeCell::new(mode), rules);
+            block_on(policy.review(&call(tool)))
+        };
+        let changing = ["hosts.edit", "hosts.write", "hosts.manage", "hosts.copy"];
+        let always = ["hosts.run", "hosts.purge"];
+
+        for tool in HOST_READ_TOOLS {
+            assert!(
+                matches!(
+                    review(tool, ApprovalMode::Delegated, None)?,
+                    ApprovalDecision::Allow
+                ),
+                "{tool}"
+            );
+        }
+        for tool in changing {
+            assert!(!AUTO_APPROVED_TOOLS.contains(&tool), "{tool}");
+            assert!(!ALWAYS_ASK_TOOLS.contains(&tool), "{tool}");
+            for mode in [ApprovalMode::AlwaysAsk, ApprovalMode::Delegated] {
+                assert!(
+                    matches!(review(tool, mode, None)?, ApprovalDecision::AskUser(_)),
+                    "{tool} muss unter {mode:?} fragen"
+                );
+            }
+        }
+        for tool in always {
+            assert!(!AUTO_APPROVED_TOOLS.contains(&tool), "{tool}");
+            for mode in [ApprovalMode::AlwaysAsk, ApprovalMode::Delegated] {
+                assert!(
+                    matches!(
+                        review(tool, mode, Some(RuleDecision::Allow))?,
+                        ApprovalDecision::AskUser(_)
+                    ),
+                    "{tool} muss unter {mode:?} trotz Allow-Regel fragen"
+                );
+            }
+        }
+        for tool in HOST_READ_TOOLS.into_iter().chain(changing).chain(always) {
+            assert!(
+                matches!(
+                    review(tool, ApprovalMode::FullAccess, None)?,
+                    ApprovalDecision::Allow
+                ),
+                "{tool} fragt unter FullAccess nicht"
+            );
+            assert!(
+                !matches!(
+                    review(tool, ApprovalMode::FullAccess, Some(RuleDecision::Deny))?,
+                    ApprovalDecision::Allow
+                ),
+                "{tool} beachtet unter FullAccess die Deny-Regel"
+            );
+        }
+        Ok(())
     }
 
     /// Plan R9, Teil F: die lesenden Job-Werkzeuge laufen ohne Rückfrage,

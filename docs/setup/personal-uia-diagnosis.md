@@ -48,3 +48,20 @@ harw uia notebook --device DEVICE --instance UIA diagnose forget --receipt RECEI
 Für die Bewertung und das Entfernen nach der Vorschau jeweils den eigenen Bestätigungscode mit `--confirm TOKEN` hinzufügen. Eine Bewertung ist eine Aussage des Owners zur Hilfestellung. `helpful`, `inconclusive` oder `needs-independent-check` bestätigen keine erfolgreiche Reparatur. Die letzte passende Bewertung darf nur in einer neuen, eigens dafür genehmigten Prüfung derselben UIA, derselben Quelle, derselben Beobachtungsart und desselben Geräts erscheinen.
 
 Das Diagnosefach fasst höchstens 16 befristete Belege. Ohne `--retain` enthält es nur den Vorgangsstatus und die zur Prüfung nötigen Bindungen. Mit Ablauf endet die Lesbarkeit. Beim nächsten Speichern werden abgelaufene Einträge entfernt. Der Entzug der Notizbuchfreigabe löscht die zugehörigen Diagnosebelege. Der Befehl `forget` benötigt keine Verbindung zum Diagnoseziel. Das Löschen verändert weder den ursprünglichen Diagnosering noch frühere Sicherungen.
+
+## Die UIA selbst nachsehen lassen
+
+Eine eigene, zusätzliche Erlaubnis lässt die UIA im Gespräch selbst nachsehen, warum eine Sitzung hängt. Sie ist am Anfang aus und gilt nach der Freigabe, bis du sie entziehst.
+
+```sh
+harw uia notebook --device DEVICE --instance UIA diagnose requester allow --source ALIAS=ENDPOINT
+harw uia notebook --device DEVICE --instance UIA diagnose requester approve-capture --seconds 10
+harw uia notebook --device DEVICE --instance UIA diagnose requester show
+harw uia notebook --device DEVICE --instance UIA diagnose requester withdraw
+```
+
+- Die Freigabe nennt genau die erlaubten Quellen. Ohne andere Angabe sind 20 Abfragen in 24 Stunden erlaubt.
+- Die Ergebnisse gehen in gekürzter Form an den Modellanbieter der UIA.
+- Jede Aufzeichnung braucht eine eigene Freigabe mit `approve-capture`. Sie gilt einmal.
+- Nicht erreichbare und ablehnende Quellen erscheinen als Befund. Eine Ursache bleibt eine Vermutung.
+- Der Rechner der UIA muss selbst ein eingetragenes Owner-Gerät mit Onion-Alias sein. Am Server muss `harw diagnose allow` für die Sitzung laufen, und ein Handy braucht eine dauerhafte Diagnosefreigabe.

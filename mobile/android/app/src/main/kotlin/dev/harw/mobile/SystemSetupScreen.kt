@@ -3,6 +3,7 @@ package dev.harw.mobile
 import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
+import android.os.SystemClock
 import android.provider.Settings
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
@@ -20,6 +21,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -46,6 +48,7 @@ import java.text.DateFormat
 import java.util.Date
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -57,6 +60,7 @@ import uniffi.harw_mobile_ffi.MobileDeviceSetupCard
 import uniffi.harw_mobile_ffi.MobileDeviceSetupCheck
 import uniffi.harw_mobile_ffi.MobileDeviceSetupReason
 import uniffi.harw_mobile_ffi.MobileDeviceSetupState
+import uniffi.harw_mobile_ffi.MobilePersonalUiaSetupSteps
 import uniffi.harw_mobile_ffi.ProviderStore
 import uniffi.harw_mobile_ffi.ProviderValidation
 import uniffi.harw_mobile_ffi.ValidationOutcome
@@ -133,6 +137,35 @@ internal class AssistantSetupQuestion {
 }
 
 internal val LocalAssistantSetupQuestion = staticCompositionLocalOf<AssistantSetupQuestion?> { null }
+
+/** The setup steps one assistant shared last. They never outlive their grant or their connection. */
+internal class SharedSetupSteps {
+    private class Offer(
+        val source: PersonalUiaSource,
+        val steps: MobilePersonalUiaSetupSteps,
+        val requestedAt: Long,
+        val validForMillis: ULong,
+    )
+
+    // Main thread and memory only. Never saved.
+    private var latest by mutableStateOf<Offer?>(null)
+
+    fun offer(source: PersonalUiaSource, steps: MobilePersonalUiaSetupSteps, requestedAt: Long, validForMillis: ULong) {
+        latest = Offer(source, steps, requestedAt, validForMillis)
+    }
+
+    fun clear() {
+        latest = null
+    }
+
+    fun visible(source: PersonalUiaSource?, now: Long): MobilePersonalUiaSetupSteps? =
+        latest?.takeIf { it.source == source && remaining(now) > 0L }?.steps
+
+    fun remaining(now: Long): Long =
+        latest?.let { remainingPersonalUiaGrant(it.requestedAt, it.validForMillis, now) } ?: 0L
+}
+
+internal val LocalSharedSetupSteps = staticCompositionLocalOf<SharedSetupSteps?> { null }
 
 /** What the page says about something that is not checked natively, and where it can be changed. */
 internal data class SetupNotice(val state: MobileDeviceSetupState, val text: Int, val target: SettingsRoute)
@@ -354,6 +387,25 @@ private fun NoticeCard(notice: SetupNotice, title: Int, observedAtMs: Long, onOp
     }
 }
 
+/** The steps [PersonalUiaSetup] received last. This page never asks the server for them. */
+@Composable
+private fun SharedSetupSection(source: PersonalUiaSource?, onOpen: (SettingsRoute) -> Unit) {
+    val shared = LocalSharedSetupSteps.current ?: return
+    val steps = shared.visible(source, SystemClock.elapsedRealtime())
+    LaunchedEffect(shared, steps, source) {
+        while (true) {
+            val now = SystemClock.elapsedRealtime()
+            if (shared.visible(source, now) == null) break
+            delay(shared.remaining(now))
+        }
+        // Expired, or it belongs to another connection.
+        shared.clear()
+    }
+    if (steps == null) return
+    SetupStepCards(steps, onOpen = onOpen)
+    Text(stringResource(R.string.uia_setup_steps_open_page), style = MaterialTheme.typography.bodySmall)
+}
+
 /** What works on this phone and what is missing. Opening it contacts neither a provider nor a model. */
 @Composable
 internal fun SystemSetupScreen(
@@ -479,6 +531,8 @@ internal fun SystemSetupScreen(
                     }
                 }
             }
+
+            SharedSetupSection(personalUiaSource(cloudState), onOpen)
 
             val setup = (device as? DeviceSetupReading.Read)?.setup
             val local = BuildConfig.LOCAL_UIA &&

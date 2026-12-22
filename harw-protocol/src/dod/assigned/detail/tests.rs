@@ -59,6 +59,8 @@ fn detail(sequence: u64) -> AssignedIncidentDetail {
             preferences: vec![ReviewedPreference::EvidenceFirst],
         },
         coverage: Vec::new(),
+        containment: None,
+        reviews: Vec::new(),
     }
 }
 

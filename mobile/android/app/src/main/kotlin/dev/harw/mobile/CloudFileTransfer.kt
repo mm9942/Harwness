@@ -7,6 +7,8 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 
 internal const val MaxCloudFileSize = 256L * 1024 * 1024
+/** For files that arrive through the sealed channel, which are never held in memory. */
+internal const val MaxSealedFileSize = 64L * 1024 * 1024 * 1024
 private const val MaxCloudClipboardBytes = 256 * 1024
 private val cloudTextExtensions = setOf("conf", "ini", "json", "kt", "py", "rs", "sh", "toml", "xml", "yaml", "yml")
 

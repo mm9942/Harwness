@@ -469,3 +469,164 @@ fn fail_reason(reason: FailReason) -> &'static str {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use harw_protocol::operator_command::{CommandStatus, Receipt};
+
+    use super::*;
+    use crate::test_support::{
+        FakeHosts, TestResult, call, context, ctx, error_of, json_of, missing, tool_call,
+    };
+    use crate::{HOSTS_RUN_TOOL, HOSTS_STATUS_TOOL};
+
+    fn output(state: CommandState, stdout: &[u8], total: u64) -> HostJob {
+        HostJob::Command {
+            id: "command-1".to_owned(),
+            host: "h1".to_owned(),
+            output: RunOutput {
+                status: CommandStatus {
+                    receipt: Receipt {
+                        request_id: "a".repeat(32),
+                        digest: [1; 32],
+                    },
+                    profile: "disk".to_owned(),
+                    cwd: "project".to_owned(),
+                    state,
+                    exit_code: None,
+                    signal: None,
+                    stdout_bytes: total,
+                    stderr_bytes: 0,
+                    stdout_truncated: false,
+                    stderr_truncated: false,
+                },
+                stdout: stdout.to_vec(),
+                stderr: Vec::new(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn a_shell_line_runs_only_after_a_person_confirmed_it() -> TestResult {
+        let temp = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let context = context(temp.path(), Vec::new())?;
+        let hosts = FakeHosts::new("");
+        let line = "du -sh . | sort";
+        let arguments = json!({"host": "server", "profile": "shell", "line": line});
+        for answer in [Confirmation::NoPerson, Confirmation::Declined] {
+            hosts.state().answer = answer;
+            error_of(call(&hosts, &context, HOSTS_RUN_TOOL, arguments.clone()).await?)?;
+        }
+        assert_eq!((hosts.effects(), hosts.state().asked.len()), (0, 2));
+        hosts.state().answer = Confirmation::Confirmed;
+        json_of(call(&hosts, &context, HOSTS_RUN_TOOL, arguments).await?)?;
+        let state = hosts.state();
+        let order = state.runs.first().ok_or_else(missing("run"))?;
+        assert_eq!((order.profile.as_str(), order.folder.as_str()), ("shell", "project"));
+        assert!(matches!(
+            &order.command,
+            HostCommand::Shell(confirmed) if confirmed.line() == line
+        ));
+        let asked = state.asked.last().ok_or_else(missing("proposal"))?;
+        assert_eq!(
+            (asked.host_name.as_str(), asked.account.as_str(), asked.line.as_str()),
+            ("server", "worker", line)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_fixed_command_must_be_in_the_call() -> TestResult {
+        let temp = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let context = context(temp.path(), Vec::new())?;
+        let hosts = FakeHosts::new("");
+        for arguments in [
+            json!({"host": "h1", "profile": "disk"}),
+            json!({"host": "h1", "profile": "disk", "argv": ["/usr/bin/df"]}),
+            json!({"host": "h1", "profile": "disk", "line": "df -h"}),
+            json!({"host": "h1", "profile": "disk", "argv": ["/usr/bin/df", "-h"], "folder": "/"}),
+            json!({"host": "h1", "profile": "dis", "argv": ["/usr/bin/df", "-h"]}),
+            json!({"host": "h1", "profile": "shell", "argv": ["/usr/bin/df", "-h"]}),
+            json!({"host": "h1", "profile": "shell", "line": "-c true"}),
+        ] {
+            error_of(call(&hosts, &context, HOSTS_RUN_TOOL, arguments).await?)?;
+        }
+        assert_eq!((hosts.effects(), hosts.state().asked.len()), (0, 0));
+
+        let arguments = json!({"host": "h1", "profile": "disk", "argv": ["/usr/bin/df", "-h"]});
+        let asked = question(&*hosts, &tool_call(HOSTS_RUN_TOOL, arguments.clone()))
+            .await
+            .map_err(|fault| fault.into_text(HOSTS_RUN_TOOL))
+            .map_err(ctx("question"))?;
+        assert_eq!(asked.command.as_deref(), Some("[\"/usr/bin/df\",\"-h\"]"));
+        assert_eq!(asked.account.as_deref(), Some("worker"));
+        assert_eq!(hosts.effects(), 0);
+        json_of(call(&hosts, &context, HOSTS_RUN_TOOL, arguments).await?)?;
+        assert_eq!(hosts.effects(), 1);
+        assert!(hosts.state().asked.is_empty(), "the approval already asked");
+        Ok(())
+    }
+
+    #[test]
+    fn output_pages_count_bytes_and_never_split_a_character() {
+        // The euro sign has three bytes.
+        let page = output_row(b"ab\xe2\x82", 10, 20);
+        assert_eq!(
+            page,
+            json!({"text": "ab", "next": 12, "more": true, "not_utf8": false})
+        );
+        let next = output_row(b"\xe2\x82\xacc", 12, 16);
+        assert_eq!(
+            next,
+            json!({"text": "\u{20ac}c", "next": 16, "more": false, "not_utf8": false})
+        );
+        let alone = output_row(b"\xe2\x82", 0, 2);
+        assert_eq!((&alone["next"], &alone["not_utf8"]), (&json!(2), &json!(true)));
+        let binary = output_row(b"\xffa", 0, 2);
+        assert_eq!(binary["text"], json!("\u{fffd}a"));
+        assert_eq!(binary["next"], json!(2));
+    }
+
+    #[tokio::test]
+    async fn status_names_the_unknown_outcome_and_keeps_unknown_numbers() -> TestResult {
+        let temp = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let context = context(temp.path(), Vec::new())?;
+        let hosts = FakeHosts::new("");
+        let empty = json_of(call(&hosts, &context, HOSTS_STATUS_TOOL, json!({})).await?)?;
+        assert_eq!(empty["jobs"], json!([]));
+        let by_id = json!({"id": "command-1", "stdout_from": "0"});
+        let error = error_of(call(&hosts, &context, HOSTS_STATUS_TOOL, by_id.clone()).await?)?;
+        assert!(error.contains("No command or transfer"), "{error}");
+        error_of(call(&hosts, &context, HOSTS_STATUS_TOOL, json!({"stdout_from": 1})).await?)?;
+
+        hosts.state().jobs = vec![
+            output(CommandState::OutcomeUnknown, b"part", 9),
+            HostJob::Transfer(TransferView {
+                id: "transfer-1".to_owned(),
+                kind: None,
+                name: None,
+                state: TransferState::Failed(FailReason::OutcomeUnknown),
+                bytes_done: None,
+                bytes_total: None,
+                bytes_per_second: None,
+                files_total: None,
+                files_done: None,
+                files_skipped: None,
+                files_failed: None,
+                folders_failed: None,
+            }),
+        ];
+        let shown = json_of(call(&hosts, &context, HOSTS_STATUS_TOOL, by_id).await?)?;
+        let (command, transfer) = (&shown["jobs"][0], &shown["jobs"][1]);
+        assert_eq!(command["final"], json!(true));
+        assert!(command["exit_code"].is_null());
+        assert_eq!(command["stdout"]["next"], json!(4));
+        assert_eq!(command["stdout"]["more"], json!(true));
+        assert_eq!(command["hint"], json!(NEVER_AGAIN));
+        assert!(transfer["bytes_done"].is_null() && transfer["kind"].is_null());
+        assert_eq!(transfer["can_continue"], json!(false));
+        let list = json_of(call(&hosts, &context, HOSTS_STATUS_TOOL, json!({})).await?)?;
+        assert!(list["jobs"][0]["stdout"].is_null(), "only with an id");
+        Ok(())
+    }
+}

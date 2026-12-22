@@ -28,7 +28,7 @@ harw-authority = { path = "../harw-authority" }
 harw-registry-defaults = { path = "../harw-registry-defaults" }
 harw-test-support = { path = "../harw-test-support" }
 tempfile = "3"
-tokio = { version = "1", features = ["rt", "macros", "time", "sync"] }
+tokio = { version = "1", features = ["rt", "macros"] }
 
 [lints]
 workspace = true

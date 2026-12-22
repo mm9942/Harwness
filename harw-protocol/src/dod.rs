@@ -942,9 +942,10 @@ mod severity;
 mod wake;
 pub use assigned::{
     AssignedCandidate, AssignedCandidateState, AssignedEvidence, AssignedIncident,
-    AssignedIncidentDetail, AssignedOperation, AssignedPrior, AssignedReference, AssignmentAdvice,
-    CandidateProgress, MAX_ASSIGNED_INCIDENTS, MAX_DETAIL_EVIDENCE, MAX_PRIOR_DECISIONS,
-    MAX_PRIOR_PREFERENCES, PriorDecision, ReviewedPreference,
+    AssignedIncidentDetail, AssignedOperation, AssignedPrior, AssignedReference, AssignedReview,
+    AssignmentAdvice, CandidateProgress, MAX_ASSIGNED_INCIDENTS, MAX_ASSIGNED_REVIEWS,
+    MAX_DETAIL_EVIDENCE, MAX_PRIOR_DECISIONS, MAX_PRIOR_PREFERENCES, PriorDecision,
+    ReviewedPreference,
 };
 pub use attribution::{FindingAttribution, FindingCgroup, FindingProcess};
 pub use dispatcher::{

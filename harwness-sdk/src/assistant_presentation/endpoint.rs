@@ -9,7 +9,7 @@ use std::{
 
 use harw_protocol::endpoint::{
     CaptureAlias, CapturePurpose, CaptureState, CorrelationId, DiagnosticBundle,
-    DiagnosticDestination, DiagnosticEventV2, DiagnosticStage, EndpointDescriptorV2, EndpointKind,
+    DiagnosticDestination, DiagnosticEventV2, DiagnosticRequester, DiagnosticStage, EndpointDescriptorV2, EndpointKind,
     EndpointRequest, EndpointResponse, LastProgress, Observed, StandingRow,
 };
 use harw_session_remote::{ConnectCancellation, EndpointConnection};
@@ -98,6 +98,26 @@ impl EndpointVisit {
             Ok(_) => return Err(SdkError::RemoteCall(RemoteCallErrorKind::Protocol)),
         };
         Ok(*self.extended.get_or_init(|| extended))
+    }
+
+    /// Tell the host that this visit reads for an assistant. This only narrows
+    /// the visit and holds until it ends.
+    ///
+    /// # Errors
+    /// An older host answers `NotFound`. Then nothing may be read.
+    pub async fn act_for(&self, requester: &DiagnosticRequester) -> crate::Result<()> {
+        if !self.channel.supports_v2() {
+            return Err(SdkError::RemoteCall(RemoteCallErrorKind::NotFound));
+        }
+        match self
+            .exchange(EndpointRequest::ActFor {
+                requester: requester.clone(),
+            })
+            .await?
+        {
+            EndpointResponse::ActingFor => Ok(()),
+            _ => Err(SdkError::RemoteCall(RemoteCallErrorKind::Protocol)),
+        }
     }
 
     /// Whether this host can compare two sources. Known once a list was read.

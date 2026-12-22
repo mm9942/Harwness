@@ -6,6 +6,7 @@
 use harw_types::dod_audit::DefenseAction;
 use serde::{Deserialize, Deserializer, Serialize};
 
+use super::super::containment_plan::AssignedContainment;
 use super::super::{
     FeedCursor, Snapshot, TriageAnswer,
     incident::{
@@ -13,7 +14,7 @@ use super::super::{
         MAX_CANDIDATE_EVIDENCE, MAX_CANDIDATE_SECS, RequiredApproval, Reversibility, Uncertainty,
     },
 };
-use super::{AssignedIncident, MAX_ASSIGNED_INCIDENTS};
+use super::{AssignedIncident, AssignedReview, MAX_ASSIGNED_INCIDENTS, MAX_ASSIGNED_REVIEWS};
 
 /// For the supporting and the contradicting list separately. One half is for
 /// the current read, the other for what only the recommendation relied on.
@@ -33,6 +34,13 @@ pub struct AssignedIncidentDetail {
     /// Current gaps. Empty means that no gap is known.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub coverage: Vec<Uncertainty>,
+    /// The current containment plan without its target. Absent when none is
+    /// stored, current or granted, and on older hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub containment: Option<AssignedContainment>,
+    /// Second opinions on the stored recommendation. They change nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reviews: Vec<AssignedReview>,
 }
 
 /// An unreadable record is not an empty one.
@@ -221,6 +229,12 @@ impl AssignedIncidentDetail {
             && self.evidence.supporting.len() <= MAX_DETAIL_EVIDENCE
             && self.evidence.contradicting.len() <= MAX_DETAIL_EVIDENCE
             && distinct(&self.coverage)
+            && self
+                .containment
+                .as_ref()
+                .is_none_or(AssignedContainment::valid)
+            && self.reviews.len() <= MAX_ASSIGNED_REVIEWS
+            && self.reviews.iter().all(AssignedReview::valid)
     }
 }
 

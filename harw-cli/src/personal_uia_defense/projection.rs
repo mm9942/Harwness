@@ -1358,12 +1358,29 @@ impl DetailContext<'_> {
         use dod::AssignedCandidateState::{NoneStored, NotGranted, Stored, Unreadable};
         let evidence = self.evidence;
         let mut entry = None;
+        let mut containment = None;
+        let mut reviews = Vec::new();
         let candidate = if !self.grant.recommend {
             NotGranted
         } else if let Some(records) = records() {
             match self.stored(records) {
                 Some((record, found)) => {
                     entry = Some(&found.candidate);
+                    containment = record
+                        .containment_plan
+                        .as_ref()
+                        .filter(|plan| {
+                            !plan.stale(record.facts, self.at) && plan.target == evidence.target
+                        })
+                        .map(dod::containment_plan::AssignedContainment::from);
+                    let older = record
+                        .reviews
+                        .len()
+                        .saturating_sub(dod::MAX_ASSIGNED_REVIEWS);
+                    reviews = record.reviews[older..]
+                        .iter()
+                        .map(|review| dod::AssignedReview::of(record, review))
+                        .collect();
                     Stored(Box::new(self.candidate(record, found)))
                 }
                 None => NoneStored,
@@ -1386,6 +1403,8 @@ impl DetailContext<'_> {
             },
             prior: self.prior(),
             coverage: evidence.uncertainty(),
+            containment,
+            reviews,
         })
     }
 

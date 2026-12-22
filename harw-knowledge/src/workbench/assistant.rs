@@ -19,6 +19,10 @@ use super::{
     },
 };
 
+use link::{Link, Target};
+
+pub mod link;
+
 const MAX_NOTES: usize = 512;
 const MAX_REVISIONS: usize = 128;
 
@@ -87,6 +91,9 @@ pub struct Note {
     pub created_at: Timestamp,
     pub current: NoteRevision,
     pub history: Vec<NoteRevision>,
+    /// Omitted while empty, so that older notebooks load unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<Link>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +137,20 @@ pub enum NoteChange {
     },
     Pin {
         pinned: bool,
+    },
+    /// The host resolves the revision and the pin of the target. They are not
+    /// part of the receipt, so a repeated command is still answered after its
+    /// target changed.
+    Link {
+        target: Target,
+        basis: bool,
+        #[serde(skip)]
+        revision: u64,
+        #[serde(skip)]
+        pin: Option<ContentDigest>,
+    },
+    Unlink {
+        index: usize,
     },
     Delete,
 }
@@ -265,6 +286,7 @@ impl Notebook {
                     pinned: false,
                 },
                 history: Vec::new(),
+                links: Vec::new(),
             });
             return Ok(NoteReceipt {
                 note: reference,
@@ -318,10 +340,29 @@ impl Notebook {
                     .ok_or_else(|| invalid_input("Unbekannter Listeneintrag.".into()))?;
                 item.done = done;
             }
+            NoteChange::Link {
+                target,
+                basis,
+                revision,
+                pin,
+            } => {
+                if matches!(&target, Target::Note { id } if id == &note.id) {
+                    return Err(invalid_input(
+                        "Eine Notiz kann nicht auf sich selbst verweisen.".into(),
+                    ));
+                }
+                link::set(&mut note.links, target, revision, pin, basis)
+                    .map_err(|reason| invalid_input(reason.into()))?;
+            }
+            NoteChange::Unlink { index } => {
+                link::remove(&mut note.links, index)
+                    .map_err(|reason| invalid_input(reason.into()))?;
+            }
             NoteChange::Delete => {
                 for row in note.history.iter_mut().chain([&mut note.current]) {
                     row.content = None;
                 }
+                note.links.clear();
                 next.content = None;
                 next.archived = false;
                 next.pinned = false;

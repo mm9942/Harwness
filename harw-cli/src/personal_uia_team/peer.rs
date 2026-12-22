@@ -5,7 +5,9 @@
 //! A text review only counts lines and never calls a model. For an analysis or
 //! review the recipient's own model reads the approved brief and artifacts in
 //! one call without tools. The recipient may also decline it or let it wait.
-//! Its result is untrusted text for the owner and starts nothing.
+//! Its result is untrusted text for the owner and starts nothing. With
+//! `hand-over` one approved goal or plan step is delivered in the background
+//! until there is an outcome.
 
 use std::{
     path::{Path, PathBuf},
@@ -14,6 +16,7 @@ use std::{
 
 use clap::{Args, Subcommand, ValueEnum};
 use harw_onion::OnionClient;
+use harw_plan::{FileGoalStore, GoalId};
 use harw_plan_bridge::team_contribution::{ContributionResult, TeamError, TeamResult};
 use harw_protocol::{
     internal_probe::peer_work::{Action, Command, Receipt, State},
@@ -24,12 +27,13 @@ use harw_session_remote::{
     ConnectCancellation,
     internal_probe::{InternalProbeDialer, deliver_peer_work},
 };
-use harw_types::{ApprovalActor, DeviceId, WorkId};
+use harw_types::{ApprovalActor, DeviceId, NodeId, WorkId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    GlobalArgs, Printer, Target, TeamSelection, check_plan_step, open_team_plan, read_spec,
+    GlobalArgs, Printer, Target, TeamSelection, check_plan_step, open_team_plan, plan_location,
+    read_spec,
 };
 
 mod accept;
@@ -37,6 +41,8 @@ mod authority;
 mod grant;
 mod jobs;
 mod journal;
+#[path = "outbox.rs"]
+mod outbox;
 mod receiver;
 #[cfg(test)]
 mod tests;
@@ -47,6 +53,7 @@ mod worker;
 pub(crate) use accept::Accept;
 #[cfg(test)]
 pub(crate) use grant::{Destination, Endpoint};
+pub(crate) use outbox::{resume, stop, stop_outcome, stoppable};
 pub(crate) use receiver::Receiver;
 #[cfg(test)]
 pub(crate) use tests::recipient_receipt_fixture;
@@ -96,6 +103,16 @@ enum Operation {
         #[arg(long, value_enum)]
         side: Side,
     },
+    /// Hand this approved goal or plan step to the named node, once.
+    ///
+    /// Repeating the command returns the same receipt and never starts the
+    /// work twice. Delivery and lookup continue in the background, also after
+    /// a restart. The recipient can decline the work or let it wait.
+    HandOver {
+        /// The node that the approved request names. No other one is used.
+        #[arg(long)]
+        to: String,
+    },
     /// Ask the recipient to admit the work. Does not read any file here.
     /// Refused while new work is paused for the local assistant.
     ///
@@ -109,6 +126,8 @@ enum Operation {
     /// Read the original recipient receipt without admitting or starting work.
     Reconcile,
     /// Request cancellation of the exact occurrence from the origin.
+    /// The answer is the real state on the recipient, which may have finished
+    /// before. Handed-over work is asked about until there is an answer.
     Cancel,
     /// Independently fence this work as recipient owner, including after expiry.
     Stop,
@@ -125,6 +144,14 @@ enum Operation {
     /// Perform one admitted analysis or review. Started by the gateway.
     #[command(hide = true)]
     Work {
+        #[arg(long)]
+        instance: String,
+        #[arg(long)]
+        work_id: String,
+    },
+    /// Deliver one handed-over request. Started by `hand-over` and the gateway.
+    #[command(hide = true)]
+    Deliver {
         #[arg(long)]
         instance: String,
         #[arg(long)]
@@ -203,6 +230,9 @@ impl Local<'_> {
         if self.command.side() == Side::Recipient {
             return action();
         }
+        if let Some(goal) = &self.grant.goal {
+            return self.with_goal(goal, starting, action);
+        }
         let selection = TeamSelection::from(&self.grant.request);
         // Reopen for each fence. A snapshot taken before a long Tor dial is
         // insufficient to authorize a later execution or result disclosure.
@@ -214,6 +244,35 @@ impl Local<'_> {
                 action()
             })
             .map_err(|_| TeamError::Denied)?
+    }
+
+    /// As [`Self::with_plan`], for a goal of the current project. The shared
+    /// lock of the goal is held through `action`.
+    fn with_goal<T>(
+        &self,
+        goal: &GoalId,
+        starting: bool,
+        action: impl FnOnce() -> TeamResult<T>,
+    ) -> TeamResult<T> {
+        let cwd = std::env::current_dir().map_err(|_| TeamError::Denied)?;
+        // Only for its checks of the project, its trust and its storage.
+        plan_location(
+            self.home,
+            self.target.profile_name(),
+            &cwd,
+            &self.grant.request.project,
+        )
+        .map_err(|_| TeamError::Denied)?;
+        let project =
+            harw_home::project::discover_project(&cwd, &[]).map_err(|_| TeamError::Denied)?;
+        let root = harw_home::project::ProjectHome::at(&project)
+            .goals_dir()
+            .join(crate::DEFAULT_GOAL_SPACE);
+        FileGoalStore::with_selected_snapshot(&root, goal.as_str(), |current| {
+            self.grant.check_goal(current, starting)?;
+            action()
+        })
+        .map_err(|_| TeamError::Denied)?
     }
 
     fn authorized<T>(
@@ -513,11 +572,17 @@ pub(super) fn execute(
     device: &DeviceId,
     args: PeerArgs,
 ) -> Result<(), String> {
-    if let Operation::Work { instance, work_id } = &args.command {
+    if let Operation::Work { instance, work_id } | Operation::Deliver { instance, work_id } =
+        &args.command
+    {
         let instance =
             AssistantInstanceId::parse(instance).map_err(|_| "Invalid assistant instance.")?;
         let work = WorkId::try_from_str(work_id).map_err(|_| "Invalid work ID.")?;
-        return worker::run(home, profile, device, &instance, &work);
+        return if matches!(args.command, Operation::Work { .. }) {
+            worker::run(home, profile, device, &instance, &work)
+        } else {
+            outbox::deliver(home, profile, device, &instance, &work)
+        };
     }
     let spec = args
         .spec
@@ -541,10 +606,14 @@ pub(super) fn execute(
         grant: &grant,
         command: &args.command,
     };
-    let output = if args.command.sends() {
-        runtime.block_on(local.dispatch())?
-    } else {
-        local.run_local().map_err(|error| error.to_string())?
+    let output = match &args.command {
+        Operation::HandOver { to } => {
+            let to = NodeId::try_from_str(to.as_str()).map_err(|_| "Invalid node ID.")?;
+            outbox::hand_over(home, &target, &grant, &to, &runtime)?
+        }
+        Operation::Cancel => outbox::cancel(home, &target, &grant, &runtime)?,
+        command if command.sends() => runtime.block_on(local.dispatch())?,
+        _ => local.run_local().map_err(|error| error.to_string())?,
     };
     let text = serde_json::to_string_pretty(&output).map_err(|error| error.to_string())?;
     Printer::new(global.output()).value(&text, output)

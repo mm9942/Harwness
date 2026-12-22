@@ -27,8 +27,8 @@ use harw_web::assistant::{
 use harwness_sdk::{
     AssistantAvailability, AssistantCapability as Capability, AssistantPermissionsReply,
     AssistantPresentationClient as Client, AssistantPresentationSnapshot as Snapshot,
-    PersonalUiaSelection, PersonalUiaUpdate, RemoteCallErrorKind as Call,
-    RemoteConnectErrorKind as Connect, RolloverFailure, SdkError,
+    AssistantTurnOptions, AssistantTurnPurpose, PersonalUiaSelection, PersonalUiaUpdate,
+    RemoteCallErrorKind as Call, RemoteConnectErrorKind as Connect, RolloverFailure, SdkError,
 };
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -685,7 +685,7 @@ impl Session {
                     Command::Persona {} => Capability::ReadPersonaRevision,
                     Command::Notebook { .. }
                     | Command::Manage { .. }
-                    | Command::Setup {}
+                    | Command::Setup { .. }
                     | Command::AssignedIncidents {}
                     | Command::OriginalQuestion { .. }
                     | Command::Domain { .. } => Capability::Discover,
@@ -732,7 +732,11 @@ impl Session {
                         head,
                         recover,
                         facts,
+                        purpose,
+                        restriction,
                     } => {
+                        // Before the previews and fact handles are given up.
+                        let options = turn_options(purpose, restriction)?;
                         self.work.withdraw_reviews();
                         let composed = if facts.is_empty() {
                             None
@@ -755,13 +759,21 @@ impl Session {
                         } else {
                             None
                         };
+                        let message = conversation::Outgoing { text, options };
                         self.chat
-                            .send(&self.client, &self.selection, text, &head, delivery, || {
-                                self.source.verify().is_ok()
-                                    && self.expires > Instant::now()
-                                    && self.grant_until.is_none_or(|t| t > Instant::now())
-                                    && self.binding.current(home)
-                            })
+                            .send(
+                                &self.client,
+                                &self.selection,
+                                message,
+                                &head,
+                                delivery,
+                                || {
+                                    self.source.verify().is_ok()
+                                        && self.expires > Instant::now()
+                                        && self.grant_until.is_none_or(|t| t > Instant::now())
+                                        && self.binding.current(home)
+                                },
+                            )
                             .await
                     }
                     Command::Receipt { .. } => {
@@ -777,7 +789,7 @@ impl Session {
                     }
                     Command::Notebook { operation } => self.notebook(operation, home, access).await,
                     Command::Manage { operation } => self.manage(operation, home, access).await,
-                    Command::Setup {} => self.setup_evidence().await,
+                    Command::Setup { recheck } => self.setup_evidence(recheck).await,
                     Command::AssignedIncidents {} => self.incidents(None).await,
                     Command::OriginalQuestion { review } => self.incidents(Some(review)).await,
                     Command::ExportSource {} => self.chat.export_source(),
@@ -910,6 +922,29 @@ fn grant_deadline(
         .ok_or(Failure::Denied)
 }
 
+/// The choice of one message from the words of the page. An unknown word is
+/// refused, because the message would lose its limit without it.
+fn turn_options(
+    purpose: Option<String>,
+    restriction: Option<String>,
+) -> Result<AssistantTurnOptions> {
+    fn word<T: serde::de::DeserializeOwned>(word: Option<String>) -> Result<Option<T>> {
+        word.map(|word| serde_json::from_value(Value::String(word)))
+            .transpose()
+            .map_err(|_| Failure::Invalid)
+    }
+    let purpose: Option<AssistantTurnPurpose> = word(purpose)?;
+    // The host would drop such a purpose without a word.
+    if purpose.is_some_and(|purpose| !purpose.selectable()) {
+        return Err(Failure::Invalid);
+    }
+    Ok(AssistantTurnOptions {
+        purposes: purpose.into_iter().collect(),
+        restriction: word(restriction)?,
+        ..AssistantTurnOptions::default()
+    })
+}
+
 fn same_presentation(a: &Snapshot, b: &Snapshot) -> bool {
     a.instance == b.instance
         && a.config_revision == b.config_revision
@@ -956,6 +991,36 @@ mod tests {
                 grant_deadline(start, checked, second(ended)?),
                 Err(Failure::Denied)
             ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_chosen_word_is_applied_or_refused() -> std::result::Result<(), &'static str> {
+        use harwness_sdk::{AssistantQueueChoice, AssistantTurnRestriction};
+
+        let none = turn_options(None, None).map_err(|_| "no choice")?;
+        assert!(none.purposes.is_empty());
+        assert_eq!(none.restriction, None);
+        assert_eq!(none.queue, AssistantQueueChoice::CurrentHead);
+
+        let both = turn_options(Some("research".into()), Some("discuss_only".into()))
+            .map_err(|_| "known words")?;
+        assert_eq!(both.purposes, [AssistantTurnPurpose::Research]);
+        assert_eq!(
+            both.restriction,
+            Some(AssistantTurnRestriction::DiscussOnly)
+        );
+
+        for (purpose, restriction) in [
+            (Some("reflect"), None),
+            (Some("report"), None),
+            (Some(""), None),
+            (Some("research"), Some("discuss")),
+            (None, Some("")),
+        ] {
+            let options = turn_options(purpose.map(Into::into), restriction.map(Into::into));
+            assert!(matches!(options, Err(Failure::Invalid)));
         }
         Ok(())
     }

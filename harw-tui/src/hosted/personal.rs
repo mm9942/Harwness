@@ -12,8 +12,8 @@ use crossterm::event::{
 };
 use harw_config::UiLanguage;
 use harw_protocol::uia::{
-    AssistantEffectiveTurn, AssistantMemoryRow, AssistantTurnPurpose, AssistantTurnRestriction,
-    MAX_ASSISTANT_SUBMIT_TEXT_BYTES,
+    AssistantEffectiveTurn, AssistantMemoryRow, AssistantSetupStepId, AssistantTurnPurpose,
+    AssistantTurnRestriction, MAX_ASSISTANT_SUBMIT_TEXT_BYTES,
 };
 use ratatui::layout::Rect;
 use tokio::sync::mpsc::{
@@ -212,6 +212,10 @@ pub enum Command {
     },
     Settings,
     Setup,
+    /// One new local check of a shown setup step.
+    SetupRecheck {
+        step: AssistantSetupStepId,
+    },
     Notebook(NotebookCommand),
     SuggestNote {
         item: String,

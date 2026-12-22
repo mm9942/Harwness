@@ -127,6 +127,25 @@ pub enum MobilePersonalUiaOwnerCommand {
     WithdrawShared {
         grant: u32,
     },
+    /// What the current conversation may use. Reads only.
+    MemoryProfile,
+    /// Pins the current conversation. No other conversation changes.
+    SelectMemoryProfile {
+        choice: MobileMemoryProfileChoice,
+    },
+}
+
+/// Never more than the device's selection allows. Positions are those of
+/// the shown sources.
+#[derive(Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileMemoryProfileChoice {
+    FollowSelection,
+    /// Only a smaller part of what the conversation uses now.
+    Only {
+        read: Vec<u32>,
+        write: bool,
+    },
+    NoMemory,
 }
 
 #[derive(uniffi::Record)]
@@ -564,6 +583,105 @@ pub struct MobileSharedMemoryRecord {
     pub purpose: MobileSharedMemoryPurpose,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileMemoryProfileScope {
+    FollowsDevice,
+    Narrowed,
+    NoMemory,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileMemoryPreset {
+    CloudPersonal,
+    LocalShared,
+    LocalIndependent,
+    StrictOffline,
+    Temporary,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileMemorySourceKind {
+    Personal,
+    Shared,
+    Project,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileMemorySourceResidence {
+    Host,
+    Device,
+    Remote,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileMemoryTranscriptResidence {
+    Host,
+    Device,
+    Transient,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileMemoryDisclosure {
+    None,
+    PerApproval,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileMemoryRetention {
+    /// Not the same as no limit.
+    Unknown,
+    UntilDeleted,
+    Days {
+        days: u16,
+    },
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct MobileMemoryProfileSource {
+    pub space: String,
+    pub kind: MobileMemorySourceKind,
+    pub residence: MobileMemorySourceResidence,
+    pub online: bool,
+    pub writable: bool,
+    /// None if the host does not know.
+    pub locked: Option<bool>,
+    pub verified_at: Option<String>,
+    /// Used by this conversation, after the pin.
+    pub read: bool,
+    pub write: bool,
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct MobileMemoryProcessor {
+    pub provider: String,
+    pub model: String,
+    /// Whether text leaves the host. None if the host does not know.
+    pub remote: Option<bool>,
+}
+
+/// Memory of one hosted conversation. Unknown values stay None. Spaces
+/// shared between assistants are not part of it.
+#[derive(Clone, uniffi::Record)]
+pub struct MobileMemoryProfile {
+    pub partial: bool,
+    pub can_change: bool,
+    pub revision: u64,
+    pub selection_revision: u64,
+    pub pinned: bool,
+    pub scope: MobileMemoryProfileScope,
+    pub preset: MobileMemoryPreset,
+    pub automatic_recall: bool,
+    pub automatic_recall_available: bool,
+    pub sources: Vec<MobileMemoryProfileSource>,
+    pub runtime_node: String,
+    pub processor: Option<MobileMemoryProcessor>,
+    pub transcript: MobileMemoryTranscriptResidence,
+    pub transcript_synced: bool,
+    pub disclosure: MobileMemoryDisclosure,
+    pub retention: MobileMemoryRetention,
+    pub capture: Option<bool>,
+}
+
 #[derive(uniffi::Enum)]
 pub enum MobilePersonalUiaOwnerResult {
     Suggestion {
@@ -675,6 +793,10 @@ pub enum MobilePersonalUiaOwnerResult {
         records: Vec<MobileSharedMemoryRecord>,
         /// Revision of the grant that this one would replace.
         replaces: Option<u64>,
+    },
+    MemoryProfile {
+        access: MobileMemoryAccess,
+        profile: Box<MobileMemoryProfile>,
     },
     Applied {
         revision: u64,

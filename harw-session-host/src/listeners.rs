@@ -239,6 +239,27 @@ impl ListenerAdmission {
     }
 }
 
+/// Device IDs with this prefix name the local origin of the server owner.
+/// No enrolled device may use it.
+pub const LOCAL_OWNER_DEVICE_PREFIX: &str = "local-owner-";
+
+/// The one OS user the owner allowed, as currently verified by the policy.
+/// It carries identifiers and therefore has no Debug output.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LocalOwnerProof {
+    pub uid: u32,
+    pub instance: harw_protocol::uia::AssistantInstanceKey,
+    /// Synthetic member of this local origin, never an enrolled device.
+    pub member: crate::membership::VerifiedUserMembership,
+}
+
+/// Trusted reader of the local access policy of one profile.
+pub trait LocalOwnerAuthority: Send + Sync {
+    /// Re-reads the policy and every fact it is bound to. `Ok(None)` means
+    /// that local access is off. Anything unreadable is an error.
+    fn current(&self) -> Result<Option<LocalOwnerProof>, HostError>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

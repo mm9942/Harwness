@@ -709,7 +709,9 @@ impl IncidentReview {
             && self.findings.len() <= 16
             && self.missing_evidence.len() <= 8
             && self.limitations.len() <= 8
-            && texts.iter().all(|list| list.iter().all(|text| review_text(text)))
+            && texts
+                .iter()
+                .all(|list| list.iter().all(|text| review_text(text)))
             && texts
                 .iter()
                 .flat_map(|list| list.iter())
@@ -871,6 +873,10 @@ pub struct IncidentRecord {
     pub omitted_receipts: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<RecoveryPlanRef>,
+    /// The latest containment plan for review. It approves nothing. An older
+    /// version cannot read a record that has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub containment_plan: Option<super::containment_plan::ContainmentPlan>,
     /// Records which a later group joined into this one. Their ids stay valid.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub absorbed: Vec<ContentDigest>,
@@ -1223,6 +1229,10 @@ impl IncidentRecord {
             && self.absorbed.len() <= MAX_ABSORBED
             && !self.absorbed.contains(&self.id)
             && self.recovery.is_none_or(|plan| plan.revision > 0)
+            && self
+                .containment_plan
+                .as_ref()
+                .is_none_or(super::containment_plan::ContainmentPlan::valid)
             && self
                 .containment
                 .as_ref()
@@ -1636,6 +1646,7 @@ mod tests {
             receipts: Vec::new(),
             omitted_receipts: 0,
             recovery: None,
+            containment_plan: None,
             absorbed: Vec::new(),
         })
     }

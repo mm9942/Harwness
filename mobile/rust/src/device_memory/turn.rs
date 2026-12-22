@@ -259,6 +259,12 @@ pub(super) fn select(
     if selectors.is_empty() || selectors.len() > MAX_SELECTED || distinct.len() != selectors.len() {
         return Err(MobileDeviceMemoryError::Invalid);
     }
+    // The chat's own choice. An unreadable one is never taken as a yes.
+    if !crate::uia::chat_uses_memory(store.home(), session_id)
+        .map_err(|_| MobileDeviceMemoryError::Storage)?
+    {
+        return Err(MobileDeviceMemoryError::DestinationDenied);
+    }
     if !resolved.on_device && !store.approved(&resolved.digest)? {
         return Err(MobileDeviceMemoryError::DestinationDenied);
     }
@@ -359,7 +365,8 @@ fn check_processing(space: MobileDeviceMemorySpace, resolved: &Resolved) -> Memo
     checked.map_err(|_| MobileDeviceMemoryError::DestinationDenied)
 }
 
-pub(super) fn clear(session_id: &str) {
+/// Also ends the picks of a chat that was just set to use no memory.
+pub(crate) fn clear(session_id: &str) {
     turns().discard(session_id);
 }
 
@@ -455,6 +462,11 @@ pub(crate) fn inject(
         }
         (slot.serial, slot.destination.clone(), item)
     };
+    // The profile may have changed since the pick, also in another window.
+    if !matches!(crate::uia::chat_uses_memory(home, session_id), Ok(true)) {
+        turns().discard(session_id);
+        return Err(ModelError::RequestFailed(WITHDRAWN.to_owned()));
+    }
     let unchanged = destination(home, selection).is_ok_and(|resolved| resolved.digest == expected);
     let mut turns = turns();
     // Forgotten or revoked while the destination was read.
@@ -792,6 +804,70 @@ mod tests {
             arm(&fixture, &chat, &[&edited]).err(),
             Some(MobileDeviceMemoryError::NotFound)
         );
+        Ok(())
+    }
+
+    fn set_profile(
+        fixture: &Fixture,
+        session: &str,
+        profile: crate::uia::MobileLocalMemoryProfile,
+    ) -> TestResult {
+        let files = fixture.dir.path().to_string_lossy().into_owned();
+        crate::UiaStore::new(files)?.set_session_memory_profile(session.into(), profile)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_chat_without_memory_refuses_picks_until_it_is_allowed_again() -> TestResult {
+        use crate::uia::MobileLocalMemoryProfile::{LocalIndependent, NoMemory};
+        let fixture = Fixture::new()?;
+        device_model(&fixture)?;
+        let row = fixture.add(Personal, "memory")?;
+        let (chat, other) = (session(), session());
+        arm(&fixture, &chat, &[&row])?;
+        set_profile(&fixture, &chat, NoMemory)?;
+        // The pick from before is gone, and the message goes out without it.
+        assert!(state(&fixture, &chat).is_none());
+        let mut history = ConversationHistory::new();
+        history.push_user_text(ASKED);
+        let mut sent = request(&history);
+        assert!(step(&fixture, &chat, &mut sent)?.is_none() && sent.data_block.is_none());
+        assert_eq!(
+            arm(&fixture, &chat, &[&row]).err(),
+            Some(MobileDeviceMemoryError::DestinationDenied)
+        );
+        arm(&fixture, &other, &[&row])?;
+
+        set_profile(&fixture, &chat, LocalIndependent)?;
+        arm(&fixture, &chat, &[&row])?;
+        assert!(step(&fixture, &chat, &mut sent)?.is_some() && sent.data_block.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn a_profile_changed_behind_an_armed_pick_stops_the_message() -> TestResult {
+        let fixture = Fixture::new()?;
+        device_model(&fixture)?;
+        let row = fixture.add(Personal, "memory")?;
+        let file = fixture.home().profile_dir().join("chat-uias.json");
+        let mut history = ConversationHistory::new();
+        history.push_user_text(ASKED);
+        for unreadable in [false, true] {
+            let chat = session();
+            arm(&fixture, &chat, &[&row])?;
+            let content = if unreadable {
+                "invalid".to_owned()
+            } else {
+                format!(r#"{{"profiles":{{"{chat}":"no_memory"}}}}"#)
+            };
+            std::fs::write(&file, content)?;
+            let mut sent = request(&history);
+            assert!(step(&fixture, &chat, &mut sent).is_err() && sent.data_block.is_none());
+            assert!(state(&fixture, &chat).is_none());
+            std::fs::remove_file(&file)?;
+            // The slot is gone for good.
+            assert!(step(&fixture, &chat, &mut sent)?.is_none() && sent.data_block.is_none());
+        }
         Ok(())
     }
 }

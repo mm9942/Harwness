@@ -7,7 +7,7 @@ use harw_fsutil::{
     OpenMode, ensure_owned_directory, ensure_private_regular, open_beneath, open_dir_nofollow,
 };
 use harw_tui::hosted::personal::{
-    LiveView, View,
+    LiveView, TurnChoice, View, applied_text,
     slots::{
         Domain,
         live::{Action, LiveNotice, LivePhase, LiveReply, LiveUpdate, notice_text},
@@ -15,12 +15,12 @@ use harw_tui::hosted::personal::{
 };
 use harw_types::ItemId;
 use harwness_sdk::{
-    AssistantConversation, AssistantConversationV2, AssistantHistoryMessage as Message,
-    AssistantHistoryRole, AssistantLiveCursor, AssistantPresentationClient, AssistantQueueChoice,
-    AssistantSubmissionError, AssistantSubmitIntent, AssistantSubmitOutcome,
-    AssistantSubmitReceipt, AssistantSubmitStatus, AssistantSubmitStop, AssistantSubmitV2Intent,
-    AssistantSubmitV2Outcome, AssistantTurnOptions, PersonalUiaSelection, RemoteConnectErrorKind,
-    RolloverFailure, SdkError,
+    AssistantConversation, AssistantConversationV2, AssistantEffectiveTurn,
+    AssistantHistoryMessage as Message, AssistantHistoryRole, AssistantLiveCursor,
+    AssistantPresentationClient, AssistantQueueChoice, AssistantSubmissionError,
+    AssistantSubmitIntent, AssistantSubmitOutcome, AssistantSubmitReceipt, AssistantSubmitStatus,
+    AssistantSubmitStop, AssistantSubmitV2Intent, AssistantSubmitV2Outcome, AssistantTurnOptions,
+    PersonalUiaSelection, RemoteConnectErrorKind, RolloverFailure, SdkError,
 };
 use serde_json::json;
 use tokio::sync::{mpsc, watch};
@@ -136,6 +136,8 @@ enum Sent {
     Completed {
         user: ItemId,
         assistant: ItemId,
+        /// What the host applied. The first version does not report it.
+        turn: Option<AssistantEffectiveTurn>,
     },
     Uncertain,
     Ended(Unsent),
@@ -152,6 +154,7 @@ impl From<Result<AssistantSubmitOutcome, AssistantSubmissionError>> for Sent {
             }) => Self::Completed {
                 user: user_message,
                 assistant: assistant_message,
+                turn: None,
             },
             Ok(AssistantSubmitOutcome::RefreshRequired) => Self::Uncertain,
             // SDK errors are pre-dispatch refusals. Once attempted, even
@@ -167,10 +170,11 @@ impl From<Result<AssistantSubmitV2Outcome, AssistantSubmissionError>> for Sent {
             Ok(AssistantSubmitV2Outcome::Completed {
                 user_message,
                 assistant_message,
-                ..
+                turn,
             }) => Self::Completed {
                 user: user_message,
                 assistant: assistant_message,
+                turn: Some(turn),
             },
             Ok(AssistantSubmitV2Outcome::RefreshRequired) => Self::Uncertain,
             Ok(AssistantSubmitV2Outcome::Stopped { .. }) => Self::Ended(Unsent::Stopped),
@@ -197,21 +201,43 @@ fn older_server(error: &SdkError) -> bool {
     )
 }
 
+fn turn_options(choice: TurnChoice, queue: bool) -> AssistantTurnOptions {
+    AssistantTurnOptions {
+        purposes: choice.purpose.into_iter().collect(),
+        restriction: choice.restriction,
+        queue: if queue {
+            AssistantQueueChoice::Queue
+        } else {
+            AssistantQueueChoice::CurrentHead
+        },
+        ..AssistantTurnOptions::default()
+    }
+}
+
 impl<'a> Visit<'a> {
+    /// `None` means that this server would lose the choice. Nothing was
+    /// prepared or sent then.
     async fn open(
         client: &AssistantPresentationClient,
         selection: &'a PersonalUiaSelection,
         queue: bool,
-    ) -> Result<Self, String> {
-        if queue {
+        chosen: bool,
+    ) -> Result<Option<Self>, String> {
+        if queue || chosen {
             match client.open_conversation_v2(selection).await {
-                Ok(visit) => return Ok(Self::Second(visit)),
-                Err(error) if older_server(&error) => {}
+                Ok(visit) => return Ok(Some(Self::Second(visit))),
+                Err(error) if older_server(&error) => {
+                    if chosen {
+                        return Ok(None);
+                    }
+                }
                 Err(_) => return Err(UNAVAILABLE.into()),
             }
         }
         let visit = client.open_conversation(selection).await;
-        visit.map(Self::First).map_err(|_| UNAVAILABLE.into())
+        visit
+            .map(|visit| Some(Self::First(visit)))
+            .map_err(|_| UNAVAILABLE.into())
     }
 
     /// Newest messages and whether they permit one send.
@@ -239,20 +265,26 @@ impl<'a> Visit<'a> {
     }
 
     /// The message with its receipt and its lookup-only checkpoint.
-    fn prepare(&self, text: &str) -> Result<(Intent, AssistantSubmitReceipt, String), String> {
+    fn prepare(
+        &self,
+        text: &str,
+        choice: TurnChoice,
+        queue: bool,
+    ) -> Result<(Intent, AssistantSubmitReceipt, String), String> {
         const INVALID: &str = "Nachricht ungültig oder neueste Seite abgelaufen.";
         let (intent, receipt, checkpoint) = match self {
             Self::First(visit) => {
+                // The first version cannot carry a choice.
+                if choice != TurnChoice::default() {
+                    return Err(CHANGED.into());
+                }
                 let intent = visit.prepare_submit(text).map_err(|_| INVALID)?;
                 let checkpoint = visit.encode_submit_checkpoint(&intent);
                 let receipt = intent.receipt_handle();
                 (Intent::First(intent), receipt, checkpoint)
             }
             Self::Second(visit) => {
-                let options = AssistantTurnOptions {
-                    queue: AssistantQueueChoice::Queue,
-                    ..AssistantTurnOptions::default()
-                };
+                let options = turn_options(choice, queue);
                 let intent = visit.prepare_submit(text, options).map_err(|_| INVALID)?;
                 let checkpoint = visit.encode_submit_checkpoint(&intent);
                 let receipt = intent.receipt_handle();
@@ -311,16 +343,21 @@ impl Chat {
     ) -> Result<Report, String> {
         let revision = self.sendable()?;
         let destination = export.map(Destination::new).transpose()?;
-        let (sent, receipt) = self.deliver(text, review, revision, None).await?;
+        let delivered = self
+            .deliver(text, review, TurnChoice::default(), revision, None)
+            .await?;
+        let (sent, receipt) = delivered.ok_or(CHANGED)?;
         self.settle(sent, receipt, destination).await
     }
 
     /// The same single send with its reply on display while it is written.
-    /// The next view after the intermediate one reports the outcome.
+    /// The next view after the intermediate one reports the outcome. A server
+    /// that does not apply `choice` receives nothing.
     pub(super) async fn submit_shown(
         &mut self,
         text: &str,
         review: &str,
+        choice: TurnChoice,
         commands: &mut mpsc::Receiver<Command>,
         views: &mpsc::Sender<Reply>,
     ) -> Result<View, String> {
@@ -333,9 +370,32 @@ impl Chat {
         self.probe_work().await?;
         let revision = self.sendable()?;
         let stage = Stage { commands, views };
-        let (sent, receipt) = self.deliver(text, review, revision, Some(stage)).await?;
+        let delivered = self
+            .deliver(text, review, choice, revision, Some(stage))
+            .await?;
+        let Some((sent, receipt)) = delivered else {
+            return self.show_choice_refused().await;
+        };
         let mut report = self.settle(sent, receipt, None).await?;
         self.decorate(&mut report);
+        self.verify().await?;
+        Ok(report.view)
+    }
+
+    /// Nothing was sent. An error here would retire the selection and lose
+    /// the typed text, so the refusal is an ordinary view.
+    async fn show_choice_refused(&mut self) -> Result<View, String> {
+        let mut report = self.history(None, None, None).await?;
+        self.decorate(&mut report);
+        // An older notice would replace the status below.
+        self.live.notice = None;
+        report.view.choice_refused = true;
+        report.view.status = self
+            .label(
+                "personal.turn_refused",
+                "Nothing was sent. This server does not apply a purpose or restriction. Set both back to send, and choose any memories again.",
+            )
+            .into();
         self.verify().await?;
         Ok(report.view)
     }
@@ -349,25 +409,32 @@ impl Chat {
         Ok(revision)
     }
 
+    /// `None` means that the server does not apply `choice`. Nothing was
+    /// prepared, held or sent then.
     async fn deliver(
         &mut self,
         text: &str,
         review: &str,
+        choice: TurnChoice,
         revision: NonZeroU64,
         stage: Option<Stage<'_>>,
-    ) -> Result<(Sent, AssistantSubmitReceipt), String> {
+    ) -> Result<Option<(Sent, AssistantSubmitReceipt)>, String> {
         self.history = None;
         self.completed = None;
         self.verify().await?;
         // Only a view that can also withdraw lets a message wait.
         let queue = stage.is_some() && self.live.control;
-        let mut visit = Visit::open(&self.client, &self.selection, queue).await?;
+        let chosen = choice != TurnChoice::default();
+        let visit = Visit::open(&self.client, &self.selection, queue, chosen).await?;
+        let Some(mut visit) = visit else {
+            return Ok(None);
+        };
         self.verify().await?;
         let (messages, can_submit) = visit.page().await?;
         if !can_submit || self.page_review(&messages)? != review {
             return Err(CHANGED.into());
         }
-        let (intent, receipt, checkpoint) = visit.prepare(text)?;
+        let (intent, receipt, checkpoint) = visit.prepare(text, choice, queue)?;
         self.verify().await?;
         hold(&mut self.store, revision, checkpoint)?;
         self.verify().await?;
@@ -400,7 +467,7 @@ impl Chat {
             }
         };
         self.verify().await?;
-        Ok((sent, receipt))
+        Ok(Some((sent, receipt)))
     }
 
     /// The conversation with the own message, before any reply.
@@ -447,8 +514,12 @@ impl Chat {
         commands: &mut mpsc::Receiver<Command>,
     ) -> Sent {
         let own = match &intent {
-            Intent::First(_) => None,
-            Intent::Second(intent) => Some(Zeroizing::new(intent.request_id().to_owned())),
+            // Only a queued message can wait or be withdrawn. `deliver` queues
+            // it by the same `control`.
+            Intent::Second(intent) if live.control => {
+                Some(Zeroizing::new(intent.request_id().to_owned()))
+            }
+            _ => None,
         };
         let purpose = Purpose::Send {
             own: own.as_ref().map(|own| own.as_str()),
@@ -490,7 +561,11 @@ impl Chat {
         destination: Option<Destination<'_>>,
     ) -> Result<Report, String> {
         match sent {
-            Sent::Completed { user, assistant } => {
+            Sent::Completed {
+                user,
+                assistant,
+                turn,
+            } => {
                 let exported = destination.map(|file| {
                     let bytes = receipt
                         .export_owner_work_reference()
@@ -517,7 +592,7 @@ impl Chat {
                                         "Delivery confirmed. Reopen the selection.",
                                     )
                                     .into(),
-                                status: self.delivery_label(exported),
+                                status: self.completed_label(exported, turn.as_ref()),
                                 ..View::default()
                             },
                             cli_notes: Vec::new(),
@@ -529,7 +604,10 @@ impl Chat {
                     "state": "completed", "user_message": user, "assistant_message": assistant,
                     "work_reference_exported": exported,
                 });
-                report.view.status = self.delivery_label(exported);
+                if let Some(turn) = &turn {
+                    report.json["delivery"]["turn"] = json!(turn);
+                }
+                report.view.status = self.completed_label(exported, turn.as_ref());
                 Ok(report)
             }
             Sent::Uncertain => {
@@ -609,6 +687,20 @@ impl Chat {
                 .label("personal.delivered", "Sent · Message pair confirmed.")
                 .into(),
         }
+    }
+
+    /// The delivery with what the host reported as applied, if it did.
+    fn completed_label(
+        &self,
+        exported: Option<bool>,
+        turn: Option<&AssistantEffectiveTurn>,
+    ) -> String {
+        let mut label = self.delivery_label(exported);
+        if let Some(turn) = turn {
+            label.push_str(" · ");
+            label.push_str(&applied_text(self.language, turn));
+        }
+        label
     }
 
     fn clear_pending(&mut self) -> Result<(), String> {
@@ -733,5 +825,32 @@ impl Chat {
             "Nach Prüfung lokal entfernen mit acknowledge --review {review}"
         ));
         Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use harwness_sdk::{AssistantTurnPurpose, AssistantTurnRestriction};
+
+    use super::*;
+
+    #[test]
+    fn a_choice_travels_whole_and_waits_only_with_a_queue() {
+        let choice = TurnChoice {
+            purpose: Some(AssistantTurnPurpose::Research),
+            restriction: Some(AssistantTurnRestriction::DiscussOnly),
+        };
+        let options = turn_options(choice, false);
+        assert_eq!(options.purposes, [AssistantTurnPurpose::Research]);
+        assert_eq!(
+            options.restriction,
+            Some(AssistantTurnRestriction::DiscussOnly)
+        );
+        assert_eq!(options.queue, AssistantQueueChoice::CurrentHead);
+
+        let options = turn_options(TurnChoice::default(), true);
+        assert!(options.purposes.is_empty());
+        assert_eq!(options.restriction, None);
+        assert_eq!(options.queue, AssistantQueueChoice::Queue);
     }
 }

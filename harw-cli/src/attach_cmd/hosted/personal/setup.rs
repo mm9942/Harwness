@@ -182,7 +182,7 @@ impl Chat {
         Ok(report)
     }
 
-    fn text(&self, (key, english): Text) -> &'static str {
+    fn setup_text(&self, (key, english): Text) -> &'static str {
         self.label(key, english)
     }
 
@@ -200,13 +200,13 @@ impl Chat {
             })).collect::<Vec<_>>(),
         });
         let rows = &mut report.view.rows;
-        let state = self.text(plan_state_text(steps.state));
+        let state = self.setup_text(plan_state_text(steps.state));
         match steps.topology {
             Some(topology) => rows.push(self.translated(
                 "uia_setup_steps.plan",
                 "Setup plan · {topology} · {state}",
                 &[
-                    ("topology", self.text(topology_text(topology))),
+                    ("topology", self.setup_text(topology_text(topology))),
                     ("state", state),
                 ],
             )),
@@ -244,20 +244,20 @@ impl Chat {
 
     fn setup_step(&self, report: &mut Report, step: &AssistantSetupStep, proposal: bool) {
         let rows = &mut report.view.rows;
-        let title = self.text(step_title(step.id));
+        let title = self.setup_text(step_title(step.id));
         let need = if step.required {
             self.label("uia_setup_steps.required", "Required")
         } else {
             self.label("uia_setup_steps.optional", "Optional")
         };
-        let state = self.text(step_state_text(step));
+        let state = self.setup_text(step_state_text(step));
         rows.push(format!("{title} · {need} · {state}"));
         let mut line = |text: &str| rows.push(format!("  {text}"));
         if let Some(reason) = step.reason {
-            line(self.text(reason_text(reason)));
+            line(self.setup_text(reason_text(reason)));
         }
-        line(self.text(step_detail(step.id)));
-        line(self.text(action_text(step.action())));
+        line(self.setup_text(step_detail(step.id)));
+        line(self.setup_text(action_text(step.action())));
         if let Some(command) = step.operator_command() {
             line(command);
         }

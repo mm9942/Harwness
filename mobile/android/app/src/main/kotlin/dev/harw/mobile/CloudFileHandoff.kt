@@ -21,6 +21,8 @@ import java.util.UUID
 internal object CloudFileHandoff {
     private const val ViewerWindowMillis = 30 * 60_000L
     private const val CacheBudget = 512L * 1024 * 1024
+    /** Stays free for everything else when a sealed file is received. */
+    private const val SealedSpareSpace = 256L * 1024 * 1024
     private val handler by lazy { Handler(Looper.getMainLooper()) }
     private var root: File? = null
     private val active = mutableSetOf<Reservation>()
@@ -29,13 +31,13 @@ internal object CloudFileHandoff {
 
     internal class Reservation(
         val part: File, val ready: File, val size: Long,
-        val source: String, val exportId: String, val cancel: () -> Unit,
+        val source: String, val exportId: String, val cancel: () -> Unit, val sealed: Boolean = false,
     )
     @Volatile var authorityEpoch: Long = 0
         private set
     private class Grant(
         val file: File, val source: String, val exportId: String, val mime: String,
-        val expires: Long, val ownerCurrent: () -> Boolean,
+        val expires: Long, val ownerCurrent: () -> Boolean, val sealed: Boolean,
     )
 
     @Synchronized
@@ -50,6 +52,31 @@ internal object CloudFileHandoff {
     @Synchronized
     fun reserve(context: Context, length: Long, source: String, exportId: String, cancel: () -> Unit): Reservation {
         if (length !in 0..MaxCloudFileSize) throw CloudFileException(CloudFileIssue.TooLarge)
+        return open(context, length, source, exportId, cancel, sealed = false) { dir ->
+            val reserved = active.filterNot { it.sealed }.sumOf { it.size } +
+                granted.values.filterNot { it.sealed }.sumOf { it.file.length() }
+            length <= CacheBudget - reserved && length <= dir.usableSpace
+        }
+    }
+
+    /** For a file from the sealed channel: only the free space limits it, not the small cache budget. */
+    @Synchronized
+    fun reserveSealed(context: Context, length: Long, source: String, exportId: String, cancel: () -> Unit): Reservation {
+        if (length !in 0..MaxSealedFileSize) throw CloudFileException(CloudFileIssue.TooLarge)
+        return open(context, length, source, exportId, cancel, sealed = true) { dir ->
+            length <= dir.usableSpace - SealedSpareSpace
+        }
+    }
+
+    /** The active reservation that a [CloudPlace.View] names, or null after it was withdrawn. */
+    @Synchronized
+    fun sealedPart(id: String): Reservation? = active.firstOrNull { it.sealed && it.ready.name == id }
+
+    /** The caller holds the lock of this object. */
+    private fun open(
+        context: Context, length: Long, source: String, exportId: String, cancel: () -> Unit,
+        sealed: Boolean, fits: (File) -> Boolean,
+    ): Reservation {
         initialize(context)
         val now = SystemClock.elapsedRealtime()
         granted.filterValues { it.expires <= now || !it.ownerCurrent() }.keys.toList().forEach { revoke(context, it) }
@@ -57,14 +84,11 @@ internal object CloudFileHandoff {
         val dir = root ?: throw CloudFileException(CloudFileIssue.Storage)
         val completed = File(dir, "completed")
         if (!completed.isDirectory && !completed.mkdirs()) throw CloudFileException(CloudFileIssue.Storage)
-        val reserved = active.sumOf { it.size } + granted.values.sumOf { it.file.length() }
-        if (active.size >= 2 || granted.size >= 24 || length > CacheBudget - reserved || length > dir.usableSpace) {
-            throw CloudFileException(CloudFileIssue.Storage)
-        }
+        if (active.size >= 2 || granted.size >= 24 || !fits(dir)) throw CloudFileException(CloudFileIssue.Storage)
         val id = UUID.randomUUID().toString()
         val part = File(dir, "$id.part")
         if (!part.createNewFile()) throw IOException()
-        return Reservation(part, File(completed, id), length, source, exportId, cancel).also { active.add(it) }
+        return Reservation(part, File(completed, id), length, source, exportId, cancel, sealed).also { active.add(it) }
     }
 
     @Synchronized
@@ -99,7 +123,7 @@ internal object CloudFileHandoff {
         }
         if (intent.resolveActivity(context.packageManager) == null) throw CloudFileException(CloudFileIssue.NoViewer)
         val app = context.applicationContext
-        val grant = Grant(reservation.ready, source, exportId, mime, SystemClock.elapsedRealtime() + ViewerWindowMillis, ownerCurrent)
+        val grant = Grant(reservation.ready, source, exportId, mime, SystemClock.elapsedRealtime() + ViewerWindowMillis, ownerCurrent, reservation.sealed)
         synchronized(this) {
             check(reservation in active && reservation.ready.isFile)
             if (!ownerCurrent()) throw CloudFileException(CloudFileIssue.Revoked)

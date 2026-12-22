@@ -10,7 +10,7 @@ use harw_protocol::uia::{
     AssistantSharedMemoryResult as SharedView, AssistantSharedMemoryRight as SharedRight,
     AssistantSharedMemoryState as SharedState,
 };
-use harw_tui::hosted::personal::{FactPick, View, slots::memory_profile};
+use harw_tui::hosted::personal::{FactPick, TurnChoice, View, slots::memory_profile};
 use harwness_sdk::{
     AssistantMemoryNarrowing as Narrowing, AssistantMemoryProfileAction as ProfileAction,
     AssistantMemoryProfileView as ProfileView, AssistantMemoryReply as Reply, AssistantMemoryRequest, AssistantMemoryResult as Outcome,
@@ -352,6 +352,7 @@ impl Chat {
         text: &str,
         facts: &[FactPick],
         review: &str,
+        choice: TurnChoice,
         commands: &mut mpsc::Receiver<Command>,
         views: &mpsc::Sender<super::super::Reply>,
     ) -> Result<View, String> {
@@ -397,7 +398,7 @@ impl Chat {
         let Ok(composed) = composed.map(Zeroizing::new) else {
             return self.show_refused(None, Vec::new()).await;
         };
-        self.submit_shown(&composed, review, commands, views).await
+        self.submit_shown(&composed, review, choice, commands, views).await
     }
 
     fn recall_gone(&self) -> &'static str {

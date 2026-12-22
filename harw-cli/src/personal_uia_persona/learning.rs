@@ -15,6 +15,7 @@ mod sharing;
 mod state;
 
 use std::{
+    collections::BTreeSet,
     fs::File,
     num::NonZeroU64,
     path::{Path, PathBuf},
@@ -26,7 +27,10 @@ use harw_config::UiLanguage;
 use harw_runtime::{
     personal_persona::{
         PersonalPersonaOverrides, PersonalPersonaProjection, PreferenceField, PreferenceScope,
-        PreferenceValue, ScopedPreference, resolve_preference,
+        PreferenceValue, ScopedPreference,
+        catalog::{built_in, owner_field_id},
+        claim::{Claim, model_section},
+        resolve_preference,
     },
     personal_recall::processor_route_for_config,
 };
@@ -664,5 +668,310 @@ pub(crate) fn run(
     }
 }
 
+/// The note fields that a disclosure approval names. Lessons are left out,
+/// because they have their own option and their own section.
+pub(crate) fn approved_note_fields(approved: &BTreeSet<String>) -> BTreeSet<String> {
+    let lessons = lessons::approved_fields();
+    approved
+        .iter()
+        .filter(|name| !lessons.contains(*name))
+        .filter(|name| built_in(name).is_some() || owner_field_id(name))
+        .cloned()
+        .collect()
+}
+
+/// Whether each name is a note field now, a built-in or an added one. For the
+/// local owner, because this can migrate an older journal.
+pub(crate) fn note_fields_exist(
+    instance: &File,
+    record: &PersonalUiaRecord,
+    names: &BTreeSet<String>,
+) -> Result<bool, HostError> {
+    let (_, state) = store::load_learning(instance, record)?;
+    Ok(names.iter().all(|name| state.claim_spec(name).is_some()))
+}
+
+/// Notes for one turn with the journal state they come from. No `Debug`,
+/// because the texts are private.
+pub(crate) struct ApprovedNotes {
+    persona: Snapshot,
+    generation: u64,
+    /// Every note a model may read here, also one that no longer fitted into
+    /// the body. That only makes the later check stricter.
+    chosen: Vec<(ContentDigest, Claim)>,
+    body: String,
+}
+
+/// The accepted notes of the approved fields. This only reads: a journal that
+/// needs a migration is refused and left alone. The caller holds the approval
+/// that names `approved`.
+pub(crate) fn approved_notes(
+    instance: &File,
+    record: &PersonalUiaRecord,
+    approved: &BTreeSet<String>,
+    purpose: PreferenceScope,
+) -> Result<Option<ApprovedNotes>, HostError> {
+    if !may_remember(instance, &record.canonical_session) {
+        return Ok(None);
+    }
+    let (persona, state) = store::peek_learning(instance, record)?;
+    let fields = approved_note_fields(approved);
+    let now = Timestamp::now();
+    let Some(body) = model_section(state.claims().values(), &fields, purpose, now) else {
+        return Ok(None);
+    };
+    let chosen = state
+        .claims()
+        .iter()
+        .filter(|(_, claim)| model_section([*claim], &fields, purpose, now).is_some())
+        .map(|(id, claim)| (*id, claim.clone()))
+        .collect();
+    Ok(Some(ApprovedNotes {
+        persona,
+        generation: state.generation,
+        chosen,
+        body,
+    }))
+}
+
+impl ApprovedNotes {
+    pub(crate) fn body(&self) -> &str {
+        &self.body
+    }
+
+    pub(crate) fn persona(&self) -> &Snapshot {
+        &self.persona
+    }
+
+    /// The earliest end of a chosen note. None means that none has an end.
+    pub(crate) fn valid_until(&self) -> Option<Timestamp> {
+        self.chosen
+            .iter()
+            .filter_map(|(_, claim)| claim.valid_until)
+            .min()
+    }
+
+    /// Check the same notes again. A moved generation alone does not end their
+    /// use: the check after the previous reply and a finished background cycle
+    /// raise it too, and refusing then would lose the owner's message or a
+    /// finished reply. It only means that each note must be compared again.
+    pub(crate) fn require_current(
+        &self,
+        instance: &File,
+        record: &PersonalUiaRecord,
+    ) -> Result<(), HostError> {
+        if !may_remember(instance, &record.canonical_session) {
+            return Err(HostError::Revoked);
+        }
+        let (_, state) = store::peek_learning(instance, record)?;
+        let now = Timestamp::now();
+        let moved = state.generation != self.generation;
+        for (id, claim) in &self.chosen {
+            if claim.expired(now) || moved && state.claims().get(id) != Some(claim) {
+                return Err(HostError::Revoked);
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod approved_note_tests {
+    use harw_memory::facts::Sensitivity;
+    use harw_runtime::personal_persona::claim::{Assertion, ClaimSource, ClaimState, Destination};
+
+    use super::super::store::tests::{fixture, private_fixture_dir};
+    use super::*;
+    use crate::personal_uia_provision::open_private;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn names(fields: &[&str]) -> BTreeSet<String> {
+        fields.iter().map(|field| (*field).to_owned()).collect()
+    }
+
+    fn note(field: &str, text: &str) -> Claim {
+        Claim {
+            field: field.to_owned(),
+            text: text.to_owned(),
+            reason: "The owner said so.".to_owned(),
+            sources: vec![ClaimSource::OwnerEntry {}],
+            assertion: Assertion::Stated,
+            scope: PreferenceScope::Instance,
+            project: None,
+            confidence: None,
+            observed_at: Timestamp::UNIX_EPOCH,
+            valid_until: None,
+            sensitivity: Sensitivity::Normal,
+            destination: Destination::Model,
+            state: ClaimState::Active,
+        }
+    }
+
+    struct Stored {
+        folder: tempfile::TempDir,
+        instance: File,
+        record: PersonalUiaRecord,
+    }
+
+    impl Stored {
+        fn new(claims: &[Claim]) -> TestResult<Self> {
+            let folder = private_fixture_dir()?;
+            let stored = Self {
+                instance: open_private(folder.path())?,
+                record: fixture()?,
+                folder,
+            };
+            stored.change(|state| {
+                for claim in claims {
+                    // This clock keeps an expired note in the journal.
+                    assert!(state.put_claim(claim.clone(), Timestamp::UNIX_EPOCH)?);
+                }
+                Ok(())
+            })?;
+            Ok(stored)
+        }
+
+        fn change(&self, edit: impl FnOnce(&mut State) -> Result<(), HostError>) -> TestResult {
+            let (snapshot, mut state) = store::load_learning(&self.instance, &self.record)?;
+            edit(&mut state)?;
+            store::commit_learning(
+                &self.instance,
+                self.folder.path(),
+                &self.record,
+                &snapshot,
+                state,
+                snapshot.fields.clone(),
+                ContentDigest::of(b"receipt"),
+            )?;
+            Ok(())
+        }
+
+        fn notes(&self, approved: &[&str]) -> Result<Option<ApprovedNotes>, HostError> {
+            let plan = PreferenceScope::Plan;
+            approved_notes(&self.instance, &self.record, &names(approved), plan)
+        }
+
+        fn current(&self, notes: &ApprovedNotes) -> bool {
+            notes.require_current(&self.instance, &self.record).is_ok()
+        }
+    }
+
+    #[test]
+    fn persona_categories_and_lessons_open_no_notes() {
+        let persona = names(&["name", "language", "lessons_learned"]);
+        assert!(approved_note_fields(&persona).is_empty());
+        assert_eq!(
+            approved_note_fields(&names(&["strengths", "own_travel", "unknown"])),
+            names(&["strengths", "own_travel"])
+        );
+    }
+
+    #[test]
+    fn only_a_known_note_field_can_be_named() -> TestResult {
+        let stored = Stored::new(&[])?;
+        let exist = |fields: &[&str]| {
+            note_fields_exist(&stored.instance, &stored.record, &names(fields))
+        };
+        assert!(exist(&[])? && exist(&["strengths", "current_focus"])?);
+        for unknown in ["", "name", "strength", "own_travel"] {
+            assert!(!exist(&["strengths", unknown])?, "{unknown}");
+        }
+        let spec = built_in("strengths").ok_or("field")?;
+        stored.change(|state| {
+            assert!(state.add_field("own_travel", spec)?);
+            Ok(())
+        })?;
+        assert!(exist(&["own_travel"])?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_turn_sees_only_notes_of_the_approved_fields() -> TestResult {
+        let mut shown = note("strengths", "Careful");
+        shown.valid_until = Some(Timestamp::MAX);
+        let stored = Stored::new(&[
+            shown,
+            note("limitations", "Slow"),
+            note("lessons_learned", "Trains need a reservation"),
+        ])?;
+        let notes = stored
+            .notes(&["name", "strengths", "lessons_learned"])?
+            .ok_or("section")?;
+        assert!(notes.body().contains("Careful"));
+        for hidden in ["Slow", "Trains", "The owner said so"] {
+            assert!(!notes.body().contains(hidden), "{hidden}");
+        }
+        assert_eq!(notes.valid_until(), Some(Timestamp::MAX));
+        assert!(stored.current(&notes));
+        let closed: [&[&str]; 3] = [&[], &["name"], &["lessons_learned"]];
+        for approved in closed {
+            assert!(stored.notes(approved)?.is_none(), "{approved:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_note_without_its_own_release_is_left_out() -> TestResult {
+        let refused: [fn(&mut Claim); 5] = [
+            |claim| claim.state = ClaimState::Proposed,
+            |claim| claim.destination = Destination::Owner,
+            |claim| claim.sensitivity = Sensitivity::Unspecified,
+            |claim| claim.scope = PreferenceScope::Draft,
+            |claim| claim.valid_until = Timestamp::from_second(3600).ok(),
+        ];
+        for (index, change) in refused.into_iter().enumerate() {
+            let mut claim = note("strengths", "Careful");
+            change(&mut claim);
+            let stored = Stored::new(&[claim])?;
+            assert!(stored.notes(&["strengths"])?.is_none(), "{index}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_excluded_conversation_yields_no_notes() -> TestResult {
+        let stored = Stored::new(&[note("strengths", "Careful")])?;
+        let notes = stored.notes(&["strengths"])?.ok_or("section")?;
+        let session = &stored.record.canonical_session;
+        conversation::set_held(&stored.instance, session, false)?;
+        assert!(stored.notes(&["strengths"])?.is_none());
+        assert!(!stored.current(&notes));
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_change_or_the_end_of_the_note_itself_ends_its_use() -> TestResult {
+        let shown = note("strengths", "Careful");
+        let id = shown.id()?;
+        let stored = Stored::new(&[shown])?;
+        let mut notes = stored.notes(&["strengths"])?.ok_or("section")?;
+        stored.change(|state| {
+            assert!(state.put_claim(note("limitations", "Slow"), Timestamp::now())?);
+            Ok(())
+        })?;
+        let (_, state) = store::peek_learning(&stored.instance, &stored.record)?;
+        assert_ne!(state.generation, notes.generation);
+        assert!(stored.current(&notes));
+
+        stored.change(|state| {
+            assert!(state.remove_claim(id));
+            Ok(())
+        })?;
+        assert!(!stored.current(&notes));
+        assert!(stored.notes(&["strengths"])?.is_none());
+
+        // An end counts even while the journal stays the same.
+        let stored = Stored::new(&[note("strengths", "Careful")])?;
+        notes = stored.notes(&["strengths"])?.ok_or("section")?;
+        assert!(stored.current(&notes));
+        for (_, claim) in &mut notes.chosen {
+            claim.valid_until = Some(Timestamp::now());
+        }
+        assert!(!stored.current(&notes));
+        Ok(())
+    }
+}

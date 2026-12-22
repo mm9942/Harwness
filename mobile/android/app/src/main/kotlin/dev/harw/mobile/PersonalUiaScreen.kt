@@ -98,6 +98,8 @@ private class PersonalUiaHistoryRead(
     val alert: PersonalUiaAlertVisit? = null,
     // The page after a reply. New text still joins the next messages while it loads.
     val afterReply: Boolean = false,
+    // What the host applied to that reply. Every other read clears the line.
+    val applied: PersonalUiaAppliedTurn? = null,
 )
 private class PersonalUiaSend(
     val access: PersonalUiaAccess,
@@ -149,6 +151,8 @@ private class PersonalUiaScreenRequests {
     var check by mutableStateOf<PersonalUiaFollowUpCheck?>(null)
     // Instance IDs by entry slot. Reopening an entry does not name its instance.
     val instances = IdentityHashMap<Any, String>()
+    // Outlives a visit, so a pause never resets the choice unseen. Another assistant does.
+    val turnChoice = PersonalUiaTurnChoice()
 }
 
 private class PersonalUiaScreenSelection {
@@ -823,6 +827,8 @@ private fun PersonalUiaHistoryEffect(
                         state.conversation.followUpDraft = ""
                     }
                 }
+                state.requests.turnChoice.bind(pending.slot)
+                state.requests.turnChoice.applied = pending.applied
                 state.conversation.history = result
                 state.conversation.older = pending.older
                 if (pending.interactive) state.selection.writingRefused = false
@@ -867,12 +873,13 @@ private fun PersonalUiaSendEffect(
         val item = pending.followUp
         fun current() = state.selection.access === pending.access && state.conversation.send === pending &&
             lifecycle.currentState == Lifecycle.State.RESUMED && pending.access.presentation() != null
-        fun readLatest() {
+        fun readLatest(applied: PersonalUiaAppliedTurn? = null) {
             if (source != null && connection.personalUiaSelections.value.selectedSlot === pending.receipt.selection &&
                 connection.personalUiaReceipts.value.isEmpty() && connection.personalUiaSourceCurrent(source)
             ) {
                 state.conversation.historyRead = PersonalUiaHistoryRead(
                     pending.access, older = false, interactive = true, slot = pending.receipt.selection, afterReply = true,
+                    applied = applied,
                 )
             }
         }
@@ -907,7 +914,7 @@ private fun PersonalUiaSendEffect(
                 if (current()) {
                     // A confirmed send consumes its proof. Fetch only the latest
                     // authorized page. No retry on an uncertain or retired visit.
-                    readLatest()
+                    readLatest(pending.attempt.appliedTurn()?.let { PersonalUiaAppliedTurn(it.purposes, it.restriction) })
                     state.conversation.submitStatus = PersonalUiaSubmitState.Confirmed
                 }
                 return@LaunchedEffect
@@ -928,7 +935,9 @@ private fun PersonalUiaSendEffect(
                 // Native preparation may take the send lane before a local failure
                 // such as Busy. An unsent receipt must not block a fresh attempt.
                 connection.forgetPersonalUiaReceipt(pending.receipt)
-                pending.access.memoryPicks.refuse(pending.text)?.let { typed ->
+                // The text returns to the field. Nothing is sent by itself, and a next message stays in its list.
+                val unsent = pending.access.memoryPicks.refuse(pending.text) ?: pending.text.takeIf { item == null }
+                unsent?.let { typed ->
                     state.conversation.retainedDraft = PersonalUiaRetainedDraft(pending.receipt.selection, typed)
                 }
                 if (item != null) followUps.refused(item, R.string.assistant_follow_up_refused)
@@ -1118,7 +1127,8 @@ private fun PersonalUiaFollowUpEffect(
                 continue
             }
             val draft = joinPersonalUiaDrafts(permit.draft, conversation.followUpDraft)
-            if (draft == null || !permit.consume()) {
+            // A next message uses the same choice. Without support it stays in its list.
+            if (draft == null || !state.requests.turnChoice.sendable(permit) || !permit.consume()) {
                 followUps.refused(id, R.string.assistant_follow_up_refused)
                 continue
             }
@@ -1583,6 +1593,7 @@ private fun PersonalUiaWritingArea(
                 },
                 onSubmit = { submitPersonalUiaMessage(connection, source, lifecycle, state, selected, onProtectHistory, text = it) },
                 picks = selected.memoryPicks,
+                choice = state.requests.turnChoice,
             )
         }
     }
@@ -1685,8 +1696,9 @@ private fun submitPersonalUiaMessage(
         lifecycle.currentState != Lifecycle.State.RESUMED
     ) return
     state.conversation.history = null
+    state.requests.turnChoice.applied = null
     val attempt = try {
-        expected.prepareSubmit(text)
+        expected.prepareSubmit(text, state.requests.turnChoice)
     } catch (_: Exception) {
         null
     }

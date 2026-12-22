@@ -450,6 +450,7 @@ mod tests {
             receipts: Vec::new(),
             omitted_receipts: 0,
             recovery: None,
+            containment_plan: None,
             absorbed: Vec::new(),
         })
     }

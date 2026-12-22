@@ -10,16 +10,24 @@ use super::{Link, Shared, ValidatedProfile, route::OptionalOnionRoute};
 use harw_node_transport::LocalNode;
 #[cfg(feature = "onion")]
 use harw_protocol::uia::{
-    AssistantAvailability, AssistantInstanceRef, AssistantJobState, AssistantJobStatusReply,
-    AssistantJobStatusRequest, AssistantSubmitOutcome, DefinitionRef,
+    AssistantAvailability, AssistantEffectiveTurn, AssistantInstanceRef, AssistantJobState,
+    AssistantJobStatusReply, AssistantJobStatusRequest, AssistantSubmitOutcome,
+    AssistantSubmitV2Outcome, AssistantTurnPurpose, DefinitionRef,
 };
 #[cfg(feature = "onion")]
 use harw_session_remote::{
-    AssistantConversationConnection, AssistantReceiptRecoveryScope, AssistantSubmitIntent,
-    AssistantSubmitReceiptHandle, AssistantSubmitStatus, AssistantSubmitStop, ConnectCancellation,
+    AssistantConversationConnection, AssistantConversationV2Connection,
+    AssistantReceiptRecoveryScope, AssistantSubmitIntent, AssistantSubmitReceiptHandle,
+    AssistantSubmitStatus, AssistantSubmitStop, AssistantSubmitV2Intent, AssistantTurnOptions,
+    ConnectCancellation,
 };
 #[cfg(feature = "onion")]
-use std::{future::Future, num::NonZeroU64, sync::Mutex, time::Duration};
+use std::{
+    future::Future,
+    num::NonZeroU64,
+    sync::{Mutex, atomic::AtomicBool},
+    time::Duration,
+};
 #[cfg(feature = "onion")]
 use tokio::{runtime::Handle, time::Instant};
 #[cfg(feature = "onion")]
@@ -233,6 +241,26 @@ pub struct MobilePersonalUiaHistoryPage {
 pub struct MobilePersonalUiaConversationPage {
     pub history: MobilePersonalUiaHistoryPage,
     pub can_submit: bool,
+    /// The connection of this page can apply a purpose and a restriction.
+    #[uniffi(default = false)]
+    pub choice_supported: bool,
+}
+
+/// What the host reported as applied to one reply. It may be less than chosen.
+#[derive(Clone, uniffi::Record)]
+pub struct MobilePersonalUiaAppliedTurn {
+    pub purposes: Vec<MobileChatSettingsPurpose>,
+    pub restriction: Option<MobileChatSettingsRestriction>,
+}
+
+#[cfg(feature = "onion")]
+impl From<AssistantEffectiveTurn> for MobilePersonalUiaAppliedTurn {
+    fn from(turn: AssistantEffectiveTurn) -> Self {
+        Self {
+            purposes: turn.purposes.into_iter().map(Into::into).collect(),
+            restriction: turn.restriction.map(Into::into),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -300,13 +328,33 @@ impl MobilePersonalUiaReceipt {
     }
 }
 
+/// One prepared message of the version whose page it answers.
+#[cfg(feature = "onion")]
+enum SubmitIntent {
+    First(AssistantSubmitIntent),
+    Second(AssistantSubmitV2Intent),
+}
+
+#[cfg(feature = "onion")]
+impl SubmitIntent {
+    fn receipt_handle(&self) -> AssistantSubmitReceiptHandle {
+        match self {
+            Self::First(intent) => intent.receipt_handle(),
+            Self::Second(intent) => intent.receipt_handle(),
+        }
+    }
+}
+
 #[derive(uniffi::Object)]
 pub struct MobilePersonalUiaPendingSend {
     receipt: Arc<MobilePersonalUiaReceipt>,
     #[cfg(feature = "onion")]
     reader: Arc<PersonalUiaReader>,
     #[cfg(feature = "onion")]
-    send: Mutex<Option<(ConversationLane, AssistantSubmitIntent)>>,
+    send: Mutex<Option<(history::Sender, SubmitIntent)>>,
+    /// Set only by the confirmed reply of the second version.
+    #[cfg(feature = "onion")]
+    applied: Arc<Mutex<Option<MobilePersonalUiaAppliedTurn>>>,
     #[cfg(feature = "onion")]
     stop: AssistantSubmitStop,
     /// The carrier of this message can pass a stop on.
@@ -340,7 +388,7 @@ impl MobilePersonalUiaPendingSend {
     pub async fn submit(&self) -> Result<MobilePersonalUiaSubmitResult, MobileError> {
         #[cfg(feature = "onion")]
         {
-            let (mut lane, intent) = self
+            let pending = self
                 .send
                 .lock()
                 .map_err(|_| unavailable())?
@@ -348,21 +396,44 @@ impl MobilePersonalUiaPendingSend {
                 .ok_or_else(unavailable)?;
             let stop = self.stop.clone();
             let done = self.done.clone().drop_guard();
+            let applied = Arc::clone(&self.applied);
             // Allow the existing single foreground attempt to resolve its receipt.
             self.reader
                 .run_with_budget(
                     Duration::from_secs(4 * 60 + 5),
                     move |_, _, cancellation| async move {
                         let _done = done;
-                        let outcome = lane
-                            .connection
-                            .submit_prepared_with_stop(intent, &stop, &cancellation)
-                            .await;
-                        Ok(match outcome {
-                            Ok(AssistantSubmitOutcome::Completed { .. }) => {
-                                MobilePersonalUiaSubmitResult::Confirmed
+                        let confirmed = match pending {
+                            (history::Sender::First(mut lane), SubmitIntent::First(intent)) => {
+                                let outcome = lane
+                                    .connection
+                                    .submit_prepared_with_stop(intent, &stop, &cancellation)
+                                    .await;
+                                matches!(outcome, Ok(AssistantSubmitOutcome::Completed { .. }))
                             }
-                            _ => MobilePersonalUiaSubmitResult::RefreshRequired,
+                            (history::Sender::Second(mut lane), SubmitIntent::Second(intent)) => {
+                                let outcome = lane
+                                    .connection
+                                    .submit_prepared(intent, &stop, &cancellation)
+                                    .await;
+                                if let Ok(AssistantSubmitV2Outcome::Completed { turn, .. }) =
+                                    outcome
+                                {
+                                    if let Ok(mut applied) = applied.lock() {
+                                        *applied = Some(turn.into());
+                                    }
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            // Never send a message on the other version.
+                            _ => false,
+                        };
+                        Ok(if confirmed {
+                            MobilePersonalUiaSubmitResult::Confirmed
+                        } else {
+                            MobilePersonalUiaSubmitResult::RefreshRequired
                         })
                     },
                 )
@@ -370,6 +441,17 @@ impl MobilePersonalUiaPendingSend {
         }
         #[cfg(not(feature = "onion"))]
         Err(unavailable())
+    }
+
+    /// What the host applied to the confirmed reply. `None` says nothing about
+    /// the choice: there is no confirmed reply or no report.
+    pub fn applied_turn(&self) -> Option<MobilePersonalUiaAppliedTurn> {
+        #[cfg(feature = "onion")]
+        {
+            self.applied.lock().ok().and_then(|turn| turn.clone())
+        }
+        #[cfg(not(feature = "onion"))]
+        None
     }
 
     /// Whether `stop` can end this message. Offer it only then.
@@ -565,6 +647,9 @@ pub struct MobilePersonalUiaVisit {
     recovery_scope: AssistantReceiptRecoveryScope,
     #[cfg(feature = "onion")]
     history: Arc<Mutex<Option<history::HistoryLane>>>,
+    /// The server refused the second conversation version during this visit.
+    #[cfg(feature = "onion")]
+    first_version: Arc<AtomicBool>,
     #[cfg(feature = "onion")]
     cycle: Arc<Mutex<cycle::Slot>>,
     #[cfg(feature = "onion")]
@@ -642,6 +727,9 @@ impl<T> std::ops::DerefMut for PersonalUiaCarrier<T> {
 
 #[cfg(feature = "onion")]
 type ConversationLane = PersonalUiaCarrier<AssistantConversationConnection>;
+
+#[cfg(feature = "onion")]
+type ChoiceLane = PersonalUiaCarrier<AssistantConversationV2Connection>;
 
 #[cfg(feature = "onion")]
 // Discovery is pinned to a coordinator before any instance has been chosen.
@@ -1069,6 +1157,7 @@ impl MobileCore {
             definition: snapshot.definition,
             recovery_scope,
             history: Arc::default(),
+            first_version: Arc::default(),
             cycle: Arc::default(),
             inbox_page: Mutex::default(),
         }))
@@ -1330,8 +1419,25 @@ impl MobilePersonalUiaVisit {
         &self,
         text: String,
     ) -> Result<Arc<MobilePersonalUiaPendingSend>, MobileError> {
+        self.prepare_submit_with(text, None, None)
+    }
+
+    /// Like `prepare_submit`, with the owner's purpose and restriction for this
+    /// one message. A connection that cannot carry them refuses, and the page
+    /// keeps its proof. Nothing is sent without its choice.
+    pub fn prepare_submit_with(
+        &self,
+        text: String,
+        purpose: Option<MobileChatSettingsPurpose>,
+        restriction: Option<MobileChatSettingsRestriction>,
+    ) -> Result<Arc<MobilePersonalUiaPendingSend>, MobileError> {
         #[cfg(feature = "onion")]
         {
+            let purpose = purpose.map(AssistantTurnPurpose::from);
+            // The host never applies the others, so do not claim to ask for them.
+            if purpose.is_some_and(|purpose| !purpose.selectable()) {
+                return Err(unavailable());
+            }
             if !self.reader.current() {
                 return Err(MobileError::Disconnected);
             }
@@ -1341,10 +1447,31 @@ impl MobilePersonalUiaVisit {
             let _slot = PersonalUiaLane::Conversation.acquire(&self.reader.shared)?;
             let mut history = self.history.lock().map_err(|_| unavailable())?;
             let lane = history.as_ref().ok_or_else(unavailable)?;
-            let intent = lane
-                .sender()?
-                .prepare_submit(&self.reader.expected, self.config_revision, &text)
-                .map_err(|_| unavailable())?;
+            let intent = match lane.sender()? {
+                // Refuse before the page and its proof are taken.
+                history::Sender::First(_) if purpose.is_some() || restriction.is_some() => {
+                    return Err(unavailable());
+                }
+                history::Sender::First(connection) => SubmitIntent::First(
+                    connection
+                        .prepare_submit(&self.reader.expected, self.config_revision, &text)
+                        .map_err(|_| unavailable())?,
+                ),
+                history::Sender::Second(connection) => SubmitIntent::Second(
+                    connection
+                        .prepare_submit(
+                            &self.reader.expected,
+                            self.config_revision,
+                            &text,
+                            AssistantTurnOptions {
+                                purposes: purpose.into_iter().collect(),
+                                restriction: restriction.map(Into::into),
+                                ..AssistantTurnOptions::default()
+                            },
+                        )
+                        .map_err(|_| unavailable())?,
+                ),
+            };
             let stoppable = lane.sender()?.can_stop_submit();
             let sender = history.take().ok_or_else(unavailable)?.into_sender()?;
             let receipt = Arc::new(MobilePersonalUiaReceipt {
@@ -1366,6 +1493,7 @@ impl MobilePersonalUiaVisit {
                 receipt,
                 reader: Arc::clone(&self.reader),
                 send: Mutex::new(Some((sender, intent))),
+                applied: Arc::default(),
                 stop: AssistantSubmitStop::new(),
                 stoppable,
                 done: CancellationToken::new(),
@@ -1373,7 +1501,7 @@ impl MobilePersonalUiaVisit {
         }
         #[cfg(not(feature = "onion"))]
         {
-            let _ = text;
+            let _ = (text, purpose, restriction);
             Err(unavailable())
         }
     }
@@ -1608,6 +1736,48 @@ mod tests {
         };
         assert!(!pending.stop_supported());
         assert!(!pending.stop().await);
+        assert!(pending.applied_turn().is_none());
+    }
+
+    #[cfg(not(feature = "onion"))]
+    #[test]
+    fn a_choice_is_refused_without_onion() {
+        let visit = MobilePersonalUiaVisit {};
+        assert!(matches!(
+            visit.prepare_submit_with(
+                "hello".into(),
+                Some(MobileChatSettingsPurpose::Research),
+                Some(MobileChatSettingsRestriction::ReadOnly),
+            ),
+            Err(MobileError::Denied { .. })
+        ));
+    }
+
+    #[cfg(feature = "onion")]
+    #[test]
+    fn the_applied_turn_shows_only_what_the_host_reported() {
+        use harw_protocol::uia::AssistantTurnRestriction;
+
+        let applied = MobilePersonalUiaAppliedTurn::from(AssistantEffectiveTurn {
+            purposes: vec![AssistantTurnPurpose::Converse, AssistantTurnPurpose::Recall],
+            restriction: Some(AssistantTurnRestriction::DiscussOnly),
+        });
+        assert_eq!(
+            applied.purposes,
+            [
+                MobileChatSettingsPurpose::Converse,
+                MobileChatSettingsPurpose::Recall
+            ]
+        );
+        assert_eq!(
+            applied.restriction,
+            Some(MobileChatSettingsRestriction::DiscussOnly)
+        );
+        let open = MobilePersonalUiaAppliedTurn::from(AssistantEffectiveTurn {
+            purposes: vec![AssistantTurnPurpose::Converse],
+            restriction: None,
+        });
+        assert!(open.restriction.is_none());
     }
 
     #[cfg(feature = "onion")]

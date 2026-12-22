@@ -410,8 +410,13 @@ impl Menu<'_> {
             }
             prompt.extend(memory_profile::effect(chat.language, narrowed.as_ref()));
             report.cli_notes.push(format!(
-                "profile select --revision {revision} --review {token} {}",
-                flags(narrowed.as_ref())
+                "profile select --revision {revision} --review {token} {}{}",
+                flags(narrowed.as_ref()),
+                if profile.automatic_recall {
+                    " --automatic-recall"
+                } else {
+                    ""
+                }
             ));
             offer(
                 report,

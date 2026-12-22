@@ -40,6 +40,12 @@ struct Head {
     messages: blake3::Hash,
 }
 
+/// One message of the page with its choice.
+pub(super) struct Outgoing<'a> {
+    pub(super) text: &'a str,
+    pub(super) options: AssistantTurnOptions,
+}
+
 #[derive(Default)]
 pub(super) struct Chat {
     page: Option<Page>,
@@ -317,7 +323,7 @@ impl Chat {
         &mut self,
         client: &Client,
         selected: &PersonalUiaSelection,
-        text: &str,
+        mut message: Outgoing<'_>,
         head: &str,
         delivery: Option<Delivery>,
         current: impl Fn() -> bool,
@@ -333,14 +339,26 @@ impl Chat {
         self.page = None;
         let follow = self.follow.clone();
         // Only a page that can also withdraw lets a message wait.
-        if let Some(follow) = follow.as_ref().filter(|follow| follow.queues()) {
+        let queue = follow.as_ref().is_some_and(|follow| follow.queues());
+        let chosen = !message.options.purposes.is_empty() || message.options.restriction.is_some();
+        if queue || chosen {
             match client.open_conversation_v2(selected).await {
                 Ok(chat) => {
+                    if queue {
+                        message.options.queue = AssistantQueueChoice::Queue;
+                    }
+                    let follow = follow.as_ref();
                     return self
-                        .send_queued(chat, follow, text, seen.messages, delivery, current)
+                        .send_queued(chat, follow, message, seen.messages, delivery, current)
                         .await;
                 }
-                Err(error) if older_server(&error) => {}
+                Err(error) if older_server(&error) => {
+                    // The first version cannot carry the choice. Nothing was
+                    // prepared, stored or sent.
+                    if chosen {
+                        return Ok(json!({"delivery":"choice_unsupported"}));
+                    }
+                }
                 Err(error) => return Err(error.into()),
             }
         }
@@ -355,7 +373,7 @@ impl Chat {
         {
             return Err(Failure::Refresh);
         }
-        let intent = chat.prepare_submit(text).map_err(submission)?;
+        let intent = chat.prepare_submit(message.text).map_err(submission)?;
         if !current() {
             return Err(Failure::Denied);
         }
@@ -406,17 +424,18 @@ impl Chat {
     }
 
     /// The same single send on the second conversation version. The message
-    /// may wait, and the live view shows, stops or withdraws it.
+    /// may wait only with `Queue`. A live view, if the page has one, shows,
+    /// stops or withdraws it.
     async fn send_queued(
         &mut self,
         mut chat: AssistantConversationV2<'_>,
-        follow: &Arc<Follow>,
-        text: &str,
+        follow: Option<&Arc<Follow>>,
+        message: Outgoing<'_>,
         seen: blake3::Hash,
         delivery: Option<Delivery>,
         current: impl Fn() -> bool,
     ) -> Result<Value> {
-        let _live = Lift::new(follow);
+        let _live = follow.map(Lift::new);
         let page = chat.page(None, None, limit()).await?;
         let can_submit = page.can_submit;
         let messages: Vec<_> = page
@@ -432,11 +451,10 @@ impl Chat {
         if !can_submit || digest(&messages, None)? != seen {
             return Err(Failure::Refresh);
         }
-        let options = AssistantTurnOptions {
-            queue: AssistantQueueChoice::Queue,
-            ..AssistantTurnOptions::default()
-        };
-        let intent = chat.prepare_submit(text, options).map_err(submission)?;
+        let queued = message.options.queue == AssistantQueueChoice::Queue;
+        let intent = chat
+            .prepare_submit(message.text, message.options)
+            .map_err(submission)?;
         if !current() {
             return Err(Failure::Denied);
         }
@@ -448,20 +466,29 @@ impl Chat {
                 return Err(Failure::Denied);
             }
         }
-        let _own = OwnSend::new(follow, intent.request_id());
+        // Any other message never waits and cannot be withdrawn.
+        let _own = follow
+            .filter(|_| queued)
+            .map(|follow| OwnSend::new(follow, intent.request_id()));
         // As in `send`: the handle exists before the first network write.
         self.receipt = Some(intent.receipt_handle());
         self.pending = true;
         // A stop goes through the live view, which answers it.
         let stop = AssistantSubmitStop::new();
-        let conclude = |end| follow.change(|reading| reading.conclude(end));
+        let conclude = |end| {
+            if let Some(follow) = follow {
+                follow.change(|reading| reading.conclude(end));
+            }
+        };
         let ended = match chat.submit_prepared(intent, &stop).await {
             Ok(AssistantSubmitV2Outcome::Completed {
-                assistant_message, ..
+                assistant_message,
+                turn,
+                ..
             }) => {
                 conclude(LiveEnd::Saved { assistant_message });
                 self.complete()?;
-                return Ok(json!({"delivery":"completed"}));
+                return Ok(json!({"delivery":"completed", "turn":turn}));
             }
             Ok(AssistantSubmitV2Outcome::RefreshRequired) => return Err(self.uncertain()),
             Ok(AssistantSubmitV2Outcome::Stopped { .. }) => {

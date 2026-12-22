@@ -55,11 +55,7 @@ pub(super) struct Store<'a> {
     head: Option<Head>,
 }
 
-pub(super) fn read_file(
-    dir: &File,
-    name: &str,
-    max: usize,
-) -> Result<Option<Vec<u8>>, HostError> {
+pub(super) fn read_file(dir: &File, name: &str, max: usize) -> Result<Option<Vec<u8>>, HostError> {
     let path = Path::new(name);
     let mut file = match open_beneath(dir.as_fd(), path, OpenMode::read_only()) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),

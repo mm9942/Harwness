@@ -61,6 +61,16 @@ pub(super) struct Binding {
     pub device_key: [u8; 32],
 }
 
+/// The owner asked for delivery until there is an outcome.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Handover {
+    /// The project directory for the check of the plan or goal. It never
+    /// leaves this host.
+    pub root: PathBuf,
+    pub requested_at: jiff::Timestamp,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Entry {
@@ -80,6 +90,9 @@ pub(super) struct Entry {
     /// When the last request or receipt was recorded here. None in older entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed_at: Option<jiff::Timestamp>,
+    /// Neither a permission nor a sent request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handover: Option<Handover>,
 }
 
 impl Entry {
@@ -169,6 +182,9 @@ impl Entry {
             || self.owner.device_key == [0; 32]
             || (self.side == Side::Recipient
                 && (self.execution_requested || self.awaiting_receipt.is_some()))
+            || self.handover.as_ref().is_some_and(|handover| {
+                self.side != Side::Origin || work.is_none() || !handover.root.is_absolute()
+            })
             || (self.execution_requested
                 && (work.is_some() || !self.reserved || state.placement().is_none()))
             || (self.side == Side::Origin
@@ -474,7 +490,7 @@ pub(super) fn stored(base: &Path, owner: &AssistantScope) -> TeamResult<Option<L
     Ok(Some(ledger))
 }
 
-fn belongs(entry: &Entry, instance: &AssistantInstanceKey) -> bool {
+pub(super) fn belongs(entry: &Entry, instance: &AssistantInstanceKey) -> bool {
     entry.grant.party(entry.side).instance.key == *instance
 }
 
@@ -540,7 +556,7 @@ fn outcome(status: State) -> Option<Outcome> {
     })
 }
 
-fn unavailable(_: TeamError) -> HostError {
+pub(super) fn unavailable(_: TeamError) -> HostError {
     HostError::Storage("Die Freigaben für andere Gateways sind nicht verfügbar.".into())
 }
 
@@ -813,6 +829,7 @@ impl Journal {
             awaiting_receipt: None,
             receipt: None,
             changed_at: None,
+            handover: None,
         });
         self.ledger.validate()?;
         if self.entry(index)?.grant.work().is_some()
@@ -844,6 +861,37 @@ impl Journal {
             self.save(current)?;
         }
         Ok(())
+    }
+
+    /// Keep delivering this request until it has an outcome. True if that is
+    /// new. Nothing is reserved here, only [`Self::prepare`] does that.
+    pub fn hand_over(
+        &mut self,
+        index: usize,
+        root: &Path,
+        current: &dyn Fn() -> bool,
+    ) -> TeamResult<bool> {
+        let row = self.entry_mut(index)?;
+        if row.side != Side::Origin || row.revoked || row.grant.work().is_none() {
+            return Err(TeamError::Denied);
+        }
+        if row.handover.is_some() {
+            return Ok(false);
+        }
+        if row.cancel_requested || row.status().terminal() {
+            return Err(TeamError::Denied);
+        }
+        row.handover = Some(Handover {
+            root: root.to_owned(),
+            requested_at: jiff::Timestamp::now(),
+        });
+        let fits = serde_json::to_vec(&self.ledger)?.len() <= MAX_JOURNAL - JOURNAL_RESERVE;
+        if !fits {
+            self.entry_mut(index)?.handover = None;
+            return Err(TeamError::Budget);
+        }
+        self.save(current)?;
+        Ok(true)
     }
 
     /// Work can only be delegated further while the request that it came from

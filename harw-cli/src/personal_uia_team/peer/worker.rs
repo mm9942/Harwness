@@ -40,8 +40,10 @@ const ADMISSION_ATTEMPTS: u32 = 20;
 const ADMISSION_PAUSE: Duration = Duration::from_millis(100);
 const COMMIT_ATTEMPTS: u32 = 40;
 
-/// Names only the assistant and the work ID, never any content.
-fn worker_command(
+/// Names only the assistant and the work ID, never any content. `action` is a
+/// hidden subcommand of `peer`.
+pub(super) fn peer_command(
+    action: &str,
     home: &Path,
     profile: &str,
     device: &DeviceId,
@@ -54,7 +56,7 @@ fn worker_command(
         .arg(home)
         .args(["--profile", profile, "uia", "team", "--device"])
         .arg(device.as_str())
-        .args(["peer", "work"])
+        .args(["peer", action])
         // Both may begin with a hyphen.
         .arg(format!("--instance={}", instance.as_str()))
         .arg(format!("--work-id={}", work.as_str()))
@@ -64,6 +66,20 @@ fn worker_command(
         .stderr(Stdio::null());
     harw_job_runtime::detached::detach_command(&mut command);
     Ok(command)
+}
+
+/// Start a detached process and leave it. False if it did not start.
+pub(super) fn detach(command: std::io::Result<Command>) -> bool {
+    let Ok(mut child) = command.and_then(|mut command| command.spawn()) else {
+        return false;
+    };
+    // The process outlives this one. Reap it only while this one lives.
+    let _ = std::thread::Builder::new()
+        .name("harw-peer-contribution-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    true
 }
 
 /// Start the worker of an admitted job. It checks everything again, so a
@@ -76,19 +92,11 @@ pub(super) fn launch(
     instance: &AssistantInstanceId,
     work: &WorkId,
 ) -> bool {
-    let spawned = worker_command(home, profile, device, instance, work)
-        .and_then(|mut command| command.spawn());
-    let Ok(mut child) = spawned else {
+    let started = detach(peer_command("work", home, profile, device, instance, work));
+    if !started {
         tracing::warn!("peer contribution worker did not start");
-        return false;
-    };
-    // The worker outlives this process. Reap it only while this one lives.
-    let _ = std::thread::Builder::new()
-        .name("harw-peer-contribution-reaper".into())
-        .spawn(move || {
-            let _ = child.wait();
-        });
-    true
+    }
+    started
 }
 
 /// Perform one admitted job. Work that cannot start yet, or that has started
@@ -436,7 +444,8 @@ mod tests {
 
     #[test]
     fn the_worker_is_named_by_opaque_ids_only() -> Result<(), Box<dyn std::error::Error>> {
-        let command = worker_command(
+        let command = peer_command(
+            "work",
             Path::new("/home/owner"),
             "default",
             &DeviceId::from_str("owner-device"),

@@ -1403,6 +1403,7 @@ mod tests {
             receipts: Vec::new(),
             omitted_receipts: 0,
             recovery: None,
+            containment_plan: None,
             absorbed: absorbed
                 .iter()
                 .map(|id| ContentDigest::of(id.as_bytes()))

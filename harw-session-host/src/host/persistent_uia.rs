@@ -6,6 +6,7 @@ use std::{
 };
 
 mod discovery;
+mod local;
 mod writer;
 pub use writer::{
     AssistantApprovalsProvider, AssistantAutomationProvider, AssistantCapabilitiesProvider,
@@ -56,7 +57,9 @@ use harw_types::{AuthStrength, IngressSurface, NodeId, PrincipalKind, TrustZone}
 use jiff::Timestamp;
 
 use super::{HostConnection, SessionHost};
-use crate::{ConnectionId, HostError, membership::VerifiedUserMembership};
+use crate::{
+    ConnectionId, HostError, listeners::LocalOwnerAuthority, membership::VerifiedUserMembership,
+};
 
 /// Pins from explicit local composition. The issuer is the authority behind
 /// the mounted membership resolver. The coordinator is this host.
@@ -250,6 +253,7 @@ pub(super) struct MountedAssistantAuthority {
     job_status: OnceLock<Arc<dyn AssistantJobStatusProvider>>,
     work_driver_status: OnceLock<Arc<dyn AssistantWorkDriverStatusProvider>>,
     writer: OnceLock<writer::WriterMounts>,
+    local: OnceLock<Arc<dyn LocalOwnerAuthority>>,
 }
 
 impl MountedAssistantAuthority {
@@ -396,6 +400,7 @@ impl SessionHost {
                 job_status: OnceLock::new(),
                 work_driver_status: OnceLock::new(),
                 writer: OnceLock::new(),
+                local: OnceLock::new(),
             })
             .map_err(|_| unavailable())
     }
@@ -523,7 +528,11 @@ impl HostConnection {
         } else {
             permits_client_capability(caps, capability)
         };
-        if !self.is_persistent_uia_device() || !permitted {
+        // The local origin has its own closed list and never uses the rules
+        // of an enrolled device above.
+        let allowed = (self.is_persistent_uia_device() && permitted)
+            || (self.is_local_owner() && local::permits(caps, capability));
+        if !allowed {
             return Err(unavailable());
         }
         let authority = self.host.persistent_uia.get().ok_or_else(unavailable)?;
@@ -586,10 +595,14 @@ impl HostConnection {
         notebook_access: bool,
     ) -> Result<AssistantAdmission, HostError> {
         let authority = self.persistent_uia_authority(capability)?;
-        let member = self
-            .authenticated_membership()
-            .await?
-            .ok_or(HostError::NotFound)?;
+        let local = self.local_owner_proof().await?;
+        let member = match &local {
+            Some(proof) => proof.member.clone(),
+            None => self
+                .authenticated_membership()
+                .await?
+                .ok_or(HostError::NotFound)?,
+        };
         let instance = AssistantInstanceRef {
             key: AssistantInstanceKey {
                 scope: authority.scope_for(&member),
@@ -601,6 +614,12 @@ impl HostConnection {
         if member.issued_revision == 0 {
             return Err(unavailable());
         }
+        if local
+            .as_ref()
+            .is_some_and(|proof| notebook_access || proof.instance != instance.key)
+        {
+            return Err(HostError::NotFound);
+        }
         let grants = Arc::clone(&authority.grants);
         let lookup = instance.clone();
         let binding = member.clone();
@@ -608,7 +627,12 @@ impl HostConnection {
             .await
             .map_err(|_| HostError::Storage("persistent UIA grant lookup stopped".into()))??
             .ok_or(HostError::NotFound)?;
-        if self.authenticated_membership().await?.as_ref() != Some(&member) {
+        let unchanged = if local.is_some() {
+            self.local_owner_proof().await? == local
+        } else {
+            self.authenticated_membership().await?.as_ref() == Some(&member)
+        };
+        if !unchanged {
             return Err(HostError::Revoked);
         }
         self.persistent_uia_authority(capability)?;

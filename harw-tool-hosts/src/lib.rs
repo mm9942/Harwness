@@ -69,7 +69,7 @@ mod files;
 mod run;
 
 pub use files::is_protected;
-pub use run::{ConfirmedShell, Confirmation, HostCommand, RunOrder, ShellProposal};
+pub use run::{Confirmation, ConfirmedShell, HostCommand, RunOrder, ShellProposal};
 
 /// Lists the hosts, their exports and command profiles.
 pub const HOSTS_LIST_TOOL: &str = "hosts.list";
@@ -1406,5 +1406,497 @@ fn local_text(error: LocalError) -> &'static str {
         LocalError::NoSpace => "This device has no space left. Tell the owner.",
         LocalError::Changed => "The local file has changed. Look at it again before you repeat.",
         LocalError::Failed => "The local file cannot be used. Check the path.",
+    }
+}
+
+#[cfg(test)]
+mod test_support {
+    use std::path::Path;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    use harw_authority::{
+        Permission, PermissionSet, SandboxSpec, WorkspaceRegistration, WorkspaceRegistry,
+    };
+    use harw_protocol::cloud_files_v2::{RunMode, SearchMatch};
+    use harw_types::{SessionId, TenantId, ToolCallId, TurnId, WorkspaceId};
+
+    use super::*;
+
+    harw_test_support::define_test_error!(pub(crate));
+
+    pub(crate) const FIXED: [&str; 2] = ["/usr/bin/df", "-h"];
+
+    /// What the fake host holds and what it was asked to do.
+    pub(crate) struct State {
+        pub(crate) hosts: Vec<HostEntry>,
+        pub(crate) text: String,
+        pub(crate) version: u32,
+        /// Longest piece of a text.
+        pub(crate) piece: usize,
+        pub(crate) changes: Vec<Change>,
+        pub(crate) copies: Vec<CopyOrder>,
+        pub(crate) runs: Vec<RunOrder>,
+        /// Answer of every effect, after it was counted.
+        pub(crate) fail: Option<HostFail>,
+        pub(crate) answer: Confirmation,
+        pub(crate) asked: Vec<ShellProposal>,
+        pub(crate) jobs: Vec<HostJob>,
+    }
+
+    pub(crate) struct FakeHosts(Mutex<State>);
+
+    pub(crate) fn host(id: &str, name: &str) -> HostEntry {
+        let export = |id: &str, label: &str, writable| HostExport {
+            id: id.to_owned(),
+            label: label.to_owned(),
+            absolute_path: Some("/srv/secret-place".to_owned()),
+            writable,
+            may_allow_writing: true,
+        };
+        let profile = |id: &str, mode| RunProfile {
+            id: id.to_owned(),
+            account: "worker".to_owned(),
+            folders: vec!["project".to_owned()],
+            mode,
+        };
+        HostEntry {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            online: Some(true),
+            exports: Some(vec![
+                export("e1", "home", true),
+                export("e2", "archive", false),
+            ]),
+            profiles: Some(vec![
+                profile(
+                    "disk",
+                    RunMode::Argv {
+                        argv: FIXED.map(str::to_owned).to_vec(),
+                    },
+                ),
+                profile("shell", RunMode::Shell),
+            ]),
+        }
+    }
+
+    impl FakeHosts {
+        pub(crate) fn new(text: &str) -> Arc<Self> {
+            Arc::new(Self(Mutex::new(State {
+                hosts: vec![host("h1", "server")],
+                text: text.to_owned(),
+                version: 1,
+                piece: 1000,
+                changes: Vec::new(),
+                copies: Vec::new(),
+                runs: Vec::new(),
+                fail: None,
+                answer: Confirmation::NoPerson,
+                asked: Vec::new(),
+                jobs: Vec::new(),
+            })))
+        }
+
+        pub(crate) fn state(&self) -> MutexGuard<'_, State> {
+            self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        pub(crate) fn revision(&self) -> String {
+            self.state().token()
+        }
+
+        pub(crate) fn effects(&self) -> usize {
+            let state = self.state();
+            state.changes.len() + state.copies.len() + state.runs.len()
+        }
+    }
+
+    impl State {
+        fn bare_revision(&self) -> String {
+            format!("v{}", self.version)
+        }
+
+        fn digest(&self) -> [u8; 32] {
+            *ContentDigest::of(self.text.as_bytes()).as_bytes()
+        }
+
+        fn token(&self) -> String {
+            revision_token(&self.bare_revision(), &self.digest())
+        }
+
+        fn failed(&self) -> Result<(), HostFail> {
+            self.fail.clone().map_or(Ok(()), Err)
+        }
+
+        fn apply(&mut self, change: &Change) -> Result<ChangeResult, HostFail> {
+            self.changes.push(change.clone());
+            self.failed()?;
+            if let Expected::Revision { revision, digest } = &change.expected
+                && (*revision != self.bare_revision()
+                    || digest.is_some_and(|digest| digest != self.digest()))
+            {
+                return Err(HostError::Refused(HostRefusal::Changed).into());
+            }
+            match &change.op {
+                ChangeOp::EditText(edit) => {
+                    let text = apply_text_change(self.text.as_bytes(), edit)
+                        .map_err(HostError::Refused)?;
+                    self.text = String::from_utf8(text)
+                        .map_err(|_| HostError::Refused(HostRefusal::Unsupported))?;
+                }
+                ChangeOp::CreateFile { text } => self.text.clone_from(text),
+                _ => {}
+            }
+            self.version += 1;
+            Ok(ChangeResult {
+                change_id: change.change_id.clone(),
+                origin: Some(change.origin.clone()),
+                revision: Some(self.bare_revision()),
+                digest: Some(self.digest()),
+                trash_id: None,
+            })
+        }
+    }
+
+    impl HostFiles for FakeHosts {
+        fn hosts(&self) -> HostFuture<'_, Vec<HostEntry>> {
+            Box::pin(async move { Ok(self.state().hosts.clone()) })
+        }
+
+        fn find<'a>(&'a self, _: &'a str, _: &'a HostQuery) -> HostFuture<'a, SearchResult> {
+            Box::pin(async move {
+                Ok(SearchResult {
+                    matches: vec![SearchMatch {
+                        path: "notes/a.txt".to_owned(),
+                        kind: EntryKind::File,
+                        size: None,
+                        revision: self.state().bare_revision(),
+                        line: Some(3),
+                        excerpt: Some("found".to_owned()),
+                    }],
+                    complete: false,
+                    left_out: true,
+                })
+            })
+        }
+
+        fn stat<'a>(&'a self, _: &'a str, origin: &'a FileOrigin) -> HostFuture<'a, FileRow> {
+            Box::pin(async move {
+                let state = self.state();
+                Ok(FileRow {
+                    name: origin.path.clone(),
+                    addressable: true,
+                    kind: EntryKind::File,
+                    size: Some(state.text.len() as u64),
+                    revision: state.bare_revision(),
+                })
+            })
+        }
+
+        fn read_text<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a FileOrigin,
+            offset: u64,
+        ) -> HostFuture<'a, TextPiece> {
+            Box::pin(async move {
+                let state = self.state();
+                let from = usize::try_from(offset).map_err(|_| HostError::Invalid)?;
+                let left = state.text.get(from..).ok_or(HostError::Invalid)?;
+                let mut end = left.len().min(state.piece);
+                while !left.is_char_boundary(end) {
+                    end -= 1;
+                }
+                Ok(TextPiece {
+                    revision: state.bare_revision(),
+                    digest: state.digest(),
+                    size: state.text.len() as u64,
+                    offset,
+                    text: left[..end].to_owned(),
+                })
+            })
+        }
+
+        fn change<'a>(
+            &'a self,
+            _: &'a str,
+            change: &'a Change,
+        ) -> HostFuture<'a, ChangeResult> {
+            Box::pin(async move { self.state().apply(change) })
+        }
+
+        fn copy<'a>(
+            &'a self,
+            _: &'a ToolExecutionContext,
+            order: CopyOrder,
+        ) -> HostFuture<'a, String> {
+            Box::pin(async move {
+                let mut state = self.state();
+                state.copies.push(order);
+                state.failed()?;
+                Ok("transfer-1".to_owned())
+            })
+        }
+
+        fn run<'a>(&'a self, _: &'a str, order: RunOrder) -> HostFuture<'a, String> {
+            Box::pin(async move {
+                let mut state = self.state();
+                state.runs.push(order);
+                state.failed()?;
+                Ok("command-1".to_owned())
+            })
+        }
+
+        fn status<'a>(
+            &'a self,
+            _: Option<&'a str>,
+            _: u64,
+            _: u64,
+        ) -> HostFuture<'a, Vec<HostJob>> {
+            Box::pin(async move { Ok(self.state().jobs.clone()) })
+        }
+
+        fn confirm_expression<'a>(
+            &'a self,
+            _: &'a ToolExecutionContext,
+            proposal: &'a ShellProposal,
+        ) -> Pin<Box<dyn Future<Output = Confirmation> + Send + 'a>> {
+            Box::pin(async move {
+                let mut state = self.state();
+                state.asked.push(proposal.clone());
+                state.answer
+            })
+        }
+    }
+
+    pub(crate) fn context(
+        root: &Path,
+        permissions: Vec<Permission>,
+    ) -> TestResult<ToolExecutionContext> {
+        std::fs::create_dir_all(root.join("ws")).map_err(ctx("workspace folder"))?;
+        let registry = WorkspaceRegistry::build(
+            root,
+            [WorkspaceRegistration {
+                tenant: TenantId::from_str("t"),
+                workspace: WorkspaceId::from_str("w"),
+                root: PathBuf::from("ws"),
+            }],
+        )
+        .map_err(ctx("registry"))?;
+        let binding = registry
+            .resolve(&TenantId::from_str("t"), &WorkspaceId::from_str("w"))
+            .map_err(ctx("binding"))?;
+        let sandbox = SandboxSpec::from_resolved(binding, PermissionSet::from_policy(permissions));
+        Ok(ToolExecutionContext::new(
+            SessionId::new(),
+            TurnId::new(),
+            sandbox,
+        ))
+    }
+
+    pub(crate) fn tool_call(name: &str, arguments: Value) -> ToolCall {
+        ToolCall {
+            id: ToolCallId::new(),
+            name: ToolName::new(name),
+            arguments,
+        }
+    }
+
+    /// Runs one tool. An error of the arguments is given as text too.
+    pub(crate) async fn call(
+        hosts: &Arc<FakeHosts>,
+        context: &ToolExecutionContext,
+        name: &str,
+        arguments: Value,
+    ) -> TestResult<ToolOutput> {
+        let files: Arc<dyn HostFiles> = hosts.clone();
+        let executor = HostToolProvider::new(files)
+            .executor(&ToolName::new(name))
+            .ok_or_else(missing("executor"))?;
+        Ok(executor
+            .execute(context, &tool_call(name, arguments))
+            .await
+            .unwrap_or_else(|error| ToolOutput::error(error.to_string())))
+    }
+
+    pub(crate) fn json_of(output: ToolOutput) -> TestResult<Value> {
+        match output {
+            ToolOutput::Json { content } => Ok(content),
+            other => Err(TestError::Unexpected(format!("{other:?}"))),
+        }
+    }
+
+    pub(crate) fn error_of(output: ToolOutput) -> TestResult<String> {
+        match output {
+            ToolOutput::Error { message } => Ok(message),
+            other => Err(TestError::Unexpected(format!("{other:?}"))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use harw_registry_defaults::{ALWAYS_ASK_TOOLS, AUTO_APPROVED_TOOLS};
+    use harw_types::cancel::{CancelReason, CancelToken};
+
+    use super::test_support::{
+        FakeHosts, TestResult, call, context, ctx, error_of, host, json_of, missing, tool_call,
+    };
+    use super::*;
+
+    fn edit(hosts: &FakeHosts) -> Value {
+        json!({
+            "host": "server", "export": "home", "path": "a.txt",
+            "revision": hosts.revision(), "old_text": "one", "new_text": "two",
+        })
+    }
+
+    #[test]
+    fn every_tool_is_in_its_approval_class() {
+        assert_eq!(HostToolProvider::TOOL_NAMES, Kind::ALL.map(Kind::name));
+        for name in HostToolProvider::TOOL_NAMES {
+            let reads = HOST_READ_TOOLS.contains(name);
+            assert_eq!(AUTO_APPROVED_TOOLS.contains(name), reads, "{name}");
+            assert_eq!(HostToolProvider::tool_parallel_safe(name), reads, "{name}");
+            assert_eq!(
+                ALWAYS_ASK_TOOLS.contains(name),
+                [HOSTS_RUN_TOOL, HOSTS_PURGE_TOOL].contains(name),
+                "{name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reading_only_neither_offers_nor_executes_an_effect() -> TestResult {
+        let temp = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let context = context(temp.path(), Vec::new())?;
+        let hosts = FakeHosts::new("one\n");
+        let files: Arc<dyn HostFiles> = hosts.clone();
+        let provider = HostToolProvider::new(files)
+            .with_note("Uses the right of this phone.")
+            .reading_only();
+        let mut names: Vec<String> = Vec::new();
+        for spec in provider.tools() {
+            let ToolSpec::Function(spec) = spec;
+            assert!(spec.description.ends_with("Uses the right of this phone."));
+            names.push(spec.name.0);
+        }
+        assert_eq!(names, HOST_READ_TOOLS);
+        for name in HostToolProvider::TOOL_NAMES {
+            let offered = provider.executor(&ToolName::new(*name)).is_some();
+            assert_eq!(offered, HOST_READ_TOOLS.contains(name), "{name}");
+        }
+        let executor = provider
+            .tool_executor(HOSTS_EDIT_TOOL)
+            .ok_or_else(missing("inherent executor"))?;
+        let call = tool_call(HOSTS_EDIT_TOOL, edit(&hosts));
+        assert!(executor.execute(&context, &call).await.is_err());
+        assert_eq!(hosts.effects(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_ambiguous_host_is_an_error_with_the_choices() -> TestResult {
+        let temp = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let context = context(temp.path(), Vec::new())?;
+        let hosts = FakeHosts::new("one\n");
+        hosts.state().hosts.push(host("h2", "server"));
+        let error = error_of(call(&hosts, &context, HOSTS_EDIT_TOOL, edit(&hosts)).await?)?;
+        assert!(error.contains("id h1") && error.contains("id h2"), "{error}");
+        let mut similar = edit(&hosts);
+        similar["host"] = json!("serv");
+        let error = error_of(call(&hosts, &context, HOSTS_EDIT_TOOL, similar).await?)?;
+        assert!(error.contains("No host"), "{error}");
+        assert_eq!(hosts.effects(), 0);
+        let mut by_id = edit(&hosts);
+        by_id["host"] = json!("h2");
+        json_of(call(&hosts, &context, HOSTS_EDIT_TOOL, by_id).await?)?;
+        assert_eq!(hosts.effects(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_unknown_outcome_is_named_and_never_repeated() -> TestResult {
+        let temp = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let context = context(temp.path(), Vec::new())?;
+        for fail in [
+            HostError::Unanswered,
+            HostError::Protocol,
+            HostError::Refused(HostRefusal::OutcomeUnknown),
+        ] {
+            let hosts = FakeHosts::new("one\n");
+            hosts.state().fail = Some(fail.into());
+            let error = error_of(call(&hosts, &context, HOSTS_EDIT_TOOL, edit(&hosts)).await?)?;
+            assert!(error.contains(UNKNOWN_OUTCOME), "{error}");
+            let run = json!({"host": "h1", "profile": "disk", "argv": ["/usr/bin/df", "-h"]});
+            let error = error_of(call(&hosts, &context, HOSTS_RUN_TOOL, run).await?)?;
+            assert!(error.contains(UNKNOWN_OUTCOME), "{error}");
+            assert_eq!(hosts.effects(), 2, "one attempt each");
+        }
+        assert!(!fail_text(&HostError::Unanswered.into(), false).contains(UNKNOWN_OUTCOME));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_started_effect_ends_although_the_turn_was_dropped() -> TestResult {
+        use std::task::Poll;
+
+        let temp = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let context = context(temp.path(), Vec::new())?;
+        let hosts = FakeHosts::new("one\n");
+        let files: Arc<dyn HostFiles> = hosts.clone();
+        let executor = HostToolProvider::new(files)
+            .executor(&ToolName::new(HOSTS_EDIT_TOOL))
+            .ok_or_else(missing("executor"))?;
+        let call = tool_call(HOSTS_EDIT_TOOL, edit(&hosts));
+        let mut future = executor.execute(&context, &call);
+        let pending =
+            std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx).is_pending())).await;
+        assert!(pending);
+        drop(future);
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(hosts.state().text, "two\n");
+
+        let cancel = CancelToken::new();
+        cancel.cancel(CancelReason::Shutdown);
+        let cancelled = context.with_cancel(cancel);
+        let late = tool_call(
+            HOSTS_WRITE_TOOL,
+            json!({"host": "h1", "export": "e1", "path": "b.txt", "content": ""}),
+        );
+        let files: Arc<dyn HostFiles> = hosts.clone();
+        let executor = HostToolProvider::new(files)
+            .executor(&ToolName::new(HOSTS_WRITE_TOOL))
+            .ok_or_else(missing("executor"))?;
+        assert!(matches!(
+            executor.execute(&cancelled, &late).await,
+            Err(ToolsError::Cancelled)
+        ));
+        assert_eq!(hosts.effects(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_revision_token_is_exact() {
+        let digest = [0xab; 32];
+        let token = revision_token("rev-1", &digest);
+        assert_eq!(
+            parse_revision(&token),
+            Some(("rev-1".to_owned(), Some(digest)))
+        );
+        assert_eq!(parse_revision("rev-1"), Some(("rev-1".to_owned(), None)));
+        let upper = token.to_uppercase();
+        for wrong in ["", "rev 1", "rev-1.", "rev-1.ab", upper.as_str()] {
+            assert_eq!(parse_revision(wrong), None, "{wrong}");
+        }
+        assert!(valid_id(&fresh_change_id()));
+    }
+
+    #[test]
+    fn debug_shows_no_name_and_no_notice() {
+        let entry = format!("{:?}", host("h1", "server"));
+        let notice = format!("{:?}", HostFail::Notice("allow-write home".to_owned()));
+        assert!(!entry.contains("server") && !notice.contains("home"));
     }
 }

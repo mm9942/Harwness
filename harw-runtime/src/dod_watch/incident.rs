@@ -20,12 +20,14 @@ use harw_fsutil::{
     AtomicWriteOptions, AtomicWriteOutcome, OpenMode, ensure_private_regular, open_beneath,
     same_file_at, write_atomic_at_with_outcome,
 };
+use harw_protocol::dod::containment_plan::ContainmentPlan;
 use harw_protocol::dod::incident::{
     CandidateEntry, ContainmentReadback, EvidenceRef, FactRevisions, FindingOccurrence,
     IncidentAssessment, IncidentGrouping, IncidentHypothesis, IncidentPhase, IncidentReceipt,
-    IncidentRecord, MAX_ABSORBED, MAX_INCIDENT_ASSESSMENTS, MAX_INCIDENT_CANDIDATES,
-    MAX_INCIDENT_EVIDENCE, MAX_INCIDENT_OCCURRENCES, MAX_INCIDENT_RECEIPTS, RecoveryPlanRef,
-    SecurityActionCandidate, confirms, containment_state,
+    IncidentRecord, IncidentReview, MAX_ABSORBED, MAX_INCIDENT_ASSESSMENTS,
+    MAX_INCIDENT_CANDIDATES, MAX_INCIDENT_EVIDENCE, MAX_INCIDENT_OCCURRENCES,
+    MAX_INCIDENT_RECEIPTS, MAX_INCIDENT_REVIEWS, RecoveryPlanRef, SecurityActionCandidate,
+    confirms, containment_state,
 };
 use harw_types::{ContentDigest, NodeId, dod_audit::DefenseAction};
 use serde::{Deserialize, Serialize};
@@ -362,6 +364,7 @@ pub fn record_incident(owner: &IncidentOwner, facts: IncidentFacts) -> Result<Ow
             receipts: Vec::new(),
             omitted_receipts: 0,
             recovery: None,
+            containment_plan: None,
             reviews: Vec::new(),
             absorbed: Vec::new(),
         };
@@ -516,6 +519,80 @@ pub fn record_recovery(
     owner.save(&document)
 }
 
+/// Keeps the latest containment plan for review and returns it as stored. It
+/// moves no fact counter and approves nothing.
+///
+/// # Errors
+/// `Conflict` when the record moved on, `Stale` for other facts or an unknown
+/// target, `Refused` for an invalid plan.
+pub fn record_containment(
+    record: &mut OwnedIncident<'_>,
+    expected_revision: u64,
+    plan: ContainmentPlan,
+) -> Result<ContainmentPlan> {
+    let owner = record.owner;
+    let _lock = owner.lock()?;
+    let mut document = owner.load()?;
+    let stored = document.held(&record.record, expected_revision)?;
+    let at = clock();
+    if plan.stale(stored.facts, at)
+        || plan.target.is_some_and(|target| {
+            !stored
+                .occurrences
+                .iter()
+                .any(|row| row.target == Some(target))
+        })
+    {
+        return Err(IncidentError::Stale);
+    }
+    let plan = plan
+        .following(stored.containment_plan.as_ref())
+        .filter(ContainmentPlan::valid)
+        .ok_or(IncidentError::Refused)?;
+    stored.containment_plan = Some(plan.clone());
+    stored.revision = next(stored.revision)?;
+    stored.updated_unix = stored.updated_unix.max(at);
+    let written = stored.clone();
+    owner.save(&document)?;
+    record.record = written;
+    Ok(plan)
+}
+
+/// Adds one attributed second opinion. It moves no fact counter and proves
+/// nothing. The same work is written once.
+///
+/// # Errors
+/// `Stale` for an unknown incident and `Refused` for an invalid review.
+pub fn append_review(
+    owner: &IncidentOwner,
+    incident: ContentDigest,
+    review: IncidentReview,
+) -> Result<()> {
+    let _lock = owner.lock()?;
+    let mut document = owner.load()?;
+    let stored = document
+        .incidents
+        .iter_mut()
+        .find(|record| record.id == incident || record.absorbed.contains(&incident))
+        .ok_or(IncidentError::Stale)?;
+    if stored
+        .reviews
+        .iter()
+        .any(|held| held.contribution == review.contribution)
+    {
+        return Ok(());
+    }
+    let at = clock();
+    if !review.valid() || at < review.created_unix || review.revision > stored.revision {
+        return Err(IncidentError::Refused);
+    }
+    stored.revision = next(stored.revision)?;
+    stored.updated_unix = stored.updated_unix.max(at);
+    stored.reviews.push(review);
+    trim_reviews(stored);
+    owner.save(&document)
+}
+
 /// Notes once that a proposal reached the owner, after checking it against the
 /// current facts and time again. This approves nothing.
 ///
@@ -653,7 +730,18 @@ fn join(record: &mut IncidentRecord, other: IncidentRecord) -> Result<()> {
     record.candidates.extend(other.candidates);
     record.assessments.extend(other.assessments);
     trim_assessments(record);
+    for review in other.reviews {
+        if !record
+            .reviews
+            .iter()
+            .any(|held| held.contribution == review.contribution)
+        {
+            record.reviews.push(review);
+        }
+    }
+    trim_reviews(record);
     record.recovery = record.recovery.or(other.recovery);
+    record.containment_plan = record.containment_plan.take().or(other.containment_plan);
     Ok(())
 }
 
@@ -665,6 +753,13 @@ fn trim_assessments(record: &mut IncidentRecord) {
         .len()
         .saturating_sub(MAX_INCIDENT_ASSESSMENTS);
     record.assessments.drain(..extra);
+}
+
+/// Keeps the newest reviews, oldest first.
+fn trim_reviews(record: &mut IncidentRecord) {
+    record.reviews.sort_by_key(|entry| entry.created_unix);
+    let extra = record.reviews.len().saturating_sub(MAX_INCIDENT_REVIEWS);
+    record.reviews.drain(..extra);
 }
 
 /// Applies one observation without moving any counter.

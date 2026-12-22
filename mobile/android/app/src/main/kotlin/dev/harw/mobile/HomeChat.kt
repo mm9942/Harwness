@@ -67,6 +67,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import java.text.Normalizer
 import kotlinx.coroutines.launch
+import uniffi.harw_mobile_ffi.MobileLocalMemoryProfile
 import uniffi.harw_mobile_ffi.MobileProject
 import uniffi.harw_mobile_ffi.UiaProfile
 
@@ -384,6 +385,8 @@ internal data class NewChatDraft(
     val error: String? = null,
     val draftId: String = java.util.UUID.randomUUID().toString(),
     val operatorCommandOwner: ChatFileOwner? = null,
+    /** Only for a local chat. Stored with the session before its first message. */
+    val memoryProfile: MobileLocalMemoryProfile = MobileLocalMemoryProfile.LOCAL_INDEPENDENT,
 ) {
     fun targets(localBackend: Boolean): Boolean =
         local == localBackend && (uiaId == null || (local && uiaId.isNotBlank()))
@@ -439,10 +442,12 @@ internal fun NewChatScreen(
     onStartLocal: () -> Unit,
     onSend: () -> Unit,
     onTemporaryChat: () -> Unit = {},
+    onMemoryProfile: ((MobileLocalMemoryProfile) -> Unit)? = null,
 ) {
     var menu by rememberSaveable { mutableStateOf(false) }
     var modelsOpen by rememberSaveable { mutableStateOf(false) }
     var agentsOpen by rememberSaveable { mutableStateOf(false) }
+    var memoryOpen by remember(draft.draftId) { mutableStateOf(false) }
     val context = androidx.compose.ui.platform.LocalContext.current
     val busy = targetState.creating
     var refreshUias by remember(draft.draftId) { mutableIntStateOf(0) }
@@ -526,6 +531,30 @@ internal fun NewChatScreen(
                             })
                         }
                     }
+                }
+                if (onMemoryProfile != null) {
+                    AssistChip(
+                        onClick = { memoryOpen = true },
+                        enabled = !busy,
+                        label = {
+                            Text(localMemoryProfileLabel(draft.memoryProfile), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        },
+                    )
+                    if (memoryOpen) LocalMemoryProfileDialog(
+                        current = draft.memoryProfile,
+                        target = DeviceMemoryTarget.NewChat(draft.model, draft.uiaId ?: agents?.second),
+                        enabled = !busy,
+                        onChoose = { profile ->
+                            if (profile == MobileLocalMemoryProfile.NO_MEMORY) window.deviceMemory.clear(fileSlot)
+                            onMemoryProfile(profile)
+                            memoryOpen = false
+                        },
+                        onTemporary = {
+                            memoryOpen = false
+                            onTemporaryChat()
+                        },
+                        onDismiss = { memoryOpen = false },
+                    )
                 }
                 if (missingUia) StatusMessage(stringResource(R.string.chat_local_uia_missing), error = true)
             } else {
@@ -718,7 +747,7 @@ internal fun NewChatScreen(
             onDetachImage = onDetach,
             onImageError = onImageError,
             beforeInput = {
-                if (draft.local) {
+                if (draft.local && draft.memoryProfile != MobileLocalMemoryProfile.NO_MEMORY) {
                     DeviceMemoryComposerBar(
                         window.deviceMemory, fileSlot, DeviceMemoryTarget.NewChat(draft.model, effectiveUia),
                         enabled = !busy,

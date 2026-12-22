@@ -1,19 +1,26 @@
 use super::super::{
-    MobileMemoryAccess as Access, MobileMemoryPickStatus as PickStatus, MobileMemoryRight as Right,
-    MobileMemoryRow as Row, MobileMemorySource as Source, MobileSharedMemoryGrant,
+    MobileMemoryAccess as Access, MobileMemoryDisclosure, MobileMemoryPickStatus as PickStatus,
+    MobileMemoryPreset, MobileMemoryProcessor, MobileMemoryProfile,
+    MobileMemoryProfileChoice as Choice, MobileMemoryProfileScope as Scope,
+    MobileMemoryProfileSource, MobileMemoryRetention, MobileMemoryRight as Right,
+    MobileMemoryRow as Row, MobileMemorySource as Source, MobileMemorySourceKind,
+    MobileMemorySourceResidence, MobileMemoryTranscriptResidence, MobileSharedMemoryGrant,
     MobileSharedMemoryPurpose as SharedUse, MobileSharedMemoryRecipient, MobileSharedMemoryRecord,
     MobileSharedMemoryRight as SharedRight, MobileSharedMemorySpace,
     MobileSharedMemoryState as SharedState, Pick,
 };
 use super::{Authority, Binding, Command, Projection, Status, View, valid_interval};
 use harw_protocol::uia::{
-    AssistantInstanceId, AssistantMemoryAction as Action, AssistantMemoryReply,
-    AssistantMemoryResult as Outcome, AssistantMemoryRight as Grant, AssistantMemoryRow,
+    AssistantInstanceId, AssistantMemoryAction as Action, AssistantMemoryDisclosure,
+    AssistantMemoryNarrowing as Narrowing, AssistantMemoryPreset, AssistantMemoryProcessor,
+    AssistantMemoryProfileAction as Profile, AssistantMemoryProfileView, AssistantMemoryReply,
+    AssistantMemoryResult as Outcome, AssistantMemoryRetention, AssistantMemoryRight as Grant,
+    AssistantMemoryRow, AssistantMemorySourceKind, AssistantMemorySourceResidence,
     AssistantSharedMemoryAction as Shared, AssistantSharedMemoryAssistant,
     AssistantSharedMemoryGrant, AssistantSharedMemoryPurpose as Purpose,
     AssistantSharedMemoryRecord, AssistantSharedMemoryResult as SharedOutcome,
     AssistantSharedMemoryRight as WireRight, AssistantSharedMemorySpace,
-    AssistantSharedMemoryState as State,
+    AssistantSharedMemoryState as State, AssistantTranscriptResidence,
 };
 use jiff::{SignedDuration, Timestamp};
 use std::{num::NonZeroU64, time::Instant};
@@ -46,6 +53,64 @@ pub(super) enum Bound {
     },
     /// The exact effect and proof the host returned for the preview.
     SharedReview(Box<Shared>),
+    /// One inspected conversation. Android names positions of `spaces`; the
+    /// revision and all names come from the host's reply.
+    Profile {
+        access: Access,
+        expected: u64,
+        preset: AssistantMemoryPreset,
+        automatic_recall: bool,
+        scope: Scope,
+        spaces: Vec<String>,
+        read: Vec<String>,
+        write: Option<String>,
+        can_change: bool,
+    },
+}
+
+/// Limits for a pin that never gives the conversation more than it uses now.
+/// Only following the device's selection again lifts one.
+fn narrowing(
+    choice: Choice,
+    scope: Scope,
+    spaces: &[String],
+    read: &[String],
+    write: Option<String>,
+) -> Result<Option<Narrowing>, Status> {
+    match choice {
+        Choice::FollowSelection if scope != Scope::FollowsDevice => Ok(None),
+        Choice::NoMemory if scope != Scope::NoMemory => Ok(Some(Narrowing {
+            read: Vec::new(),
+            write: None,
+        })),
+        Choice::Only {
+            read: chosen,
+            write: keep,
+        } => {
+            let mut names = Vec::with_capacity(chosen.len().min(read.len()));
+            for index in chosen {
+                let name = spaces.get(index as usize).ok_or(Status::RefreshRequired)?;
+                if !read.contains(name) || names.contains(name) {
+                    return Err(Status::Denied);
+                }
+                names.push(name.clone());
+            }
+            let empty = names.is_empty() && !keep;
+            let unchanged = names.len() == read.len() && keep == write.is_some();
+            if empty || unchanged || (keep && write.is_none()) {
+                return Err(Status::Denied);
+            }
+            Ok(Some(Narrowing {
+                read: read
+                    .iter()
+                    .filter(|name| names.contains(name))
+                    .cloned()
+                    .collect(),
+                write: write.filter(|_| keep),
+            }))
+        }
+        Choice::FollowSelection | Choice::NoMemory => Err(Status::Denied),
+    }
 }
 
 fn selection(
@@ -270,6 +335,38 @@ impl Bound {
                     _ => Err(Status::Denied),
                 }
             }
+            (Self::Sources { access, .. }, Command::MemoryProfile) if access.share => {
+                Ok(Action::Profile {
+                    action: Profile::Inspect,
+                })
+            }
+            (Self::Profile { .. }, Command::MemoryProfile) => Ok(Action::Profile {
+                action: Profile::Inspect,
+            }),
+            (
+                Self::Profile {
+                    access,
+                    expected,
+                    preset,
+                    automatic_recall,
+                    scope,
+                    spaces,
+                    read,
+                    write,
+                    can_change: true,
+                },
+                Command::SelectMemoryProfile { choice },
+            ) if access.select => {
+                let narrowed = narrowing(choice, scope, &spaces, &read, write)?;
+                Ok(Action::Profile {
+                    action: Profile::Select {
+                        expected,
+                        preset,
+                        automatic_recall,
+                        narrowed,
+                    },
+                })
+            }
             (
                 bound @ (Self::Shared { .. } | Self::SharedSpace { .. } | Self::SharedReview(_)),
                 command,
@@ -411,6 +508,147 @@ impl From<AssistantSharedMemoryRecord> for MobileSharedMemoryRecord {
             purpose: row.purpose.into(),
         }
     }
+}
+
+impl From<AssistantMemoryPreset> for MobileMemoryPreset {
+    fn from(preset: AssistantMemoryPreset) -> Self {
+        match preset {
+            AssistantMemoryPreset::CloudPersonal => Self::CloudPersonal,
+            AssistantMemoryPreset::LocalShared => Self::LocalShared,
+            AssistantMemoryPreset::LocalIndependent => Self::LocalIndependent,
+            AssistantMemoryPreset::StrictOffline => Self::StrictOffline,
+            AssistantMemoryPreset::Temporary => Self::Temporary,
+        }
+    }
+}
+
+impl From<AssistantMemorySourceKind> for MobileMemorySourceKind {
+    fn from(kind: AssistantMemorySourceKind) -> Self {
+        match kind {
+            AssistantMemorySourceKind::Personal => Self::Personal,
+            AssistantMemorySourceKind::Shared => Self::Shared,
+            AssistantMemorySourceKind::Project => Self::Project,
+        }
+    }
+}
+
+impl From<AssistantMemorySourceResidence> for MobileMemorySourceResidence {
+    fn from(residence: AssistantMemorySourceResidence) -> Self {
+        match residence {
+            AssistantMemorySourceResidence::Host => Self::Host,
+            AssistantMemorySourceResidence::Device => Self::Device,
+            AssistantMemorySourceResidence::Remote => Self::Remote,
+        }
+    }
+}
+
+impl From<AssistantTranscriptResidence> for MobileMemoryTranscriptResidence {
+    fn from(residence: AssistantTranscriptResidence) -> Self {
+        match residence {
+            AssistantTranscriptResidence::Host => Self::Host,
+            AssistantTranscriptResidence::Device => Self::Device,
+            AssistantTranscriptResidence::Transient => Self::Transient,
+        }
+    }
+}
+
+impl From<AssistantMemoryDisclosure> for MobileMemoryDisclosure {
+    fn from(disclosure: AssistantMemoryDisclosure) -> Self {
+        match disclosure {
+            AssistantMemoryDisclosure::None => Self::None,
+            AssistantMemoryDisclosure::PerApproval => Self::PerApproval,
+        }
+    }
+}
+
+impl From<AssistantMemoryRetention> for MobileMemoryRetention {
+    fn from(retention: AssistantMemoryRetention) -> Self {
+        match retention {
+            AssistantMemoryRetention::Unknown => Self::Unknown,
+            AssistantMemoryRetention::UntilDeleted => Self::UntilDeleted,
+            AssistantMemoryRetention::Days { days } => Self::Days { days },
+        }
+    }
+}
+
+impl From<AssistantMemoryProcessor> for MobileMemoryProcessor {
+    fn from(row: AssistantMemoryProcessor) -> Self {
+        Self {
+            provider: row.provider,
+            model: row.model,
+            remote: row.remote,
+        }
+    }
+}
+
+fn project_profile(
+    profile: AssistantMemoryProfileView,
+    access: Access,
+    partial: bool,
+) -> (View, Bound) {
+    // The host hides names this device may not see. An empty limit in a
+    // partial reply therefore does not prove that nothing is used.
+    let scope = match &profile.narrowed {
+        None => Scope::FollowsDevice,
+        Some(limit) if limit.read.is_empty() && limit.write.is_none() && !partial => {
+            Scope::NoMemory
+        }
+        Some(_) => Scope::Narrowed,
+    };
+    let can_change = profile.can_change && access.select;
+    let bound = Bound::Profile {
+        access,
+        expected: profile.revision,
+        preset: profile.preset,
+        automatic_recall: profile.automatic_recall,
+        scope,
+        spaces: profile
+            .sources
+            .iter()
+            .map(|row| row.space.clone())
+            .collect(),
+        read: profile.read.clone(),
+        write: profile.write.clone(),
+        can_change,
+    };
+    let sources = profile
+        .sources
+        .into_iter()
+        .map(|row| MobileMemoryProfileSource {
+            read: profile.read.contains(&row.space),
+            write: profile.write.as_ref() == Some(&row.space),
+            space: row.space,
+            kind: row.kind.into(),
+            residence: row.residence.into(),
+            online: row.online,
+            writable: row.writable,
+            locked: row.locked,
+            verified_at: row.verified_at.map(|time| time.to_string()),
+        })
+        .collect();
+    let view = View::MemoryProfile {
+        access,
+        profile: Box::new(MobileMemoryProfile {
+            partial,
+            can_change,
+            revision: profile.revision,
+            selection_revision: profile.selection_revision,
+            pinned: profile.pinned,
+            scope,
+            preset: profile.preset.into(),
+            automatic_recall: profile.automatic_recall,
+            automatic_recall_available: profile.automatic_recall_available,
+            sources,
+            runtime_node: profile.runtime_node,
+            processor: profile.processor.map(Into::into),
+            transcript: profile.transcript.residence.into(),
+            transcript_synced: profile.transcript.synced,
+            disclosure: profile.disclosure.into(),
+            retention: profile.retention.into(),
+            capture: profile.capture,
+        }),
+    };
+    (view, bound)
 }
 
 fn project_shared(result: SharedOutcome, checked: Timestamp) -> Result<(View, Bound), Status> {
@@ -596,6 +834,10 @@ pub(super) fn project(
         Outcome::Conflict { current_revision } => (View::Conflict { current_revision }, None),
         Outcome::Shared { result } if share => {
             let (view, next) = project_shared(result, reply.checked_at)?;
+            (view, Some(Binding::Memory(next)))
+        }
+        Outcome::Profile { profile } if share => {
+            let (view, next) = project_profile(*profile, access, reply.partial);
             (view, Some(Binding::Memory(next)))
         }
         Outcome::Shared { .. } | Outcome::Profile { .. } => {
@@ -970,5 +1212,220 @@ mod tests {
         };
         assert!(next.action(Command::ConfirmSharedGrant) == Ok(expected));
         Ok(())
+    }
+
+    /// The conversation reads two spaces and writes into the first.
+    fn inspected(change: impl FnOnce(&mut AssistantMemoryProfileView)) -> (View, Bound) {
+        let source = |space: &str| harw_protocol::uia::AssistantMemoryProfileSource {
+            space: space.into(),
+            kind: AssistantMemorySourceKind::Personal,
+            residence: AssistantMemorySourceResidence::Host,
+            online: true,
+            writable: true,
+            locked: None,
+            verified_at: None,
+        };
+        let mut profile = AssistantMemoryProfileView {
+            preset: AssistantMemoryPreset::CloudPersonal,
+            class: harw_protocol::uia::AssistantConversationClass::Cloud,
+            revision: 6,
+            pinned: true,
+            automatic_recall: true,
+            automatic_recall_available: true,
+            narrowed: None,
+            selection_revision: 3,
+            read: vec!["work".into(), "home".into()],
+            write: Some("work".into()),
+            sources: vec![source("home"), source("unused"), source("work")],
+            runtime_node: "host".into(),
+            processor: None,
+            transcript: harw_protocol::uia::AssistantMemoryTranscript {
+                residence: AssistantTranscriptResidence::Host,
+                synced: true,
+            },
+            disclosure: AssistantMemoryDisclosure::PerApproval,
+            retention: AssistantMemoryRetention::Unknown,
+            capture: None,
+            allowed_presets: vec![AssistantMemoryPreset::CloudPersonal],
+            can_change: true,
+        };
+        change(&mut profile);
+        project_profile(profile, full_access(true), false)
+    }
+
+    fn full_access(share: bool) -> Access {
+        Access {
+            view: true,
+            save: true,
+            forget: true,
+            select: true,
+            revoke: true,
+            share,
+        }
+    }
+
+    fn pin(bound: Bound, choice: Choice) -> Result<Option<Narrowing>, Status> {
+        match bound.action(Command::SelectMemoryProfile { choice })? {
+            Action::Profile {
+                action:
+                    Profile::Select {
+                        expected: 6,
+                        preset: AssistantMemoryPreset::CloudPersonal,
+                        automatic_recall: true,
+                        narrowed,
+                    },
+            } => Ok(narrowed),
+            _ => Err(Status::Unavailable),
+        }
+    }
+
+    fn only(read: &[u32], write: bool) -> Choice {
+        Choice::Only {
+            read: read.to_vec(),
+            write,
+        }
+    }
+
+    #[test]
+    fn a_profile_opens_only_after_the_negotiated_overview() {
+        assert!(sources(false).action(Command::MemoryProfile).is_err());
+        assert!(metadata().action(Command::MemoryProfile).is_err());
+        for bound in [sources(true), inspected(|_| {}).1] {
+            assert!(matches!(
+                bound.action(Command::MemoryProfile),
+                Ok(Action::Profile {
+                    action: Profile::Inspect
+                })
+            ));
+        }
+        assert!(pin(sources(true), Choice::NoMemory).is_err());
+    }
+
+    #[test]
+    fn a_profile_reply_is_refused_without_the_negotiated_extension() -> TestResult {
+        let reply = || -> Result<AssistantMemoryReply, serde_json::Error> {
+            let now = Timestamp::UNIX_EPOCH;
+            let profile = serde_json::json!({
+                "preset": "cloud_personal", "class": "cloud", "revision": 0,
+                "pinned": false, "automatic_recall": false,
+                "automatic_recall_available": false, "selection_revision": 0,
+                "read": [], "sources": [], "runtime_node": "host",
+                "transcript": {"residence": "host", "synced": true},
+                "disclosure": "per_approval", "retention": {"kind": "unknown"},
+                "allowed_presets": ["cloud_personal"], "can_change": true,
+            });
+            serde_json::from_value(serde_json::json!({
+                "instance": {
+                    "key": {
+                        "scope": {
+                            "issuer": "host", "issuer_key_fingerprint": vec![1; 32],
+                            "tenant": "home", "user_id": "owner",
+                        },
+                        "instance_id": "research",
+                    },
+                    "coordinator": {
+                        "node": "host", "key_fingerprint": vec![2; 32], "epoch": 1,
+                    },
+                },
+                "definition": {
+                    "id": "research", "revision": 1,
+                    "digest": harw_types::ContentDigest::of(b"definition"),
+                },
+                "config_revision": 1,
+                "grant_revision": 1,
+                "sharing_revision": 1,
+                "checked_at": now,
+                "expires_at": now + SignedDuration::from_secs(60),
+                "access": {
+                    "view": true, "save": true, "forget": true, "select": true, "revoke": true,
+                },
+                "writable": true,
+                "partial": false,
+                "result": {"kind": "profile", "profile": profile},
+            }))
+        };
+        assert!(matches!(
+            project(reply()?, None, false),
+            Err(Status::Unavailable)
+        ));
+        assert!(project(reply()?, None, true).is_ok_and(|page| matches!(
+            page.result,
+            View::MemoryProfile { profile, .. }
+                if profile.scope == Scope::FollowsDevice && !profile.pinned
+        )));
+        Ok(())
+    }
+
+    #[test]
+    fn a_choice_repeats_the_shown_revision_and_only_makes_the_profile_smaller() {
+        let limit = |read: &[&str], write: Option<&str>| {
+            Some(Narrowing {
+                read: read.iter().map(|name| (*name).to_owned()).collect(),
+                write: write.map(str::to_owned),
+            })
+        };
+        let choose = |choice| pin(inspected(|_| {}).1, choice);
+        assert!(choose(Choice::NoMemory) == Ok(limit(&[], None)));
+        // Position 0 is "home", 2 is "work". The host's order is kept.
+        assert!(choose(only(&[0], true)) == Ok(limit(&["home"], Some("work"))));
+        assert!(choose(only(&[0, 2], false)) == Ok(limit(&["work", "home"], None)));
+        assert!(choose(only(&[], true)) == Ok(limit(&[], Some("work"))));
+        // Unused, twice, nothing left, nothing changed, already following.
+        for refused in [
+            only(&[1], true),
+            only(&[0, 0], false),
+            only(&[], false),
+            only(&[2, 0], true),
+            Choice::FollowSelection,
+        ] {
+            assert!(choose(refused) == Err(Status::Denied));
+        }
+        assert!(choose(only(&[3], true)) == Err(Status::RefreshRequired));
+    }
+
+    #[test]
+    fn a_limited_profile_offers_the_selection_again_but_never_a_new_target() {
+        let limited = || {
+            inspected(|profile| {
+                profile.read = vec!["home".into()];
+                profile.write = None;
+                profile.narrowed = Some(Narrowing {
+                    read: vec!["home".into()],
+                    write: None,
+                });
+            })
+        };
+        assert!(matches!(limited().0, View::MemoryProfile { profile, .. }
+            if profile.scope == Scope::Narrowed));
+        assert!(pin(limited().1, Choice::FollowSelection) == Ok(None));
+        for refused in [only(&[], true), only(&[2], false), only(&[0], false)] {
+            assert!(pin(limited().1, refused) == Err(Status::Denied));
+        }
+        let nothing = || {
+            inspected(|profile| {
+                profile.read.clear();
+                profile.write = None;
+                profile.narrowed = Some(Narrowing {
+                    read: vec![],
+                    write: None,
+                });
+            })
+        };
+        assert!(matches!(nothing().0, View::MemoryProfile { profile, .. }
+            if profile.scope == Scope::NoMemory));
+        assert!(pin(nothing().1, Choice::NoMemory) == Err(Status::Denied));
+        assert!(pin(nothing().1, Choice::FollowSelection) == Ok(None));
+    }
+
+    #[test]
+    fn a_device_without_the_right_or_the_full_view_changes_nothing() {
+        let (view, fixed) = inspected(|profile| profile.can_change = false);
+        assert!(matches!(view, View::MemoryProfile { profile, .. } if !profile.can_change));
+        assert!(pin(fixed, Choice::NoMemory) == Err(Status::Denied));
+        let mut denied = inspected(|_| {}).1;
+        if let Bound::Profile { access, .. } = &mut denied {
+            access.select = false;
+        }
+        assert!(pin(denied, Choice::NoMemory) == Err(Status::Denied));
     }
 }

@@ -3246,6 +3246,16 @@ fn sample_value(arg: &clap::Arg, path: &[String]) -> String {
             _ => {}
         }
     }
+    if path
+        .get(..4)
+        .is_some_and(|p| p == ["uia", "notebook", "diagnose", "requester"])
+    {
+        match arg.get_id().as_str() {
+            "sources" => return "studio=1".into(),
+            "seconds" => return "5".into(),
+            _ => {}
+        }
+    }
     if path == ["uia", "chat", "outreach", "watch"] && arg.get_id() == "enabled" {
         return "true".into();
     }

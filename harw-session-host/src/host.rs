@@ -241,6 +241,7 @@ const HOST_FEATURES: &[&str] = &[
     features::EXACT_REWIND_RECEIPT_V1,
     features::EXACT_TURN_INTERRUPT_V1,
     features::CLOUD_FILES_V1,
+    harw_protocol::cloud_files_v2::CLOUD_FILES_V2_FEATURE,
     features::DOD_READ_V1,
     features::DOD_LOCAL_BINDINGS_V1,
     features::DOD_VERDICTS_V1,
@@ -450,6 +451,9 @@ struct HostInner {
     archive_checkpoint_storage: Mutex<()>,
     #[cfg(all(target_os = "linux", feature = "onion-files"))]
     cloud_files: std::sync::OnceLock<Arc<harw_cloud_files::Publisher>>,
+    /// Locked while this process serves the Cloud Files store.
+    #[cfg(all(target_os = "linux", feature = "onion-files"))]
+    cloud_files_claim: std::sync::OnceLock<std::fs::File>,
     cloud_library: std::sync::OnceLock<Arc<CloudLibrary>>,
     dod_read: std::sync::OnceLock<crate::dod_read::DodReadService>,
     dod_overview: std::sync::OnceLock<dod_overview::Publisher>,
@@ -587,6 +591,8 @@ impl SessionHost {
                 archive_checkpoint_storage: Mutex::new(()),
                 #[cfg(all(target_os = "linux", feature = "onion-files"))]
                 cloud_files: std::sync::OnceLock::new(),
+                #[cfg(all(target_os = "linux", feature = "onion-files"))]
+                cloud_files_claim: std::sync::OnceLock::new(),
                 cloud_library: std::sync::OnceLock::new(),
                 dod_read: std::sync::OnceLock::new(),
                 dod_overview: std::sync::OnceLock::new(),
@@ -2920,6 +2926,8 @@ pub struct HostConnection {
 struct FilesSession {
     session: Arc<tokio::sync::Mutex<harw_cloud_files::BrowseSession>>,
     enrolled: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Version 2; `None` while this host has no file keys.
+    sealed: Option<Arc<sealed_files::Visit>>,
 }
 
 impl Drop for HostConnection {
@@ -3349,13 +3357,20 @@ impl HostConnection {
         enrolled: Arc<dyn Fn(bool) -> bool + Send + Sync>,
     ) {
         let id = &self.identity;
-        let (Some(publisher), Some(tenant), Some(device), Some(key)) = (
+        let (Some(publisher), Some(tenant), Some(device), Some(node), Some(key)) = (
             self.host.cloud_files.get(),
             &id.tenant,
             &id.device,
+            &id.authenticated_node,
             id.authenticated_key_fingerprint,
         ) else {
             return;
+        };
+        // Asked again for every decision; a demotion acts on the next one. It
+        // must not hold the host: a finishing upload keeps this closure.
+        let owner: harw_cloud_files::OwnerCheck = {
+            let enrolled = Arc::clone(&enrolled);
+            Arc::new(move || enrolled(true))
         };
         let owner_only = !publisher.allows_role(false);
         let enrolled: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || enrolled(owner_only));
@@ -3363,7 +3378,6 @@ impl HostConnection {
             || id.zone != harw_types::TrustZone::Remote
             || id.strength != harw_types::AuthStrength::MutualTls
             || id.agent.is_some()
-            || id.authenticated_node.is_none()
             || key == [0; 32]
             || id.principal.id() != format!("device:{}", device.as_str())
             || !enrolled()
@@ -3371,9 +3385,21 @@ impl HostConnection {
             return;
         }
         let session = publisher.session(tenant.as_str(), device.as_str(), key);
+        let peer = harw_cloud_files::HostPeer {
+            tenant: tenant.as_str().to_owned(),
+            device: device.as_str().to_owned(),
+            end: harw_cloud_files::FileEnd {
+                node: node.clone(),
+                fingerprint: key,
+            },
+        };
+        let sealed = publisher
+            .sealed_session(peer, owner)
+            .map(|session| Arc::new(sealed_files::Visit::new(session)));
         self.files_session = Some(FilesSession {
             session: Arc::new(tokio::sync::Mutex::new(session)),
             enrolled,
+            sealed,
         });
     }
 
@@ -3384,6 +3410,23 @@ impl HostConnection {
         }
         #[cfg(not(all(target_os = "linux", feature = "onion-files")))]
         {
+            false
+        }
+    }
+
+    /// Version 2 only beside version 1 on a visit for nothing but files. An
+    /// ordinary Session channel can carry version 1 as well.
+    fn sealed_files_admitted(&self, params: &HelloParams) -> bool {
+        #[cfg(all(target_os = "linux", feature = "onion-files"))]
+        {
+            self.files_session
+                .as_ref()
+                .is_some_and(|files| files.sealed.is_some())
+                && sealed_files::bare_visit(params)
+        }
+        #[cfg(not(all(target_os = "linux", feature = "onion-files")))]
+        {
+            let _ = params;
             false
         }
     }
@@ -3401,8 +3444,9 @@ impl HostConnection {
         // admitted work. Across all connections only eight blocking workers
         // may enter the local filesystem or policy store at once.
         static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
-        let FilesSession { session, enrolled } =
-            self.files_session.clone().ok_or(PortError::NotFound)?;
+        let FilesSession {
+            session, enrolled, ..
+        } = self.files_session.clone().ok_or(PortError::NotFound)?;
         let (mut state, permit) = tokio::time::timeout(Duration::from_secs(5), async {
             let state = session.lock_owned().await;
             let permit = WORKERS.acquire().await.map_err(|_| PortError::Revoked)?;
@@ -3813,6 +3857,10 @@ impl HostConnection {
                     wire_minor >= harw_protocol::cloud_files::WIRE_MINOR
                         && self.cloud_files_admitted()
                 }
+                harw_protocol::cloud_files_v2::CLOUD_FILES_V2_FEATURE => {
+                    wire_minor >= harw_protocol::cloud_files::WIRE_MINOR
+                        && self.sealed_files_admitted(&params)
+                }
                 features::CLOUD_LIBRARY_V1 => {
                     wire_minor >= CLOUD_LIBRARY_WIRE_MINOR
                         && caps.observe
@@ -4077,6 +4125,18 @@ impl HostConnection {
                 .any(|feature| feature == features::CLOUD_FILES_V1),
             Ordering::SeqCst,
         );
+        #[cfg(all(target_os = "linux", feature = "onion-files"))]
+        if let Some(visit) = self
+            .files_session
+            .as_ref()
+            .and_then(|files| files.sealed.as_ref())
+        {
+            visit.set_negotiated(
+                granted_features
+                    .iter()
+                    .any(|name| name == harw_protocol::cloud_files_v2::CLOUD_FILES_V2_FEATURE),
+            );
+        }
         self.cloud_library.store(
             granted_features
                 .iter()
@@ -7781,6 +7841,14 @@ impl SessionPort for HostConnection {
         }))
     }
 
+    #[cfg(all(target_os = "linux", feature = "onion-files"))]
+    fn cloud_files_frame(
+        &self,
+        frame: harw_protocol::cloud_files_v2::SealedFileFrame,
+    ) -> PortFuture<'_, harw_protocol::cloud_files_v2::SealedFileFrame> {
+        Box::pin(self.answer_file_frame(frame))
+    }
+
     fn cloud_library(&self, input: CloudLibraryCommandV1) -> PortFuture<'_, CloudLibraryReplyV1> {
         Box::pin(async move { self.run_cloud_library(input).await.map_err(PortError::from) })
     }
@@ -8299,6 +8367,8 @@ mod persistent_uia;
 pub mod plan_status;
 mod profile_journals;
 mod project_memory;
+#[cfg(all(target_os = "linux", feature = "onion-files"))]
+mod sealed_files;
 mod session_files;
 pub use endpoint_diagnostics::{
     EndpointDiagnosticIdentity, EndpointDiagnosticScope, EndpointDiagnosticTransport,
@@ -8974,6 +9044,30 @@ mod share_tests {
             caller.attach(attach(&dream)).await,
             Err(PortError::NotFound)
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_connection_without_files_gets_no_files_version() -> TestResult {
+        use harw_protocol::cloud_files_v2::{CLOUD_FILES_V2_FEATURE, SealedFileFrame};
+        let fx = share_fixture(ShareMode::Read, 20)?;
+        let caller = fx
+            .host
+            .connect(scoped(21, PermissionTier::Owner, &fx.tenant))?;
+        let ack = caller
+            .hello(HelloParams {
+                client_label: "Files fixture".into(),
+                wire_minor: harw_protocol::session_wire::SESSION_WIRE_MINOR,
+                features: vec![
+                    features::CLOUD_FILES_V1.into(),
+                    CLOUD_FILES_V2_FEATURE.into(),
+                ],
+                requested_caps: Some(harw_protocol::ClientCaps::NONE),
+            })
+            .await?;
+        assert!(ack.features.is_empty());
+        let frame = SealedFileFrame::new(vec![1])?;
+        assert!(caller.cloud_files_frame(frame).await.is_err());
         Ok(())
     }
 
