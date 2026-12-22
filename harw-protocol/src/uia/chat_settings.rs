@@ -168,6 +168,26 @@ impl AssistantChatBudget {
     }
 }
 
+const MAX_TOOL_CLASSES: usize = 5;
+
+/// A group of tools that the assistant may use in a conversation. Enabling one replaces no right of a device.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantChatToolClass {
+    Status,
+    Sessions,
+    Web,
+    Work,
+    Proposals,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantChatTool {
+    pub class: AssistantChatToolClass,
+    pub enabled: bool,
+}
+
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AssistantChatSettingsChange {
@@ -194,6 +214,11 @@ pub enum AssistantChatSettingsChange {
     RevokeDisclosure {
         reference: ContentDigest,
     },
+    /// Enabled until it is withdrawn.
+    Tool {
+        class: AssistantChatToolClass,
+        enabled: bool,
+    },
 }
 
 impl AssistantChatSettingsChange {
@@ -205,7 +230,8 @@ impl AssistantChatSettingsChange {
             Self::WorkerRoute { route } | Self::ReflectionRoute { route } => route.valid(),
             Self::Restriction { .. }
             | Self::WorkingContext { .. }
-            | Self::RevokeDisclosure { .. } => true,
+            | Self::RevokeDisclosure { .. }
+            | Self::Tool { .. } => true,
         }
     }
 }
@@ -296,6 +322,9 @@ pub enum AssistantChatSettingsResult {
         /// None means that the host does not report a budget.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         budget: Option<Box<AssistantChatBudget>>,
+        /// None means that the host reports no tools, not that all are off.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tools: Option<Vec<AssistantChatTool>>,
     },
     Review {
         review: String,
@@ -360,6 +389,7 @@ impl AssistantChatSettingsReply {
                     choices,
                     disclosures,
                     budget,
+                    tools,
                     ..
                 },
             ) => {
@@ -378,6 +408,12 @@ impl AssistantChatSettingsReply {
                                 .any(|other| other.reference == row.reference)
                     })
                     && budget.as_ref().is_none_or(|budget| budget.valid())
+                    && tools.as_ref().is_none_or(|tools| {
+                        tools.len() <= MAX_TOOL_CLASSES
+                            && tools.iter().enumerate().all(|(i, tool)| {
+                                !tools[..i].iter().any(|other| other.class == tool.class)
+                            })
+                    })
             }
             (
                 A::Preview { expected, .. },

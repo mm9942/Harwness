@@ -54,7 +54,7 @@ fn trusted_config(home: &Path, profile_name: &str) -> Result<harw_config::Resolv
 
 /// Trusted profile layers only. Never infer unattended egress from a general
 /// allow-list, a model approval mode, session approvals or user note contents.
-pub(super) fn authorize(home: &Path, profile_name: &str, raw: &str) -> Result<EgressUrl, Gap> {
+pub(crate) fn authorize(home: &Path, profile_name: &str, raw: &str) -> Result<EgressUrl, Gap> {
     let config = trusted_config(home, profile_name)?;
     let role =
         harw_registry_defaults::researcher_web_policy(&config.network).map_err(|_| Gap::Refused)?;
@@ -183,7 +183,7 @@ fn request_error(error: reqwest::Error) -> Gap {
     }
 }
 
-fn check_response(
+pub(crate) fn check_response(
     status: StatusCode,
     headers: &header::HeaderMap,
     host: &str,

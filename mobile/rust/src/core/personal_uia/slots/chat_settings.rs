@@ -15,8 +15,9 @@ use {
         AssistantChatBudgetRow, AssistantChatDisclosure, AssistantChatDisclosureKind,
         AssistantChatRoute, AssistantChatSettingsAction, AssistantChatSettingsChange,
         AssistantChatSettingsRefusal, AssistantChatSettingsReply, AssistantChatSettingsRequest,
-        AssistantChatSettingsResult, AssistantModelChoice, AssistantPermissionsRequest,
-        AssistantTurnPurpose, AssistantTurnRestriction, AssistantWorkingContext,
+        AssistantChatSettingsResult, AssistantChatToolClass, AssistantModelChoice,
+        AssistantPermissionsRequest, AssistantTurnPurpose, AssistantTurnRestriction,
+        AssistantWorkingContext,
     },
     harw_types::{ContentDigest, SessionId},
     jiff::Timestamp,
@@ -149,6 +150,48 @@ pub enum MobileChatSettingsRefusal {
     NotSupported,
 }
 
+/// A group of tools that the assistant may use in its replies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileChatToolClass {
+    Status,
+    Sessions,
+    Web,
+    Work,
+    Proposals,
+}
+
+#[cfg(feature = "onion")]
+impl From<AssistantChatToolClass> for MobileChatToolClass {
+    fn from(class: AssistantChatToolClass) -> Self {
+        match class {
+            AssistantChatToolClass::Status => Self::Status,
+            AssistantChatToolClass::Sessions => Self::Sessions,
+            AssistantChatToolClass::Web => Self::Web,
+            AssistantChatToolClass::Work => Self::Work,
+            AssistantChatToolClass::Proposals => Self::Proposals,
+        }
+    }
+}
+
+#[cfg(feature = "onion")]
+impl From<MobileChatToolClass> for AssistantChatToolClass {
+    fn from(class: MobileChatToolClass) -> Self {
+        match class {
+            MobileChatToolClass::Status => Self::Status,
+            MobileChatToolClass::Sessions => Self::Sessions,
+            MobileChatToolClass::Web => Self::Web,
+            MobileChatToolClass::Work => Self::Work,
+            MobileChatToolClass::Proposals => Self::Proposals,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileChatTool {
+    pub kind: MobileChatToolClass,
+    pub enabled: bool,
+}
+
 /// One change. A model or an approval is its position on the reviewed page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum MobileChatSettingsChange {
@@ -173,6 +216,11 @@ pub enum MobileChatSettingsChange {
     },
     RevokeDisclosure {
         index: u32,
+    },
+    /// Enabled until it is turned off.
+    Tool {
+        kind: MobileChatToolClass,
+        enabled: bool,
     },
 }
 
@@ -207,6 +255,8 @@ pub enum MobileChatSettingsResult {
         budget: Option<MobileChatSettingsBudget>,
         /// False if this device may only read.
         writable: bool,
+        /// None means that the host reports none, not that all are off.
+        tools: Option<Vec<MobileChatTool>>,
     },
     Review {
         /// Approvals that end with this change.
@@ -403,6 +453,10 @@ fn resolve(
         Change::RevokeDisclosure { index } => Host::RevokeDisclosure {
             reference: *disclosures.get(usize::try_from(index).ok()?)?,
         },
+        Change::Tool { kind, enabled } => Host::Tool {
+            class: kind.into(),
+            enabled,
+        },
     })
 }
 
@@ -468,6 +522,7 @@ fn project(
             choices,
             disclosures,
             budget,
+            tools,
         } => {
             let next = writable.then(|| Bound::View {
                 expected: current,
@@ -485,6 +540,15 @@ fn project(
                 disclosures: disclosures.into_iter().map(Into::into).collect(),
                 budget: budget.map(|budget| (*budget).into()),
                 writable,
+                tools: tools.map(|tools| {
+                    tools
+                        .into_iter()
+                        .map(|tool| MobileChatTool {
+                            kind: tool.class.into(),
+                            enabled: tool.enabled,
+                        })
+                        .collect()
+                }),
             };
             (shown, next)
         }
@@ -607,10 +671,7 @@ impl MobilePersonalUiaVisit {
         }
     }
 
-    async fn load_chat_settings(
-        &self,
-        started: Instant,
-    ) -> Result<MobileChatSettingsPage, Status> {
+    async fn load_chat_settings(&self, started: Instant) -> Result<MobileChatSettingsPage, Status> {
         if !self.reader.current() {
             return Err(Status::RefreshRequired);
         }
@@ -1023,8 +1084,7 @@ mod tests {
 
     #[test]
     fn a_retry_repeats_the_confirmed_request_exactly() -> TestResult {
-        let Ok(Step::Write { attempt, sent }) =
-            Bound::Reviewed(attempt()).step(Command::Confirm)
+        let Ok(Step::Write { attempt, sent }) = Bound::Reviewed(attempt()).step(Command::Confirm)
         else {
             return Err("no change".into());
         };
@@ -1091,8 +1151,8 @@ mod tests {
             "budget": {"rows": [{"resource": "cost", "limit": 5_000_000}]},
         });
         for writable in [true, false] {
-            let (shown, next) = project(result(settings.clone())?, 0, writable, None)
-                .map_err(|_| "view")?;
+            let (shown, next) =
+                project(result(settings.clone())?, 0, writable, None).map_err(|_| "view")?;
             let MobileChatSettingsResult::View {
                 default_purpose: None,
                 restriction: None,

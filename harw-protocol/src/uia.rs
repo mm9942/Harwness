@@ -173,7 +173,7 @@ pub use chat_settings::{
     AssistantChatDisclosure, AssistantChatDisclosureKind, AssistantChatRoute,
     AssistantChatSettingsAction, AssistantChatSettingsChange, AssistantChatSettingsRefusal,
     AssistantChatSettingsReply, AssistantChatSettingsRequest, AssistantChatSettingsResult,
-    AssistantWorkingContext,
+    AssistantChatTool, AssistantChatToolClass, AssistantWorkingContext,
 };
 mod contact;
 pub use contact::{

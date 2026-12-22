@@ -7,8 +7,8 @@ use harw_config::UiLanguage;
 use harw_protocol::uia::{
     AssistantChatBudget, AssistantChatBudgetResource, AssistantChatBudgetRow,
     AssistantChatDisclosure, AssistantChatDisclosureKind, AssistantChatRoute,
-    AssistantChatSettingsChange, AssistantChatSettingsRefusal, AssistantModelChoice,
-    AssistantTurnPurpose, AssistantTurnRestriction, AssistantWorkingContext,
+    AssistantChatSettingsChange, AssistantChatSettingsRefusal, AssistantChatToolClass,
+    AssistantModelChoice, AssistantTurnPurpose, AssistantTurnRestriction, AssistantWorkingContext,
 };
 use jiff::Timestamp;
 use std::num::NonZeroU64;
@@ -77,9 +77,9 @@ pub fn purpose(language: UiLanguage, purpose: Option<AssistantTurnPurpose>) -> &
         Some(P::ExploreIdea) => ("uia_chat_settings.purpose_explore", "Explore an idea"),
         Some(P::Draft) => ("uia_chat_settings.purpose_draft", "Write a draft"),
         Some(P::Plan) => ("uia_chat_settings.purpose_plan", "Make a plan"),
-        Some(
-            P::Research | P::Recall | P::Execute | P::FollowUp | P::Reflect | P::Report,
-        ) => ("uia_chat_settings.purpose_other", "Another purpose"),
+        Some(P::Research | P::Recall | P::Execute | P::FollowUp | P::Reflect | P::Report) => {
+            ("uia_chat_settings.purpose_other", "Another purpose")
+        }
     };
     tr_for(language, key, english)
 }
@@ -142,22 +142,74 @@ fn setting(language: UiLanguage, key: &str, english: &'static str, value: &str) 
 #[must_use]
 pub fn purpose_line(language: UiLanguage, value: Option<AssistantTurnPurpose>) -> String {
     let value = purpose(language, value);
-    setting(language, "uia_chat_settings.purpose", "Default purpose", value)
+    setting(
+        language,
+        "uia_chat_settings.purpose",
+        "Default purpose",
+        value,
+    )
 }
 
 #[must_use]
-pub fn restriction_line(
-    language: UiLanguage,
-    value: Option<AssistantTurnRestriction>,
-) -> String {
+pub fn restriction_line(language: UiLanguage, value: Option<AssistantTurnRestriction>) -> String {
     let value = restriction(language, value);
-    setting(language, "uia_chat_settings.restriction", "Restriction", value)
+    setting(
+        language,
+        "uia_chat_settings.restriction",
+        "Restriction",
+        value,
+    )
 }
 
 #[must_use]
 pub fn context_line(language: UiLanguage, value: AssistantWorkingContext) -> String {
     let value = working_context(language, value);
-    setting(language, "uia_chat_settings.context", "Working context", value)
+    setting(
+        language,
+        "uia_chat_settings.context",
+        "Working context",
+        value,
+    )
+}
+
+/// One class of tools and whether it is enabled.
+#[must_use]
+pub fn tool_line(language: UiLanguage, class: AssistantChatToolClass, enabled: bool) -> String {
+    use AssistantChatToolClass as T;
+    let (key, english) = match class {
+        T::Status => ("uia_chat_settings.tool_status", "Tool: see its own work"),
+        T::Sessions => (
+            "uia_chat_settings.tool_sessions",
+            "Tool: look at your sessions",
+        ),
+        T::Web => ("uia_chat_settings.tool_web", "Tool: read web pages"),
+        T::Work => ("uia_chat_settings.tool_work", "Tool: start background work"),
+        T::Proposals => ("uia_chat_settings.tool_proposals", "Tool: make proposals"),
+    };
+    let state = if enabled {
+        AssistantWorkingContext::On
+    } else {
+        AssistantWorkingContext::Off
+    };
+    setting(language, key, english, working_context(language, state))
+}
+
+#[must_use]
+pub fn tool_note(language: UiLanguage) -> &'static str {
+    tr_for(
+        language,
+        "uia_chat_settings.tool_note",
+        "The assistant may use this in its replies until you turn it off. The rights of each device still apply.",
+    )
+}
+
+#[must_use]
+pub fn tools_unknown(language: UiLanguage) -> &'static str {
+    tr_for(
+        language,
+        "uia_chat_settings.tools_unknown",
+        "The server does not report which tools are on.",
+    )
 }
 
 /// Work which is already approved keeps the model of its approval.
@@ -285,11 +337,7 @@ fn budget_row(
             language,
             "uia_chat_settings.unlimited",
             "{resource}: no limit set · used {used} · reserved {reserved}",
-            &[
-                ("resource", name),
-                ("used", &used),
-                ("reserved", &reserved),
-            ],
+            &[("resource", name), ("used", &used), ("reserved", &reserved)],
         );
     }
     tr_args_for(
@@ -409,7 +457,12 @@ mod tests {
                         None,
                         None,
                     ),
-                    row(AssistantChatBudgetResource::WallSeconds, None, Some(5), None),
+                    row(
+                        AssistantChatBudgetResource::WallSeconds,
+                        None,
+                        Some(5),
+                        None,
+                    ),
                 ],
             }),
         );

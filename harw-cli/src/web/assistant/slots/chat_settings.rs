@@ -16,8 +16,8 @@ use harwness_sdk::{
     AssistantChatDisclosure as Disclosure, AssistantChatRoute as Route,
     AssistantChatSettingsAction as Call, AssistantChatSettingsChange as Change,
     AssistantChatSettingsReply as Reply, AssistantChatSettingsRequest as Request,
-    AssistantChatSettingsResult as Outcome, AssistantModelChoice, AssistantTurnPurpose,
-    AssistantTurnRestriction, SdkError,
+    AssistantChatSettingsResult as Outcome, AssistantChatToolClass, AssistantModelChoice,
+    AssistantTurnPurpose, AssistantTurnRestriction, SdkError,
 };
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -271,6 +271,7 @@ fn view(reply: &Reply, left: Duration) -> Option<Value> {
         choices,
         disclosures,
         budget,
+        tools,
     } = &reply.result
     else {
         return None;
@@ -285,6 +286,8 @@ fn view(reply: &Reply, left: Duration) -> Option<Value> {
         "choices":choices.iter().map(model).collect::<Vec<_>>(),
         "disclosures":disclosures.iter().map(disclosure).collect::<Vec<_>>(),
         "budget":budget.as_deref().map(limits),
+        // Null means that the host reports no tools.
+        "tools":tools,
     }))
 }
 
@@ -409,6 +412,11 @@ fn summary(instance: &str, confirm: &Confirm) -> String {
         Change::WorkingContext { enabled } => {
             format!("Arbeitskontext: {}", if *enabled { "an" } else { "aus" })
         }
+        Change::Tool { class, enabled } => format!(
+            "Werkzeug im Gespräch, {}: {}",
+            tool_name(*class),
+            if *enabled { "an" } else { "aus" }
+        ),
         Change::WorkerRoute { route } => {
             format!(
                 "Modell für neu freigegebene Aufträge: {}",
@@ -421,6 +429,17 @@ fn summary(instance: &str, confirm: &Confirm) -> String {
         Change::RevokeDisclosure { reference } => format!("Freigabe widerrufen: {reference}"),
     };
     format!("UIA {instance} · {change} · Prüfsumme {}", confirm.handle)
+}
+
+fn tool_name(class: AssistantChatToolClass) -> &'static str {
+    use AssistantChatToolClass as T;
+    match class {
+        T::Status => "eigene Arbeit ansehen",
+        T::Sessions => "Sitzungen ansehen",
+        T::Web => "Webseiten lesen",
+        T::Work => "Hintergrundarbeit starten",
+        T::Proposals => "Vorschläge machen",
+    }
 }
 
 fn route_name(route: &Route) -> String {

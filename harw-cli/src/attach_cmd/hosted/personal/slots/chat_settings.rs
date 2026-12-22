@@ -10,7 +10,8 @@ use harw_tui::{
         Domain,
         chat_settings::{
             Action, Confirmed, PURPOSES, RESTRICTIONS, budget, context_line, disclosure,
-            purpose_line, refusal, reflection_line, restriction_line, title, worker_line,
+            purpose_line, reflection_line, refusal, restriction_line, title, tool_line, tool_note,
+            tools_unknown, worker_line,
         },
         policy,
     },
@@ -194,14 +195,15 @@ impl Chat {
 
     /// The outcome of a change is shown even if the selection ended meanwhile.
     fn chat_settings_result(&self, status: &str) -> Report {
-        self.chat_settings_report(status).unwrap_or_else(|_| Report {
-            view: View {
-                title: title(self.language).into(),
-                ..View::default()
-            },
-            json: json!({"version": 1, "data": {"status": status}}),
-            cli_notes: Vec::new(),
-        })
+        self.chat_settings_report(status)
+            .unwrap_or_else(|_| Report {
+                view: View {
+                    title: title(self.language).into(),
+                    ..View::default()
+                },
+                json: json!({"version": 1, "data": {"status": status}}),
+                cli_notes: Vec::new(),
+            })
     }
 
     fn chat_settings_notice(&self, status: &str, text: &str) -> Result<Report, String> {
@@ -242,8 +244,8 @@ impl Chat {
             Answer::Missing(missing) => return self.chat_settings_missing(missing).await,
             Answer::Lost => return Err(UNAVAILABLE.into()),
         };
-        let until = projection_deadline(start, reply.checked_at, reply.expires_at)
-            .map_err(|_| CHANGED)?;
+        let until =
+            projection_deadline(start, reply.checked_at, reply.expires_at).map_err(|_| CHANGED)?;
         self.valid_until = Some(self.valid_until.map_or(until, |lease| lease.min(until)));
         let mut report = self.report(
             title(self.language),
@@ -444,6 +446,7 @@ fn page(language: UiLanguage, owner: &str, reply: &Reply) -> Option<Lines> {
         choices,
         disclosures,
         budget: limits,
+        tools,
     } = &reply.result
     else {
         return None;
@@ -456,6 +459,14 @@ fn page(language: UiLanguage, owner: &str, reply: &Reply) -> Option<Lines> {
         restriction_line(language, *restriction),
         context_line(language, *working_context),
     ]);
+    match tools {
+        Some(tools) => rows.extend(
+            tools
+                .iter()
+                .map(|tool| tool_line(language, tool.class, tool.enabled)),
+        ),
+        None => rows.push(tools_unknown(language).to_owned()),
+    }
     if disclosures.is_empty() {
         rows.push(
             tr_for(
@@ -518,6 +529,15 @@ fn page(language: UiLanguage, owner: &str, reply: &Reply) -> Option<Lines> {
                 },
             );
         }
+        for tool in tools.iter().flatten() {
+            add(
+                tool_line(language, tool.class, !tool.enabled),
+                Change::Tool {
+                    class: tool.class,
+                    enabled: !tool.enabled,
+                },
+            );
+        }
         for row in disclosures {
             add(
                 tr_args_for(
@@ -561,6 +581,7 @@ fn review_rows(language: UiLanguage, change: &Change, invalidates: u16) -> Vec<S
                 AssistantWorkingContext::Off
             },
         ),
+        Change::Tool { class, enabled } => tool_line(language, *class, *enabled),
         Change::WorkerRoute { route } => worker_line(language, route),
         Change::ReflectionRoute { route } => reflection_line(language, route),
         Change::RevokeDisclosure { .. } => tr_for(
@@ -571,6 +592,7 @@ fn review_rows(language: UiLanguage, change: &Change, invalidates: u16) -> Vec<S
         .to_owned(),
     }];
     match change {
+        Change::Tool { enabled: true, .. } => rows.push(tool_note(language).to_owned()),
         Change::WorkerRoute { .. } => rows.push(
             tr_for(
                 language,
@@ -685,8 +707,7 @@ mod tests {
 
     #[test]
     fn each_offered_change_names_the_shown_revision() -> TestResult {
-        let (_, options) =
-            page(UiLanguage::English, "owner", &reply(true)?).ok_or("no page")?;
+        let (_, options) = page(UiLanguage::English, "owner", &reply(true)?).ok_or("no page")?;
         let mut changes = Vec::new();
         for option in &options {
             if let Command::Domain(Domain::ChatSettings(Action::Preview {

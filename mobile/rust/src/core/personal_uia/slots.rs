@@ -38,6 +38,7 @@ pub use chat_settings::{
     MobileChatSettingsPage, MobileChatSettingsPurpose, MobileChatSettingsRefusal,
     MobileChatSettingsResource, MobileChatSettingsRestriction, MobileChatSettingsResult,
     MobileChatSettingsReview, MobileChatSettingsRoute, MobileChatSettingsWorkingContext,
+    MobileChatTool, MobileChatToolClass,
 };
 pub use contact::{
     MobileContactChange, MobileContactCommand, MobileContactFeedback, MobileContactKind,

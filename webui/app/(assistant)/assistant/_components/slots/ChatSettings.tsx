@@ -28,13 +28,17 @@ type Change =
   | { kind: "restriction"; restriction: string | null }
   | { kind: "working_context"; enabled: boolean }
   | { kind: "worker_route" | "reflection_route"; route: Route }
+  | { kind: "tool"; class: string; enabled: boolean }
   | { kind: "revoke_disclosure"; reference: string };
 // The bridge gets this back unchanged. Only the shown parts are read.
 type Confirm = { raw: Record<string, unknown>; handle: string; change: Change };
+type Tool = { class: string; enabled: boolean };
 type View = {
   status: "view"; valid_ms: number; writable: boolean; revision: string; default_purpose: string | null;
   restriction: string | null; working_context: string; worker: Route; reflection: Route; choices: Model[];
   disclosures: Disclosure[]; budget: Budget | null;
+  /** Null means that the server reports no tools, not that all are off. */
+  tools: Tool[] | null;
 };
 type Review = { status: "review"; valid_ms: number; invalidates: number; confirm: Confirm };
 const plain = ["unchanged", "protected", "conflict", "expired", "uncertain", "unavailable"] as const;
@@ -60,6 +64,10 @@ const restrictions: Record<string, string> = {
 const contexts: Record<string, string> = { not_granted: "Nicht freigegeben", off: "Aus", on: "An" };
 const kinds: Record<string, string> = {
   persona: "Persönlichkeit in jeder Nachricht", working_context: "Arbeitskontext", memory: "Erinnerungen",
+};
+const toolNames: Record<string, string> = {
+  status: "Eigene Arbeit ansehen", sessions: "Deine Sitzungen ansehen", web: "Webseiten lesen",
+  work: "Hintergrundarbeit starten", proposals: "Vorschläge machen",
 };
 const resources: Record<string, string> = {
   tokens: "Token", wall_seconds: "Arbeitszeit", cost: "Kosten", web_requests: "Webanfragen",
@@ -143,6 +151,11 @@ function readDisclosure(value: unknown): Disclosure {
   };
 }
 
+function readTool(value: unknown): Tool {
+  const row = fields(value);
+  return { class: filled(row.class), enabled: flag(row.enabled) };
+}
+
 function readRow(value: unknown): Row {
   const row = fields(value);
   const found: Row = {
@@ -169,6 +182,7 @@ function readChange(value: unknown): Change {
     case "default_purpose": return { kind: "default_purpose", purpose: maybe(change.purpose ?? null, filled) };
     case "restriction": return { kind: "restriction", restriction: maybe(change.restriction ?? null, filled) };
     case "working_context": return { kind: "working_context", enabled: flag(change.enabled) };
+    case "tool": return { kind: "tool", class: filled(change.class), enabled: flag(change.enabled) };
     case "worker_route":
     case "reflection_route": {
       const route = fields(change.route);
@@ -203,6 +217,7 @@ export function readChatSettings(data: unknown): Answer | undefined {
           restriction: maybe(answer.restriction, filled), working_context: filled(answer.working_context),
           worker: maybe(answer.worker, readModel), reflection: maybe(answer.reflection, readModel),
           choices: list(answer.choices, 8, readModel), disclosures, budget: maybe(answer.budget, readBudget),
+          tools: maybe(answer.tools ?? null, value => list(value, 5, readTool)),
         };
       }
       case "review": return {
@@ -274,6 +289,8 @@ function changeText(change: Change): string {
     case "restriction":
       return `Einschränkung: ${change.restriction === null ? "Keine" : word(restrictions, change.restriction)}`;
     case "working_context": return `Arbeitskontext: ${change.enabled ? "An" : "Aus"}`;
+    case "tool":
+      return `Werkzeug im Gespräch, ${word(toolNames, change.class)}: ${change.enabled ? "An" : "Aus"}`;
     case "worker_route": return `Modell für neu freigegebene Aufträge: ${modelText(change.route)}`;
     case "reflection_route": return `Modell für Reflexion: ${modelText(change.route)}`;
     case "revoke_disclosure": return "Diese dauerhafte Freigabe widerrufen";
@@ -373,6 +390,18 @@ function Settings({ view, policy, disabled, onPick }: {
           key: "switch", label: other ? "An" : "Aus", change: { kind: "working_context", enabled: other },
         }])} />
     </dl>
+    <h4>Werkzeuge im Gespräch</h4>
+    <p>{view.tools === null ? "Der Server meldet nicht, welche Werkzeuge an sind."
+      : "Was an ist, darf der Assistent in seinen Antworten nutzen, bis du es ausschaltest. "
+        + "Die Rechte jedes Geräts gelten weiterhin."}</p>
+    {view.tools !== null && <dl className="assistant-facts">
+      {view.tools.map(tool => <Setting key={tool.class} label={word(toolNames, tool.class)}
+        value={tool.enabled ? "An" : "Aus"} {...pick}
+        options={offer([{
+          key: "switch", label: tool.enabled ? "Aus" : "An",
+          change: { kind: "tool", class: tool.class, enabled: !tool.enabled },
+        }])} />)}
+    </dl>}
     <h4>Dauerhafte Freigaben</h4>
     {view.disclosures.length === 0 && <p>Keine dauerhaften Freigaben</p>}
     {view.disclosures.map(row => <article key={row.reference}>

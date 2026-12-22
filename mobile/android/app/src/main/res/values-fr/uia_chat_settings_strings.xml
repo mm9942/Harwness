@@ -70,4 +70,11 @@
     <string name="uia_chat_settings_refused_choice">Ce modèle ne figure pas dans la liste approuvée, ou son fournisseur a changé.</string>
     <string name="uia_chat_settings_refused_grant">Cette approbation n’existe plus.</string>
     <string name="uia_chat_settings_refused_value">Le serveur ne prend pas encore en charge cette valeur.</string>
+    <string name="uia_chat_settings_tool_status">Outil : voir son propre travail</string>
+    <string name="uia_chat_settings_tool_sessions">Outil : consulter vos sessions</string>
+    <string name="uia_chat_settings_tool_web">Outil : lire des pages web</string>
+    <string name="uia_chat_settings_tool_work">Outil : lancer un travail en arrière-plan</string>
+    <string name="uia_chat_settings_tool_proposals">Outil : faire des propositions</string>
+    <string name="uia_chat_settings_tool_note">L’assistant peut l’utiliser dans ses réponses jusqu’à ce que vous le désactiviez. Les droits de chaque appareil restent valables.</string>
+    <string name="uia_chat_settings_tools_unknown">Le serveur n’indique pas quels outils sont activés.</string>
 </resources>

@@ -49,6 +49,7 @@ import uniffi.harw_mobile_ffi.MobileChatSettingsRestriction as Restriction
 import uniffi.harw_mobile_ffi.MobileChatSettingsResult as Result
 import uniffi.harw_mobile_ffi.MobileChatSettingsRoute as Route
 import uniffi.harw_mobile_ffi.MobileChatSettingsWorkingContext as WorkingContext
+import uniffi.harw_mobile_ffi.MobileChatToolClass
 import uniffi.harw_mobile_ffi.MobilePersonalUiaFunction
 import uniffi.harw_mobile_ffi.MobilePersonalUiaSettingsStatus as Status
 
@@ -454,6 +455,7 @@ private fun ChatSettingsQuestion(wish: ChatSettingsWish, page: ChatSettingsPage,
         is Change.WorkerRoute -> Text(stringResource(R.string.uia_chat_settings_worker_note))
         is Change.ReflectionRoute -> Text(stringResource(R.string.uia_chat_settings_reflection_note))
         is Change.RevokeDisclosure -> Text(stringResource(R.string.uia_chat_settings_revoke_note))
+        is Change.Tool -> if (wish.change.enabled) Text(stringResource(R.string.uia_chat_settings_tool_note))
         else -> Unit
     }
     val ending = (page.reply.result as? Result.Review)?.invalidates?.toInt() ?: 0
@@ -498,6 +500,25 @@ private fun ChatSettingsFacts(
             onWish(ChatSettingsWish(Change.WorkingContext(on), R.string.uia_chat_settings_context) {
                 stringResource(label)
             })
+        }) {
+            Text(stringResource(
+                if (on) R.string.uia_chat_settings_turn_on else R.string.uia_chat_settings_turn_off,
+            ))
+        }
+    }
+    HorizontalDivider()
+    val tools = view.tools
+    if (tools == null) Text(stringResource(R.string.uia_chat_settings_tools_unknown))
+    tools?.forEach { tool ->
+        val name = tool.kind.chatSettingsLabel()
+        val on = !tool.enabled
+        val label = if (on) R.string.uia_chat_settings_context_on else R.string.uia_chat_settings_context_off
+        Text(stringResource(name), style = MaterialTheme.typography.titleSmall)
+        Text(stringResource(
+            if (tool.enabled) R.string.uia_chat_settings_context_on else R.string.uia_chat_settings_context_off,
+        ))
+        if (onWish != null) TextButton(enabled = enabled, onClick = {
+            onWish(ChatSettingsWish(Change.Tool(tool.kind, on), name) { stringResource(label) })
         }) {
             Text(stringResource(
                 if (on) R.string.uia_chat_settings_turn_on else R.string.uia_chat_settings_turn_off,
@@ -671,4 +692,12 @@ internal fun Refusal.chatSettingsLabel(): Int = when (this) {
     Refusal.CHOICE_NOT_OFFERED -> R.string.uia_chat_settings_refused_choice
     Refusal.NOT_GRANTED -> R.string.uia_chat_settings_refused_grant
     Refusal.NOT_SUPPORTED -> R.string.uia_chat_settings_refused_value
+}
+
+private fun MobileChatToolClass.chatSettingsLabel(): Int = when (this) {
+    MobileChatToolClass.STATUS -> R.string.uia_chat_settings_tool_status
+    MobileChatToolClass.SESSIONS -> R.string.uia_chat_settings_tool_sessions
+    MobileChatToolClass.WEB -> R.string.uia_chat_settings_tool_web
+    MobileChatToolClass.WORK -> R.string.uia_chat_settings_tool_work
+    MobileChatToolClass.PROPOSALS -> R.string.uia_chat_settings_tool_proposals
 }

@@ -991,11 +991,8 @@ mod remote {
     use harw_types::{ContentDigest, NodeId};
     use jiff::{SignedDuration, Timestamp};
 
-    use super::{Asker, conversation_reason};
-    use crate::{
-        personal_uia_chat_tools::spec,
-        personal_uia_workbench::setup::{Source, identity},
-    };
+    use super::conversation_reason;
+    use crate::personal_uia_workbench::setup::{Source, identity};
 
     /// Install the read-only tool inventory for the mounted instances.
     pub(crate) fn install(
@@ -1065,20 +1062,7 @@ mod remote {
             if self.record.model_route.is_none() {
                 return Vec::new();
             }
-            let (home, admission, record) = (&self.source.home, self.admission, self.record);
-            let peers =
-                Asker::new(home, admission, record).map_or_else(Vec::new, |asker| asker.offers());
-            let check = crate::personal_uia_workbench::Investigator::new(home, admission, record)
-                .and_then(|checks| checks.offer());
-            peers
-                .iter()
-                .map(spec)
-                .chain(
-                    check
-                        .as_ref()
-                        .map(crate::personal_uia_chat_tools::investigation_spec),
-                )
-                .collect()
+            crate::personal_uia_chat_tools::offered(&self.source.home, self.admission, self.record)
         }
 
         fn current(&self) -> Result<(), HostError> {

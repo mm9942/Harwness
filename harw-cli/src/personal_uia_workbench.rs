@@ -50,6 +50,7 @@ pub(crate) use diagnosis::{
 };
 #[cfg(test)]
 pub(crate) use jobs::reserve_for_restart;
+pub(crate) use research::{authorize as authorize_page, check_response as check_page_response};
 pub(crate) use scheduler::{RECORDED_AGE, Recorded, RecordedContent, tick, with_recorded};
 use store::Session;
 

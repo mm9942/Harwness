@@ -874,5 +874,89 @@
     "ko": "한도는 {time}에 다시 시작됩니다.",
     "vi": "Giới hạn bắt đầu lại lúc {time}.",
     "hi": "सीमाएँ {time} पर फिर से शुरू होंगी।"
+  },
+  "uia_chat_settings.tool_status": {
+    "en": "Tool: see its own work",
+    "de": "Werkzeug: eigene Arbeit ansehen",
+    "es": "Herramienta: ver su propio trabajo",
+    "fr": "Outil : voir son propre travail",
+    "pt": "Ferramenta: ver o próprio trabalho",
+    "ja": "ツール: 自分の作業を確認",
+    "zh-CN": "工具：查看自己的工作",
+    "ko": "도구: 자신의 작업 보기",
+    "vi": "Công cụ: xem công việc của chính mình",
+    "hi": "टूल: अपना काम देखना"
+  },
+  "uia_chat_settings.tool_sessions": {
+    "en": "Tool: look at your sessions",
+    "de": "Werkzeug: deine Sitzungen ansehen",
+    "es": "Herramienta: ver tus sesiones",
+    "fr": "Outil : consulter vos sessions",
+    "pt": "Ferramenta: ver as suas sessões",
+    "ja": "ツール: あなたのセッションを確認",
+    "zh-CN": "工具：查看你的会话",
+    "ko": "도구: 내 세션 보기",
+    "vi": "Công cụ: xem các phiên của bạn",
+    "hi": "टूल: आपके सत्र देखना"
+  },
+  "uia_chat_settings.tool_web": {
+    "en": "Tool: read web pages",
+    "de": "Werkzeug: Webseiten lesen",
+    "es": "Herramienta: leer páginas web",
+    "fr": "Outil : lire des pages web",
+    "pt": "Ferramenta: ler páginas web",
+    "ja": "ツール: ウェブページを読む",
+    "zh-CN": "工具：阅读网页",
+    "ko": "도구: 웹페이지 읽기",
+    "vi": "Công cụ: đọc trang web",
+    "hi": "टूल: वेब पेज पढ़ना"
+  },
+  "uia_chat_settings.tool_work": {
+    "en": "Tool: start background work",
+    "de": "Werkzeug: Hintergrundarbeit starten",
+    "es": "Herramienta: iniciar trabajo en segundo plano",
+    "fr": "Outil : lancer un travail en arrière-plan",
+    "pt": "Ferramenta: iniciar trabalho em segundo plano",
+    "ja": "ツール: バックグラウンド作業を開始",
+    "zh-CN": "工具：启动后台工作",
+    "ko": "도구: 백그라운드 작업 시작",
+    "vi": "Công cụ: bắt đầu công việc chạy nền",
+    "hi": "टूल: पृष्ठभूमि में काम शुरू करना"
+  },
+  "uia_chat_settings.tool_proposals": {
+    "en": "Tool: make proposals",
+    "de": "Werkzeug: Vorschläge machen",
+    "es": "Herramienta: hacer propuestas",
+    "fr": "Outil : faire des propositions",
+    "pt": "Ferramenta: fazer propostas",
+    "ja": "ツール: 提案する",
+    "zh-CN": "工具：提出建议",
+    "ko": "도구: 제안하기",
+    "vi": "Công cụ: đưa ra đề xuất",
+    "hi": "टूल: प्रस्ताव देना"
+  },
+  "uia_chat_settings.tool_note": {
+    "en": "The assistant may use this in its replies until you turn it off. The rights of each device still apply.",
+    "de": "Der Assistent darf das in seinen Antworten nutzen, bis du es ausschaltest. Die Rechte jedes Geräts gelten weiterhin.",
+    "es": "El asistente puede usar esto en sus respuestas hasta que lo desactives. Los permisos de cada dispositivo siguen vigentes.",
+    "fr": "L’assistant peut l’utiliser dans ses réponses jusqu’à ce que vous le désactiviez. Les droits de chaque appareil restent valables.",
+    "pt": "O assistente pode usar isto nas respostas até que você desligue. Os direitos de cada dispositivo continuam valendo.",
+    "ja": "オフにするまで、アシスタントは返信でこれを使えます。各デバイスの権限は引き続き適用されます。",
+    "zh-CN": "在你关闭之前，助手可以在回复中使用它。每台设备的权限仍然有效。",
+    "ko": "끌 때까지 어시스턴트가 답변에서 이를 사용할 수 있습니다. 각 기기의 권한은 그대로 적용됩니다.",
+    "vi": "Trợ lý có thể dùng công cụ này trong câu trả lời cho đến khi bạn tắt. Quyền của từng thiết bị vẫn được áp dụng.",
+    "hi": "जब तक आप इसे बंद नहीं करते, सहायक अपने उत्तरों में इसका उपयोग कर सकता है। हर डिवाइस के अधिकार लागू रहते हैं।"
+  },
+  "uia_chat_settings.tools_unknown": {
+    "en": "The server does not report which tools are on.",
+    "de": "Der Server meldet nicht, welche Werkzeuge an sind.",
+    "es": "El servidor no indica qué herramientas están activadas.",
+    "fr": "Le serveur n’indique pas quels outils sont activés.",
+    "pt": "O servidor não informa quais ferramentas estão ligadas.",
+    "ja": "どのツールがオンかをサーバーが報告していません。",
+    "zh-CN": "服务器未报告哪些工具已开启。",
+    "ko": "서버가 어떤 도구가 켜져 있는지 알려 주지 않습니다.",
+    "vi": "Máy chủ không cho biết công cụ nào đang bật.",
+    "hi": "सर्वर यह नहीं बताता कि कौन से टूल चालू हैं।"
   }
 }

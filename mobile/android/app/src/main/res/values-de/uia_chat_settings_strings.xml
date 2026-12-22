@@ -70,4 +70,11 @@
     <string name="uia_chat_settings_refused_choice">Dieses Modell steht nicht in der freigegebenen Auswahl, oder sein Anbieter wurde geändert.</string>
     <string name="uia_chat_settings_refused_grant">Diese Freigabe gibt es nicht mehr.</string>
     <string name="uia_chat_settings_refused_value">Der Server unterstützt diesen Wert noch nicht.</string>
+    <string name="uia_chat_settings_tool_status">Werkzeug: eigene Arbeit ansehen</string>
+    <string name="uia_chat_settings_tool_sessions">Werkzeug: deine Sitzungen ansehen</string>
+    <string name="uia_chat_settings_tool_web">Werkzeug: Webseiten lesen</string>
+    <string name="uia_chat_settings_tool_work">Werkzeug: Hintergrundarbeit starten</string>
+    <string name="uia_chat_settings_tool_proposals">Werkzeug: Vorschläge machen</string>
+    <string name="uia_chat_settings_tool_note">Der Assistent darf das in seinen Antworten nutzen, bis du es ausschaltest. Die Rechte jedes Geräts gelten weiterhin.</string>
+    <string name="uia_chat_settings_tools_unknown">Der Server meldet nicht, welche Werkzeuge an sind.</string>
 </resources>

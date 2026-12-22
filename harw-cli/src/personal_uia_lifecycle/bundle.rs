@@ -17,7 +17,9 @@ use std::{
 };
 
 use data_encoding::BASE64URL_NOPAD;
-use harw_fsutil::{OpenMode, ensure_owned_directory, entry_type_at, open_beneath, open_dir_nofollow};
+use harw_fsutil::{
+    OpenMode, ensure_owned_directory, entry_type_at, open_beneath, open_dir_nofollow,
+};
 use harw_protocol::uia::AssistantCapability;
 use harw_secrets::SecretRecord;
 use harw_session_host::{
@@ -55,10 +57,10 @@ const DAMAGED: &str =
     "Die Sicherung ist beschädigt oder der Wiederherstellungsschlüssel passt nicht.";
 const OTHER_VERSION: &str = "Diese Datei ist keine Sicherung eines Assistenten in dieser Fassung.";
 const TOO_LARGE: &str = "Der Assistent ist für eine Sicherung zu groß.";
-const CHANGED: &str = "Der Zustand hat sich während der Sicherung geändert. Erstelle eine neue Vorschau.";
+const CHANGED: &str =
+    "Der Zustand hat sich während der Sicherung geändert. Erstelle eine neue Vorschau.";
 const PLACE: &str = "Gib einen absoluten Pfad in einem vorhandenen eigenen Ordner an, in den sonst niemand schreiben kann.";
-const INSIDE_HOME: &str =
-    "Sicherung und Wiederherstellungsschlüssel müssen außerhalb des Harwness-Verzeichnisses liegen.";
+const INSIDE_HOME: &str = "Sicherung und Wiederherstellungsschlüssel müssen außerhalb des Harwness-Verzeichnisses liegen.";
 const TOGETHER: &str =
     "Sicherung und Wiederherstellungsschlüssel müssen in getrennten Ordnern liegen.";
 const TAKEN: &str = "Diese Datei gibt es schon. Sie wird nicht überschrieben.";
@@ -98,11 +100,17 @@ const NOTEBOOK: (&str, &str) = ("personal-notebook.v1", "workbench");
 /// private to the stores. A wrong name here refuses the file, because the
 /// custody compares it with the recorded binding.
 const SEALED: [(&str, &str); 7] = [
-    ("conversation-checkpoint-v1.sealed", "conversation-checkpoint"),
+    (
+        "conversation-checkpoint-v1.sealed",
+        "conversation-checkpoint",
+    ),
     ("outreach-v1.sealed", "outreach"),
     ("requested-reminders-v1.sealed", "requested-reminders"),
     ("security-notices-v1.sealed", "security-notices"),
-    ("assistant-policy-budget-v1.sealed", "assistant-policy-budget"),
+    (
+        "assistant-policy-budget-v1.sealed",
+        "assistant-policy-budget",
+    ),
     ("chat-settings-v1.sealed", "chat-settings"),
     (".personal-persona-examples.sealed", "persona-examples"),
 ];
@@ -191,6 +199,7 @@ pub(super) fn classify(name: &str, legacy: bool) -> Name {
         // The file also holds a standing approval, and an older copy could
         // repeat a day and send the same sources again.
         "personal-reflection-v1.sealed" => Name::LeftOut("look_back"),
+        "chat-tools-used-v1.sealed" => Name::LeftOut("chat_tools_used"),
         _ if name.starts_with(".uia-key-") => Name::LeftOut("local_keys"),
         _ => Name::Unknown,
     }
@@ -599,8 +608,7 @@ impl Frames<'_> {
 
     fn next(&mut self) -> Result<(Part, Zeroizing<Vec<u8>>), HostError> {
         let envelope = self.block(MAX_HEAD)?;
-        let mut sealed: SecretRecord =
-            serde_json::from_slice(&envelope).map_err(|_| damaged())?;
+        let mut sealed: SecretRecord = serde_json::from_slice(&envelope).map_err(|_| damaged())?;
         if !sealed.ciphertext.is_empty() {
             return Err(damaged());
         }
@@ -1149,7 +1157,11 @@ pub(super) mod tests {
         // A value under the local key is not one that the owner can recover.
         let local = write(
             &key,
-            &[("notebook-runtime/a.json", EntryKind::Runtime, text.as_bytes())],
+            &[(
+                "notebook-runtime/a.json",
+                EntryKind::Runtime,
+                text.as_bytes(),
+            )],
         )?;
         assert!(read(&key, &local).is_err());
 
@@ -1159,7 +1171,8 @@ pub(super) mod tests {
             custody::import(&target, purpose, value, &key)
         })?;
         let value: Value = serde_json::from_slice(&restored)?;
-        let sealed = BASE64URL_NOPAD.decode(value["result"].as_str().ok_or("result")?.as_bytes())?;
+        let sealed =
+            BASE64URL_NOPAD.decode(value["result"].as_str().ok_or("result")?.as_bytes())?;
         assert_eq!(
             custody::open(&target, RESULT_PURPOSE, b"job", &sealed)?.as_slice(),
             TEXT
@@ -1169,21 +1182,30 @@ pub(super) mod tests {
         let mut file = 5_u32.to_be_bytes().to_vec();
         file.extend_from_slice(b"route");
         file.extend_from_slice(&notebook);
-        let moved = reseal(EntryKind::Notebook, NOTEBOOK.0, &file, &mut |purpose, value| {
-            custody::export(&instance, purpose, value, &key)
-        })?;
+        let moved = reseal(
+            EntryKind::Notebook,
+            NOTEBOOK.0,
+            &file,
+            &mut |purpose, value| custody::export(&instance, purpose, value, &key),
+        )?;
         assert_eq!(moved[..9], file[..9]);
         assert!(
-            reseal(EntryKind::Notebook, NOTEBOOK.0, &file[..6], &mut |_, value| Ok(
-                value.clone()
-            ))
+            reseal(
+                EntryKind::Notebook,
+                NOTEBOOK.0,
+                &file[..6],
+                &mut |_, value| Ok(value.clone())
+            )
             .is_err()
         );
         // Another purpose than the one of the file is refused.
         assert!(
-            reseal(EntryKind::Sealed, "outreach-v1.sealed", &notebook, &mut |purpose, value| {
-                custody::export(&instance, purpose, value, &key)
-            })
+            reseal(
+                EntryKind::Sealed,
+                "outreach-v1.sealed",
+                &notebook,
+                &mut |purpose, value| { custody::export(&instance, purpose, value, &key) }
+            )
             .is_err()
         );
         Ok(())

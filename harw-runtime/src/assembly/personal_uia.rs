@@ -7,7 +7,9 @@ use harw_context::SectionName;
 use harw_core::cancel::{CancelReason, CancelToken};
 use harw_core::compaction::{estimate_history_bytes, is_pinned_summary};
 use harw_core::state_store::{StateStoreError, StateStoreResult};
-use harw_core::turn_loop::{PersonalTurnContext, PersonalTurnPurpose, TurnControl, TurnInput, TurnOutcome, run_turn};
+use harw_core::turn_loop::{
+    PersonalTurnContext, PersonalTurnPurpose, TurnControl, TurnInput, TurnOutcome, run_turn,
+};
 use harw_core::{
     AgentSession, AutoCompactPolicy, CompactDecision, ConversationHistory, CoreError, CoreResult,
     ModelError, ModelFuture, ModelProvider, ModelRequest, ModelStreamEvent, SessionActivation,
@@ -831,10 +833,11 @@ impl PersonalUiaComposer {
         let context = self.next_context.take();
         let files = self.next_files.take();
         // A restricted turn never gets tools, whoever offered them.
-        let tools = self
-            .next_tools
-            .take()
-            .filter(|_| context.as_ref().is_none_or(|context| context.restriction().is_none()));
+        let tools = self.next_tools.take().filter(|_| {
+            context
+                .as_ref()
+                .is_none_or(|context| context.restriction().is_none())
+        });
         if expected_head.live != 0 || message.text.trim().is_empty() {
             return Err(CoreError::TurnRejected(
                 "personal compose requires a foreground message and durable transcript head"

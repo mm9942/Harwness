@@ -26,6 +26,7 @@ use harw_protocol::{
 };
 use harw_runtime::{
     ModelSource, PersonalFileAuthority, PersonalMessageFiles, PersonalUiaComposer, SecretResolver,
+    personal_tools::PersonalToolAuthority,
 };
 use harw_session_host::{
     AssistantAdmission, AssistantAttachmentRefused, AssistantAttachmentStore,
@@ -33,7 +34,7 @@ use harw_session_host::{
     canonical_persistent_uia_user_message_id,
     uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord},
 };
-use harw_types::ItemId;
+use harw_types::{ContentDigest, ItemId};
 use tokio::sync::Mutex;
 
 use super::live::{self, TurnEnd};
@@ -41,6 +42,7 @@ use crate::{
     personal_uia_chat_settings::{
         PersonalTurnUsage, TurnBudget, TurnDefaults, reserve_turn, turn_defaults_at,
     },
+    personal_uia_chat_tools::{ChatTools, used},
     personal_uia_memory::RecallDirectory,
     personal_uia_recall::ProcessorRoutePolicy,
 };
@@ -121,6 +123,22 @@ impl Submission {
             .ok()
             .and_then(Result::ok)
             .ok_or_else(|| PortError::Denied("personal UIA chat settings unavailable".into()))
+    }
+
+    /// Which tools a stored reply used is only shown later. Without the row
+    /// the reply stays as it is.
+    async fn record_tools(&self, tools: &ChatTools, reply: &ItemId) {
+        let used = tools.used();
+        if used.is_empty() {
+            return;
+        }
+        let (remote, record, reply) = (self.remote_dir.clone(), self.record.clone(), reply.clone());
+        let stored =
+            tokio::task::spawn_blocking(move || used::record(&remote, &record, &reply, &used))
+                .await;
+        if !matches!(stored, Ok(Ok(()))) {
+            tracing::warn!("personal_uia.used_tools_not_recorded");
+        }
     }
 
     pub(super) fn destination_current(&self) -> bool {
@@ -307,9 +325,9 @@ impl Submission {
             .open_files(&connection, &admission, &message.request_id, &[])
             .await?
             .map_err(|_| PortError::Denied("personal files unavailable".into()))?;
-        Box::pin(self.compose_with_files(
-            connection, admission, horizon, turn, message, files, cancel,
-        ))
+        Box::pin(
+            self.compose_with_files(connection, admission, horizon, turn, message, files, cancel),
+        )
         .await
     }
 
@@ -471,8 +489,9 @@ impl Submission {
             let home = self.processor.spec().home.clone();
             let (admission, record) = (admission.clone(), self.record.clone());
             let id = budget_id.clone();
+            let digest = ContentDigest::of(message.text.as_bytes());
             tokio::task::spawn_blocking(move || {
-                crate::personal_uia_chat_tools::for_turn(&home, &admission, &record, &id)
+                crate::personal_uia_chat_tools::for_turn(&home, &admission, &record, &id, digest)
             })
             .await
             .ok()
@@ -480,7 +499,11 @@ impl Submission {
         } else {
             None
         };
-        composer.tools_next_turn(tools);
+        composer.tools_next_turn(
+            tools
+                .clone()
+                .map(|tools| tools as Arc<dyn PersonalToolAuthority>),
+        );
         composer.files_next_turn(files.as_ref().map(|files| {
             Arc::new(TurnFiles(Arc::downgrade(files))) as Arc<dyn PersonalFileAuthority>
         }));
@@ -626,6 +649,15 @@ impl Submission {
         drop(composer);
         // From here on readers see the end and the next message can start.
         turn.finish(end.clone());
+        if let (
+            Some(tools),
+            TurnEnd::Committed {
+                assistant_message, ..
+            },
+        ) = (tools, &end)
+        {
+            self.record_tools(&tools, assistant_message).await;
+        }
         if let TurnEnd::Committed {
             user_message,
             assistant_message,
@@ -919,7 +951,10 @@ mod tests {
                 (true, true),
             ),
             (
-                unanswered(Some("user-1"), ModelError::ContextLength { message: text() }),
+                unanswered(
+                    Some("user-1"),
+                    ModelError::ContextLength { message: text() },
+                ),
                 (true, true),
             ),
             (
