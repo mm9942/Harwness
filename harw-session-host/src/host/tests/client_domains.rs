@@ -1,6 +1,6 @@
 use super::personal_uia_discovery::{member, phone_identity};
 use super::*;
-use harw_protocol::channel::ClientChannel;
+use harw_protocol::channel::{ClientChannel, PROJECT_MEMORY_VISITS_V1};
 use harw_protocol::session_wire::{FileBeginParams, FileChunkParams, SESSION_WIRE_MINOR, features};
 use std::sync::atomic::AtomicBool;
 
@@ -75,6 +75,48 @@ async fn visit_needs_current_enrolled_peer_and_rejects_broader_hello() -> TestRe
     live.store(false, Ordering::Release);
     assert!(!visit.client_domain_current());
     assert!(visit.list().await.is_err());
+    Ok(())
+}
+
+/// This host shares no profile, so it has no projects with their own memory.
+#[tokio::test]
+async fn unavailable_project_memory_is_left_out_and_never_opens_a_visit() -> TestResult {
+    let f = fixture()?;
+    let owner = member("device", "owner", "tenant", 11)?;
+    let open = |channel| {
+        let mut visit = f.host.connect_client_domain(
+            phone_identity(&owner, 1),
+            channel,
+            Arc::new(|write| write()),
+        )?;
+        visit.bind_transport_admission(Arc::new(|| true));
+        visit.bind_client_domain_carrier(Arc::new(|write| write()));
+        Ok::<_, HostError>(visit)
+    };
+
+    let query = ClientChannel::SessionQuery;
+    let visit = open(query)?;
+    let ack = visit
+        .hello(hello_for(
+            query.domain_caps(),
+            &[features::PROJECTS, PROJECT_MEMORY_VISITS_V1],
+        ))
+        .await?;
+    assert_eq!(ack.features, [features::PROJECTS]);
+    assert!(visit.list().await?.is_empty());
+
+    for (channel, names) in [
+        (ClientChannel::Attachments, &[PROJECT_MEMORY_VISITS_V1][..]),
+        (
+            ClientChannel::JobEvents,
+            &[features::OVERVIEW, PROJECT_MEMORY_VISITS_V1][..],
+        ),
+    ] {
+        let refused = open(channel)?
+            .hello(hello_for(channel.domain_caps(), names))
+            .await;
+        assert!(matches!(refused, Err(PortError::Denied(_))));
+    }
     Ok(())
 }
 

@@ -265,6 +265,7 @@ const HOST_FEATURES: &[&str] = &[
     features::DIRECT_OWNER_STATUS_FENCED_V1,
     harw_protocol::device_access::FEATURE,
     features::PROJECT_MEMORY_V1,
+    harw_protocol::channel::PROJECT_MEMORY_VISITS_V1,
 ];
 
 /// Features that exist only from [`TOOL_GATEWAY_WIRE_MINOR`] on.
@@ -3951,6 +3952,9 @@ impl HostConnection {
                 }
                 harw_protocol::device_access::FEATURE => self.device_access_available(caps),
                 features::PROJECT_MEMORY_V1 => self.project_memory_available(caps, wire_minor),
+                harw_protocol::channel::PROJECT_MEMORY_VISITS_V1 => {
+                    self.project_memory_visits_available(caps, wire_minor, &params.features)
+                }
                 features::AGENT_SELECT_V1 => {
                     caps.steer
                         && self.identity.agent.is_none()
@@ -4029,11 +4033,7 @@ impl HostConnection {
                 .any(|name| name == harw_protocol::device_access::FEATURE),
             Ordering::Release,
         );
-        self.set_project_memory(
-            granted_features
-                .iter()
-                .any(|name| name == features::PROJECT_MEMORY_V1),
-        );
+        self.set_project_memory(self.project_memory_negotiated(&granted_features));
         self.agent_select.store(
             granted_features
                 .iter()

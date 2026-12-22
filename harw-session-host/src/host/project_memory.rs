@@ -3,13 +3,16 @@
 //! change, and whether a change may be written at this very moment.
 //!
 //! A connection without the feature never learns that such a project or one of
-//! its chats exists: every gate here answers as if there were none.
+//! its chats exists: every gate here answers as if there were none. The
+//! SessionQuery and Attachments visits have a feature of their own that only
+//! shows them.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use harw_protocol::channel::{ClientChannel, PROJECT_MEMORY_VISITS_V1};
 use harw_protocol::methods::{
     METHOD_PROJECT_CREATE, METHOD_PROJECT_MEMORY_DELETE, METHOD_PROJECT_MEMORY_RELINK,
     METHOD_PROJECT_MEMORY_UPDATE,
@@ -20,7 +23,7 @@ use harw_protocol::project_memory::{
     ProjectMemoryDeleteParams, ProjectMemoryRelinkParams, ProjectMemorySourcesResult,
     ProjectMemoryTarget, ProjectMemoryUpdateParams, ProjectMemoryView,
 };
-use harw_protocol::session_wire::{PageParams, ProjectsParams};
+use harw_protocol::session_wire::{PageParams, ProjectsParams, features};
 use harw_protocol::{
     ClientCaps, FrameEnvelope, HostedState, PortError, SessionEvent, SessionFrame,
 };
@@ -353,9 +356,10 @@ impl HostInner {
 }
 
 impl HostConnection {
-    /// Whether hello may grant the feature. Takes the caps as a parameter
-    /// because hello holds the `granted` lock while it filters the features.
-    pub(super) fn project_memory_available(&self, caps: ClientCaps, wire_minor: u32) -> bool {
+    /// Whether the caller owns the projects of a shared profile. Takes the caps
+    /// as a parameter because hello holds the `granted` lock while it filters
+    /// the features.
+    fn project_memory_owner(&self, caps: ClientCaps, wire_minor: u32) -> bool {
         let identity = &self.identity;
         let managed_status = self
             .direct_owner_status
@@ -364,8 +368,6 @@ impl HostConnection {
         wire_minor >= PROJECT_MEMORY_WIRE_MINOR
             && caps.observe
             && caps.steer
-            && self.ordinary_presence
-            && self.client_domain.is_none()
             && !managed_status
             && identity.principal.kind() == PrincipalKind::Human
             && identity.principal.tier() == PermissionTier::Owner
@@ -379,6 +381,48 @@ impl HostConnection {
                 })
     }
 
+    /// Whether hello may grant the managing feature. Never on a client-domain
+    /// visit. The caps are a parameter as in [`Self::project_memory_owner`].
+    pub(super) fn project_memory_available(&self, caps: ClientCaps, wire_minor: u32) -> bool {
+        self.ordinary_presence
+            && self.client_domain.is_none()
+            && self.project_memory_owner(caps, wire_minor)
+    }
+
+    /// Whether hello may grant reading on the two visits, or announce it on an
+    /// ordinary connection that also `requested` the managing feature.
+    pub(super) fn project_memory_visits_available(
+        &self,
+        caps: ClientCaps,
+        wire_minor: u32,
+        requested: &[String],
+    ) -> bool {
+        let place = match &self.client_domain {
+            Some(visit) => matches!(
+                visit.channel,
+                ClientChannel::SessionQuery | ClientChannel::Attachments
+            ),
+            None => {
+                self.ordinary_presence
+                    && requested
+                        .iter()
+                        .any(|name| name == features::PROJECT_MEMORY_V1)
+            }
+        };
+        place && self.project_memory_owner(caps, wire_minor)
+    }
+
+    /// Whether the features `granted` at hello show isolated projects on this
+    /// connection. The announcement alone shows nothing.
+    pub(super) fn project_memory_negotiated(&self, granted: &[String]) -> bool {
+        let shown_by = if self.client_domain.is_some() {
+            PROJECT_MEMORY_VISITS_V1
+        } else {
+            features::PROJECT_MEMORY_V1
+        };
+        granted.iter().any(|name| name == shown_by)
+    }
+
     /// Records the outcome of hello. Losing the feature ends open confirmations.
     pub(super) fn set_project_memory(&self, granted: bool) {
         self.project_memory
@@ -389,10 +433,13 @@ impl HostConnection {
         }
     }
 
+    /// Whether isolated projects are visible here. On a client-domain visit this
+    /// means reading only.
     pub(super) fn project_memory_granted(&self) -> bool {
         self.project_memory.granted.load(Ordering::Acquire)
     }
 
+    /// Admits the six requests. A client-domain visit is always refused.
     fn admit_project_memory(&self) -> Result<(), HostError> {
         let caps = self.granted()?;
         if !self.project_memory_granted()
@@ -790,22 +837,23 @@ mod tests {
 
     use harw_protocol::approvals::ApprovalKind;
     use harw_protocol::project_memory::{
-        ProjectId, ProjectMemoryChoice, ProjectMemorySettings, ProjectMemoryState,
+        ProjectFolderDecision, ProjectId, ProjectMemoryChoice, ProjectMemorySettings,
+        ProjectMemoryState,
     };
     use harw_protocol::session_wire::{
         AgentsListParams, ApprovalRespondParams, ArchiveParams, AttachParams, AutoTitleSession,
         CreateInParams, CreateParams, Cursor, FileBeginParams, ForkFrom, HelloParams,
-        HistoryParams, InterruptParams, MediaGetParams, RenameParams, SESSION_WIRE_MINOR,
-        SessionMediaModeV1, SessionMediaPreviewV1, SessionMediaSourceV1, SetModelParams,
-        SetProjectParams, StreamProfile, SubmitParams, features,
+        HistoryParams, InterruptParams, MediaGetParams, ProjectSummary, RenameParams,
+        SESSION_WIRE_MINOR, SessionMediaModeV1, SessionMediaPreviewV1, SessionMediaSourceV1,
+        SetModelParams, SetProjectParams, StreamProfile, SubmitParams,
     };
     use harw_protocol::{
         ApprovalRequest, GatewayPort as _, ImageFormat, MediaRef, SessionPort as _,
     };
     use harw_session_store::{RecordKind, TranscriptRecord};
     use harw_types::{
-        ApprovalId, ContentDigest, ItemId, ReviewDecision, RiskLevel, TenantId, ThreadRef, TurnId,
-        WorkId,
+        ApprovalId, AuthStrength, ContentDigest, DeviceId, ItemId, NodeId, ReviewDecision,
+        RiskLevel, TenantId, ThreadRef, TrustZone, TurnId, WorkId,
     };
 
     use super::*;
@@ -909,6 +957,16 @@ mod tests {
 
     fn part() -> TestResult<harw_session_store::PartId> {
         Ok(harw_session_store::PartId::parse(&"2".repeat(64))?)
+    }
+
+    fn badge() -> ProjectMemoryBadge {
+        ProjectMemoryBadge {
+            state: ProjectMemoryState::Isolated,
+            project_id: None,
+            part_id: None,
+            settings: None,
+            learned_in: None,
+        }
     }
 
     fn view(revision: u64) -> Result<ProjectMemoryView, HostError> {
@@ -1041,6 +1099,20 @@ mod tests {
         fn project_memory(&self) -> Option<&dyn ProjectMemoryAuthority> {
             (!self.plain.load(Ordering::SeqCst)).then_some(self as &dyn ProjectMemoryAuthority)
         }
+        fn projects_with_isolated(&self, _: &ProjectsParams) -> Result<ProjectPage, HostError> {
+            Ok(ProjectPage {
+                projects: vec![ProjectSummary {
+                    project_key: KEY.into(),
+                    label: "Garden".into(),
+                    path_hint: None,
+                    session_count: 1,
+                    last_activity: jiff::Timestamp::now(),
+                    active_count: 0,
+                    memory: Some(badge()),
+                }],
+                next_cursor: None,
+            })
+        }
         fn page_with_isolated(&self, _: &PageParams) -> Result<ProfilePage, HostError> {
             let rows = self
                 .rows
@@ -1090,13 +1162,7 @@ mod tests {
             if self.locked.load(Ordering::SeqCst) {
                 return Ok(None);
             }
-            Ok(Some(ProjectMemoryBadge {
-                state: ProjectMemoryState::Isolated,
-                project_id: None,
-                part_id: None,
-                settings: None,
-                learned_in: None,
-            }))
+            Ok(Some(badge()))
         }
     }
 
@@ -1192,6 +1258,54 @@ mod tests {
             Ok(offered)
         }
 
+        /// The features that a hello on an ordinary connection gets of `names`.
+        async fn announced(
+            &self,
+            identity: ClientIdentity,
+            names: &[&str],
+        ) -> TestResult<Vec<String>> {
+            let connection = self.host.connect(identity)?;
+            let ack = connection
+                .hello(HelloParams {
+                    client_label: "project memory test".into(),
+                    wire_minor: SESSION_WIRE_MINOR,
+                    features: names.iter().map(|name| (*name).to_owned()).collect(),
+                    requested_caps: None,
+                })
+                .await?;
+            // The announcement alone shows nothing here.
+            assert_eq!(
+                connection.project_memory_granted(),
+                ack.features
+                    .iter()
+                    .any(|name| name == features::PROJECT_MEMORY_V1)
+            );
+            Ok(ack.features)
+        }
+
+        /// A visit after its hello, and the features it got of `names`.
+        async fn visit(
+            &self,
+            channel: ClientChannel,
+            identity: ClientIdentity,
+            names: &[&str],
+        ) -> TestResult<(HostConnection, Vec<String>)> {
+            let mut visit =
+                self.host
+                    .connect_client_domain(identity, channel, Arc::new(|write| write()))?;
+            visit.bind_transport_admission(Arc::new(|| true));
+            visit.bind_client_domain_carrier(Arc::new(|write| write()));
+            let ack = visit
+                .hello(HelloParams {
+                    client_label: "project memory test".into(),
+                    wire_minor: SESSION_WIRE_MINOR,
+                    features: names.iter().map(|name| (*name).to_owned()).collect(),
+                    requested_caps: Some(channel.domain_caps()),
+                })
+                .await?;
+            Ok((visit, ack.features))
+        }
+
         /// A hosted chat that `owner` started in the isolated project.
         async fn bound_chat(&self, owner: &HostConnection) -> TestResult<SessionId> {
             let id = owner
@@ -1233,6 +1347,18 @@ mod tests {
         fn writes(&self) -> usize {
             self.index.writes.load(Ordering::SeqCst)
         }
+    }
+
+    /// The same person on an enrolled phone, as a visit over Onion sees them.
+    fn on_phone(identity: ClientIdentity) -> TestResult<ClientIdentity> {
+        Ok(ClientIdentity {
+            zone: TrustZone::Remote,
+            strength: AuthStrength::MutualTls,
+            device: Some(DeviceId::try_from_str("phone")?),
+            authenticated_node: Some(NodeId::try_from_str("phone-node")?),
+            authenticated_key_fingerprint: Some([11; 32]),
+            ..identity
+        })
     }
 
     fn update(read_general: bool) -> TestResult<ProjectMemoryUpdateParams> {
@@ -2029,6 +2155,162 @@ mod tests {
         }
         // Still no ordinary chat.
         assert_eq!(session_part(root, &deleted)?, Some(part()?));
+        Ok(())
+    }
+
+    const QUERY: [&str; 2] = [features::PROJECTS, PROJECT_MEMORY_VISITS_V1];
+    const FILES: [&str; 2] = [features::SESSION_FILES_V1, PROJECT_MEMORY_VISITS_V1];
+
+    #[tokio::test]
+    async fn the_query_visit_of_the_owner_shows_projects_chats_and_history() -> TestResult {
+        let fx = fixture(ShareMode::Continue)?;
+        let id = fx.bound_chat(&fx.granted().await?).await?;
+        let query = ClientChannel::SessionQuery;
+        let phone = on_phone(fx.owner())?;
+
+        let (visit, names) = fx.visit(query, phone.clone(), &QUERY).await?;
+        assert_eq!(names, QUERY);
+        let projects = visit.projects(ProjectsParams::default()).await?.projects;
+        let [project] = projects.as_slice() else {
+            return Err("expected exactly the isolated project".into());
+        };
+        assert_eq!(project.project_key, KEY);
+        assert!(project.memory.is_some());
+        let page = visit.page(PageParams::default()).await?;
+        let [row] = page.sessions.as_slice() else {
+            return Err("expected exactly the bound chat".into());
+        };
+        assert_eq!(row.session_id, id);
+        assert!(row.memory.is_some());
+        visit.history(history_of(&id)).await?;
+
+        // An older phone gets exactly what it asks for and sees nothing new.
+        let (older, names) = fx.visit(query, phone, &[features::PROJECTS]).await?;
+        assert_eq!(names, [features::PROJECTS]);
+        let projects = older.projects(ProjectsParams::default()).await?.projects;
+        assert!(projects.is_empty());
+        assert!(older.page(PageParams::default()).await?.sessions.is_empty());
+        not_found("history", older.history(history_of(&id)).await);
+
+        fx.index.locked.store(true, Ordering::SeqCst);
+        not_found("locked history", visit.history(history_of(&id)).await);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_attachment_visit_needs_the_name_for_a_bound_chat() -> TestResult {
+        let fx = fixture(ShareMode::Continue)?;
+        let id = fx.bound_chat(&fx.granted().await?).await?;
+        let files = ClientChannel::Attachments;
+        let phone = on_phone(fx.owner())?;
+
+        let (visit, names) = fx.visit(files, phone.clone(), &FILES).await?;
+        assert_eq!(names, FILES);
+        assert_eq!(visit.file_begin(file_for(&id)).await?.offset, 0);
+
+        let (older, names) = fx.visit(files, phone, &FILES[..1]).await?;
+        assert_eq!(names, FILES[..1]);
+        not_found("file_begin", older.file_begin(file_for(&id)).await);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn no_visit_manages_a_project() -> TestResult {
+        let fx = fixture(ShareMode::Continue)?;
+        let target = ProjectMemoryTarget {
+            project_key: KEY.into(),
+            instance_id: None,
+        };
+        let create = ProjectCreateParams {
+            request_id: "r-1".into(),
+            name: "Garden".into(),
+            memory: ProjectMemoryChoice::Isolated,
+            read_general: false,
+            read_projects: false,
+            released: false,
+            instance_id: None,
+            confirmation: None,
+        };
+        let relink = ProjectMemoryRelinkParams {
+            project_key: KEY.into(),
+            project_id: ProjectId::parse(&"1".repeat(32))?,
+            expected_revision: 1,
+            decision: ProjectFolderDecision::Moved,
+            confirmation: None,
+        };
+        for (channel, names) in [
+            (ClientChannel::SessionQuery, QUERY),
+            (ClientChannel::Attachments, FILES),
+        ] {
+            let (visit, _) = fx.visit(channel, on_phone(fx.owner())?, &names).await?;
+            assert!(visit.project_memory_granted());
+            for refusal in [
+                visit.run_project_create(create.clone()).await.err(),
+                visit.run_project_memory(target.clone()).await.err(),
+                visit.run_project_memory_sources(target.clone()).await.err(),
+                visit.run_project_memory_update(update(true)?).await.err(),
+                visit.run_project_memory_relink(relink.clone()).await.err(),
+                visit.run_project_memory_delete(deletion(true)?).await.err(),
+            ] {
+                assert_eq!(refusal, Some(PortError::Denied(DENIED_FEATURE.into())));
+            }
+        }
+        assert_eq!(fx.writes(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_connection_announces_the_visits_only_to_a_manager() -> TestResult {
+        let fx = fixture(ShareMode::Continue)?;
+        let both = [features::PROJECT_MEMORY_V1, PROJECT_MEMORY_VISITS_V1];
+        assert_eq!(fx.announced(fx.owner(), &both).await?, both);
+        assert_eq!(fx.announced(fx.owner(), &both[..1]).await?, both[..1]);
+        assert!(fx.announced(fx.owner(), &both[1..]).await?.is_empty());
+        let maintainer = scoped(2, PermissionTier::Maintainer, &fx.tenant);
+        assert!(fx.announced(maintainer, &both).await?.is_empty());
+
+        fx.index.plain.store(true, Ordering::SeqCst);
+        assert!(fx.announced(fx.owner(), &both).await?.is_empty());
+        let read_only = fixture(ShareMode::Read)?;
+        let names = read_only.announced(read_only.owner(), &both).await?;
+        assert!(names.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_the_owner_reads_and_only_on_the_two_visits() -> TestResult {
+        let fx = fixture(ShareMode::Continue)?;
+        let minor = PROJECT_MEMORY_WIRE_MINOR;
+        let open = |fx: &Fixture, identity, channel| {
+            fx.host
+                .connect_client_domain(identity, channel, Arc::new(|write| write()))
+        };
+        let (query, files) = (ClientChannel::SessionQuery, ClientChannel::Attachments);
+        let caps = query.domain_caps();
+        for channel in harw_protocol::channel::CLIENT_DOMAINS {
+            let visit = open(&fx, on_phone(fx.owner())?, channel)?;
+            assert_eq!(
+                visit.project_memory_visits_available(caps, minor, &[]),
+                channel == query || channel == files
+            );
+            // Asking for the managing feature changes nothing on a visit.
+            assert!(!visit.project_memory_available(caps, minor));
+            let managing = [features::PROJECT_MEMORY_V1.to_owned()];
+            assert!(!visit.project_memory_negotiated(&managing));
+        }
+
+        let mut visit = open(&fx, on_phone(fx.owner())?, query)?;
+        assert!(!visit.project_memory_visits_available(ClientCaps::OBSERVE, minor, &[]));
+        assert!(!visit.project_memory_visits_available(caps, minor - 1, &[]));
+        visit.identity.agent = uia(3, &[]).agent;
+        assert!(!visit.project_memory_visits_available(caps, minor, &[]));
+
+        let maintainer = scoped(2, PermissionTier::Maintainer, &fx.tenant);
+        let visit = open(&fx, on_phone(maintainer)?, query)?;
+        assert!(!visit.project_memory_visits_available(caps, minor, &[]));
+        let read_only = fixture(ShareMode::Read)?;
+        let visit = open(&read_only, on_phone(read_only.owner())?, query)?;
+        assert!(!visit.project_memory_visits_available(caps, minor, &[]));
         Ok(())
     }
 }

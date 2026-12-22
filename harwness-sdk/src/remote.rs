@@ -377,6 +377,9 @@ impl RemoteBuilder {
             options
                 .features
                 .push(harw_protocol::session_wire::features::PROJECT_MEMORY_V1.to_owned());
+            options
+                .features
+                .push(harw_protocol::channel::PROJECT_MEMORY_VISITS_V1.to_owned());
         }
         if self.attachments {
             for feature in harw_session_client::attachment_features() {

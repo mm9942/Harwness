@@ -207,6 +207,66 @@ fn closed_visits_never_carry_the_history_feature() {
     assert!(!action.domain_hello(DOMAIN_WIRE_MINOR, ClientCaps::OBSERVE, &names));
 }
 
+/// Reading has its own name, so an older host never meets it unannounced.
+#[test]
+fn project_memory_is_readable_on_two_visits_and_managed_on_none() {
+    use features::*;
+    assert_eq!(PROJECT_MEMORY_VISITS_V1, "project_memory_visits_v1");
+    for channel in CLIENT_DOMAINS {
+        let names = channel.domain_features();
+        assert_eq!(
+            names.contains(&PROJECT_MEMORY_VISITS_V1),
+            matches!(
+                channel,
+                ClientChannel::SessionQuery | ClientChannel::Attachments
+            )
+        );
+        assert!(!names.contains(&PROJECT_MEMORY_V1));
+        for method in PROJECT_MEMORY_METHODS {
+            assert!(!channel.admits_on_visit(method, true));
+            assert!(!channel.admits_on_visit(method, false));
+        }
+    }
+
+    let hello = |channel: ClientChannel, caps, names: &[&str]| {
+        let names: Vec<_> = names.iter().map(|name| (*name).to_owned()).collect();
+        channel.domain_hello(DOMAIN_WIRE_MINOR, caps, &names)
+    };
+    let query = ClientChannel::SessionQuery;
+    let steer = query.domain_caps();
+    let observe = ClientCaps::OBSERVE;
+    assert!(hello(query, steer, &[PROJECTS, PROJECT_MEMORY_VISITS_V1]));
+    assert!(!hello(
+        query,
+        observe,
+        &[PROJECTS, PROJECT_MEMORY_VISITS_V1]
+    ));
+    assert!(!hello(query, steer, &[PROJECTS, PROJECT_MEMORY_V1]));
+    // Peers that do not know the name.
+    assert!(hello(query, observe, &[PROJECTS]));
+    assert!(hello(query, observe, &[]));
+
+    let files = ClientChannel::Attachments;
+    assert!(!hello(files, steer, &[PROJECT_MEMORY_VISITS_V1]));
+    let readable = [SESSION_FILES_V1, PROJECT_MEMORY_VISITS_V1];
+    assert!(hello(files, steer, &readable));
+    assert!(!hello(files, observe, &readable));
+    assert!(hello(files, observe, &[SESSION_FILES_V1]));
+
+    // The name negotiates no method of its own.
+    let ack = |names: &[&str]| HelloAck {
+        wire_minor: DOMAIN_WIRE_MINOR,
+        host_epoch: 1,
+        granted: steer,
+        features: names.iter().map(|name| (*name).to_owned()).collect(),
+    };
+    let alone = ack(&[PROJECT_MEMORY_VISITS_V1]);
+    assert!(!query.negotiated_domain_method(METHOD_SESSION_PROJECTS, &alone));
+    assert!(!files.negotiated_domain_method(METHOD_MEDIA_GET, &alone));
+    assert!(!files.negotiated_domain_method(METHOD_MEDIA_GET, &ack(&readable)));
+    assert!(files.negotiated_domain_method(METHOD_FILE_BEGIN, &ack(&readable)));
+}
+
 #[test]
 fn feature_subsets_never_implicitly_authorize_a_sibling_method() {
     use features::*;

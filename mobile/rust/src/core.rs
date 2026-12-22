@@ -3893,6 +3893,7 @@ fn requested_features() -> Vec<String> {
         features::JOB_FRAMES,
         features::PROJECTS,
         features::PROJECT_MEMORY_V1,
+        harw_protocol::channel::PROJECT_MEMORY_VISITS_V1,
         features::AUTO_TITLE_CAS_V1,
         features::AUTO_TITLE_SEED_V1,
         features::SESSION_DREAM_ROWS_V1,

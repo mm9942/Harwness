@@ -47,6 +47,7 @@ pub fn chat_features() -> Vec<String> {
         features::MANAGE,
         features::EXACT_TURN_INTERRUPT_V1,
         features::PROJECT_MEMORY_V1,
+        harw_protocol::channel::PROJECT_MEMORY_VISITS_V1,
         harw_protocol::device_access::FEATURE,
     ]
     .into_iter()

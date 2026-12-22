@@ -21,6 +21,13 @@ pub const METHOD_JOB_CONTROL: &str = "jobs.control.v1";
 /// own major/minor header is separate from this application negotiation.
 pub const DOMAIN_WIRE_MINOR: u32 = 5;
 
+/// Projects with their own memory are readable on the SessionQuery and
+/// Attachments visits. The ordinary Session grants it together with
+/// `project_memory_v1` to announce this; a client requests it on a visit only
+/// then, so either side can be updated first. It never admits a `project.*`
+/// method.
+pub const PROJECT_MEMORY_VISITS_V1: &str = "project_memory_visits_v1";
+
 pub const CLIENT_DOMAINS: [ClientChannel; 6] = [
     ClientChannel::SessionQuery,
     ClientChannel::Attachments,
@@ -156,8 +163,14 @@ impl ClientChannel {
                 ARCHIVE_RETAINED_REWRITE_V1,
                 SESSION_DREAM_ROWS_V1,
                 SESSION_SYSTEM_ROWS_V1,
+                PROJECT_MEMORY_VISITS_V1,
             ],
-            Self::Attachments => &[SESSION_FILES_V1, SESSION_MEDIA_PREVIEW_V1, MEDIA],
+            Self::Attachments => &[
+                SESSION_FILES_V1,
+                SESSION_MEDIA_PREVIEW_V1,
+                MEDIA,
+                PROJECT_MEMORY_VISITS_V1,
+            ],
             Self::JobControl | Self::JobEvents => &[OVERVIEW],
             Self::Library => &[CLOUD_LIBRARY_V1],
             Self::DodAction => &[
@@ -195,8 +208,13 @@ impl ClientChannel {
             Self::SessionQuery => {
                 (!has(ARCHIVE_CHECKPOINT_V1) || caps.steer)
                     && (!has(ARCHIVE_RETAINED_REWRITE_V1) || has(ARCHIVE_CHECKPOINT_V1))
+                    && (!has(PROJECT_MEMORY_VISITS_V1) || caps.steer)
             }
-            Self::Attachments => !features.is_empty(),
+            // Visibility alone opens no attachment visit.
+            Self::Attachments => {
+                features.iter().any(|name| name != PROJECT_MEMORY_VISITS_V1)
+                    && (!has(PROJECT_MEMORY_VISITS_V1) || caps.steer)
+            }
             Self::JobEvents => has(OVERVIEW),
             Self::JobControl => caps.steer && has(OVERVIEW),
             Self::Library => caps.steer && has(CLOUD_LIBRARY_V1),
