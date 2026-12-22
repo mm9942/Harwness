@@ -237,14 +237,14 @@ private fun MemoryDetails(
         return
     }
     listOf(
-        Triple(Right.Read, R.string.memory_read, row.readRevision),
-        Triple(Right.Inference, R.string.memory_inference, row.inferenceRevision),
-        Triple(Right.Outreach, R.string.memory_outreach, row.outreachRevision),
+        Triple(Right.READ, R.string.memory_read, row.readRevision),
+        Triple(Right.INFERENCE, R.string.memory_inference, row.inferenceRevision),
+        Triple(Right.OUTREACH, R.string.memory_outreach, row.outreachRevision),
     ).forEach { (right, title, revision) ->
         val label = stringResource(title)
         val status = when {
             revision == null -> stringResource(R.string.memory_inactive)
-            right == Right.Inference && !row.inference || right == Right.Outreach && !row.outreach ->
+            right == Right.INFERENCE && !row.inference || right == Right.OUTREACH && !row.outreach ->
                 stringResource(R.string.memory_inactive_revision, revision.toString())
             else -> stringResource(R.string.uia_permission_revision, revision.toString())
         }
