@@ -8,6 +8,8 @@ mod analysis;
 mod assessment;
 mod containment;
 mod custody;
+mod delegation;
+pub(crate) use delegation::{CheckLimits, Checked, Following};
 pub(crate) mod ending;
 mod preferences;
 mod processor;
@@ -43,9 +45,9 @@ use tokio::runtime::Runtime;
 
 use crate::{
     cli::{
-        DodAssignmentTerms, DodAssistantAction as Action, DodAssistantArgs, DodDecisionUse,
-        DodEvidenceAction, DodOccurrence, DodPreferenceAction as Preference, DodReview,
-        DodReviewerAction, DodSeverity, DodSharingAccess, GlobalArgs,
+        DodAssignmentTerms, DodAssistantAction as Action, DodAssistantArgs, DodCheckAction,
+        DodDecisionUse, DodEvidenceAction, DodOccurrence, DodPreferenceAction as Preference,
+        DodReview, DodReviewerAction, DodSeverity, DodSharingAccess, GlobalArgs,
     },
     dod_cmd::{EXIT_OK, EXIT_REFUSED, Outcome},
     personal_uia_grant::Target,
@@ -132,6 +134,9 @@ fn withdrawal(action: &Action) -> bool {
             | Action::Review {
                 action: DodReviewerAction::Revoke { .. }
             }
+            | Action::Checks {
+                action: DodCheckAction::Withdraw(_)
+            }
     )
 }
 
@@ -205,6 +210,9 @@ impl<'a> Session<'a> {
             }
             | Action::Review {
                 action: DodReviewerAction::Show { .. },
+            }
+            | Action::Checks {
+                action: DodCheckAction::Show,
             } => Reach::Stale,
             _ => Reach::Current,
         };
@@ -289,6 +297,7 @@ impl<'a> Session<'a> {
             Action::Evidence { action } => custody::run(self, action),
             Action::Recovery { action } => recovery::run(self, action),
             Action::Review { action } => reviewer::run(self, action),
+            Action::Checks { action } => delegation::run(self, action),
             Action::Incident { id } => {
                 self.locked(|locked| assessment::show_incident(&locked, id))
             }
@@ -612,6 +621,7 @@ fn status(session: &Session<'_>, locked: &Locked<'_>, frame: Option<&Frame>) -> 
         "analysis_job":a.execution.as_ref().map(|execution|
             execution.reconcile(session).unwrap_or_else(|_| json!({"state":"unknown", "automatic_retry":false}))),
         "evidence":custody::summary(locked),
+        "checks":delegation::status(locked),
     });
     if let Some(terms) = &a.terms {
         let unknown = || json!({"state":"unknown"});

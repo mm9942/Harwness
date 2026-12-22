@@ -8530,6 +8530,7 @@ pub use persistent_uia::{
     read_persistent_uia_completed_receipt,
 };
 pub use persistent_uia::{
+    AssistantAttachmentRefused, AssistantAttachmentStore, AssistantAttachmentVault, AssistantDocumentText, AssistantStoredFiles, AssistantTurnFiles,
     AssistantApprovalsProvider, AssistantAttachmentCapabilityProvider,
     AssistantAttachmentPutProvider, AssistantAttachmentReadProvider, AssistantAutomationProvider,
     AssistantCapabilitiesProvider, AssistantChatSettingsProvider, AssistantContactProvider,

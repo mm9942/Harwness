@@ -51,7 +51,7 @@ use std::panic::{self, AssertUnwindSafe};
 /// Platzhaltertext für eine Seite, deren Extraktion paniert ist oder einen
 /// Parse-Fehler geliefert hat, ohne dass das gesamte Dokument abgebrochen
 /// wird.
-const PAGE_UNREADABLE_PLACEHOLDER: &str = "[Seite konnte nicht gelesen werden]";
+pub const PAGE_UNREADABLE_PLACEHOLDER: &str = "[Seite konnte nicht gelesen werden]";
 
 /// Konkreter Reader-Typ: ein `Cursor` über eine eigene Kopie der Eingabe-Bytes
 /// (siehe [`open_document`] — `oxidize_pdf::parser::PdfReader` verlangt

@@ -331,6 +331,14 @@ pub(crate) fn negotiated(ack: &HelloAck, offered: &ConnectOptions) -> bool {
     if offered.features.as_slice() == [harw_protocol::channel::ASSISTANT_TURN_LIVE_FEATURE] {
         return crate::assistant_live::negotiated(ack, offered);
     }
+    // So have the files: the server may offer fewer methods or only reading.
+    if offered
+        .features
+        .first()
+        .is_some_and(|feature| feature == harw_protocol::channel::ASSISTANT_ATTACHMENT_PUT_FEATURE)
+    {
+        return crate::assistant_conversation::attachments_negotiated(ack, offered);
+    }
     let mut legacy_features = None;
     let mut without_observations = None;
     // The optional stop is always the last entry and extends any conversation

@@ -66,10 +66,11 @@ mod test_support;
 
 pub use approval::ApprovalChain;
 pub use assembly::{
-    PersonalContextDisclosure, PersonalTurnAuthority, PersonalTurnCheck, PersonalTurnDisclosure,
-    PersonalTurnFuture, PersonalTurnLease, PersonalTurnMessage, PersonalTurnMeter,
-    PersonalUiaBinding, PersonalUiaComposer, RootSession, RuntimeAssembly, RuntimeAssemblyBuilder,
-    RuntimeNarrowing, RuntimeStores, SessionLifecycleHook, TurnLimits, default_approval_mode,
+    PersonalContextDisclosure, PersonalFileAuthority, PersonalMessageFiles, PersonalTurnAuthority,
+    PersonalTurnCheck, PersonalTurnDisclosure, PersonalTurnFuture, PersonalTurnLease,
+    PersonalTurnMessage, PersonalTurnMeter, PersonalUiaBinding, PersonalUiaComposer, RootSession,
+    RuntimeAssembly, RuntimeAssemblyBuilder, RuntimeNarrowing, RuntimeStores, SessionLifecycleHook,
+    TurnLimits, default_approval_mode,
 };
 pub use assembly::{personal_data, personal_persona, personal_recall, personal_tools};
 // Runde 5, Teil E.

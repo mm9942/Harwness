@@ -87,15 +87,15 @@ pub use host::{
     AssistantLearningProvider, AssistantMemoryProvider, AssistantNotebookDeliveryGuard,
     AssistantNotebookWitness, AssistantOutreachProvider, AssistantPlanningProvider,
     AssistantPresentationProvider, AssistantSchedulingProvider, AssistantSendGate,
-    AssistantSetupProjection, AssistantSetupProvider, AssistantSetupStepsSource, AssistantSubmitHorizon,
-    AssistantSubmitStatus, AssistantTrust, AssistantTurnTarget, AssistantTurnWriter,
-    AssistantWorkDriverOrigin, AssistantWorkDriverStatusProvider, AssistantWorkbenchProjection,
-    AssistantWorkbenchProvider, ClaimedOwnerObservation, CompletedPersonalUiaReceipt,
-    CurrentOwnerPlacement, DirectOwnerPlacementAuthority, FleetTurnAdmission, FleetTurnAuthority,
-    FleetTurnCompletion, FleetTurnCurrent, FleetTurnOwner, HostConfig, HostConnection,
-    MAX_ASSISTANT_HISTORY_MESSAGES, ManagedOwnerStatusPublication, OwnerObservationScope,
-    OwnerObservationStatus, OwnerProcessPin, PersonalUiaReceiptRequest, SessionHost,
-    canonical_persistent_uia_user_message_id, read_persistent_uia_completed_receipt,
+    AssistantSetupProjection, AssistantSetupProvider, AssistantSetupStepsSource,
+    AssistantSubmitHorizon, AssistantSubmitStatus, AssistantTrust, AssistantTurnTarget,
+    AssistantTurnWriter, AssistantWorkDriverOrigin, AssistantWorkDriverStatusProvider,
+    AssistantWorkbenchProjection, AssistantWorkbenchProvider, ClaimedOwnerObservation,
+    CompletedPersonalUiaReceipt, CurrentOwnerPlacement, DirectOwnerPlacementAuthority,
+    FleetTurnAdmission, FleetTurnAuthority, FleetTurnCompletion, FleetTurnCurrent, FleetTurnOwner,
+    HostConfig, HostConnection, MAX_ASSISTANT_HISTORY_MESSAGES, ManagedOwnerStatusPublication,
+    OwnerObservationScope, OwnerObservationStatus, OwnerProcessPin, PersonalUiaReceiptRequest,
+    SessionHost, canonical_persistent_uia_user_message_id, read_persistent_uia_completed_receipt,
 };
 pub use host::{
     AssistantApprovalsProvider, AssistantAutomationProvider, AssistantCapabilitiesProvider,
@@ -109,9 +109,11 @@ pub use host::{
 };
 pub use host::{
     AssistantAttachmentCapabilityProvider, AssistantAttachmentPutProvider,
-    AssistantAttachmentReadProvider, AssistantConversationVisit, AssistantHistoryV2Details,
-    AssistantHistoryV2Provider, AssistantHistoryV2Query, AssistantHistoryV2Read,
-    AssistantSubmitV2Provider, AssistantTurnLiveProvider,
+    AssistantAttachmentReadProvider, AssistantAttachmentRefused, AssistantAttachmentStore,
+    AssistantAttachmentVault, AssistantConversationVisit, AssistantDocumentText,
+    AssistantHistoryV2Details, AssistantHistoryV2Provider, AssistantHistoryV2Query,
+    AssistantHistoryV2Read, AssistantStoredFiles, AssistantSubmitV2Provider, AssistantTurnFiles,
+    AssistantTurnLiveProvider,
 };
 pub use identity::{
     AgentPrincipal, ClientIdentity, ConnectionId, ToolGrant, ToolGrantError, caps_for_tier,

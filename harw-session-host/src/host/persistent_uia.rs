@@ -20,9 +20,11 @@ pub use writer::{
 };
 pub use writer::{
     AssistantAttachmentCapabilityProvider, AssistantAttachmentPutProvider,
-    AssistantAttachmentReadProvider, AssistantConversationVisit, AssistantHistoryV2Details,
-    AssistantHistoryV2Provider, AssistantHistoryV2Query, AssistantHistoryV2Read,
-    AssistantSubmitV2Provider, AssistantTurnLiveProvider,
+    AssistantAttachmentReadProvider, AssistantAttachmentRefused, AssistantAttachmentStore,
+    AssistantAttachmentVault, AssistantConversationVisit, AssistantDocumentText,
+    AssistantHistoryV2Details, AssistantHistoryV2Provider, AssistantHistoryV2Query,
+    AssistantHistoryV2Read, AssistantStoredFiles, AssistantSubmitV2Provider, AssistantTurnFiles,
+    AssistantTurnLiveProvider,
 };
 pub use writer::{
     AssistantDeliveryGuard, AssistantDeliveryScope, AssistantHistoryCursor,
@@ -32,9 +34,9 @@ pub use writer::{
     AssistantInteractionReceipt, AssistantLearningProvider, AssistantMemoryProvider,
     AssistantNotebookDeliveryGuard, AssistantNotebookWitness, AssistantOutreachProvider,
     AssistantPlanningProvider, AssistantSchedulingProvider, AssistantSendGate,
-    AssistantSetupProjection, AssistantSetupProvider, AssistantSetupStepsSource, AssistantSubmitHorizon,
-    AssistantSubmitStatus, AssistantTurnTarget, AssistantTurnWriter, AssistantWorkbenchProjection,
-    AssistantWorkbenchProvider, MAX_ASSISTANT_HISTORY_MESSAGES,
+    AssistantSetupProjection, AssistantSetupProvider, AssistantSetupStepsSource,
+    AssistantSubmitHorizon, AssistantSubmitStatus, AssistantTurnTarget, AssistantTurnWriter,
+    AssistantWorkbenchProjection, AssistantWorkbenchProvider, MAX_ASSISTANT_HISTORY_MESSAGES,
     canonical_persistent_uia_user_message_id,
 };
 pub use writer::{

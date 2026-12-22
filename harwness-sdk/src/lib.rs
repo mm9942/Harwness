@@ -148,6 +148,7 @@ pub use assistant_conversation::{
 pub use assistant_cycle_start::AssistantCycleConfirmation;
 #[cfg(feature = "onion")]
 pub use assistant_history::{
+    AssistantFiles, AssistantRecordedFile, AssistantUpload, AssistantUploadFile, AssistantUploadStep,
     AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryObservation,
     AssistantHistoryPage, AssistantHistoryPageWithParts, AssistantHistoryPart,
     AssistantHistoryPartCursor, AssistantHistoryReader, AssistantHistoryRole,
@@ -232,7 +233,7 @@ pub use harw_protocol::uia::{
     AssistantApprovalDecision, AssistantApprovalEffect, AssistantApprovalKind,
     AssistantApprovalLocalReason, AssistantApprovalNotice, AssistantApprovalRow,
     AssistantApprovalState, AssistantApprovalsAction, AssistantApprovalsReply,
-    AssistantApprovalsRequest, AssistantApprovalsResult, AssistantAttachmentId,
+    AssistantApprovalsRequest, AssistantApprovalsResult, AssistantAttachmentCapabilityReply, AssistantAttachmentMedia, AssistantAttachmentSupport, AssistantAttachmentId,
     AssistantAttachmentInfo, AssistantAttachmentMissing, AssistantAttachmentRef,
     AssistantAttachmentRefusal, AssistantAutomationAccess, AssistantAutomationAction,
     AssistantAutomationChange, AssistantAutomationEdit, AssistantAutomationKind,

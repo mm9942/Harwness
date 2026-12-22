@@ -2,6 +2,7 @@
 
 mod activity;
 mod assigned;
+mod attachments;
 mod events;
 mod follow;
 mod live;
@@ -396,6 +397,21 @@ fn mount_with_key(
         }
         if host.install_persistent_uia_submit_v2(conversation).is_err() {
             tracing::warn!("Personal UIA second submit version could not be mounted");
+        }
+        let files = Arc::new(attachments::Files {
+            routes: Arc::clone(&submissions),
+        });
+        if host
+            .install_persistent_uia_attachment_put(files.clone())
+            .is_err()
+            || host
+                .install_persistent_uia_attachment_read(files.clone())
+                .is_err()
+            || host
+                .install_persistent_uia_attachment_capability(files)
+                .is_err()
+        {
+            tracing::warn!("Personal UIA files could not be mounted");
         }
     }
     let follow = if history_available {
@@ -1137,7 +1153,13 @@ impl LocalVisit<'_> {
         config_revision: NonZeroU64,
         before: Option<AssistantHistoryCursor>,
         limit: NonZeroU16,
-    ) -> Result<(harw_session_host::AssistantHistoryPage, AssistantDeliveryGuard), Stop> {
+    ) -> Result<
+        (
+            harw_session_host::AssistantHistoryPage,
+            AssistantDeliveryGuard,
+        ),
+        Stop,
+    > {
         let read = self
             .connection
             .persistent_uia_history_v2(AssistantHistoryV2Query {
@@ -1483,8 +1505,7 @@ impl LocalConversation {
     ) -> Result<Self, HostError> {
         let remote_dir = target.remote_dir();
         let record = target.record();
-        let registry =
-            Arc::new(Registry::open(remote_dir.to_owned()).map_err(HostError::Storage)?);
+        let registry = Arc::new(Registry::open(remote_dir.to_owned()).map_err(HostError::Storage)?);
         let host = Arc::new(SessionHost::open(
             HostConfig::new(remote_dir.join("host")),
             Arc::new(NoOrdinaryTurns),
@@ -1587,6 +1608,8 @@ struct Slot {
     instance_state: Arc<File>,
     // Kept when a model route is replaced, so queued messages stay in order.
     live: Arc<live::Conversation>,
+    // Outlives a change of the model route. `None` when it could not be opened.
+    files: Option<Arc<harw_session_host::AssistantAttachmentStore>>,
 }
 
 struct FleetSubmissions {
@@ -1606,10 +1629,17 @@ impl FleetSubmissions {
             .iter()
             .filter(|_| history)
             .map(|entry| {
+                // A broken file store must not stop the text conversation.
+                let files = attachments::open(&entry.instance, &entry.instance_state)
+                    .inspect_err(|_| {
+                        tracing::warn!("Files of a personal UIA could not be opened");
+                    })
+                    .ok();
                 let slot = Slot {
                     publication: std::sync::RwLock::default(),
                     instance_state: Arc::clone(&entry.instance_state),
                     live: Arc::new(live::Conversation::new()?),
+                    files,
                 };
                 Ok((entry.instance.clone(), Arc::new(slot)))
             })
@@ -1623,6 +1653,13 @@ impl FleetSubmissions {
 
     fn conversation(&self, instance: &AssistantInstanceRef) -> Option<Arc<live::Conversation>> {
         Some(Arc::clone(&self.slots.get(instance)?.live))
+    }
+
+    fn files(
+        &self,
+        instance: &AssistantInstanceRef,
+    ) -> Option<Arc<harw_session_host::AssistantAttachmentStore>> {
+        self.slots.get(instance)?.files.clone()
     }
 
     fn cycle_mount(
@@ -1670,7 +1707,7 @@ impl FleetSubmissions {
         let slot = self.slots.get(instance).ok_or(HostError::Revoked)?;
         let previous = std::mem::replace(
             &mut *slot.publication.write().map_err(|_| HostError::Revoked)?,
-            next.map(Arc::new),
+            next.map(|next| Arc::new(next.with_files(slot.files.clone()))),
         );
         drop(previous);
         Ok(())
@@ -2220,10 +2257,7 @@ mod local_tests {
         newest(&wire).await?;
         gateway.access.withdraw()?;
         let status = ask(&wire, &LocalRequest::Status {}).await?;
-        assert!(matches!(
-            status,
-            LocalReply::Refused { code: Refusal::Off }
-        ));
+        assert!(matches!(status, LocalReply::Refused { code: Refusal::Off }));
 
         gateway.access.allow()?;
         let wire = gateway.visit().await?;

@@ -43,8 +43,8 @@ pub(super) struct Proposal {
     pub(super) target: Identity,
     pub(super) scope: GrantScope,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    expires_at: Option<Timestamp>,
-    valid_until: Timestamp,
+    pub(super) expires_at: Option<Timestamp>,
+    pub(super) valid_until: Timestamp,
 }
 
 impl Proposal {

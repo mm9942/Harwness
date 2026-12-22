@@ -993,6 +993,7 @@ impl MountedRollover {
     );
 
     assistant_connect!(connect_assistant_live, AssistantLiveConnection);
+    assistant_connect!(connect_assistant_attachments, AssistantAttachmentConnection);
 
     /// Open a unique OBSERVE-only visit for one Persona revision read
     /// on the current publication of this signed Client enrollment.

@@ -18,15 +18,14 @@ use harw_core::{
 use harw_protocol::{
     PortError, PortFuture,
     uia::{
-        AssistantAttachmentRefusal, AssistantCapability, AssistantEffectiveTurn,
-        AssistantInstanceKey, AssistantLiveAction, AssistantLiveCursor, AssistantLiveEnd,
-        AssistantLiveEvent, AssistantLiveFrame, AssistantLiveReply, AssistantLiveRequest,
-        AssistantLiveResult, AssistantLiveStreamId, AssistantProviderError, AssistantQueueChoice,
-        AssistantQueuedMessage, AssistantStopOutcome, AssistantSubmitOutcome,
-        AssistantSubmitV2Outcome, AssistantSubmitV2Request, AssistantTurnPurpose,
-        AssistantTurnRestriction, AssistantWithdrawOutcome, MAX_ASSISTANT_LIVE_BATCH_EVENTS,
-        MAX_ASSISTANT_LIVE_BATCH_TEXT_BYTES, MAX_ASSISTANT_LIVE_BUFFER_BYTES,
-        MAX_ASSISTANT_LIVE_DELTA_BYTES, MAX_ASSISTANT_LIVE_QUEUE,
+        AssistantCapability, AssistantEffectiveTurn, AssistantInstanceKey, AssistantLiveAction,
+        AssistantLiveCursor, AssistantLiveEnd, AssistantLiveEvent, AssistantLiveFrame,
+        AssistantLiveReply, AssistantLiveRequest, AssistantLiveResult, AssistantLiveStreamId,
+        AssistantProviderError, AssistantQueueChoice, AssistantQueuedMessage, AssistantStopOutcome,
+        AssistantSubmitOutcome, AssistantSubmitV2Outcome, AssistantSubmitV2Request,
+        AssistantTurnPurpose, AssistantTurnRestriction, AssistantWithdrawOutcome,
+        MAX_ASSISTANT_LIVE_BATCH_EVENTS, MAX_ASSISTANT_LIVE_BATCH_TEXT_BYTES,
+        MAX_ASSISTANT_LIVE_BUFFER_BYTES, MAX_ASSISTANT_LIVE_DELTA_BYTES, MAX_ASSISTANT_LIVE_QUEUE,
     },
 };
 use harw_session_host::{
@@ -1114,12 +1113,24 @@ impl AssistantHistoryV2Provider for Provider {
                 })
                 .await?;
             // The transcript does not record the purposes of a turn, so they
-            // stay unknown. Its writer refuses files, so there are none.
-            let details = page
-                .messages
-                .iter()
-                .map(|_| AssistantHistoryV2Details::default())
-                .collect();
+            // stay unknown.
+            let details = match self.routes.files(&page.instance) {
+                Some(store) => {
+                    store
+                        .details(
+                            page.messages
+                                .iter()
+                                .map(|message| message.id.clone())
+                                .collect(),
+                        )
+                        .await?
+                }
+                None => page
+                    .messages
+                    .iter()
+                    .map(|_| AssistantHistoryV2Details::default())
+                    .collect(),
+            };
             Ok(AssistantHistoryV2Read { page, details })
         })
     }
@@ -1141,11 +1152,20 @@ impl AssistantSubmitV2Provider for Provider {
             if instance.key.instance_id != request.instance_id {
                 return Err(PortError::Revoked);
             }
+            // An early answer. The model at the start of the turn decides again.
             if !request.attachments.is_empty() {
-                return Ok(AssistantSubmitV2Outcome::AttachmentRefused {
-                    attachment: None,
-                    reason: AssistantAttachmentRefusal::Unavailable,
-                });
+                let Some(selected) = self.routes.get(&instance) else {
+                    return Ok(AssistantSubmitV2Outcome::RefreshRequired);
+                };
+                if let Err(refused) = selected
+                    .check_files(&connection, &request.attachments)
+                    .await?
+                {
+                    return Ok(AssistantSubmitV2Outcome::AttachmentRefused {
+                        attachment: refused.attachment,
+                        reason: refused.reason,
+                    });
+                }
             }
             let admission = connection
                 .admit_persistent_uia(request.instance_id, AssistantCapability::SendMessage)
@@ -1184,6 +1204,23 @@ impl AssistantSubmitV2Provider for Provider {
             let Some(submission) = self.routes.get(&instance) else {
                 return Ok(AssistantSubmitV2Outcome::RefreshRequired);
             };
+            let files = match submission
+                .open_files(
+                    &connection,
+                    &admission,
+                    &request.request_id,
+                    &request.attachments,
+                )
+                .await?
+            {
+                Ok(files) => files,
+                Err(refused) => {
+                    return Ok(AssistantSubmitV2Outcome::AttachmentRefused {
+                        attachment: refused.attachment,
+                        reason: refused.reason,
+                    });
+                }
+            };
             // Read here, so a queued message uses the settings at its start.
             let defaults = submission.turn_defaults().await?;
             let purpose = selected_purpose(&request.text, &request.purposes, defaults.purpose)
@@ -1208,8 +1245,10 @@ impl AssistantSubmitV2Provider for Provider {
                 purpose,
                 context,
             };
-            let end = submission
-                .compose(connection, admission, horizon, turn, message, cancel)
+            let end =
+                Box::pin(submission.compose_with_files(
+                    connection, admission, horizon, turn, message, files, cancel,
+                ))
                 .await?;
             Ok(match end {
                 TurnEnd::Committed {

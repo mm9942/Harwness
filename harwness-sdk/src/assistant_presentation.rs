@@ -359,6 +359,63 @@ impl AssistantPresentationClient {
         )))
     }
 
+    /// Open the files of the selected conversation. `None` means this server
+    /// offers no files to this device. Text messages keep working then.
+    ///
+    /// # Errors
+    /// Refuses stale epochs, foreign selections and any other connection failure.
+    pub async fn open_files<'selection>(
+        &self,
+        selection: &'selection PersonalUiaSelection,
+    ) -> crate::Result<Option<crate::AssistantFiles<'selection>>> {
+        use harw_session_remote::{AssistantAttachmentConnection, rollover::RolloverError};
+
+        let selected = selection
+            .presentation()
+            .ok_or_else(|| SdkError::invalid("assistant", "no selected Assistant"))?;
+        self.validate_target(&selected.instance)?;
+        let cancellation = ConnectCancellation::new();
+        let stop = cancellation.clone().drop_guard();
+        let channel = match &self.managed {
+            Some(owner) => {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(240);
+                match Box::pin(owner.connect_assistant_attachments(deadline, &cancellation)).await {
+                    Ok(channel) => channel,
+                    Err(RolloverError::Connect(failure))
+                        if AssistantAttachmentConnection::is_unavailable(&failure) =>
+                    {
+                        return Ok(None);
+                    }
+                    Err(failure) => return Err(SdkError::from_rollover(failure)),
+                }
+            }
+            None => {
+                let connector = self.context.onion_connector().await?;
+                match Box::pin(
+                    connector.connect_assistant_attachments(&self.profile.0, &cancellation),
+                )
+                .await
+                {
+                    Ok(channel) => channel,
+                    Err(failure) if AssistantAttachmentConnection::is_unavailable(&failure) => {
+                        return Ok(None);
+                    }
+                    Err(failure) => return Err(RemoteConnectError::from_remote(failure).into()),
+                }
+            }
+        };
+        if channel.coordinator_epoch() != selected.instance.coordinator.epoch.get() {
+            return Err(SdkError::RemoteCall(
+                RemoteCallErrorKind::AssistantCoordinatorChanged,
+            ));
+        }
+        Ok(Some(crate::AssistantFiles::new(
+            channel,
+            selected,
+            stop.disarm(),
+        )))
+    }
+
     /// Fetch one owner-reviewed cycle offer for an original completed receipt
     /// on the current selection. This opens a dedicated Assistant visit and
     /// requests a preview only. A server without this feature is unavailable.

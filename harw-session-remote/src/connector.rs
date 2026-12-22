@@ -984,6 +984,7 @@ impl OnionConnector {
     );
 
     assistant_connect!(connect_assistant_live, AssistantLiveConnection);
+    assistant_connect!(connect_assistant_attachments, AssistantAttachmentConnection);
 
     /// Open a dedicated OBSERVE-only visit for one selected Persona revision.
     pub async fn connect_assistant_persona_revision(
@@ -2305,6 +2306,10 @@ assistant_connect_over!(
 );
 
 assistant_connect_over!(connect_assistant_live_over, AssistantLiveConnection);
+assistant_connect_over!(
+    connect_assistant_attachments_over,
+    AssistantAttachmentConnection
+);
 
 /// Authenticate a platform's sealed stream for one Persona revision read.
 #[cfg(feature = "onion-files")]

@@ -29,8 +29,8 @@ use serde_json::{Value, json};
 use crate::cli::DodDecisionUse;
 
 use super::{
-    Action, Frame, Result, commit, containment, denied, digest, processor, recovery, reflection,
-    show_end,
+    Action, Frame, Result, commit, containment, delegation, denied, digest, processor, recovery,
+    reflection, show_end,
     state::{Assignment, Locked, MAX_DECISIONS, now},
 };
 
@@ -641,13 +641,15 @@ pub(super) fn named(locked: &Locked<'_>, id: &str) -> Result<IncidentRecord> {
 /// One stored record with its derived phases and its plan. Reads only.
 pub(super) fn show_incident(locked: &Locked<'_>, id: &str) -> Result<Value> {
     let record = named(locked, id)?;
-    Ok(json!({
+    let mut view = json!({
         "state":"recorded", "incident":record.view(now()),
         "recovery":recovery::view(locked, Some(&record)),
         "containment_plan":record.containment_plan.as_ref()
             .map(|plan| containment::view(plan, record.facts, now())),
         "defense_authority":false,
-    }))
+    });
+    delegation::attach(&mut view, locked, Some(&record));
+    Ok(view)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
@@ -798,6 +800,8 @@ pub(super) fn present(
         if let Ok(incident) = &observed {
             super::preferences::suggest(&mut result, locked, a, incident.record());
         }
+        let record = observed.as_ref().ok().map(OwnedIncident::record);
+        delegation::attach(&mut result, locked, record);
         result["incident"] = observed.map_or_else(
             |_| json!({"state":"unknown"}),
             |incident| {
@@ -887,6 +891,7 @@ pub(super) fn present(
             view
         });
         super::preferences::suggest(&mut result, locked, a, incident.record());
+        delegation::attach(&mut result, locked, Some(incident.record()));
         result["incident"] = json!(incident.record().view(now()));
         return Ok(result);
     }
@@ -905,6 +910,8 @@ pub(super) fn present(
     if let Ok(incident) = &observed {
         super::preferences::suggest(&mut result, locked, a, incident.record());
     }
+    let record = observed.as_ref().ok().map(OwnedIncident::record);
+    delegation::attach(&mut result, locked, record);
     result["incident"] = observed.map_or_else(
         |_| json!({"state":"unknown"}),
         |incident| json!(incident.record().view(now())),

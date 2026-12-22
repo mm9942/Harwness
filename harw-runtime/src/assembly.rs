@@ -131,7 +131,7 @@ pub use personal_uia::persona as personal_persona;
 pub use personal_uia::recall as personal_recall;
 pub use personal_uia::tools as personal_tools;
 pub use personal_uia::{
-    PersonalContextDisclosure, PersonalTurnAuthority, PersonalTurnCheck, PersonalTurnDisclosure,
+    PersonalContextDisclosure, PersonalFileAuthority, PersonalMessageFiles, PersonalTurnAuthority, PersonalTurnCheck, PersonalTurnDisclosure,
     PersonalTurnFuture, PersonalTurnLease, PersonalTurnMessage, PersonalTurnMeter,
     PersonalUiaBinding, PersonalUiaComposer,
 };

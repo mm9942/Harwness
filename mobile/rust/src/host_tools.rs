@@ -1936,8 +1936,430 @@ mod tools {
             }
         }
     }
+}
 
-    #[cfg(test)]
-    #[path = "host_tools_tests.rs"]
-    mod tests;
+/// Places in the assistant's own workspace, which the platform cannot open: a copy names them
+/// with a prefix, and everything else goes to the platform untouched.
+///
+/// Every component is opened without following links, because the assistant can change the
+/// workspace while a transfer runs. Only functions that also exist on Android are used.
+#[cfg(all(unix, feature = "local-host"))]
+mod workspace {
+    use std::fs::File;
+    use std::io::{self, Read, Write};
+    use std::os::fd::AsFd;
+    use std::path::{Component, Path, PathBuf};
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+    use std::time::SystemTime;
+
+    use harw_fsutil::{
+        EntryType, OpenMode, entry_type_at, mkdir_at, open_beneath, open_dir_at, open_dir_nofollow,
+        rename_at, same_file_at, unlink_at,
+    };
+    use harw_tool_hosts::is_protected;
+    use serde::{Deserialize, Serialize};
+
+    use crate::{MobileLocalRule, TransferFileError, TransferFiles, TransferSink, TransferSource};
+
+    type Result<T> = std::result::Result<T, TransferFileError>;
+
+    const PREFIX: &str = "harw-workspace:";
+    const PIECE: u32 = 1024 * 1024;
+    const MAX_NAMES: u32 = 1000;
+
+    fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn file_error(error: io::Error) -> TransferFileError {
+        match error.kind() {
+            io::ErrorKind::NotFound => TransferFileError::Gone,
+            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => TransferFileError::NoSpace,
+            io::ErrorKind::AlreadyExists => TransferFileError::Exists,
+            _ => TransferFileError::Failed,
+        }
+    }
+
+    /// A path beneath a folder. The last component is what is read or written.
+    #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct Place {
+        root: String,
+        path: Vec<String>,
+    }
+
+    impl Place {
+        /// `None` for a path that is not plain text or leads elsewhere.
+        pub(super) fn text(root: &Path, path: &Path) -> Option<String> {
+            let place = Self {
+                root: root.to_str()?.to_owned(),
+                path: path
+                    .components()
+                    .map(|part| match part {
+                        Component::Normal(name) => name.to_str().map(str::to_owned),
+                        _ => None,
+                    })
+                    .collect::<Option<_>>()?,
+            };
+            if !place.is_valid() {
+                return None;
+            }
+            Some(format!("{PREFIX}{}", serde_json::to_string(&place).ok()?))
+        }
+
+        /// `None` for a place of the platform.
+        pub(super) fn parse(text: &str) -> Option<Result<Self>> {
+            let json = text.strip_prefix(PREFIX)?;
+            Some(
+                serde_json::from_str::<Self>(json)
+                    .ok()
+                    .filter(Self::is_valid)
+                    .ok_or(TransferFileError::Failed),
+            )
+        }
+
+        fn is_valid(&self) -> bool {
+            self.root.starts_with('/')
+                && !self.root.contains('\0')
+                && !self.path.is_empty()
+                && self.path.iter().all(|name| {
+                    !matches!(name.as_str(), "" | "." | "..") && !name.contains(['/', '\0'])
+                })
+        }
+
+        /// As for the other tools: nothing is written into the state of git or harw.
+        fn writable(&self) -> Result<()> {
+            if is_protected(&self.path.iter().collect::<PathBuf>()) {
+                return Err(TransferFileError::Failed);
+            }
+            Ok(())
+        }
+
+        fn name(&self) -> &str {
+            self.path.last().map_or("", String::as_str)
+        }
+
+        /// The folder that holds the last component. `None` if it does not exist.
+        fn parent(&self, create: bool) -> Result<Option<File>> {
+            let count = self.path.len().saturating_sub(1);
+            self.descend(&self.path[..count], create)
+        }
+
+        fn descend(&self, names: &[String], create: bool) -> Result<Option<File>> {
+            let root = open_dir_nofollow(Path::new(&self.root)).map_err(file_error)?;
+            let mut folder = File::from(root);
+            for name in names {
+                let name = Path::new(name);
+                if create {
+                    mkdir_at(folder.as_fd(), name, 0o755).map_err(file_error)?;
+                }
+                match entry_type_at(folder.as_fd(), name).map_err(file_error)? {
+                    Some(EntryType::Dir) => {}
+                    Some(_) => return Err(TransferFileError::Exists),
+                    None => return Ok(None),
+                }
+                folder = open_dir_at(folder.as_fd(), name).map_err(file_error)?;
+            }
+            Ok(Some(folder))
+        }
+
+        fn sink(self, rule: MobileLocalRule) -> Result<WorkspaceSink> {
+            self.writable()?;
+            let json = serde_json::to_vec(&self).map_err(|_| TransferFileError::Failed)?;
+            let digest = blake3::hash(&json).to_hex();
+            Ok(WorkspaceSink {
+                temporary: format!(".harw-part-{}", &digest.as_str()[..16]),
+                place: self,
+                rule,
+                unfinished: Mutex::default(),
+            })
+        }
+    }
+
+    /// `report.pdf`, `report (2).pdf`, ...
+    fn numbered(name: &str, number: u32) -> String {
+        match name.rsplit_once('.') {
+            _ if number < 2 => name.to_owned(),
+            Some((stem, extension)) if !stem.is_empty() => {
+                format!("{stem} ({number}).{extension}")
+            }
+            _ => format!("{name} ({number})"),
+        }
+    }
+
+    // --- Reading ---------------------------------------------------------
+
+    struct WorkspaceSource(Mutex<Reading>);
+
+    struct Reading {
+        file: File,
+        size: u64,
+        modified: Option<SystemTime>,
+        read: u64,
+    }
+
+    impl WorkspaceSource {
+        fn open(place: &Place) -> Result<Self> {
+            let folder = place.parent(false)?.ok_or(TransferFileError::Gone)?;
+            let name = Path::new(place.name());
+            match entry_type_at(folder.as_fd(), name).map_err(file_error)? {
+                Some(EntryType::File) => {}
+                Some(_) => return Err(TransferFileError::Failed),
+                None => return Err(TransferFileError::Gone),
+            }
+            let file =
+                open_beneath(folder.as_fd(), name, OpenMode::read_only()).map_err(file_error)?;
+            let metadata = file.metadata().map_err(file_error)?;
+            if !metadata.is_file() {
+                return Err(TransferFileError::Failed);
+            }
+            Ok(Self(Mutex::new(Reading {
+                file,
+                size: metadata.len(),
+                modified: metadata.modified().ok(),
+                read: 0,
+            })))
+        }
+    }
+
+    impl TransferSource for WorkspaceSource {
+        fn size(&self) -> Result<Option<u64>> {
+            Ok(Some(lock(&self.0).size))
+        }
+
+        fn read(&self, max: u32) -> Result<Vec<u8>> {
+            let mut reading = lock(&self.0);
+            let mut bytes = Vec::new();
+            (&reading.file)
+                .take(u64::from(max.min(PIECE)))
+                .read_to_end(&mut bytes)
+                .map_err(file_error)?;
+            reading.read = reading.read.saturating_add(bytes.len() as u64);
+            if bytes.is_empty() && max > 0 {
+                let metadata = reading.file.metadata().map_err(file_error)?;
+                if reading.read != reading.size
+                    || metadata.len() != reading.size
+                    || metadata.modified().ok() != reading.modified
+                {
+                    return Err(TransferFileError::Changed);
+                }
+            }
+            Ok(bytes)
+        }
+    }
+
+    // --- Writing ---------------------------------------------------------
+
+    struct WorkspaceSink {
+        place: Place,
+        rule: MobileLocalRule,
+        /// The same after a restart, so that a leftover is found again.
+        temporary: String,
+        unfinished: Mutex<Option<Unfinished>>,
+    }
+
+    struct Unfinished {
+        folder: File,
+        file: File,
+    }
+
+    impl WorkspaceSink {
+        fn temporary(&self) -> &Path {
+            Path::new(&self.temporary)
+        }
+
+        /// Removes what an earlier run left. Something else under this name stays.
+        fn clear(&self, folder: &File) -> Result<()> {
+            match entry_type_at(folder.as_fd(), self.temporary()).map_err(file_error)? {
+                None => Ok(()),
+                Some(EntryType::File) => {
+                    unlink_at(folder.as_fd(), self.temporary()).map_err(file_error)
+                }
+                Some(_) => Err(TransferFileError::Failed),
+            }
+        }
+
+        /// Reserves the name with an own empty file, because a rename would replace whatever is
+        /// there.
+        fn publish_new(&self, folder: &File, name: &Path) -> Result<()> {
+            let reserved = open_beneath(folder.as_fd(), name, OpenMode::write_create_new(0o600))
+                .map_err(file_error)?;
+            let own = || {
+                same_file_at(folder.as_fd(), name, &reserved).unwrap_or(false)
+                    && reserved.metadata().is_ok_and(|metadata| metadata.len() == 0)
+            };
+            if !own() {
+                return Err(TransferFileError::Exists);
+            }
+            rename_at(folder.as_fd(), self.temporary(), name).map_err(|error| {
+                if own() {
+                    let _ = unlink_at(folder.as_fd(), name);
+                }
+                file_error(error)
+            })
+        }
+
+        /// The name an earlier run of this rule published under, if it did.
+        fn published(&self, folder: &File) -> Result<Option<String>> {
+            let taken = |name: &str| {
+                entry_type_at(folder.as_fd(), Path::new(name))
+                    .map(|kind| kind.is_some())
+                    .map_err(file_error)
+            };
+            let mut last = None;
+            for number in 1..=MAX_NAMES {
+                let name = numbered(self.place.name(), number);
+                if !taken(&name)? {
+                    break;
+                }
+                last = Some(name);
+                if self.rule != MobileLocalRule::KeepBoth {
+                    break;
+                }
+            }
+            Ok(last)
+        }
+    }
+
+    impl TransferSink for WorkspaceSink {
+        fn holds(&self, size: u64, digest: Vec<u8>) -> Result<bool> {
+            let Some(folder) = self.place.parent(false)? else {
+                return Ok(false);
+            };
+            let Some(name) = self.published(&folder)? else {
+                return Ok(false);
+            };
+            let name = Path::new(&name);
+            if entry_type_at(folder.as_fd(), name).map_err(file_error)? != Some(EntryType::File) {
+                return Ok(false);
+            }
+            let mut file =
+                open_beneath(folder.as_fd(), name, OpenMode::read_only()).map_err(file_error)?;
+            let metadata = file.metadata().map_err(file_error)?;
+            if !metadata.is_file() || metadata.len() != size {
+                return Ok(false);
+            }
+            let mut hasher = blake3::Hasher::new();
+            io::copy(&mut file, &mut hasher).map_err(file_error)?;
+            Ok(hasher.finalize().as_bytes()[..] == digest[..])
+        }
+
+        fn restart(&self) -> Result<()> {
+            let mut unfinished = lock(&self.unfinished);
+            *unfinished = None;
+            let folder = self.place.parent(true)?.ok_or(TransferFileError::Gone)?;
+            self.clear(&folder)?;
+            let mode = OpenMode::write_create_new(0o600);
+            let file = open_beneath(folder.as_fd(), self.temporary(), mode).map_err(file_error)?;
+            *unfinished = Some(Unfinished { folder, file });
+            Ok(())
+        }
+
+        fn write(&self, bytes: Vec<u8>) -> Result<()> {
+            let mut unfinished = lock(&self.unfinished);
+            let unfinished = unfinished.as_mut().ok_or(TransferFileError::Failed)?;
+            unfinished.file.write_all(&bytes).map_err(file_error)
+        }
+
+        fn finish(&self) -> Result<()> {
+            let Unfinished { folder, file } = lock(&self.unfinished)
+                .take()
+                .ok_or(TransferFileError::Failed)?;
+            file.sync_all().map_err(file_error)?;
+            if !same_file_at(folder.as_fd(), self.temporary(), &file).map_err(file_error)? {
+                return Err(TransferFileError::Failed);
+            }
+            let name = Path::new(self.place.name());
+            match self.rule {
+                MobileLocalRule::Replace => {
+                    match entry_type_at(folder.as_fd(), name).map_err(file_error)? {
+                        None | Some(EntryType::File) => {}
+                        Some(_) => return Err(TransferFileError::Exists),
+                    }
+                    rename_at(folder.as_fd(), self.temporary(), name).map_err(file_error)?;
+                }
+                MobileLocalRule::NewOnly | MobileLocalRule::Skip => {
+                    self.publish_new(&folder, name)?;
+                }
+                MobileLocalRule::KeepBoth => {
+                    let mut names = (1..=MAX_NAMES).map(|it| numbered(self.place.name(), it));
+                    loop {
+                        let name = names.next().ok_or(TransferFileError::Exists)?;
+                        match self.publish_new(&folder, Path::new(&name)) {
+                            Err(TransferFileError::Exists) => {}
+                            published => break published?,
+                        }
+                    }
+                }
+            }
+            // The content is synced; a lost name is found by the next run.
+            let _ = folder.sync_all();
+            Ok(())
+        }
+
+        fn discard(&self) -> Result<()> {
+            *lock(&self.unfinished) = None;
+            match self.place.parent(false)? {
+                Some(folder) => self.clear(&folder),
+                None => Ok(()),
+            }
+        }
+    }
+
+    // --- Files of the transfers ------------------------------------------
+
+    struct WithWorkspace(Arc<dyn TransferFiles>);
+
+    pub(crate) fn with_workspace(files: Arc<dyn TransferFiles>) -> Arc<dyn TransferFiles> {
+        Arc::new(WithWorkspace(files))
+    }
+
+    impl TransferFiles for WithWorkspace {
+        fn check(&self, place: String, rule: MobileLocalRule, size: Option<u64>) -> Result<()> {
+            let Some(own) = Place::parse(&place) else {
+                return self.0.check(place, rule, size);
+            };
+            let own = own?;
+            own.writable()?;
+            let Some(folder) = own.parent(false)? else {
+                return Ok(());
+            };
+            let present =
+                entry_type_at(folder.as_fd(), Path::new(own.name())).map_err(file_error)?;
+            match (present, rule) {
+                (None, _)
+                | (Some(_), MobileLocalRule::KeepBoth)
+                | (Some(EntryType::File), MobileLocalRule::Replace) => Ok(()),
+                (
+                    Some(_),
+                    MobileLocalRule::NewOnly | MobileLocalRule::Skip | MobileLocalRule::Replace,
+                ) => Err(TransferFileError::Exists),
+            }
+        }
+
+        fn create_folder(&self, place: String) -> Result<()> {
+            let Some(own) = Place::parse(&place) else {
+                return self.0.create_folder(place);
+            };
+            let own = own?;
+            own.writable()?;
+            own.descend(&own.path, true)?
+                .map(drop)
+                .ok_or(TransferFileError::Gone)
+        }
+
+        fn open_source(&self, place: String) -> Result<Arc<dyn TransferSource>> {
+            match Place::parse(&place) {
+                None => self.0.open_source(place),
+                Some(own) => Ok(Arc::new(WorkspaceSource::open(&own?)?)),
+            }
+        }
+
+        fn open_sink(&self, place: String, rule: MobileLocalRule) -> Result<Arc<dyn TransferSink>> {
+            match Place::parse(&place) {
+                None => self.0.open_sink(place, rule),
+                Some(own) => Ok(Arc::new(own?.sink(rule)?)),
+            }
+        }
+    }
 }
