@@ -67,6 +67,17 @@ import uniffi.harw_mobile_ffi.RoutePreference
 import uniffi.harw_mobile_ffi.ServerProfile
 import uniffi.harw_mobile_ffi.TorBootstrap
 
+internal enum class AccessEntry(val text: Int, val page: AccessPage) {
+    Devices(R.string.device_access_entry_devices, AccessPage.Requests),
+    Join(R.string.device_access_entry_join, AccessPage.Join),
+}
+
+/** Both ways are always visible. The flag says whether one can be used now. */
+internal fun connectionAccessEntries(state: WorkspaceState): List<Pair<AccessEntry, Boolean>> = listOf(
+    AccessEntry.Devices to (state.profile != null),
+    AccessEntry.Join to (state.canSetUp && !state.hasConnection && !state.stopping),
+)
+
 @Composable
 internal fun ConnectionScreen(
     state: WorkspaceState,
@@ -103,7 +114,10 @@ internal fun ConnectionScreen(
     val context = LocalContext.current
     LaunchedEffect(state.canSetUp, state.hasSavedSetup) {
         // Notices of a forgotten setup have no profile left that could resolve them.
-        if (state.canSetUp && !state.hasSavedSetup) clearOnionRotationNotices(context)
+        if (state.canSetUp && !state.hasSavedSetup) {
+            clearOnionRotationNotices(context)
+            clearAccessMemory(context)
+        }
     }
     var routeConsent by remember(state.profile) { mutableStateOf<RoutePreference?>(null) }
     val routeProfile = state.profile
@@ -374,6 +388,12 @@ internal fun ConnectionScreen(
                     enabled = state.canSetUp && !state.hasConnection && !state.stopping,
                     onClick = { adminDialog = true },
                 ) { Text(stringResource(R.string.connection_setup_admin_title)) }
+                for ((entry, enabled) in connectionAccessEntries(state)) {
+                    OutlinedButton(
+                        enabled = enabled,
+                        onClick = { context.startActivity(AccessRequestsActivity.intent(context, entry.page)) },
+                    ) { Text(stringResource(entry.text)) }
+                }
                 wakeControls()
                 val localStarting = localState.phase == ConnectionPhase.CONNECTING ||
                     localState.phase == ConnectionPhase.RECONNECTING
@@ -424,7 +444,10 @@ internal fun ConnectionScreen(
                 torProgress(state.tor, state.phase, state.activeRoute)?.let {
                     StatusMessage(stringResource(it.text, *it.arguments.toTypedArray()))
                 }
-                state.detail?.let {
+                val accessEnd = rememberAccessEnd(state)
+                if (accessEnd != null) {
+                    StatusMessage(stringResource(R.string.device_access_ended, accessTime(accessEnd)), error = true)
+                } else state.detail?.let {
                     StatusMessage(it, error = state.phase in setOf(ConnectionPhase.FAILED, ConnectionPhase.REVOKED))
                 }
                 state.cleanupError?.let {

@@ -1498,8 +1498,10 @@ mod tests {
 
         let (_, chosen) =
             bundle(&mut projection, now, preview(vec![8]), &current).ok_or("chosen")?;
-        let sequences =
-            |bundle: &DiagnosticBundle| bundle.events.iter().map(|e| e.sequence).collect::<Vec<_>>();
+        let sequences = |bundle: &DiagnosticBundle| {
+            let events = bundle.events.iter();
+            events.map(|event| event.sequence).collect::<Vec<_>>()
+        };
         assert_eq!(sequences(&chosen), [2, 3]);
         assert_eq!(
             chosen.manifest.captures,

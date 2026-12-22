@@ -174,4 +174,16 @@
     <string name="endpoint_access_events">Ereignisseiten</string>
     <string name="endpoint_access_live">Liveansicht</string>
     <string name="endpoint_access_recording">Aufzeichnung</string>
+    <string name="endpoint_file_consent">Dem anderen Gerät erlauben, eine Diagnosedatei zu speichern. Sie enthält Ereignistypen, Zeiten und Zähler dieses Bereichs, aber keine Nachrichten, Namen, Adressen oder Schlüssel.</string>
+    <string name="endpoint_file_prepare">Diagnosedatei vorbereiten</string>
+    <string name="endpoint_file_title">Diagnosedatei</string>
+    <string name="endpoint_file_review">Das ist die vollständige Datei, genau so wird sie gespeichert. Sie enthält keine Chattexte, Dateinamen, Adressen oder Schlüssel. Gespeichert wird erst, wenn du einen Ort wählst.</string>
+    <string name="endpoint_file_facts">%1$s Ereignisse · %2$s Byte</string>
+    <string name="endpoint_file_missing">Ältere Ereignisse, die in der Datei fehlen: %1$s</string>
+    <string name="endpoint_file_save">Datei speichern</string>
+    <string name="endpoint_file_discard">Verwerfen</string>
+    <string name="endpoint_file_saved">Die Diagnosedatei wurde gespeichert. Die Kopie in dieser App wurde entfernt.</string>
+    <string name="endpoint_file_failed">Die Datei wurde nicht vollständig gespeichert. Lösche eine leere oder unvollständige Datei am gewählten Ort.</string>
+    <string name="endpoint_file_expired">Die Zeit zum Speichern ist abgelaufen, die Datei wurde aus dieser App entfernt. Bereite eine neue vor.</string>
+    <string name="endpoint_access_file">Diagnosedatei</string>
 </resources>

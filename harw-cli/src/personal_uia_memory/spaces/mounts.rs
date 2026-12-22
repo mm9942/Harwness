@@ -7,6 +7,7 @@ use std::{
     io::Read as _,
     os::{fd::AsFd as _, unix::fs::MetadataExt as _},
     path::PathBuf,
+    time::Instant,
 };
 
 use harw_fsutil::{
@@ -337,6 +338,14 @@ impl Root {
     }
 }
 
+/// One matching record. No `Debug`, because its names are private.
+pub(super) struct Hit<'a> {
+    pub score: usize,
+    pub record: &'a Record,
+    pub selector: RecordSelector,
+    pub expires: Timestamp,
+}
+
 impl Mount {
     pub(super) fn probe(&self, context: &Context<'_>, mode: Mode) -> Result<Revision, HostError> {
         if mode == Mode::Private || self.project_key.is_some() == self.profile_source {
@@ -421,6 +430,63 @@ impl State {
         })
     }
 
+    /// Matching records of these spaces, best first, and whether something
+    /// could not be searched. `admit` decides before a body is opened. A record
+    /// that it refuses has no presence signal, count or effect on the cutoff.
+    pub(super) fn scan(
+        &self,
+        context: &Context<'_>,
+        read: &[String],
+        until: Option<Instant>,
+        admit: impl Fn(&RecordSelector) -> Option<Timestamp>,
+        score: impl Fn(&RecordSelector, &str) -> usize,
+    ) -> (Vec<Hit<'_>>, bool) {
+        let mut partial = false;
+        let mut scanned = 0;
+        let mut hits = Vec::new();
+        'mounts: for name in read {
+            let Ok(space) = self.online(name) else {
+                partial = true;
+                continue;
+            };
+            for (fact, record) in &space.records {
+                let selector = RecordSelector {
+                    space: name.clone(),
+                    fact: fact.clone(),
+                };
+                let Some(expires) = admit(&selector) else {
+                    continue;
+                };
+                if scanned >= MAX_SCAN || until.is_some_and(|end| Instant::now() >= end) {
+                    partial = true;
+                    break 'mounts;
+                }
+                scanned += 1;
+                let Ok(body) = self.open_body(context, &selector) else {
+                    partial = true;
+                    continue;
+                };
+                let score = score(&selector, &body);
+                if score > 0 {
+                    hits.push(Hit {
+                        score,
+                        record,
+                        selector,
+                        expires,
+                    });
+                }
+            }
+        }
+        hits.sort_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| b.record.updated.cmp(&a.record.updated))
+                .then_with(|| a.selector.cmp(&b.selector))
+        });
+        (hits, partial)
+    }
+
+    /// The operator's own search. It needs the read right alone.
     pub(super) fn search(
         &self,
         context: &Context<'_>,
@@ -435,58 +501,40 @@ impl State {
             return Err(unavailable());
         }
         let profile = self.profile(&context.identity)?;
-        let mut partial = false;
-        let mut scanned = 0;
-        let mut hits = Vec::new();
-        let mut deadline = Timestamp::MAX;
-        'mounts: for name in &profile.read {
-            let Ok(space) = self.online(name) else {
-                partial = true;
-                continue;
-            };
-            for fact in space.records.keys() {
-                let selector = RecordSelector {
-                    space: name.clone(),
-                    fact: fact.clone(),
-                };
-                // Filter before opening text or scoring. Denied rows have no
-                // presence signal, count or effect on the ranking cutoff.
-                let Ok((record, _, _, expires)) = self.read_right(context, &selector) else {
-                    continue;
-                };
-                if scanned >= MAX_SCAN {
-                    partial = true;
-                    break 'mounts;
-                }
-                scanned += 1;
-                let Ok(body) = self.open_body(context, &selector) else {
-                    partial = true;
-                    continue;
-                };
+        let (hits, partial) = self.scan(
+            context,
+            &profile.read,
+            None,
+            |selector| {
+                self.read_right(context, selector)
+                    .ok()
+                    .map(|(.., expires)| expires)
+            },
+            |_, body| {
                 let folded = Zeroizing::new(body.to_lowercase());
-                let score = terms
+                terms
                     .iter()
                     .filter(|word| folded.contains(word.as_str()))
-                    .count();
-                if score > 0 {
-                    deadline = deadline.min(expires);
-                    hits.push((score, record.updated, selector, record.revision));
-                }
-            }
-        }
-        hits.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| b.1.cmp(&a.1))
-                .then_with(|| a.2.cmp(&b.2))
-        });
+                    .count()
+            },
+        );
+        let deadline = hits
+            .iter()
+            .fold(Timestamp::MAX, |until, hit| until.min(hit.expires));
         let more = hits.len() > usize::from(limit);
         let mut results = Vec::new();
-        for (score, updated, selector, revision) in hits.into_iter().take(usize::from(limit)) {
+        for hit in hits.into_iter().take(usize::from(limit)) {
+            let Hit {
+                score,
+                record,
+                selector,
+                ..
+            } = hit;
             let _current = self.read_right(context, &selector)?;
             let body = self.open_body(context, &selector)?;
             let space = self.online(&selector.space)?;
             results.push(
-                json!({"source":selector,"revision":revision,"updated":updated,
+                json!({"source":selector,"revision":record.revision,"updated":record.updated,
                 "matched_terms":score,"text":body.as_str(),
                 "mount":space.external.as_ref().map(Root::label)}),
             );

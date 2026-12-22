@@ -947,10 +947,19 @@ impl Desk {
             let _policy = self.admit(asker, None, None)?;
             self.ledger.update(|book| {
                 // The node ID is derived from the key, so this is the same key.
-                if let Some(open) = book.open.iter().find(|stored| {
-                    stored.row.kind == Kind::Join && stored.row.subject.node == enrollment.node
-                }) {
-                    return Ok(open.row.clone());
+                let present = book
+                    .open
+                    .iter()
+                    .find(|stored| {
+                        stored.row.kind == Kind::Join && stored.row.subject.node == enrollment.node
+                    })
+                    .map(|stored| stored.row.clone());
+                if let Some(row) = present {
+                    if row.state != State::Open || now < row.closes_unix {
+                        return Ok(row);
+                    }
+                    // Without a running gateway no worker has closed it.
+                    book.change(&row.id, |stored| stored.row.state = State::Lapsed)?;
                 }
                 if book.open.len() >= MAX_OPEN {
                     return Err(full());
@@ -1273,6 +1282,28 @@ pub(crate) struct LocalOwner {
     by: DecidedBy,
 }
 
+/// One stored access of a device to an assistant of this gateway.
+pub(crate) struct StandingAccess {
+    pub(crate) device: DeviceId,
+    pub(crate) label: String,
+    pub(crate) access: AssistantAccess,
+    pub(crate) end: End,
+    /// Usable now.
+    pub(crate) current: bool,
+    /// What a revocation compares. Absent when a revocation cannot resolve the
+    /// device: no pinned key, an ended role, or no membership of this user.
+    pub(crate) reviewed: Option<ReviewedGrant>,
+}
+
+/// Every access that is not revoked, also an ended or a resting one.
+pub(crate) struct Accesses {
+    /// The active assistants with their names.
+    pub(crate) assistants: Vec<(AssistantInstanceId, String)>,
+    pub(crate) rows: Vec<StandingAccess>,
+    /// No assistant is missing in this view.
+    pub(crate) complete: bool,
+}
+
 impl LocalOwner {
     /// # Errors
     /// Refuses `DecidedBy::Device`, which only the host can prove, and reports
@@ -1338,6 +1369,124 @@ impl LocalOwner {
             choice,
             review,
         })
+    }
+
+    /// The stored access of all enrolled devices. A view, never authority.
+    ///
+    /// # Errors
+    /// Reports an unreadable policy, profile or list of permanent approvals.
+    pub(crate) fn accesses(&self) -> Result<Accesses, HostError> {
+        let policy = self.desk.policy()?;
+        let inventory = self.desk.assistants.list()?;
+        let now = Timestamp::now();
+        let mut rows = Vec::new();
+        for mounted in &inventory.mounted {
+            let scope = &mounted.record.instance.scope;
+            for (device, state, _) in &mounted.grants {
+                if state.revoked {
+                    continue;
+                }
+                let Some(record) = policy.known.iter().find(|known| known.device == *device) else {
+                    continue;
+                };
+                let member = policy
+                    .devices
+                    .iter()
+                    .map(|enrolled| &enrolled.member)
+                    .find(|member| member.record.device == *device);
+                let current = match member.and_then(|member| {
+                    member
+                        .member
+                        .as_ref()
+                        .filter(|_| !member.ended && !member.record.revoked)
+                }) {
+                    Some(member)
+                        if state.expires_at > now
+                            && !state.capabilities.is_empty()
+                            && grant_matches(state, member) =>
+                    {
+                        match permanent_access_current(
+                            &self.desk.remote_dir,
+                            member,
+                            &mounted.record.instance,
+                            state.revision,
+                            state.expires_at,
+                        ) {
+                            Ok(()) => true,
+                            Err(HostError::Revoked) => false,
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    _ => false,
+                };
+                // A revocation resolves the active device and its membership.
+                let revocable = member.filter(|member| {
+                    !member.ended
+                        && member.member.as_ref().is_some_and(|member| {
+                            member.tenant == scope.tenant && member.user_id == scope.user_id
+                        })
+                });
+                rows.push(StandingAccess {
+                    device: device.clone(),
+                    label: safe_label(&record.label),
+                    access: AssistantAccess {
+                        instance: mounted.id().clone(),
+                        name: mounted.name.clone(),
+                        permissions: wire_order(&state.capabilities),
+                    },
+                    end: end_of(state.expires_at),
+                    current,
+                    reviewed: revocable
+                        .map(|member| grant_now(mounted, member))
+                        .transpose()?,
+                });
+            }
+        }
+        Ok(Accesses {
+            assistants: inventory
+                .mounted
+                .iter()
+                .map(|mounted| (mounted.id().clone(), mounted.name.clone()))
+                .collect(),
+            rows,
+            complete: !inventory.unseen,
+        })
+    }
+
+    /// An ordinary request for access of an enrolled device, made by the owner
+    /// at the gateway. It gives nothing before its own review and decision.
+    pub(crate) fn request_access(
+        &self,
+        device: &DeviceId,
+        instance: &AssistantInstanceId,
+        permissions: &[AssistantCapability],
+    ) -> Result<Reply, HostError> {
+        let world = self.desk.world()?;
+        let enrolled = world
+            .policy
+            .devices
+            .iter()
+            .find(|enrolled| {
+                enrolled.member.record.device == *device
+                    && !enrolled.member.ended
+                    && !enrolled.member.record.revoked
+            })
+            .ok_or(HostError::NotFound)?;
+        let draft = Draft {
+            // Not one of the requests a device may make within a day.
+            asked: false,
+            ..asked_access(&world, enrolled, Some(instance), permissions)?
+        };
+        let now = unix_now();
+        let draft = draft.stored(&self.desk.ledger.load()?, now)?;
+        let row = committed(
+            &|write: &mut dyn FnMut() -> Result<(), HostError>| write(),
+            || {
+                let _policy = self.desk.admit(Asker::Local(&self.by), None, None)?;
+                self.desk.ledger.update(|book| store_ask(book, &draft, now))
+            },
+        )?;
+        Ok(Reply::Row { row, profile: None })
     }
 
     pub(crate) fn propose(&self, enrollment: Enrollment) -> Result<Reply, HostError> {

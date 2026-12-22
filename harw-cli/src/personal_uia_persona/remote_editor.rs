@@ -800,9 +800,9 @@ fn owner_values(
     Ok(rows)
 }
 
-type OwnerLayer<'a> = (&'a PersonaFields, Option<AnniversaryPreference>);
+pub(crate) type OwnerLayer<'a> = (&'a PersonaFields, Option<AnniversaryPreference>);
 
-fn differences(
+pub(crate) fn differences(
     previous: OwnerLayer<'_>,
     current: OwnerLayer<'_>,
 ) -> Result<Vec<AssistantPersonaDifference>, HostError> {

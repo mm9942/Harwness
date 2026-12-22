@@ -145,6 +145,17 @@ private fun readOpenJoinRequest(context: Context): OpenJoinRequest? {
     )
 }
 
+/** Older servers refuse a field they do not know, so the ID is sent only when the nonce answer offered it. */
+internal fun joinResume(offered: Any?, id: String): String? = id.takeIf { offered == true }
+
+/** A refusal of a repeat that names its request means that this request no longer waits. */
+internal fun joinFailure(error: AdminServiceException, resumed: Boolean): JoinAnswer = when {
+    // Too many requests is not a failure of this request.
+    error.textRes == R.string.chat_screen_admin_too_many_requests -> JoinAnswer.Waiting
+    resumed && error.textRes == R.string.chat_screen_admin_rejected && error.args.singleOrNull() == 400 -> JoinAnswer.Ended
+    else -> JoinAnswer.NoAnswer
+}
+
 /** The same signed request as HarwConnection.startAdminEnrollment, for the saved identity only. */
 private suspend fun sendJoinRequest(context: Context, connection: HarwConnection, request: OpenJoinRequest): JoinAnswer = try {
     // Before anything can fail: a failure must wait as long as an answer.
@@ -153,7 +164,9 @@ private suspend fun sendJoinRequest(context: Context, connection: HarwConnection
     withContext(Dispatchers.IO) {
         // The server accepts only the original label for an open request.
         val enrollment = core.enrollment()
-        val nonce = adminJsonCall("${request.base}/api/enroll/nonce", null).getString("nonce")
+        val offer = adminJsonCall("${request.base}/api/enroll/nonce", null)
+        val nonce = offer.getString("nonce")
+        val resume = joinResume(offer.opt("resume"), request.id)
         val store = DeviceStore(context.applicationContext)
         val seed = SharedStorageLock.withLock {
             check(store.hasSavedIdentity() && !store.hasPendingReset())
@@ -171,18 +184,22 @@ private suspend fun sendJoinRequest(context: Context, connection: HarwConnection
             .put("public_key_hex", proof.publicKeyHex)
             .put("label", proof.label)
             .put("signature_hex", proof.signatureHex)
+            .apply { if (resume != null) put("resume", resume) }
             .toString()
         ensureActive()
         if (!request.allows(System.currentTimeMillis())) return@withContext JoinAnswer.Ended
         JoinGate.mark()
-        val reply = adminJsonCall("${request.base}/api/enroll", body)
+        val reply = try {
+            adminJsonCall("${request.base}/api/enroll", body)
+        } catch (error: AdminServiceException) {
+            return@withContext joinFailure(error, resumed = resume != null)
+        }
         joinAnswer(request.id, reply.opt("req") as? String, reply.opt("approved") == true, reply.opt("link") as? String)
     }
 } catch (error: CancellationException) {
     throw error
 } catch (error: AdminServiceException) {
-    // Too many requests is not a failure of this request.
-    if (error.textRes == R.string.chat_screen_admin_too_many_requests) JoinAnswer.Waiting else JoinAnswer.NoAnswer
+    joinFailure(error, resumed = false)
 } catch (_: Exception) {
     JoinAnswer.NoAnswer
 }

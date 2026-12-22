@@ -30,7 +30,7 @@ use harw_protocol::{
     },
 };
 use harw_session_remote::EndpointConnection;
-use harw_types::{NodeId, SessionId, TurnId};
+use harw_types::{ContentDigest, NodeId, SessionId, TurnId};
 use harwness_sdk::{Comparison, Finding, SourceState, SourceView, merge_sources};
 use tokio::{
     runtime::Handle,
@@ -406,6 +406,17 @@ pub struct MobileEndpointInspection {
     pub provider_stage_mark: MobileEndpointMark,
 }
 
+/// One diagnosis file, complete and exactly as it is saved.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileEndpointFile {
+    pub digest: String,
+    pub text: String,
+    pub events: u32,
+    /// Older events which are not in the file.
+    pub missing: u64,
+    pub gap: bool,
+}
+
 #[derive(uniffi::Record)]
 pub struct MobileEndpointReply {
     pub status: MobileEndpointStatus,
@@ -423,6 +434,8 @@ pub struct MobileEndpointReply {
     /// The full view of a v2 server. A v1 server fills `session` instead.
     #[uniffi(default = None)]
     pub inspection: Option<MobileEndpointInspection>,
+    #[uniffi(default = None)]
+    pub file: Option<MobileEndpointFile>,
 }
 
 /// Where the compared sources show that a chat got stuck. It names a place and
@@ -526,6 +539,7 @@ impl MobileEndpointReply {
             session: None,
             capabilities: None,
             inspection: None,
+            file: None,
         }
     }
 
@@ -608,6 +622,22 @@ impl MobileEndpointReply {
                     max_bytes: terms.max_bytes,
                 });
             }
+            Reply::Bundle { digest, bundle } => match bundle.document() {
+                Some(text) => {
+                    result.file = Some(MobileEndpointFile {
+                        digest: digest.to_string(),
+                        text,
+                        // Bounded by the size of a bundle, far below u32::MAX.
+                        events: bundle.events.len() as u32,
+                        missing: bundle
+                            .manifest
+                            .dropped
+                            .saturating_add(bundle.manifest.omitted),
+                        gap: bundle.manifest.gap,
+                    });
+                }
+                None => result.status = Status::Unavailable,
+            },
             // Only a comparison asks for a page, and it reads the page itself.
             Reply::Unavailable | Reply::Correlated { .. } => result.status = Status::Unavailable,
             Reply::Busy => result.status = Status::Busy,
@@ -1074,6 +1104,9 @@ impl MobileEndpointVisit {
         Ok(review)
     }
 
+    /// With `allow_export` the viewer may also save one reviewed diagnosis
+    /// file. Only a v2 relay can state this right.
+    #[uniffi::method(default(allow_export = false))]
     pub async fn share(
         &self,
         review_id: u64,
@@ -1081,14 +1114,16 @@ impl MobileEndpointVisit {
         allow_capture: bool,
         duration_secs: u16,
         allow_subscribe: bool,
+        allow_export: bool,
     ) -> Result<(), MobileError> {
         let carrier = Arc::clone(&self.carrier);
         // One share per phone. The relay would refuse a second one anyway.
         if carrier.shared.diagnostics.remote_sharing() {
             return Err(MobileError::Disconnected);
         }
-        // A v1 relay does not know the display and would lose the share.
-        if domain == Domain::Ui && !carrier.connection.supports_v2() {
+        // A v1 relay does not know the display and would lose the share. It
+        // cannot state the export right either.
+        if (domain == Domain::Ui || allow_export) && !carrier.connection.supports_v2() {
             return Err(MobileError::Disconnected);
         }
         let pending = self
@@ -1104,6 +1139,10 @@ impl MobileEndpointVisit {
         let deadline = Instant::now() + Duration::from_secs(u64::from(duration_secs));
         let mut terms = GrantTerms::legacy(allow_capture);
         terms.rights.subscribe = allow_subscribe;
+        if allow_export {
+            terms.rights.export = true;
+            terms.destinations.push(DiagnosticDestination::File);
+        }
         // A v1 relay cannot state every term. The local window enforces them.
         let offer = if carrier.connection.supports_v2() {
             Request::OfferV2 {
@@ -1277,6 +1316,33 @@ impl MobileEndpointVisit {
             max_bytes,
         };
         self.send(row, operation).await
+    }
+
+    /// Ask the source to freeze one diagnosis file and read all of it for
+    /// review.
+    pub async fn preview_file(
+        &self,
+        source: MobileEndpoint,
+        retention_secs: u16,
+    ) -> MobileEndpointReply {
+        let Some(row) = self.known(&source) else {
+            return MobileEndpointReply::empty(MobileEndpointStatus::Unavailable);
+        };
+        let operation = Op::BundlePreview {
+            captures: Vec::new(),
+            destination: DiagnosticDestination::File,
+            retention_secs,
+        };
+        self.send(row, operation).await
+    }
+
+    /// Read exactly the reviewed file again before it is saved. It is never
+    /// built from newer data.
+    pub async fn export_file(&self, source: MobileEndpoint, digest: String) -> MobileEndpointReply {
+        let (Ok(digest), Some(row)) = (digest.parse::<ContentDigest>(), self.known(&source)) else {
+            return MobileEndpointReply::empty(MobileEndpointStatus::Unavailable);
+        };
+        self.send(row, Op::BundleExport { digest }).await
     }
 
     /// Prepare the comparison of a phone with a server under one random id.
@@ -1724,6 +1790,8 @@ pub enum MobileEndpointAccessKind {
     Events,
     LiveView,
     Recording,
+    /// A diagnosis file was read.
+    File,
 }
 
 /// Repeated reads of one device and kind are one entry. A missing time means
@@ -2491,6 +2559,7 @@ impl From<Access> for MobileEndpointAccess {
                 AccessKind::Events => MobileEndpointAccessKind::Events,
                 AccessKind::LiveView => MobileEndpointAccessKind::LiveView,
                 AccessKind::Recording => MobileEndpointAccessKind::Recording,
+                AccessKind::File => MobileEndpointAccessKind::File,
             },
             first_ms,
             last_ms,
@@ -2739,7 +2808,10 @@ impl From<SessionInspect> for MobileEndpointInspection {
 mod tests {
     use super::*;
     use harw_protocol::{
-        endpoint::{CorrelatedPage, DiagnosticDomain, DiagnosticEventV2, LastProgress},
+        endpoint::{
+            BUNDLE_FORMAT, BundleManifest, CorrelatedPage, DiagnosticBundle, DiagnosticDomain,
+            DiagnosticEvent, DiagnosticEventV2, LastProgress,
+        },
         session_wire::HostedState,
     };
     use harw_types::{ApprovalId, DeviceId, TenantId};
@@ -2991,6 +3063,98 @@ mod tests {
         });
         assert!(matches!(reply.status, MobileEndpointStatus::Unavailable));
         assert!(reply.events.is_empty() && reply.cursor.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_is_shown_exactly_as_it_is_saved() -> Result<(), Box<dyn std::error::Error>> {
+        let manifest = BundleManifest {
+            format: BUNDLE_FORMAT,
+            kind: EndpointKind::Android,
+            domain: DiagnosticDomain::Stream,
+            runtime_epoch: 1,
+            grant_revision: 2,
+            created_at: None,
+            elapsed_ms: 9_000,
+            destination: DiagnosticDestination::File,
+            retention_secs: 30,
+            captures: Vec::new(),
+            dropped: 3,
+            omitted: 4,
+            gap: false,
+        };
+        let events = vec![DiagnosticEvent {
+            sequence: 8,
+            elapsed_ms: 8_500,
+            stage: DiagnosticStage::Refresh,
+        }];
+        let bundle = DiagnosticBundle::fit(manifest, None, events).ok_or("bundle")?;
+        let text = bundle.document().ok_or("document")?;
+        let digest = bundle.digest().ok_or("digest")?;
+        let reply = MobileEndpointReply::from_reply(Reply::Bundle {
+            digest,
+            bundle: Box::new(bundle),
+        });
+        assert!(matches!(reply.status, MobileEndpointStatus::Ready));
+        assert!(reply.events.is_empty() && reply.dropped.is_none());
+        let file = reply.file.ok_or("file missing")?;
+        assert_eq!(file.text, text);
+        assert_eq!(file.digest.parse::<ContentDigest>()?, digest);
+        assert_eq!((file.events, file.missing, file.gap), (1, 7, true));
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_v2_row_with_the_export_right_offers_a_file() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let detail = EndpointDescriptorV2 {
+            target: target()?,
+            kind: EndpointKind::Android,
+            domain: DiagnosticDomain::Stream,
+            tenant: TenantId::try_from_str("tenant")?,
+            issuer: NodeId::try_from_str("server")?,
+            owner: "owner".into(),
+            device: Some(DeviceId::try_from_str("phone-device")?),
+            protocol: 2,
+            features: vec![EndpointFeature::Snapshot],
+            presence: EndpointPresence::Reachable,
+            observed_at: 1_700_000_000_000,
+            remaining_secs: 60,
+            rights: DiagnosticRights {
+                read: true,
+                export: true,
+                ..DiagnosticRights::default()
+            },
+        };
+        let mut unstated = detail.clone();
+        unstated.rights.export = false;
+        let mut older = detail.clone();
+        older.protocol = 1;
+        let base = detail.to_v1();
+        for (detail, allowed) in [
+            (Some(detail), true),
+            (Some(unstated), false),
+            (Some(older), false),
+            (None, false),
+        ] {
+            let row = Row {
+                base: base.clone(),
+                detail,
+            };
+            assert!(row.allows(&Op::Status));
+            for operation in [
+                Op::BundlePreview {
+                    captures: Vec::new(),
+                    destination: DiagnosticDestination::File,
+                    retention_secs: 30,
+                },
+                Op::BundleExport {
+                    digest: ContentDigest::of(b"file"),
+                },
+            ] {
+                assert_eq!(row.allows(&operation), allowed);
+            }
+        }
         Ok(())
     }
 

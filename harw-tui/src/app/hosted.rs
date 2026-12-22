@@ -1659,13 +1659,16 @@ impl View {
             // The common renderer takes a ToolCall shape. The work id is
             // display-only, and responding always uses the exact approval id.
             let summary = describe(request);
+            // The summary of a grant is the runtime's question, not the
+            // agent's own words.
+            let grant = summary.tool == crate::approval_dialog::GRANT_TOOL;
             let wall_seconds = request
                 .timeout_at
                 .as_second()
                 .saturating_sub(jiff::Timestamp::now().as_second());
             let deadline =
                 Instant::now() + Duration::from_secs(wall_seconds.clamp(0, 86_400) as u64);
-            ApprovalDialog::new(ApprovalDialogRequest {
+            let dialog = ApprovalDialog::new(ApprovalDialogRequest {
                 call: ToolCall {
                     id: harw_types::ToolCallId::from_str(summary.call_id),
                     name: ToolName::new(summary.tool),
@@ -1675,14 +1678,19 @@ impl View {
                     ApprovalKind::Exec { cwd, .. } => Some(cwd.clone()),
                     _ => None,
                 },
-                justification: Some(request.summary.clone()),
+                justification: (!grant).then(|| request.summary.clone()),
                 risk: Some(request.risk.to_string()),
                 origin: Some(self.source.clone()),
                 remember_rule: None,
                 deadline,
                 reason_input_enabled: true,
             })
-            .once_only()
+            .once_only();
+            if grant {
+                dialog.with_core_reason(Some(request.summary.clone()))
+            } else {
+                dialog
+            }
         });
         if app.approval.pending_approval_dialog.is_some() || self.question.is_some() {
             // The approval replaces the editor. It must not be hidden behind
@@ -2251,6 +2259,52 @@ mod tests {
         assert!(!label(&app));
         view.apply(&mut app, requested(&target, &first));
         assert!(app.approval.pending_approval_dialog.is_some());
+    }
+
+    #[test]
+    fn a_hosted_grant_question_is_not_shown_as_the_agents_justification() {
+        let shown = |request: &ApprovalRequest| {
+            let visit = Visit::new();
+            let mut view = View::new("worker".into(), visit.clone());
+            let mut app = ChatApp::hosted(SessionId::new(), view.title());
+            let target = AttachmentRef::for_test(visit, SessionId::new());
+            view.apply(&mut app, operating(&target, true));
+            view.apply(&mut app, requested(&target, request));
+            let dialog = app
+                .approval
+                .pending_approval_dialog
+                .as_ref()
+                .expect("the request opens a dialog");
+            let area = ratatui::layout::Rect::new(0, 0, 40, dialog.desired_height(40));
+            let mut buf = ratatui::buffer::Buffer::empty(area);
+            dialog.render(area, &mut buf, &crate::style::Theme::Dark);
+            let mut text = String::new();
+            for y in 0..area.height {
+                for x in 0..area.width {
+                    text.push_str(buf[(x, y)].symbol());
+                }
+                text.push('\n');
+            }
+            text
+        };
+
+        let mut grant = approval(&format!(
+            "tool 'agent.grant' requires approval; {}final-word",
+            "the worker may use shell.exec once ".repeat(12)
+        ));
+        grant.kind = ApprovalKind::DynamicTool {
+            turn_id: TurnId::new(),
+            tool_name: "agent.grant".into(),
+            arguments: serde_json::json!({ "request_id": "r-1" }),
+        };
+        let question = shown(&grant);
+        assert!(question.contains("Temporary right:"), "{question}");
+        assert!(question.contains("final-word"), "{question}");
+        assert!(!question.contains("Justification:"), "{question}");
+
+        let write = shown(&approval("Write the notes"));
+        assert!(write.contains("Justification:"), "{write}");
+        assert!(!write.contains("Temporary right:"), "{write}");
     }
 
     #[test]

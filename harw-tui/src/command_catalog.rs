@@ -518,7 +518,7 @@ mod tests {
             }
         }
         assert_eq!(
-            count, 141,
+            count, 143,
             "all owned hints, including both workbench note rows"
         );
         let notes: Vec<_> = subcommand_hints("workbench")

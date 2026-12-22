@@ -433,3 +433,108 @@ fn checks_authoritative_binding_freshness_and_live_target_confirmation() -> Test
     assert_eq!(projection.execution.freeze_requested, None);
     Ok(())
 }
+
+#[test]
+fn a_target_is_classified_by_its_place_in_the_tree() -> TestResult {
+    use ProtectedTarget::{DefenseService, Init, SystemService, UserManager, UserSession};
+    use TargetClass::{JobCgroup, ServiceGroup, SharedGroup, Unsupported};
+
+    let manager = "user.slice/user-1000.slice/user@1000.service";
+    let below = |rest: &str| format!("{manager}/{rest}");
+    for (path, class, protected) in [
+        ("harw.slice/harw-job-x-e1".to_owned(), JobCgroup, vec![]),
+        ("harw.slice/harw-job-".to_owned(), SharedGroup, vec![]),
+        (below("app.slice/harw-job-x-e1"), JobCgroup, vec![]),
+        (below("app.slice/run-1.scope"), ServiceGroup, vec![]),
+        (below("app.slice/run-1.scope/child"), ServiceGroup, vec![]),
+        (
+            "machine.slice/libpod-ab.scope".to_owned(),
+            ServiceGroup,
+            vec![],
+        ),
+        ("machine.slice".to_owned(), SharedGroup, vec![]),
+        ("docker/ab12".to_owned(), Unsupported, vec![]),
+        (".service".to_owned(), Unsupported, vec![]),
+        ("a//b.service".to_owned(), Unsupported, vec![]),
+        ("a/../b.service".to_owned(), Unsupported, vec![]),
+        ("a\n/b.service".to_owned(), Unsupported, vec![]),
+        ("init.scope".to_owned(), SharedGroup, vec![Init]),
+        (
+            "system.slice/x.service".to_owned(),
+            ServiceGroup,
+            vec![SystemService],
+        ),
+        (
+            "system.slice/harw-probe-net.service".to_owned(),
+            ServiceGroup,
+            vec![SystemService, DefenseService],
+        ),
+        (
+            "system.slice".to_owned(),
+            SharedGroup,
+            vec![SystemService, DefenseService],
+        ),
+        (
+            "user.slice".to_owned(),
+            SharedGroup,
+            vec![UserSession, UserManager, DefenseService],
+        ),
+        (
+            "user.slice/user-1000.slice/session-2.scope".to_owned(),
+            SharedGroup,
+            vec![UserSession],
+        ),
+        (
+            manager.to_owned(),
+            SharedGroup,
+            vec![UserManager, UserSession, DefenseService],
+        ),
+        (
+            below("app.slice"),
+            SharedGroup,
+            vec![UserManager, DefenseService],
+        ),
+        (
+            below("app.slice/harw-dod-watch.service"),
+            ServiceGroup,
+            vec![DefenseService],
+        ),
+        (
+            below("session.slice/pipewire.service"),
+            ServiceGroup,
+            vec![UserSession],
+        ),
+        (
+            below("other.service/child"),
+            ServiceGroup,
+            vec![UserManager],
+        ),
+    ] {
+        let id = CgroupId::try_from_str(path.as_str()).map_err(ctx("path"))?;
+        assert_eq!(classify(&id), (class, protected), "{path}");
+    }
+    Ok(())
+}
+
+#[test]
+fn only_the_size_of_a_target_may_change_between_two_reads() -> TestResult {
+    let fixture = Fixture::new()?;
+    let target = ObservedTarget {
+        path: fixture.path.clone(),
+        kernel_id: NonZeroU64::MIN,
+        boot_id: "919e0f2a-e61c-4330-b937-2ff06d707dce".to_owned(),
+        first_seen: fixture.now,
+        digest: ContentDigest::of(b"target"),
+        impact: TargetImpact::default(),
+    };
+    let mut grown = target.clone();
+    grown.impact.tasks = Some(4);
+    assert!(target.same(&grown));
+    let mut reused = target.clone();
+    reused.kernel_id = NonZeroU64::MAX;
+    assert!(!target.same(&reused));
+    let mut rebooted = target.clone();
+    rebooted.boot_id = "0b4dac99-8300-42da-bb65-c44740a638d4".to_owned();
+    assert!(!target.same(&rebooted));
+    Ok(())
+}

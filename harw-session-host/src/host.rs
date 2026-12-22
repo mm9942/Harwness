@@ -258,6 +258,7 @@ const HOST_FEATURES: &[&str] = &[
     features::DIRECT_OWNER_STATUS_V1,
     features::DIRECT_OWNER_STATUS_FENCED_V1,
     harw_protocol::device_access::FEATURE,
+    features::PROJECT_MEMORY_V1,
 ];
 
 /// Features that exist only from [`TOOL_GATEWAY_WIRE_MINOR`] on.
@@ -972,6 +973,7 @@ impl SessionHost {
             overview: AtomicBool::new(false),
             plan_status: AtomicBool::new(false),
             device_access: AtomicBool::new(false),
+            project_memory: project_memory::Visit::default(),
             agent_select: AtomicBool::new(false),
             local_plan_bind: Mutex::new(None),
             plan_status_carrier: std::sync::OnceLock::new(),
@@ -1765,7 +1767,11 @@ impl HostInner {
             other => return other,
         }
         let share = self.share_for(caller).ok_or(HostError::NotFound)?;
-        let row = share.index.row(id)?.ok_or(HostError::NotFound)?;
+        // Connections pass `check_session_memory` before they get here.
+        let row = share
+            .index
+            .row_with_isolated(id)?
+            .ok_or(HostError::NotFound)?;
         let head = self.transcripts.head(id)?;
         let now = jiff::Timestamp::now();
         let record = HostedSessionRecord {
@@ -1984,7 +1990,7 @@ impl HostInner {
             .collect();
         let mut out: HashMap<String, u32> = HashMap::new();
         for id in active {
-            let key = match share.index.row(&id) {
+            let key = match share.index.row_with_isolated(&id) {
                 Ok(Some(row)) => row.project_key.unwrap_or_default(),
                 Ok(None) | Err(_) => continue,
             };
@@ -2851,6 +2857,8 @@ pub struct HostConnection {
     plan_status: AtomicBool,
     /// Feature `device_access_v1` was granted at hello.
     device_access: AtomicBool,
+    /// Feature `project_memory_v1` and its open confirmations.
+    project_memory: project_memory::Visit,
     /// Feature `agent_select_v1` was granted at hello.
     agent_select: AtomicBool,
     local_plan_bind: Mutex<Option<Box<harw_protocol::plan_status::PlanStatusReply>>>,
@@ -3155,6 +3163,7 @@ impl HostConnection {
 
     fn admitted_slot(&self, id: &SessionId, need: Need) -> Result<Arc<Slot>, HostError> {
         let granted = self.granted()?;
+        self.check_session_memory(id)?;
         let slot = self.host.slot(id)?;
         let tenant = slot.lock()?.record.tenant.clone();
         admit(&self.identity, granted, tenant.as_ref(), need)?;
@@ -3812,6 +3821,7 @@ impl HostConnection {
                         && self.host.cloud_library.get().is_some()
                 }
                 harw_protocol::device_access::FEATURE => self.device_access_available(caps),
+                features::PROJECT_MEMORY_V1 => self.project_memory_available(caps, wire_minor),
                 features::AGENT_SELECT_V1 => {
                     caps.steer
                         && self.identity.agent.is_none()
@@ -3888,6 +3898,11 @@ impl HostConnection {
                 .iter()
                 .any(|name| name == harw_protocol::device_access::FEATURE),
             Ordering::Release,
+        );
+        self.set_project_memory(
+            granted_features
+                .iter()
+                .any(|name| name == features::PROJECT_MEMORY_V1),
         );
         self.agent_select.store(
             granted_features
@@ -4170,6 +4185,7 @@ impl HostConnection {
     fn observed_slot(&self, id: &SessionId) -> Result<Arc<Slot>, HostError> {
         let granted = self.granted()?;
         Need::Observe.require(granted)?;
+        self.check_session_memory(id)?;
         let slot = self.host.profile_slot(id, self.identity.tenant.as_ref())?;
         let tenant = slot.lock()?.record.tenant.clone();
         admit(&self.identity, granted, tenant.as_ref(), Need::Observe)?;
@@ -4184,6 +4200,9 @@ impl HostConnection {
                 self.identity.tenant.as_ref(),
                 record.tenant.as_ref(),
             ) {
+                continue;
+            }
+            if self.check_session_memory(&record.session_id).is_err() {
                 continue;
             }
             let loaded = self
@@ -4542,9 +4561,20 @@ impl HostConnection {
 
     fn detach_sync(&self, id: &SessionId) -> Result<(), HostError> {
         self.granted()?;
+        // A stream that is still open can always be closed, also after its
+        // project was locked or deleted.
+        let hidden = self.check_session_memory(id).is_err();
         let slot = self.host.slot(id)?;
         let mut state = slot.lock()?;
         let connection = self.identity.connection;
+        if hidden
+            && !state
+                .attachments
+                .iter()
+                .any(|entry| entry.connection == connection)
+        {
+            return Err(HostError::NotFound);
+        }
         state.attachments.retain(|entry| {
             if entry.connection == connection {
                 entry.queue.close(None);
@@ -4966,6 +4996,7 @@ impl HostConnection {
 
     fn close_sync(&self, id: &SessionId) -> Result<(), HostError> {
         let granted = self.granted()?;
+        self.check_session_memory(id)?;
         let slot = self.host.slot(id)?;
         let mut state = slot.lock()?;
         let owner = state.record.owner_principal == self.identity.principal.id();
@@ -5031,6 +5062,7 @@ impl HostConnection {
         let Some(session) = self.host.approvals.session_of(&params.request_id)? else {
             return Err(HostError::NotFound);
         };
+        self.check_session_memory(&session)?;
         let slot = self.host.slot(&session)?;
         let mut state = slot.lock()?;
         admit(
@@ -5268,11 +5300,12 @@ impl HostConnection {
     fn adopt_sync(&self, id: &SessionId) -> Result<HostedSessionRecord, HostError> {
         let granted = self.granted()?;
         let share = self.steering_share()?;
+        self.check_session_memory(id)?;
         if let Some(record) = self.host.records.load(id)? {
             admit(&self.identity, granted, record.tenant.as_ref(), Need::Steer)?;
             return Ok(record);
         }
-        let row = share.index.row(id)?.ok_or(HostError::NotFound)?;
+        let row = self.shared_row(share, id)?.ok_or(HostError::NotFound)?;
         if !row.origin.is_continuable() {
             return Err(HostError::Denied(DENIED_FOREIGN_ORIGIN.into()));
         }
@@ -5301,6 +5334,7 @@ impl HostConnection {
     /// `create_session`: the transcript exists.
     async fn adopt_inner(&self, id: &SessionId) -> Result<Arc<Slot>, HostError> {
         self.steering_share()?;
+        self.check_session_memory(id)?;
         if let Some(slot) = self.host.loaded_slot(id) {
             let (ephemeral, tenant) = {
                 let state = slot.lock()?;
@@ -5349,7 +5383,7 @@ impl HostConnection {
                 },
             });
         };
-        let page = share.index.projects(params)?;
+        let page = self.shared_projects(share, params)?;
         let active = self.host.active_by_project(share, caller);
         let projects = page
             .projects
@@ -5386,7 +5420,7 @@ impl HostConnection {
         }
         match self.host.share_for(self.identity.tenant.as_ref()) {
             Some(share) => {
-                let page = share.index.page(params)?;
+                let page = self.shared_page(share, params)?;
                 let sessions = page
                     .rows
                     .into_iter()
@@ -5476,6 +5510,7 @@ impl HostConnection {
                 None
             }
         };
+        let memory = self.row_badge(share, &id);
         Ok(SessionRow {
             session_id: id,
             title: row.stored_title,
@@ -5496,7 +5531,7 @@ impl HostConnection {
             holder,
             last_origin: row.last_origin.map(wire_last_origin),
             first_message: row.first_message,
-            memory: None,
+            memory,
         })
     }
 
@@ -5595,7 +5630,8 @@ impl HostConnection {
     /// The updated row after a profile mutation.
     fn row_for(&self, share: &ProfileShare, id: &SessionId) -> Result<SessionRow, HostError> {
         let granted = self.granted()?;
-        if let Some(row) = share.index.row(id)? {
+        self.check_session_memory(id)?;
+        if let Some(row) = self.shared_row(share, id)? {
             return self.profile_row(share, granted, row);
         }
         let slot = self.host.slot(id)?;
@@ -5607,7 +5643,8 @@ impl HostConnection {
     /// visible profile session or a hosted one of the caller's tenant.
     fn profile_target(&self, id: &SessionId) -> Result<&ProfileShare, HostError> {
         let share = self.steering_share()?;
-        if share.index.row(id)?.is_some() {
+        self.check_session_memory(id)?;
+        if self.shared_row(share, id)?.is_some() {
             return Ok(share);
         }
         match self.host.records.load(id)? {
@@ -5845,6 +5882,11 @@ impl HostConnection {
             armed: true,
             remove_record: !creation_guarded,
         };
+        if let Some(fork) = &params.fork_from {
+            // Before anything exists under the new id.
+            let share = self.profile_target(&fork.session_id)?;
+            share.index.bind_fork(&fork.session_id, &record.session_id)?;
+        }
         if let Some(admission) = self.host.execution_admission(&record)? {
             self.host
                 .driver
@@ -6032,9 +6074,8 @@ impl HostConnection {
 
     async fn create_in_inner(&self, params: CreateInParams) -> Result<SessionSummary, HostError> {
         let share = self.steering_share()?;
-        let project = share
-            .index
-            .resolve_project(&params.project_key)?
+        let project = self
+            .target_project(share, &params.project_key)?
             .ok_or_else(|| HostError::Denied(DENIED_UNKNOWN_PROJECT.into()))?;
         let mut record = self.new_record(
             SessionId::new(),
@@ -6049,6 +6090,8 @@ impl HostConnection {
             armed: true,
             remove_record: true,
         };
+        // Before anything exists under the new id.
+        share.index.bind_new_session(&record.session_id, &project)?;
         if let Some(admission) = self.host.execution_admission(&record)? {
             self.host
                 .driver
@@ -6141,6 +6184,7 @@ impl HostConnection {
     fn set_project_sync(&self, params: &SetProjectParams) -> Result<SessionRow, HostError> {
         let id = &params.session_id;
         let share = self.profile_target(id)?;
+        self.check_project_move(share, id, None)?;
         if params.project_key == NO_PROJECT_KEY {
             // "Ohne Projekt": drop the assignment, keep the working directory
             // while this host still admits it. A hosted session that names any
@@ -6156,10 +6200,10 @@ impl HostConnection {
                 Ok(())
             })?;
         } else {
-            let project = share
-                .index
-                .resolve_project(&params.project_key)?
+            let project = self
+                .target_project(share, &params.project_key)?
                 .ok_or_else(|| HostError::Denied(DENIED_UNKNOWN_PROJECT.into()))?;
+            self.check_project_move(share, id, Some(&project))?;
             self.change_project(share, id, |root, _| {
                 meta::set_project(
                     root,
@@ -6185,10 +6229,12 @@ impl HostConnection {
             return Err(HostError::Denied(DENIED_UNKNOWN_PROJECT.into()));
         }
         let share = self.profile_target(&params.session_id)?;
+        self.check_project_move(share, &params.session_id, None)?;
         let project = share
             .index
             .resolve_existing_project(&params.project_key)?
             .ok_or_else(|| HostError::Denied(DENIED_UNKNOWN_PROJECT.into()))?;
+        self.check_project_move(share, &params.session_id, Some(&project))?;
         self.change_project(share, &params.session_id, |root, _| {
             self.granted()?;
             if self.host.is_draining() {
@@ -6253,6 +6299,7 @@ impl HostConnection {
         let granted = self.granted()?;
         #[cfg(feature = "read-only-workspace-tools")]
         self.host.tools.check_read_only_agent(&self.identity)?;
+        self.check_session_memory(session_id)?;
         let slot = self.host.slot(session_id)?;
         let record = slot.lock()?.record.clone();
         #[cfg(feature = "read-only-workspace-tools")]
@@ -6471,10 +6518,11 @@ impl HostConnection {
             .all_slots()
             .iter()
             .filter(|slot| {
-                slot.lock().is_ok_and(|state| {
-                    state.arbiter.is_running()
-                        && tenant_admits(caller, state.record.tenant.as_ref())
-                })
+                self.check_session_memory(&slot.id).is_ok()
+                    && slot.lock().is_ok_and(|state| {
+                        state.arbiter.is_running()
+                            && tenant_admits(caller, state.record.tenant.as_ref())
+                    })
             })
             .count();
         let listeners = self.host.listeners.len();
@@ -6501,6 +6549,9 @@ impl HostConnection {
         let caller = self.caller_tenant();
         let mut attached: HashMap<ConnectionId, u32> = HashMap::new();
         for slot in self.host.all_slots() {
+            if self.check_session_memory(&slot.id).is_err() {
+                continue;
+            }
             if let Ok(state) = slot.lock() {
                 for entry in &state.attachments {
                     let slot_count = attached.entry(entry.connection).or_insert(0);
@@ -6919,6 +6970,9 @@ impl HostConnection {
         let can_stop = self.granted()?.steer;
         let mut running = Vec::new();
         for agent in self.host.driver.live_agents() {
+            if self.check_session_memory(&agent.session_id).is_err() {
+                continue;
+            }
             let slot = self
                 .host
                 .slots
@@ -7438,6 +7492,9 @@ impl SessionPort for HostConnection {
         session: SessionId,
     ) -> PortFuture<'_, harw_protocol::session_wire::OwnerObservationStatus> {
         Box::pin(async move {
+            // The one refusal of this seam, also for a hidden chat.
+            self.check_session_memory(&session)
+                .map_err(|_| HostError::Denied("owner observation unavailable".into()))?;
             self.direct_owner_status_for(&session)
                 .await
                 .map_err(PortError::from)
@@ -7449,6 +7506,9 @@ impl SessionPort for HostConnection {
         session: SessionId,
     ) -> PortFuture<'_, harw_protocol::owner_placement::OwnerObservationReservationReceipt> {
         Box::pin(async move {
+            // The one refusal of this seam, also for a hidden chat.
+            self.check_session_memory(&session)
+                .map_err(|_| HostError::Denied("owner observation unavailable".into()))?;
             self.reserve_direct_owner_observation(session)
                 .await
                 .map_err(PortError::from)
@@ -8019,6 +8079,48 @@ impl SessionPort for HostConnection {
         Box::pin(self.run_device_access(command))
     }
 
+    fn project_create(
+        &self,
+        params: harw_protocol::project_memory::ProjectCreateParams,
+    ) -> PortFuture<'_, harw_protocol::project_memory::ProjectCreateResult> {
+        Box::pin(self.run_project_create(params))
+    }
+
+    fn project_memory(
+        &self,
+        params: harw_protocol::project_memory::ProjectMemoryTarget,
+    ) -> PortFuture<'_, harw_protocol::project_memory::ProjectMemoryView> {
+        Box::pin(self.run_project_memory(params))
+    }
+
+    fn project_memory_update(
+        &self,
+        params: harw_protocol::project_memory::ProjectMemoryUpdateParams,
+    ) -> PortFuture<'_, harw_protocol::project_memory::ProjectMemoryChange> {
+        Box::pin(self.run_project_memory_update(params))
+    }
+
+    fn project_memory_sources(
+        &self,
+        params: harw_protocol::project_memory::ProjectMemoryTarget,
+    ) -> PortFuture<'_, harw_protocol::project_memory::ProjectMemorySourcesResult> {
+        Box::pin(self.run_project_memory_sources(params))
+    }
+
+    fn project_memory_relink(
+        &self,
+        params: harw_protocol::project_memory::ProjectMemoryRelinkParams,
+    ) -> PortFuture<'_, harw_protocol::project_memory::ProjectMemoryChange> {
+        Box::pin(self.run_project_memory_relink(params))
+    }
+
+    fn project_memory_delete(
+        &self,
+        params: harw_protocol::project_memory::ProjectMemoryDeleteParams,
+    ) -> PortFuture<'_, harw_protocol::project_memory::ProjectMemoryChange> {
+        Box::pin(self.run_project_memory_delete(params))
+    }
+
     fn jobs_list(&self, params: JobsListParams) -> PortFuture<'_, JobsListResult> {
         Box::pin(self.jobs_list_inner(params).map_err_port())
     }
@@ -8171,6 +8273,7 @@ mod owner_relay;
 mod persistent_uia;
 pub mod plan_status;
 mod profile_journals;
+mod project_memory;
 mod session_files;
 pub use endpoint_diagnostics::{
     EndpointDiagnosticIdentity, EndpointDiagnosticScope, EndpointDiagnosticTransport,

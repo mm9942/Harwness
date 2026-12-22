@@ -13,8 +13,9 @@ mod tests;
 
 use harw_protocol::uia::{
     ASSISTANT_MEMORY_PAGE, AssistantMemoryAccess, AssistantMemoryAction as Request,
-    AssistantMemoryReply, AssistantMemoryRequest, AssistantMemoryResult as ResultView,
-    AssistantMemoryRight, AssistantMemoryRow, AssistantMemorySource,
+    AssistantMemoryProfileAction as ProfileRequest, AssistantMemoryReply, AssistantMemoryRequest,
+    AssistantMemoryResult as ResultView, AssistantMemoryRight, AssistantMemoryRow,
+    AssistantMemorySource,
 };
 
 use super::*;

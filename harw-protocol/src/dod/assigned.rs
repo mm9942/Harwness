@@ -1,7 +1,11 @@
 //! Read-only guidance bound to an exact occurrence in one authenticated visit.
 //! Every row is optional. None is a triage choice or a defense capability.
 
-use super::{ExportSource, QuestionTicket, ReadState, Snapshot, digest_hex, label, uuid_v4};
+use super::{
+    ExportSource, QuestionTicket, ReadState, Snapshot, digest_hex,
+    incident::{IncidentRecord, IncidentReview, ReviewOutcome, ReviewReading, review_text},
+    label, uuid_v4,
+};
 use serde::{Deserialize, Serialize};
 
 mod detail;
@@ -13,6 +17,11 @@ pub use detail::{
 };
 
 pub const MAX_ASSIGNED_INCIDENTS: usize = 16;
+/// For one incident.
+pub const MAX_ASSIGNED_REVIEWS: usize = 2;
+const MAX_REVIEW_FINDINGS: usize = 4;
+const MAX_REVIEW_NOTES: usize = 2;
+const MAX_REVIEW_ENTRY_BYTES: usize = 512;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -43,6 +52,78 @@ pub struct AssignedIncident {
     pub advice: AssignmentAdvice,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ticket: Option<QuestionTicket>,
+}
+
+/// A second opinion of another assistant as a reader sees it. It confirms and
+/// changes nothing.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AssignedReview {
+    pub author: String,
+    pub outcome: ReviewOutcome,
+    pub reading: ReviewReading,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_evidence: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub limitations: Vec<String>,
+    /// Texts which are not shown here.
+    #[serde(default)]
+    pub omitted: u32,
+    /// The author saw the first opinion.
+    pub conclusion_included: bool,
+    /// The facts have moved on since.
+    pub stale: bool,
+    pub created_unix: i64,
+}
+
+impl AssignedReview {
+    /// Leaves out every digest. A text which is too long is dropped whole.
+    #[must_use]
+    pub fn of(record: &IncidentRecord, review: &IncidentReview) -> Self {
+        let mut omitted = review.omitted;
+        let mut short = |texts: &[String], most: usize| {
+            let kept: Vec<String> = texts
+                .iter()
+                .filter(|text| text.len() <= MAX_REVIEW_ENTRY_BYTES)
+                .take(most)
+                .cloned()
+                .collect();
+            let dropped = u32::try_from(texts.len() - kept.len()).unwrap_or(u32::MAX);
+            omitted = omitted.saturating_add(dropped);
+            kept
+        };
+        let findings = short(&review.findings, MAX_REVIEW_FINDINGS);
+        let missing_evidence = short(&review.missing_evidence, MAX_REVIEW_NOTES);
+        let limitations = short(&review.limitations, MAX_REVIEW_NOTES);
+        Self {
+            author: review.author.clone(),
+            outcome: review.outcome,
+            reading: review.reading,
+            findings,
+            missing_evidence,
+            limitations,
+            omitted,
+            conclusion_included: review.conclusion_included(),
+            stale: record.review_stale(review),
+            created_unix: review.created_unix,
+        }
+    }
+
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        let bounded = |texts: &[String], most: usize| {
+            texts.len() <= most
+                && texts
+                    .iter()
+                    .all(|text| text.len() <= MAX_REVIEW_ENTRY_BYTES && review_text(text))
+        };
+        label(&self.author)
+            && self.created_unix > 0
+            && bounded(&self.findings, MAX_REVIEW_FINDINGS)
+            && bounded(&self.missing_evidence, MAX_REVIEW_NOTES)
+            && bounded(&self.limitations, MAX_REVIEW_NOTES)
+    }
 }
 
 pub(super) fn valid(snapshot: &Snapshot) -> bool {
@@ -317,5 +398,121 @@ impl Snapshot {
         view.assigned_details = details;
         view.validate()?;
         Ok(view)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{
+        FeedCursor,
+        incident::{FactRevisions, FindingOccurrence, IncidentGrouping, ReviewField},
+    };
+    use super::*;
+    use harw_types::{ContentDigest, ImpactSeverity, NodeId};
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn record() -> TestResult<IncidentRecord> {
+        Ok(IncidentRecord {
+            version: 1,
+            id: ContentDigest::of(b"incident"),
+            owner: ContentDigest::of(b"owner"),
+            node: NodeId::try_from_str("node")?,
+            epoch: "3f2b8c1e-9d4a-4b7e-8a6f-1c2d3e4f5a6b".into(),
+            grouping: IncidentGrouping::Unknown,
+            revision: 1,
+            facts: FactRevisions::FIRST,
+            opened_unix: 900,
+            updated_unix: 900,
+            occurrences: vec![FindingOccurrence {
+                finding_id: "919e0f2a-e61c-4330-b937-2ff06d707dce".into(),
+                position: FeedCursor {
+                    instance: "0b4dac99-8300-42da-bb65-c44740a638d4".into(),
+                    sequence: 7,
+                },
+                record_digest: ContentDigest::of(b"record"),
+                rule: "exec".into(),
+                severity: ImpactSeverity::High,
+                basis: None,
+                observed_unix: 900,
+                boot: None,
+                target: None,
+                process: None,
+            }],
+            omitted_occurrences: 0,
+            containment: None,
+            evidence: Vec::new(),
+            counterevidence: Vec::new(),
+            hypotheses: Vec::new(),
+            candidates: Vec::new(),
+            assessments: Vec::new(),
+            reviews: Vec::new(),
+            receipts: Vec::new(),
+            omitted_receipts: 0,
+            recovery: None,
+            absorbed: Vec::new(),
+        })
+    }
+
+    fn review() -> IncidentReview {
+        IncidentReview {
+            author: "assistant-b".into(),
+            revision: 1,
+            bound: FactRevisions::FIRST,
+            fields: vec![ReviewField::Findings],
+            evidence_digest: ContentDigest::of(b"evidence"),
+            contribution: ContentDigest::of(b"work"),
+            reading: ReviewReading::NotHarmful,
+            outcome: ReviewOutcome::Disagrees,
+            findings: (0..6).map(|index| format!("finding {index}")).collect(),
+            missing_evidence: vec!["x".repeat(MAX_REVIEW_ENTRY_BYTES + 1), "short".into()],
+            limitations: Vec::new(),
+            omitted: 1,
+            tokens: Some(0),
+            created_unix: 1_000,
+        }
+    }
+
+    #[test]
+    fn a_shown_review_is_bounded_and_counts_what_is_missing() -> TestResult {
+        let shown = AssignedReview::of(&record()?, &review());
+        assert!(shown.valid());
+        assert_eq!(shown.findings.len(), MAX_REVIEW_FINDINGS);
+        // The long text is dropped whole and never cut.
+        assert_eq!(shown.missing_evidence, ["short"]);
+        assert_eq!(shown.omitted, 1 + 2 + 1);
+        assert!(!shown.conclusion_included);
+
+        let mut longer = shown.clone();
+        longer.findings.push("one more".into());
+        assert!(!longer.valid());
+        let mut coloured = shown;
+        coloured.limitations = vec!["\u{1b}[2J".into()];
+        assert!(!coloured.valid());
+        Ok(())
+    }
+
+    #[test]
+    fn a_shown_review_names_its_age_but_no_digest() -> TestResult {
+        let mut record = record()?;
+        let review = review();
+        assert!(!AssignedReview::of(&record, &review).stale);
+        record.facts.finding += 1;
+        let shown = AssignedReview::of(&record, &review);
+        assert!(shown.stale);
+        let text = serde_json::to_string(&shown)?;
+        for hidden in [review.contribution, review.evidence_digest, record.id] {
+            assert!(!text.contains(&hidden.to_string()));
+        }
+        // A newer host may add a field, an older one leaves out empty lists.
+        let mut value = serde_json::to_value(&shown)?;
+        value["later"] = serde_json::json!(true);
+        value
+            .as_object_mut()
+            .ok_or("object")?
+            .remove("missing_evidence");
+        let read: AssignedReview = serde_json::from_value(value)?;
+        assert!(read.missing_evidence.is_empty() && read.valid());
+        Ok(())
     }
 }

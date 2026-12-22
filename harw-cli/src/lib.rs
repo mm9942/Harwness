@@ -1606,32 +1606,46 @@ fn dispatch(cli: Cli) -> Result<(), String> {
                 allow_steer_tasks,
                 allow_start_tasks,
                 allow_approval_answers,
+                allow_session_access,
+                allow_session,
+                allow_all_sessions,
                 confirm,
-            } => personal_uia_grant::grant(
-                &global,
-                &device,
-                instance.as_deref(),
-                personal_uia_grant::RequestedTerm {
-                    expires_at: expires_at.as_deref(),
-                    duration,
-                    until_revoked,
-                },
-                personal_uia_grant::GrantPermissions {
-                    read_conversation,
-                    send_messages,
-                    observe_activity,
-                    delegate_tasks,
-                    read_persona_revision,
-                    configure,
-                    manage_lifecycle,
-                    manage_devices: allow_manage_devices,
-                    cancel_tasks: allow_cancel_tasks,
-                    steer_tasks: allow_steer_tasks,
-                    answer_approvals: allow_approval_answers,
-                },
-                &allow_start_tasks,
-                confirm.as_deref(),
-            ),
+            } => {
+                let session_rights: Vec<harw_protocol::uia::AssistantSessionRight> =
+                    allow_session_access.into_iter().map(Into::into).collect();
+                personal_uia_grant::grant(
+                    &global,
+                    &device,
+                    instance.as_deref(),
+                    personal_uia_grant::RequestedTerm {
+                        expires_at: expires_at.as_deref(),
+                        duration,
+                        until_revoked,
+                    },
+                    personal_uia_grant::GrantPermissions {
+                        read_conversation,
+                        send_messages,
+                        observe_activity,
+                        delegate_tasks,
+                        read_persona_revision,
+                        configure,
+                        manage_lifecycle,
+                        manage_devices: allow_manage_devices,
+                        cancel_tasks: allow_cancel_tasks,
+                        steer_tasks: allow_steer_tasks,
+                        answer_approvals: allow_approval_answers,
+                    },
+                    personal_uia_grant::LocalRights {
+                        start_directories: &allow_start_tasks,
+                        sessions: personal_uia_grant::SessionChoice {
+                            rights: &session_rights,
+                            selected: &allow_session,
+                            all: allow_all_sessions,
+                        },
+                    },
+                    confirm.as_deref(),
+                )
+            }
             #[cfg(all(target_os = "linux", feature = "onion"))]
             cli::UiaAction::RevokePersonal {
                 device,

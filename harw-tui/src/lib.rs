@@ -108,6 +108,7 @@ pub(crate) mod spinner;
 pub(crate) mod status_line;
 pub(crate) mod style;
 pub(crate) mod sudo_dialog;
+pub mod terminal_choice;
 pub mod tools_command;
 pub(crate) mod tui_event;
 pub(crate) mod workbench_pane;

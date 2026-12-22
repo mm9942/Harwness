@@ -18,8 +18,9 @@ use harw_node_listener::DeviceRegistry;
 use harw_protocol::{
     device_access::{End, MAX_TERM_SECS, MIN_TERM_SECS, Term},
     uia::{
-        AssistantCapability, AssistantInstanceId, AssistantInstanceKey, AssistantInstanceRef,
-        AssistantScope, CoordinatorRef,
+        ASSISTANT_SESSION_SELECTION, AssistantCapability, AssistantInstanceId,
+        AssistantInstanceKey, AssistantInstanceRef, AssistantScope, AssistantSessionRight,
+        AssistantSessionScope, CoordinatorRef,
     },
 };
 use harw_session_host::membership::{UserMembershipResolver as _, VerifiedUserMembership};
@@ -27,10 +28,11 @@ use harw_session_host::uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord};
 pub(crate) use harw_session_host::uia_grants::permits_personal_cycle as exact_delegate_capabilities;
 use harw_session_host::uia_grants::{
     AssistantMembershipGate, HostRights, MAX_TIMED_GRANT, MAX_WORK_STARTS, PersonalUiaGrantState,
-    PersonalUiaGrantStore, UNTIL_REVOKED, WorkStart, review_scopes, valid_start_name, valid_starts,
+    PersonalUiaGrantStore, SessionAccess, UNTIL_REVOKED, WorkStart, review_scopes,
+    valid_start_name, valid_starts,
 };
 use harw_session_host::{AssistantGrantAuthority as _, HostError};
-use harw_types::{ContentDigest, DeviceId, NodeId, PermissionTier};
+use harw_types::{ContentDigest, DeviceId, NodeId, PermissionTier, SessionId};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
@@ -44,6 +46,7 @@ use crate::{
         INVALID_CONFIRMATION, STORAGE_ERROR, STORE, local_coordinator, lock_current_remote,
         open_private,
     },
+    personal_uia_sessions::{Sessions, conversations, transcript_root},
     session_serve::STATE_DIR_NAME,
     session_serve_remote::personal_uia::{StoreSlot, load_profile},
 };
@@ -73,7 +76,9 @@ const DELEGATE_TASKS: &[AssistantCapability] = &[
 const CONFIRM_ABSOLUTE: &str = "Ohne Ablaufzeitpunkt lässt sich diese Freigabe nicht bestätigen. Erstelle die Vorschau erneut ohne --confirm und verwende den dort genannten vollständigen Befehl.";
 const DELEGATION_SCOPE: &str =
     "Start vorab freigegebener, rein lesender Intent Cycles (nur für Owner-Geräte mit approve)";
-const WORK_RIGHTS_PERMANENT: &str = "Aufträge stoppen, steuern und starten sowie Rückfragen beantworten gilt nur bis zum Widerruf und nur für Owner-Geräte mit approve.";
+const WORK_RIGHTS_PERMANENT: &str = "Aufträge stoppen, steuern und starten, Rückfragen beantworten sowie Sitzungen dieses Servers ansehen gilt nur bis zum Widerruf und nur für Owner-Geräte mit approve.";
+/// Keeps the stored grant below the limit of one row.
+const MAX_SESSION_ACCESS_BYTES: usize = 4 * 1024;
 
 #[derive(Clone, Copy)]
 enum Action<'a> {
@@ -88,6 +93,8 @@ enum Action<'a> {
         /// The right to answer the questions and approvals of the work. No
         /// capability names it.
         answer: bool,
+        /// The sight of hosted sessions. No capability names it either.
+        sessions: Option<&'a SessionAccess>,
     },
     /// An explicit choice for a device that is not an Owner device. It holds
     /// only together with the stored permanent approval for exactly this role.
@@ -141,11 +148,20 @@ impl<'a> Action<'a> {
         }
     }
 
-    /// Whether this grants a right to stop, to steer or to start work or to
-    /// answer what it asks.
+    fn sessions(self) -> Option<&'a SessionAccess> {
+        match self {
+            Self::OwnerUntilRevoked { sessions, .. } => sessions,
+            Self::Grant { .. } | Self::DeviceUntilRevoked { .. } | Self::Revoke => None,
+        }
+    }
+
+    /// Whether this grants a right to stop, to steer or to start work, to
+    /// answer what it asks or to see hosted sessions. All of them have the same
+    /// publisher and the same requirements.
     fn controls_work(self) -> bool {
         !self.start().is_empty()
             || self.answer()
+            || self.sessions().is_some()
             || [
                 AssistantCapability::CancelTasks,
                 AssistantCapability::SteerTasks,
@@ -229,6 +245,7 @@ enum Request<'a> {
         capabilities: &'a [AssistantCapability],
         permissions: GrantPermissions,
         start: &'a [WorkStart],
+        sessions: Option<&'a SessionAccess>,
         term: ChosenTerm,
     },
     Revoke,
@@ -398,6 +415,93 @@ fn work_starts(directories: &[PathBuf]) -> Result<Vec<WorkStart>, String> {
     Ok(starts)
 }
 
+/// The chosen sight of hosted sessions, before it is checked.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SessionChoice<'a> {
+    pub(crate) rights: &'a [AssistantSessionRight],
+    pub(crate) selected: &'a [String],
+    pub(crate) all: bool,
+}
+
+/// The rights which need more than a flag. Both exist only on this machine.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LocalRights<'a> {
+    pub(crate) start_directories: &'a [PathBuf],
+    pub(crate) sessions: SessionChoice<'a>,
+}
+
+/// The option values of the rights to see sessions, in the stored order.
+/// Steering and cancelling a session cannot be granted.
+const SESSION_RIGHTS: [(AssistantSessionRight, &str); 4] = [
+    (AssistantSessionRight::ObserveMetadata, "observe"),
+    (AssistantSessionRight::ReadHistory, "history"),
+    (AssistantSessionRight::Follow, "follow"),
+    (AssistantSessionRight::ApprovalNotices, "approval-notices"),
+];
+
+/// The chosen sight of sessions in one canonical order, so that the preview
+/// and the confirmation bind the same bytes.
+fn session_access(choice: SessionChoice<'_>) -> Result<Option<SessionAccess>, String> {
+    let selected = choice.all || !choice.selected.is_empty();
+    if choice.rights.is_empty() {
+        if selected {
+            return Err(
+                "--allow-session und --allow-all-sessions erfordern --allow-session-access.".into(),
+            );
+        }
+        return Ok(None);
+    }
+    if !selected {
+        return Err(
+            "--allow-session-access erfordert --allow-session ID oder --allow-all-sessions.".into(),
+        );
+    }
+    if choice.all && !choice.selected.is_empty() {
+        return Err("Wähle entweder --allow-session oder --allow-all-sessions.".into());
+    }
+    let scope = if choice.all {
+        AssistantSessionScope::All {}
+    } else {
+        let mut sessions = choice
+            .selected
+            .iter()
+            .map(|id| SessionId::try_from_str(id.as_str()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| "Eine Sitzungs-ID für --allow-session ist ungültig.")?;
+        sessions.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        sessions.dedup();
+        if sessions.len() > ASSISTANT_SESSION_SELECTION {
+            return Err(format!(
+                "--allow-session nimmt höchstens {ASSISTANT_SESSION_SELECTION} Sitzungen an."
+            ));
+        }
+        AssistantSessionScope::Selected { sessions }
+    };
+    let access = SessionAccess {
+        rights: SESSION_RIGHTS
+            .into_iter()
+            .filter_map(|(right, _)| choice.rights.contains(&right).then_some(right))
+            .collect(),
+        scope,
+    };
+    let known = choice
+        .rights
+        .iter()
+        .all(|right| access.rights.contains(right));
+    if !known || !access.valid() {
+        return Err("Diese Auswahl von Sitzungen kann nicht freigegeben werden.".into());
+    }
+    let fits =
+        serde_json::to_vec(&access).is_ok_and(|bytes| bytes.len() <= MAX_SESSION_ACCESS_BYTES);
+    if !fits {
+        return Err(
+            "Die Auswahl für --allow-session ist zu groß. Wähle weniger Sitzungen oder --allow-all-sessions."
+                .into(),
+        );
+    }
+    Ok(Some(access))
+}
+
 /// Preview or confirm a grant. An Owner device keeps it until revoked. Any
 /// other device gets the chosen end or the default duration of its role. A
 /// grant without an absolute end or duration needs the exact instance.
@@ -407,14 +511,18 @@ pub(crate) fn grant(
     instance: Option<&str>,
     term: RequestedTerm<'_>,
     permissions: GrantPermissions,
-    start_directories: &[PathBuf],
+    local: LocalRights<'_>,
     confirm: Option<&str>,
 ) -> Result<(), String> {
     let capabilities = permissions.capabilities()?;
-    if !start_directories.is_empty() {
+    if !local.start_directories.is_empty() {
         permissions.require_observation("--allow-start-tasks")?;
     }
-    let start = work_starts(start_directories)?;
+    let start = work_starts(local.start_directories)?;
+    if !local.sessions.rights.is_empty() {
+        permissions.require_observation("--allow-session-access")?;
+    }
+    let sessions = session_access(local.sessions)?;
     let term = term.choose()?;
     if matches!(term, ChosenTerm::UntilRevoked | ChosenTerm::RoleDefault) && instance.is_none() {
         return Err(
@@ -428,6 +536,7 @@ pub(crate) fn grant(
         capabilities: &capabilities,
         permissions,
         start: &start,
+        sessions: sessions.as_ref(),
         term,
     };
     run(global, device, instance, request, confirm)
@@ -551,6 +660,7 @@ fn run(
         runtime.block_on(Target::open(&home, &device, instance))?
     };
     let action = target.choose_action(request, confirm.is_some())?;
+    target.require_own_sessions(action.sessions())?;
     let current = target
         .store
         .administrative_state(&device)
@@ -591,6 +701,7 @@ fn run(
         capabilities: action.capabilities(),
         work_start: action.start(),
         answer_approvals: action.answer(),
+        session_access: action.sessions(),
         delegation_scope: action.delegation_scope(),
         confirmation: confirm.is_none().then_some(token.as_str()),
         role: action.bound_role(),
@@ -652,6 +763,21 @@ fn confirm_command(
             "--allow-start-tasks".to_owned(),
             shell_quoted(entry.path.to_str()?),
         ]);
+    }
+    if let Some(access) = action.sessions() {
+        let rights: Vec<_> = SESSION_RIGHTS
+            .into_iter()
+            .filter_map(|(right, name)| access.rights.contains(&right).then_some(name))
+            .collect();
+        words.extend(["--allow-session-access".to_owned(), rights.join(",")]);
+        match &access.scope {
+            AssistantSessionScope::All {} => words.push("--allow-all-sessions".to_owned()),
+            AssistantSessionScope::Selected { sessions } => {
+                for session in sessions {
+                    words.extend(["--allow-session".to_owned(), shell_word(session.as_str())]);
+                }
+            }
+        }
     }
     match action {
         Action::Grant { expires_at, .. } => {
@@ -759,8 +885,9 @@ pub(crate) async fn apply_reviewed(
         (PermissionTier::Owner, End::UntilRevoked) => Action::OwnerUntilRevoked {
             capabilities,
             start: &[],
-            // A remote access review never shows this right.
+            // A remote access review never shows these two rights.
             answer: false,
+            sessions: None,
         },
         (_, End::At(unix)) => Action::Grant {
             expires_at: Timestamp::from_second(unix)
@@ -770,6 +897,29 @@ pub(crate) async fn apply_reviewed(
         (role, End::UntilRevoked) => Action::DeviceUntilRevoked { capabilities, role },
     };
     target.publish(action, reviewed.grant_revision, false)
+}
+
+/// End one stored access while everything the question showed is unchanged. It
+/// also works for an assistant that is no longer hosted here.
+///
+/// # Errors
+/// `Busy` before any write, with `device_access::CHANGED` after a change. No
+/// other error proves that nothing was written.
+pub(crate) async fn revoke_reviewed(
+    home: &Path,
+    reviewed: &ReviewedGrant,
+) -> Result<NonZeroU64, HostError> {
+    let instance = Some(reviewed.instance.instance_id.as_str());
+    let target = Target::open_for_lifecycle(home, &reviewed.device, instance)
+        .await
+        .map_err(HostError::Busy)?;
+    let current = target.reviewed().map_err(|_| {
+        HostError::Busy("the stored access cannot be read completely".into())
+    })?;
+    if reviewed.revoked || current != *reviewed {
+        return Err(HostError::Busy(device_access::CHANGED.into()));
+    }
+    target.publish(Action::Revoke, reviewed.grant_revision, true)
 }
 
 /// The rights in the order the grant store keeps them. Refuses a combination
@@ -882,17 +1032,74 @@ impl Target {
         let host_config = harw_config::discover_config(&[home.to_path_buf(), profile])
             .map_err(|_| "Lokale Harwness-Konfiguration nicht lesbar.")?;
         check(&profile_name, &host_config)?;
-        let (node, fingerprint) = local_coordinator(&host_config).await?;
+        let coordinator = local_coordinator(&host_config).await?;
+        let instance = requested
+            .map(AssistantInstanceId::parse)
+            .transpose()
+            .map_err(|_| "Ungültige Personal-UIA-Instanz-ID.")?;
+        Self::open_known(
+            home,
+            profile_name,
+            remote_dir,
+            remote,
+            registry,
+            member,
+            coordinator,
+            instance,
+        )
+    }
+
+    /// For a visit inside the gateway, which already proved its own
+    /// coordinator key. It asks no AuthHub and only reads.
+    pub(crate) fn open_mounted(
+        home: &Path,
+        device: &DeviceId,
+        instance: &AssistantInstanceRef,
+    ) -> Result<Self, String> {
+        let profile_name = harw_home::active_profile_name(home);
+        let remote_dir = harw_home::profile_dir(home, &profile_name)
+            .map_err(|_| "Aktives Profil nicht verfügbar.")?
+            .join(STATE_DIR_NAME)
+            .join("remote");
+        let remote = open_private(&remote_dir).map_err(|_| STORAGE_ERROR)?;
+        let registry = Arc::new(Registry::open(remote_dir.clone())?);
+        let member = registry.owner_provisioning_membership(device)?;
+        let target = Self::open_known(
+            home,
+            profile_name,
+            remote_dir,
+            remote,
+            registry,
+            member,
+            (
+                instance.coordinator.node.clone(),
+                instance.coordinator.key_fingerprint,
+            ),
+            Some(instance.key.instance_id.clone()),
+        )?;
+        if target.record.instance != instance.key {
+            return Err(STORAGE_ERROR.into());
+        }
+        Ok(target)
+    }
+
+    #[allow(clippy::too_many_arguments)] // Both callers opened exactly these parts.
+    fn open_known(
+        home: &Path,
+        profile_name: String,
+        remote_dir: PathBuf,
+        remote: File,
+        registry: Arc<Registry>,
+        member: VerifiedUserMembership,
+        (node, fingerprint): (NodeId, [u8; 32]),
+        instance: Option<AssistantInstanceId>,
+    ) -> Result<Self, String> {
         let owner = AssistantScope {
             issuer: node.clone(),
             issuer_key_fingerprint: fingerprint,
             tenant: member.tenant.clone(),
             user_id: member.user_id.clone(),
         };
-        let instance = requested
-            .map(AssistantInstanceId::parse)
-            .transpose()
-            .map_err(|_| "Ungültige Personal-UIA-Instanz-ID.")?;
         let index = load_profile(&remote).map_err(|_| STORAGE_ERROR)?;
         let (key, slot) = index
             .select(&owner, instance.as_ref())
@@ -1343,6 +1550,7 @@ impl Target {
             capabilities,
             permissions,
             start,
+            sessions,
             term,
         } = request
         else {
@@ -1363,12 +1571,44 @@ impl Target {
             HostRights {
                 start,
                 answer: permissions.answer_approvals,
+                sessions,
             },
             term,
             tier,
             default,
             confirmed,
         )
+    }
+
+    /// Every selected session must be one of this owner and hosted here right
+    /// now. A missing session and one of somebody else look the same.
+    fn require_own_sessions(&self, access: Option<&SessionAccess>) -> Result<(), String> {
+        let Some(SessionAccess {
+            scope: AssistantSessionScope::Selected { sessions },
+            ..
+        }) = access
+        else {
+            return Ok(());
+        };
+        let unreadable = |_| "Die Sitzungen dieses Servers sind gerade nicht lesbar.".to_owned();
+        let catalog = self.verify_layout().map_err(unreadable)?;
+        let transcripts = transcript_root(&self.home, &self.remote_dir).map_err(unreadable)?;
+        let hosted = Sessions {
+            records: harw_session_host::record::RecordStore::new(&self.remote_dir.join("host")),
+            transcripts: &transcripts,
+            epoch: None,
+            tenant: &self.member.tenant,
+            own: conversations(&self.remote, &catalog).map_err(unreadable)?,
+        };
+        for session in sessions {
+            if hosted.find(session).map_err(unreadable)?.is_none() {
+                return Err(
+                    "Eine Sitzung für --allow-session gehört nicht zu den eigenen Sitzungen dieses Servers."
+                        .into(),
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Publish one reviewed change together with its permanent approval.
@@ -1547,6 +1787,7 @@ impl Target {
         .map_err(|_| "Personal-UIA-Bestätigung konnte nicht erzeugt werden.")?;
         let exact = bind_start(exact, action.start())?;
         let exact = bind_answer(exact, action.answer())?;
+        let exact = bind_sessions(exact, action.sessions())?;
         review_token(&exact, action, &self.record).map(|token| token.to_string())
     }
 
@@ -1674,6 +1915,7 @@ impl Target {
                                     HostRights {
                                         start: action.start(),
                                         answer: action.answer(),
+                                        sessions: action.sessions(),
                                     },
                                     &self.record,
                                 );
@@ -1801,11 +2043,12 @@ fn chosen_action<'a>(
                     capabilities,
                     start: rights.start,
                     answer: rights.answer,
+                    sessions: rights.sessions,
                 })
             }
         };
     }
-    if !rights.start.is_empty() || rights.answer {
+    if !rights.start.is_empty() || rights.answer || rights.sessions.is_some() {
         return Err(WORK_RIGHTS_PERMANENT.into());
     }
     let permanent = Action::DeviceUntilRevoked {
@@ -1863,6 +2106,19 @@ fn bind_answer(exact: Vec<u8>, answer: bool) -> Result<Vec<u8>, String> {
     serde_json::to_vec(&(
         "harw.personal-uia.approval-answer-grant/v1",
         ContentDigest::of(&exact),
+    ))
+    .map_err(|_| "Personal-UIA-Bestätigung konnte nicht erzeugt werden.".into())
+}
+
+/// Grants without session access keep their earlier confirmation.
+fn bind_sessions(exact: Vec<u8>, access: Option<&SessionAccess>) -> Result<Vec<u8>, String> {
+    let Some(access) = access else {
+        return Ok(exact);
+    };
+    serde_json::to_vec(&(
+        "harw.personal-uia.session-observation-grant/v1",
+        ContentDigest::of(&exact),
+        access,
     ))
     .map_err(|_| "Personal-UIA-Bestätigung konnte nicht erzeugt werden.".into())
 }
@@ -2091,6 +2347,8 @@ struct Report<'a> {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     answer_approvals: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    session_access: Option<&'a SessionAccess>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     delegation_scope: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     confirmation: Option<&'a str>,
@@ -2144,6 +2402,49 @@ pub(crate) fn capability_labels(capabilities: &[AssistantCapability]) -> String 
     .filter_map(|(capability, label)| capabilities.contains(&capability).then_some(label))
     .collect::<Vec<_>>()
     .join(", ")
+}
+
+/// Exactly which sessions a device may see, and how much of them.
+fn session_access_text(access: &SessionAccess) -> String {
+    use AssistantSessionRight::{
+        ApprovalNotices, Cancel, Follow, ObserveMetadata, ReadHistory, Steer,
+    };
+
+    let rights: Vec<_> = access
+        .rights
+        .iter()
+        .map(|right| match right {
+            ObserveMetadata => "Name, Status und Zeiten ansehen",
+            ReadHistory => "Gesprächsverlauf lesen",
+            Follow => "laufend mitverfolgen",
+            ApprovalNotices => "Hinweise auf offene Freigaben erhalten",
+            // Both are refused before a preview. Never show them as harmless.
+            Steer => "steuern",
+            Cancel => "abbrechen",
+        })
+        .collect();
+    let scope = match &access.scope {
+        AssistantSessionScope::All {} => "alle Sitzungen dieses Servers, auch künftige".to_owned(),
+        AssistantSessionScope::Selected { sessions } => sessions
+            .iter()
+            .map(|session| session.as_str().escape_default().to_string())
+            .collect::<Vec<_>>()
+            .join(", "),
+    };
+    let notices = if access.rights.contains(&ApprovalNotices) {
+        "\nEin Hinweis auf eine offene Freigabe erlaubt nie, sie zu beantworten."
+    } else {
+        ""
+    };
+    let follow = if access.rights.contains(&Follow) && !access.rights.contains(&ReadHistory) {
+        "\nOhne das Recht auf den Gesprächsverlauf zeigt das Mitverfolgen nur den Status."
+    } else {
+        ""
+    };
+    format!(
+        "\nSitzungen dieses Servers: {}\nFreigegebene Sitzungen: {scope}{notices}{follow}",
+        rights.join(", ")
+    )
 }
 
 impl Report<'_> {
@@ -2237,6 +2538,9 @@ impl Report<'_> {
         } else {
             ""
         };
+        let sessions = self
+            .session_access
+            .map_or_else(String::new, session_access_text);
         let expiry = self
             .term
             .label()
@@ -2275,7 +2579,7 @@ impl Report<'_> {
             .or(self.expected_grant_revision)
             .map_or_else(|| "keine".to_owned(), |revision| revision.to_string());
         format!(
-            "Personal UIA · {action}\nProfil: {}\nCoordinator: {}\nInstanz: {}\nGerät: {} (Mitgliedschaftsrevision {})\nFreigaberevision: {revision}{start}{answer}{expiry}{permanent}{previous}{catalog}\n{confirm}",
+            "Personal UIA · {action}\nProfil: {}\nCoordinator: {}\nInstanz: {}\nGerät: {} (Mitgliedschaftsrevision {})\nFreigaberevision: {revision}{start}{answer}{sessions}{expiry}{permanent}{previous}{catalog}\n{confirm}",
             self.profile.escape_default(),
             self.node.escape_default(),
             self.instance_id.escape_default(),
@@ -2313,6 +2617,7 @@ mod tests {
                 capabilities,
                 work_start: &[],
                 answer_approvals: false,
+                session_access: None,
                 delegation_scope: capabilities
                     .contains(&AssistantCapability::DelegateTasks)
                     .then_some(DELEGATION_SCOPE),
@@ -2674,6 +2979,7 @@ mod tests {
                 capabilities: &capabilities,
                 start: &[],
                 answer: false,
+                sessions: None,
             };
             assert_eq!(permanent.label(), timed.label());
             assert_eq!(permanent.capabilities(), timed.capabilities());
@@ -2775,6 +3081,7 @@ mod tests {
             let rights = HostRights {
                 start: &start,
                 answer: false,
+                sessions: None,
             };
             chosen_action(now, SEND_MESSAGES, rights, term, tier, None, false)
         };
@@ -2829,6 +3136,7 @@ mod tests {
             let rights = HostRights {
                 start: &[],
                 answer: true,
+                sessions: None,
             };
             chosen_action(now, &capabilities, rights, term, tier, None, false)
         };
@@ -2863,6 +3171,145 @@ mod tests {
         .ok_or(crate::test_support::TestError::Missing("confirm command"))?;
         assert!(shown.contains(" --allow-approval-answers --until-revoked "));
         crate::cli::Cli::try_parse_from(shown.split(' ')).map_err(ctx("shown command"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn session_access_is_one_canonical_owner_right_with_its_own_confirmation() -> TestResult {
+        use AssistantSessionRight::{
+            ApprovalNotices, Cancel, Follow, ObserveMetadata, ReadHistory, Steer,
+        };
+        use clap::Parser as _;
+
+        let choose = |rights: &[AssistantSessionRight], selected: &[&str], all| {
+            let selected: Vec<String> = selected.iter().map(|id| (*id).to_owned()).collect();
+            session_access(SessionChoice {
+                rights,
+                selected: &selected,
+                all,
+            })
+        };
+        let some = |access: Result<Option<SessionAccess>, String>| {
+            access
+                .map_err(ctx("session access"))?
+                .ok_or(crate::test_support::TestError::Missing("session access"))
+        };
+
+        // Neither half exists alone, and the two selections exclude each other.
+        assert!(choose(&[], &[], false).is_ok_and(|access| access.is_none()));
+        assert!(choose(&[], &["s1"], false).is_err());
+        assert!(choose(&[], &[], true).is_err());
+        assert!(choose(&[Follow], &[], false).is_err());
+        assert!(choose(&[Follow], &["s1"], true).is_err());
+        assert!(choose(&[Follow], &[""], false).is_err());
+        for acting in [Steer, Cancel] {
+            assert!(choose(&[acting], &["s1"], false).is_err());
+            assert!(choose(&[Follow, acting], &["s1"], false).is_err());
+        }
+        let many: Vec<String> = (0..=ASSISTANT_SESSION_SELECTION)
+            .map(|index| format!("session-{index}"))
+            .collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert!(choose(&[Follow], &many, false).is_err());
+        assert!(choose(&[Follow], &many[1..], false).is_ok());
+        let long: Vec<String> = (0..ASSISTANT_SESSION_SELECTION)
+            .map(|index| format!("{index:0>160}"))
+            .collect();
+        let long: Vec<&str> = long.iter().map(String::as_str).collect();
+        assert!(choose(&[Follow], &long, false).is_err());
+
+        // The order and repetitions of the options do not matter.
+        let access = some(choose(&[ReadHistory, ObserveMetadata], &["s1", "s2"], false))?;
+        let again = some(choose(
+            &[ObserveMetadata, ReadHistory, ObserveMetadata],
+            &["s2", "s1", "s2"],
+            false,
+        ))?;
+        assert!(access == again);
+        let bind = |access: Option<&SessionAccess>| {
+            bind_sessions(b"exact".to_vec(), access).map_err(ctx("confirmation"))
+        };
+        assert_eq!(bind(None)?, b"exact");
+        assert_eq!(bind(Some(&access))?, bind(Some(&again))?);
+        let all = some(choose(&[ObserveMetadata, ReadHistory], &[], true))?;
+        assert_ne!(bind(Some(&access))?, bind(Some(&all))?);
+
+        // Only an Owner device can get the right, and only without an end.
+        let permissions = GrantPermissions {
+            read_conversation: true,
+            send_messages: true,
+            observe_activity: true,
+            ..GrantPermissions::default()
+        };
+        let capabilities = permissions.capabilities().map_err(ctx("rights"))?;
+        let now = Timestamp::now();
+        let chosen = |term, tier, access| {
+            let rights = HostRights {
+                sessions: Some(access),
+                ..HostRights::default()
+            };
+            chosen_action(now, &capabilities, rights, term, tier, None, false)
+        };
+        let action = chosen(ChosenTerm::UntilRevoked, PermissionTier::Owner, &access)
+            .map_err(ctx("owner until revoked"))?;
+        assert!(action.sessions() == Some(&access) && !action.answer());
+        assert!(action.controls_work() && action.requires_catalog_review());
+        for (term, tier) in [
+            (ChosenTerm::UntilRevoked, PermissionTier::Operator),
+            (ChosenTerm::At(now), PermissionTier::Operator),
+            (ChosenTerm::For(3600), PermissionTier::Operator),
+            (ChosenTerm::At(now), PermissionTier::Owner),
+            (ChosenTerm::For(3600), PermissionTier::Owner),
+        ] {
+            assert!(chosen(term, tier, &access).is_err());
+        }
+
+        // The printed command leads back to exactly the same choice.
+        let device = DeviceId::try_from_str("phone").map_err(ctx("device"))?;
+        let token = ContentDigest::of(b"token").to_string();
+        let notices = some(choose(&[ApprovalNotices, Follow], &[], true))?;
+        for access in [&access, &notices] {
+            let action = chosen(ChosenTerm::UntilRevoked, PermissionTier::Owner, access)
+                .map_err(ctx("owner until revoked"))?;
+            let shown = confirm_command(
+                &GlobalArgs::default(),
+                &device,
+                Some("assistant"),
+                permissions,
+                action,
+                &token,
+            )
+            .ok_or(crate::test_support::TestError::Missing("confirm command"))?;
+            let cli = crate::cli::Cli::try_parse_from(shown.split(' '))
+                .map_err(ctx("shown command"))?;
+            let Some(crate::cli::Command::Uia {
+                action:
+                    crate::cli::UiaAction::GrantPersonal {
+                        allow_session_access,
+                        allow_session,
+                        allow_all_sessions,
+                        ..
+                    },
+            }) = cli.command
+            else {
+                return Err(crate::test_support::TestError::Missing("grant command"));
+            };
+            let rights: Vec<AssistantSessionRight> =
+                allow_session_access.into_iter().map(Into::into).collect();
+            let parsed = some(session_access(SessionChoice {
+                rights: &rights,
+                selected: &allow_session,
+                all: allow_all_sessions,
+            }))?;
+            assert!(parsed == *access, "{shown}");
+        }
+
+        let text = session_access_text(&access);
+        assert!(text.contains("Freigegebene Sitzungen: s1, s2"));
+        assert!(!text.contains("erlaubt nie") && !text.contains("nur den Status"));
+        let text = session_access_text(&notices);
+        assert!(text.contains("alle Sitzungen dieses Servers, auch künftige"));
+        assert!(text.contains("erlaubt nie") && text.contains("nur den Status"));
         Ok(())
     }
 
@@ -3040,6 +3487,7 @@ mod tests {
             capabilities: SEND_MESSAGES,
             start: &[],
             answer: false,
+            sessions: None,
         };
         let role = |role| Action::DeviceUntilRevoked {
             capabilities: SEND_MESSAGES,
@@ -3150,6 +3598,7 @@ mod tests {
                 capabilities: &capabilities,
                 start: &start,
                 answer: false,
+                sessions: None,
             },
         )?;
         assert!(shown.contains(" --allow-start-tasks '/srv/it'\\''s/notes' --until-revoked "));
@@ -3262,6 +3711,7 @@ mod tests {
                 capabilities,
                 work_start: &[],
                 answer_approvals: false,
+                session_access: None,
                 delegation_scope: None,
                 confirmation: Some("review-token"),
                 previous_capabilities: None,
@@ -3397,6 +3847,7 @@ mod tests {
             capabilities: &[Discover, ObserveActivity],
             work_start: &[],
             answer_approvals: false,
+            session_access: None,
             delegation_scope: None,
             confirmation: Some("review-token"),
             previous_capabilities: Some(SEND_MESSAGES),

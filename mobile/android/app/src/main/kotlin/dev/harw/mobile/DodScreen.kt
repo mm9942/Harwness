@@ -34,7 +34,9 @@ import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -79,7 +81,6 @@ import uniffi.harw_mobile_ffi.MobileDodAssignedIncident
 import uniffi.harw_mobile_ffi.MobileDodCursor
 import uniffi.harw_mobile_ffi.MobileDodDefenseAction
 import uniffi.harw_mobile_ffi.MobileDodDefenseAudit
-import uniffi.harw_mobile_ffi.MobileDodDefenseAuditRow
 import uniffi.harw_mobile_ffi.MobileDodDefenseAuditState
 import uniffi.harw_mobile_ffi.MobileDodDefenseOutcome
 import uniffi.harw_mobile_ffi.MobileDodDispatcherGap
@@ -264,7 +265,7 @@ internal fun dodTermsMatch(terms: List<String>, vararg fields: String?): Boolean
 @Composable
 internal fun DodScreen(
     connection: HarwConnection, state: WorkspaceState, authorization: ApprovalAuthorization,
-    route: DodRoute, modifier: Modifier = Modifier, routeCurrent: () -> Boolean,
+    route: DodRoute, sections: DodSectionState, modifier: Modifier = Modifier, routeCurrent: () -> Boolean,
 ) {
     val scope = dodAlertScope(state)
     val destination = route.destination
@@ -276,9 +277,9 @@ internal fun DodScreen(
     }
     var handoff by remember(scope, route.visit) { mutableStateOf<MobileDodAssignedIncident?>(null) }
     var entered by remember(scope, route.visit) { mutableStateOf(destination == null) }
-    var section by remember(route.visit) {
-        mutableStateOf(destination?.section ?: if (route.inbox) DodSection.Inbox else DodSection.Overview)
-    }
+    // A linked alert is checked on its own page first, also after a rotation. Only then the kept tab is shown.
+    fun liveSection() = if (destination == null || entered) sections.section else destination.section
+    val section = liveSection()
     var sensorFilter by remember(scope, route.visit) { mutableStateOf<String?>(null) }
     var findingFilter by remember(scope, route.visit) { mutableStateOf(DodFindingFilter()) }
     var inboxSearch by remember(scope, route.visit) { mutableStateOf("") }
@@ -369,7 +370,7 @@ internal fun DodScreen(
     val selectedHistory = history
     val selectedRefresh = refresh
     fun current() = fence.accepts(currentFence, dodAlertScope(connection.state.value), currentRoute()) &&
-        section == selectedSection && questionAfter == selectedQuestion && findingAfter == selectedFinding &&
+        liveSection() == selectedSection && questionAfter == selectedQuestion && findingAfter == selectedFinding &&
         journalAfter == selectedJournal && verdictBefore == selectedVerdict && incidentsBefore == selectedIncidents &&
         history == selectedHistory && refresh == selectedRefresh
 
@@ -413,6 +414,12 @@ internal fun DodScreen(
         }
     }
 
+    // No tab change by swipe while the tabs are hidden or an answer is being confirmed or sent.
+    val swipeReady = entered && handoff == null && !checkingAnswer && !authorization.busy &&
+        !(rawAnswerState.scope == scope && rawAnswerState.sending)
+    SideEffect { sections.swipeReady = swipeReady }
+    DisposableEffect(sections) { onDispose { sections.swipeReady = false } }
+
     val notificationTicket = linkedTicket
     fun matchesAlert(): Boolean = destination != null && scope != null && scope == route.scope &&
         ready != null && read === ready && current() &&
@@ -452,7 +459,7 @@ internal fun DodScreen(
             TextButton(onClick = {
                 handoff = null
                 linkedTicket = null
-                section = DodSection.Overview
+                sections.section = DodSection.Overview
             }) { Text(stringResource(R.string.common_back)) }
         }
         return
@@ -567,7 +574,7 @@ internal fun DodScreen(
         history = false
         findingAfter = null
         pages.removeState(DodSection.Findings.name)
-        section = DodSection.Findings
+        sections.section = DodSection.Findings
     }
     val pending by dodPendingQuestions.collectAsState()
     val pendingQuestions = pending?.takeIf { it.scope == scope }?.count
@@ -575,7 +582,7 @@ internal fun DodScreen(
 
     Column(modifier.fillMaxWidth()) {
         DodScreenHeader(state, loading, onRefresh = { heldIncidents = null; refresh++ })
-        DodTabRow(section, pendingQuestions) { section = it }
+        DodTabRow(section, pendingQuestions) { sections.section = it }
         // Constant height, so the page below never jumps.
         Box(Modifier.fillMaxWidth().height(4.dp)) {
             if (waiting) {
@@ -641,7 +648,7 @@ internal fun DodScreen(
                                         preferredReceipt = null
                                         handoff = selected
                                         pages.removeState(DodSection.Inbox.name)
-                                        section = DodSection.Inbox
+                                        sections.section = DodSection.Inbox
                                     }
                                 }
                             } else null
@@ -663,7 +670,7 @@ internal fun DodScreen(
                             nowUnix = snapshot.asOfUnix +
                                 (android.os.SystemClock.elapsedRealtime() - requestedAt).coerceAtLeast(0L) / 1_000L,
                             fresh = ready != null, audit = audit,
-                            openSection = { if (current()) section = it },
+                            openSection = { if (current()) sections.section = it },
                             openFinding = { id -> if (current()) openFindings(null, DodFindingFilter(search = id)) },
                         )
                         // Paging describes what was really read, not the page that is still loading.
@@ -761,7 +768,8 @@ private fun DodScreenHeader(state: WorkspaceState, loading: Boolean, onRefresh: 
 @Composable
 private fun DodTabRow(section: DodSection, pendingQuestions: UInt?, onSelection: (DodSection) -> Unit) {
     SecondaryScrollableTabRow(
-        selectedTabIndex = section.ordinal, containerColor = Color.Transparent, edgePadding = 12.dp, minTabWidth = 0.dp,
+        selectedTabIndex = section.ordinal, modifier = Modifier.dodHoldsSwipe(),
+        containerColor = Color.Transparent, edgePadding = 12.dp, minTabWidth = 0.dp,
     ) {
         DodSection.entries.forEach { tab ->
             Tab(
@@ -943,15 +951,6 @@ private fun DodSourceFacts(snapshot: MobileDodSnapshot, sensors: DodReportedSens
 }
 
 @Composable
-internal fun DodOpenIncidents(snapshot: MobileDodSnapshot, inboxCurrent: Boolean) {
-    val count = snapshot.openIncidentTotal(inboxCurrent)
-    DodHeading(
-        if (count == null) stringResource(R.string.dod_health_open_incidents_unknown)
-        else stringResource(R.string.dod_health_open_incidents, count.toString()),
-    )
-}
-
-@Composable
 internal fun DodRetainedFindings(snapshot: MobileDodSnapshot) {
     val total = snapshot.findingsRetainedTotal.takeIf {
         snapshot.source == "system" && snapshot.findingsState == "readable"
@@ -1038,7 +1037,7 @@ internal fun <T> DodInboxSearch(
     search: String, onSearch: (String) -> Unit, options: List<T>, selected: T, onSelect: (T) -> Unit, label: (T) -> Int,
 ) {
     OutlinedTextField(
-        value = search, onValueChange = onSearch, modifier = Modifier.fillMaxWidth(),
+        value = search, onValueChange = onSearch, modifier = Modifier.fillMaxWidth().dodHoldsSwipe(),
         label = { Text(stringResource(R.string.dod_inbox_search_page)) }, singleLine = true,
         keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
     )
@@ -1125,15 +1124,6 @@ private fun rememberDefenseAudit(snapshot: MobileDodSnapshot, requestedAt: Long)
     return view
 }
 
-@Composable
-internal fun DodDefenseAuditRow(row: MobileDodDefenseAuditRow) {
-    DodCard {
-        Text(stringResource(R.string.dod_defense_action_time, stringResource(row.action.label), dodTime(row.issuedUnix)))
-        Text(stringResource(row.outcome.label))
-        Text(stringResource(R.string.dod_defense_record, row.recordDigest), style = MaterialTheme.typography.bodySmall)
-    }
-}
-
 internal val MobileDodDefenseAction.label: Int get() = when (this) {
     MobileDodDefenseAction.FREEZE -> R.string.dod_defense_freeze
     MobileDodDefenseAction.THAW -> R.string.dod_defense_thaw
@@ -1177,16 +1167,6 @@ internal fun receiptDescription(receipt: MobileDodAnswerReceipt): Int = when (re
     MobileDodDisposition.SKIPPED_CURRENT_TRIAGE -> R.string.dod_status_receipt_skipped
     MobileDodDisposition.TRIAGE_QUEUED -> R.string.dod_status_receipt_queued
     MobileDodDisposition.TRIAGE_NOT_QUEUED -> R.string.dod_status_receipt_not_queued
-}
-
-@Composable
-internal fun DodReceiptCard(receipt: MobileDodAnswerReceipt) {
-    DodCard {
-        DodHeading(stringResource(receiptDescription(receipt)))
-        Text(stringResource(dodAnswerLabel(receipt.request.answer)))
-        Text(stringResource(R.string.dod_status_finding, receipt.request.ticket.findingId), style = MaterialTheme.typography.bodySmall)
-        Text(dodTime(receipt.acceptedUnix), style = MaterialTheme.typography.bodySmall)
-    }
 }
 
 // Display only. Keep the original protocol values for matching, paging and authorization.

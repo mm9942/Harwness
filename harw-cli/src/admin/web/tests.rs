@@ -244,6 +244,17 @@ impl Fixture {
     }
 
     fn submit(&self, phone: &Phone, label: &str, valid: bool) -> Test<Reply> {
+        self.submit_as(phone, label, valid, None)
+    }
+
+    /// With `resume` as a phone repeats its open request.
+    fn submit_as(
+        &self,
+        phone: &Phone,
+        label: &str,
+        valid: bool,
+        resume: Option<&str>,
+    ) -> Test<Reply> {
         let nonce: serde_json::Value = serde_json::from_str(&self.app.api_nonce(IP).body)?;
         let nonce = nonce["nonce"].as_str().ok_or("nonce")?;
         let bytes = data_encoding::HEXLOWER.decode(nonce.as_bytes())?;
@@ -257,13 +268,16 @@ impl Fixture {
         if !valid {
             signature[0] ^= 1;
         }
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "nonce": nonce,
             "node_id": phone.node,
             "public_key_hex": hex(&phone.public),
             "label": label,
             "signature_hex": hex(&signature),
         });
+        if let Some(id) = resume {
+            body["resume"] = serde_json::json!(id);
+        }
         Ok(self.app.api_enroll(IP, body.to_string().as_bytes()))
     }
 
@@ -768,6 +782,36 @@ async fn a_refusal_is_recorded_before_the_device_is_removed() -> Test {
     assert_eq!(rows.len(), 2);
     assert!(rows.iter().all(|row| row.state == State::Refused));
     assert!(lock(&f.app.enroll).get(&req).is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refused_device_does_not_wait_again() -> Test {
+    let f = Fixture::new()?;
+    let phone = phone(7)?;
+    let nonce: serde_json::Value = serde_json::from_str(&f.app.api_nonce(IP).body)?;
+    assert_eq!(nonce["resume"], serde_json::json!(true));
+
+    let req = f.enroll(&phone, "Pixel")?;
+    let reply = f.submit_as(&phone, "Pixel", true, Some(&req))?;
+    assert_eq!(reply.status, StatusCode::OK);
+    let answer: serde_json::Value = serde_json::from_str(&reply.body)?;
+    assert_eq!(answer["req"], serde_json::json!(req));
+    let other = "f".repeat(32);
+    let reply = f.submit_as(&phone, "Pixel", true, Some(&other))?;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert!(lock(&f.app.enroll).get(&req).is_some());
+
+    f.post("/reject", &[("req", &req)]).await?;
+    assert!(lock(&f.app.enroll).get(&req).is_none());
+    let reply = f.submit_as(&phone, "Pixel", true, Some(&req))?;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert!(lock(&f.app.enroll).list().is_empty());
+
+    // Without the field the device asks anew, as an older phone does.
+    let next = f.enroll(&phone, "Pixel")?;
+    assert_ne!(next, req);
+    assert_eq!(lock(&f.app.enroll).list().len(), 1);
     Ok(())
 }
 

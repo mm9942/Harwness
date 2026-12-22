@@ -9,8 +9,8 @@ use harw_types::{
 use serde::{Deserialize, Serialize};
 
 use super::{
-    AnswerDisposition, AnswerReceipt, FeedCursor, FindingBasis, LiveContainment, QuestionTicket,
-    TerminalDisposition, digest_hex, label, uuid_v4,
+    AnswerDisposition, AnswerReceipt, AssignedOperation, FeedCursor, FindingBasis, LiveContainment,
+    QuestionTicket, TerminalDisposition, digest_hex, label, uuid_v4,
 };
 use crate::uia::AssistantDefenseProcessor;
 
@@ -21,6 +21,9 @@ pub const MAX_INCIDENT_RECEIPTS: usize = 48;
 pub const MAX_INCIDENT_CANDIDATES: usize = 16;
 pub const MAX_INCIDENT_HYPOTHESES: usize = 8;
 pub const MAX_INCIDENT_ASSESSMENTS: usize = 8;
+pub const MAX_INCIDENT_REVIEWS: usize = 4;
+/// For all texts of one stored review together.
+pub const MAX_REVIEW_TEXT_BYTES: usize = 8 * 1024;
 /// For each evidence list of one candidate.
 pub const MAX_CANDIDATE_EVIDENCE: usize = 8;
 pub const MAX_ABSORBED: usize = 16;
@@ -618,6 +621,116 @@ impl IncidentAssessment {
     }
 }
 
+/// A part of an incident which the owner can approve for a second opinion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewField {
+    Findings,
+    Impact,
+    Containment,
+    Evidence,
+    Receipts,
+    /// The first opinion: verdict, answers, hypotheses, assessments and
+    /// proposals.
+    Conclusion,
+}
+
+impl ReviewField {
+    pub const ALL: [Self; 6] = [
+        Self::Findings,
+        Self::Impact,
+        Self::Containment,
+        Self::Evidence,
+        Self::Receipts,
+        Self::Conclusion,
+    ];
+}
+
+/// How the reviewer reads the approved evidence. It is never a verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewReading {
+    Harmful,
+    NotHarmful,
+    Unresolved,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewOutcome {
+    Agrees,
+    Disagrees,
+    Unresolved,
+    /// There was no first conclusion on the same facts.
+    NotCompared,
+}
+
+/// One attributed second opinion on exactly the approved evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IncidentReview {
+    pub author: String,
+    /// The record revision which the evidence was taken from.
+    pub revision: u64,
+    pub bound: FactRevisions,
+    pub fields: Vec<ReviewField>,
+    pub evidence_digest: ContentDigest,
+    /// The work which returned it. The same work is stored once.
+    pub contribution: ContentDigest,
+    pub reading: ReviewReading,
+    pub outcome: ReviewOutcome,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_evidence: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub limitations: Vec<String>,
+    /// Texts which did not fit.
+    #[serde(default)]
+    pub omitted: u32,
+    /// None is an unknown count, not zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
+    pub created_unix: i64,
+}
+
+impl IncidentReview {
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        let texts = [&self.findings, &self.missing_evidence, &self.limitations];
+        label(&self.author)
+            && self.revision > 0
+            && self.bound.finding > 0
+            && self.bound.record > 0
+            && self.bound.target > 0
+            && !self.fields.is_empty()
+            && distinct(&self.fields)
+            && self.created_unix > 0
+            && self.findings.len() <= 16
+            && self.missing_evidence.len() <= 8
+            && self.limitations.len() <= 8
+            && texts.iter().all(|list| list.iter().all(|text| review_text(text)))
+            && texts
+                .iter()
+                .flat_map(|list| list.iter())
+                .map(String::len)
+                .sum::<usize>()
+                <= MAX_REVIEW_TEXT_BYTES
+    }
+
+    /// Whether the reviewer saw the first opinion.
+    #[must_use]
+    pub fn conclusion_included(&self) -> bool {
+        self.fields.contains(&ReviewField::Conclusion)
+    }
+}
+
+/// Whether a review can hold this text.
+#[must_use]
+pub fn review_text(text: &str) -> bool {
+    !text.trim().is_empty() && !text.chars().any(|c| c.is_control() && c != '\n')
+}
+
 /// An observation of the unchanged target after a receipt, independent of the
 /// enforcement journal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -747,6 +860,10 @@ pub struct IncidentRecord {
     /// version cannot read a record which has one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assessments: Vec<IncidentAssessment>,
+    /// Attributed second opinions, oldest first. They change no fact, phase or
+    /// proposal. An older version cannot read a record which has one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reviews: Vec<IncidentReview>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub receipts: Vec<IncidentReceipt>,
     /// At least this many are missing. Zero means none.
@@ -1137,6 +1254,115 @@ impl IncidentRecord {
             && self.receipts.iter().all(IncidentReceipt::valid)
             // The named occurrence may have been dropped since then.
             && self.assessments.iter().all(IncidentAssessment::valid)
+            && self.reviews.len() <= MAX_INCIDENT_REVIEWS
+            && self.reviews.iter().enumerate().all(|(index, review)| {
+                review.valid()
+                    && !self.reviews[..index]
+                        .iter()
+                        .any(|other| other.contribution == review.contribution)
+            })
+    }
+
+    /// Whether the facts have moved on since the review. A write which changes
+    /// no fact does not count.
+    #[must_use]
+    pub fn review_stale(&self, review: &IncidentReview) -> bool {
+        review.bound != self.facts
+    }
+
+    /// Exactly the approved parts for a second opinion, as kinds and states.
+    /// It names no id, digest, host, process, target or path, and no part of
+    /// the first opinion unless [`ReviewField::Conclusion`] is approved.
+    #[must_use]
+    pub fn review_evidence(&self, fields: &[ReviewField]) -> ReviewEvidence {
+        let approved = |field: ReviewField| fields.contains(&field);
+        let concluded = approved(ReviewField::Conclusion);
+        let references = |list: &[EvidenceRef]| {
+            list.iter()
+                .filter(|item| {
+                    concluded
+                        || !matches!(
+                            item.source,
+                            EvidenceSource::TriageVerdict | EvidenceSource::OperatorAnswer
+                        )
+                })
+                .map(|item| ReviewReference {
+                    source: item.source,
+                    incomplete: item.incomplete,
+                })
+                .collect::<Vec<_>>()
+        };
+        ReviewEvidence {
+            contract: REVIEW_CONTRACT,
+            withheld: ReviewField::ALL
+                .into_iter()
+                .filter(|field| !approved(*field))
+                .collect(),
+            findings: approved(ReviewField::Findings).then(|| ReviewFindings {
+                rows: self
+                    .occurrences
+                    .iter()
+                    .map(|row| ReviewFinding {
+                        rule: row.rule.clone(),
+                        severity: row.severity,
+                        basis: row.basis,
+                        observed_unix: row.observed_unix,
+                    })
+                    .collect(),
+                omitted: self.omitted_occurrences,
+            }),
+            impact: approved(ReviewField::Impact).then(|| {
+                let impact = self.impact();
+                ReviewImpact {
+                    severity: impact.severity,
+                    known_targets: impact.targets.len(),
+                    unknown_targets: impact.unknown_targets,
+                }
+            }),
+            containment: approved(ReviewField::Containment).then(|| self.dimension_rows()),
+            evidence: approved(ReviewField::Evidence).then(|| ReviewReferences {
+                supporting: references(&self.evidence),
+                contradicting: references(&self.counterevidence),
+            }),
+            receipts: approved(ReviewField::Receipts).then(|| ReviewReceipts {
+                rows: self
+                    .receipts
+                    .iter()
+                    .filter_map(|receipt| match receipt {
+                        IncidentReceipt::Defense { row, readback } => Some(ReviewReceipt {
+                            action: row.action,
+                            outcome: row.outcome,
+                            issued_unix: row.issued_unix,
+                            confirmed_by_sample: readback.is_some(),
+                        }),
+                        IncidentReceipt::Answer { .. }
+                        | IncidentReceipt::Running { .. }
+                        | IncidentReceipt::Terminal { .. } => None,
+                    })
+                    .collect(),
+                omitted_at_least: self.omitted_receipts,
+            }),
+            conclusion: concluded.then(|| ReviewConclusion {
+                hypotheses: self.hypotheses.iter().map(|row| row.kind).collect(),
+                assessments: self
+                    .assessments
+                    .iter()
+                    .map(|row| row.result.clone())
+                    .collect(),
+                proposals: self
+                    .candidates
+                    .iter()
+                    .map(|entry| AssignedOperation::from(&entry.candidate.operation))
+                    .collect(),
+            }),
+        }
+    }
+
+    fn dimension_rows(&self) -> Vec<DimensionRow> {
+        self.dimensions()
+            .into_iter()
+            .map(|(dimension, state)| DimensionRow { dimension, state })
+            .collect()
     }
 
     /// The record with everything that is only derived from it.
@@ -1145,11 +1371,7 @@ impl IncidentRecord {
         IncidentView {
             record: self,
             impact: self.impact(),
-            dimensions: self
-                .dimensions()
-                .into_iter()
-                .map(|(dimension, state)| DimensionRow { dimension, state })
-                .collect(),
+            dimensions: self.dimension_rows(),
             actions: self
                 .candidates
                 .iter()
@@ -1157,6 +1379,14 @@ impl IncidentRecord {
                     candidate: entry.candidate.id,
                     phase: self.phase(entry, at),
                     stale: self.stale(entry, at),
+                })
+                .collect(),
+            reviews: self
+                .reviews
+                .iter()
+                .map(|review| ReviewStatus {
+                    contribution: review.contribution,
+                    stale: self.review_stale(review),
                 })
                 .collect(),
         }
@@ -1176,6 +1406,91 @@ pub struct ActionStatus {
     pub stale: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ReviewStatus {
+    pub contribution: ContentDigest,
+    pub stale: bool,
+}
+
+const REVIEW_CONTRACT: &str = "harwness.dod-incident-review/v1";
+
+/// Everything a reviewer gets to see. An absent part is unknown to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReviewEvidence {
+    pub contract: &'static str,
+    /// Parts which the owner did not approve.
+    pub withheld: Vec<ReviewField>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub findings: Option<ReviewFindings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub impact: Option<ReviewImpact>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub containment: Option<Vec<DimensionRow>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<ReviewReferences>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipts: Option<ReviewReceipts>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conclusion: Option<ReviewConclusion>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReviewFindings {
+    pub rows: Vec<ReviewFinding>,
+    pub omitted: u32,
+}
+
+/// An absent basis is unknown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReviewFinding {
+    pub rule: String,
+    pub severity: ImpactSeverity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub basis: Option<FindingBasis>,
+    pub observed_unix: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ReviewImpact {
+    pub severity: ImpactSeverity,
+    pub known_targets: usize,
+    pub unknown_targets: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReviewReferences {
+    pub supporting: Vec<ReviewReference>,
+    pub contradicting: Vec<ReviewReference>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ReviewReference {
+    pub source: EvidenceSource,
+    pub incomplete: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReviewReceipts {
+    pub rows: Vec<ReviewReceipt>,
+    /// Receipts of every kind count here. Zero means none.
+    pub omitted_at_least: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ReviewReceipt {
+    pub action: DefenseAction,
+    pub outcome: DefenseOutcome,
+    pub issued_unix: i64,
+    pub confirmed_by_sample: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReviewConclusion {
+    pub hypotheses: Vec<HypothesisKind>,
+    pub assessments: Vec<SecurityAssessment>,
+    pub proposals: Vec<AssignedOperation>,
+}
+
 /// For local display only. It cannot be read back into a record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct IncidentView<'a> {
@@ -1183,6 +1498,7 @@ pub struct IncidentView<'a> {
     pub impact: IncidentImpact,
     pub dimensions: Vec<DimensionRow>,
     pub actions: Vec<ActionStatus>,
+    pub reviews: Vec<ReviewStatus>,
 }
 
 /// Whether a live sample of the same target shows the state `action` aims at,
@@ -1316,6 +1632,7 @@ mod tests {
             hypotheses: Vec::new(),
             candidates: Vec::new(),
             assessments: Vec::new(),
+            reviews: Vec::new(),
             receipts: Vec::new(),
             omitted_receipts: 0,
             recovery: None,
@@ -1748,6 +2065,207 @@ mod tests {
         assert!(record.valid());
         record.assessments.push(assessment());
         assert!(!record.valid());
+        Ok(())
+    }
+
+    fn review(work: &[u8]) -> IncidentReview {
+        IncidentReview {
+            author: "assistant-b".into(),
+            revision: 1,
+            bound: FactRevisions::FIRST,
+            fields: vec![ReviewField::Findings, ReviewField::Impact],
+            evidence_digest: ContentDigest::of(b"evidence"),
+            contribution: ContentDigest::of(work),
+            reading: ReviewReading::Harmful,
+            outcome: ReviewOutcome::Disagrees,
+            findings: vec!["Two lines\nof text".into()],
+            missing_evidence: Vec::new(),
+            limitations: Vec::new(),
+            omitted: 0,
+            tokens: None,
+            created_unix: CREATED,
+        }
+    }
+
+    /// A record which holds the first opinion in every place.
+    fn concluded() -> TestResult<IncidentRecord> {
+        let mut record = record()?;
+        let reference = |source, text: &[u8]| EvidenceRef {
+            source,
+            digest: ContentDigest::of(text),
+            observed_unix: Some(987),
+            incomplete: false,
+        };
+        record.evidence = vec![
+            reference(EvidenceSource::FindingRecord, b"finding"),
+            reference(EvidenceSource::TriageVerdict, b"verdict"),
+        ];
+        record.counterevidence = vec![reference(EvidenceSource::OperatorAnswer, b"answer")];
+        record.hypotheses = vec![IncidentHypothesis {
+            kind: HypothesisKind::HarmfulActivity,
+            supporting: vec![ContentDigest::of(b"verdict")],
+            contradicting: Vec::new(),
+        }];
+        record.candidates = vec![entry(&record, freeze())?];
+        record.assessments = vec![assessment()];
+        record.receipts = vec![
+            defense(
+                DefenseAction::IsolateNetwork,
+                1_100,
+                DefenseOutcome::ObservedIsolated,
+                Some(1_200),
+            ),
+            answer(TriageAnswer::AllowCurrent, AnswerDisposition::TriageQueued),
+            IncidentReceipt::Terminal {
+                position: position(),
+                finding_id: FINDING.into(),
+                record_digest: row_digest(),
+                disposition: TerminalDisposition::Failed,
+            },
+        ];
+        Ok(record)
+    }
+
+    #[test]
+    fn a_record_without_a_review_keeps_its_form() -> TestResult {
+        let mut record = record()?;
+        let plain = serde_json::to_value(&record)?;
+        assert!(plain.get("reviews").is_none());
+        assert_eq!(serde_json::from_value::<IncidentRecord>(plain)?, record);
+
+        record.reviews = (0..MAX_INCIDENT_REVIEWS as u8)
+            .map(|work| review(&[work]))
+            .collect();
+        assert!(record.valid());
+        let stored = serde_json::to_value(&record)?;
+        // An unknown count is absent, zero is a count.
+        assert!(stored["reviews"][0].get("tokens").is_none());
+        assert_eq!(serde_json::from_value::<IncidentRecord>(stored)?, record);
+        record.reviews[1].contribution = record.reviews[0].contribution;
+        assert!(!record.valid());
+        record.reviews[1] = review(b"other");
+        assert!(record.valid());
+        record.reviews.push(review(b"one more"));
+        assert!(!record.valid());
+        Ok(())
+    }
+
+    #[test]
+    fn a_review_is_attributed_and_bounded() {
+        assert!(review(b"work").valid());
+        let changes: [fn(&mut IncidentReview); 10] = [
+            |row| row.author.clear(),
+            |row| row.revision = 0,
+            |row| row.bound.target = 0,
+            |row| row.fields.clear(),
+            |row| row.fields = vec![ReviewField::Impact; 2],
+            |row| row.created_unix = 0,
+            |row| row.findings = vec!["text".into(); 17],
+            |row| row.missing_evidence = vec!["text".into(); 9],
+            |row| row.limitations = vec![" ".into()],
+            |row| row.limitations = vec!["x".repeat(MAX_REVIEW_TEXT_BYTES)],
+        ];
+        for (index, change) in changes.into_iter().enumerate() {
+            let mut row = review(b"work");
+            change(&mut row);
+            assert!(!row.valid(), "{index}");
+        }
+        assert!(!review_text("a\u{1b}[2J"));
+    }
+
+    #[test]
+    fn a_reviewer_sees_exactly_the_approved_parts() -> TestResult {
+        let record = concluded()?;
+        for field in ReviewField::ALL {
+            let evidence = serde_json::to_value(record.review_evidence(&[field]))?;
+            let parts = evidence.as_object().ok_or("object")?;
+            let name = serde_json::to_value(field)?;
+            let name = name.as_str().ok_or("name")?;
+            let mut keys: Vec<_> = parts.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            let mut expected = vec!["contract", "withheld", name];
+            expected.sort_unstable();
+            assert_eq!(keys, expected);
+            let withheld = evidence["withheld"].as_array().ok_or("list")?;
+            assert_eq!(withheld.len(), ReviewField::ALL.len() - 1);
+            assert!(!withheld.contains(&serde_json::json!(name)));
+        }
+
+        let whole = serde_json::to_string(&record.review_evidence(&ReviewField::ALL))?;
+        for hidden in [
+            FINDING,
+            EPOCH,
+            SENTINEL,
+            "assistant-a",
+            "\"node\"",
+            "987",
+            &record.id.to_string(),
+            &row_digest().to_string(),
+            &target().to_string(),
+            &ContentDigest::of(b"finding").to_string(),
+        ] {
+            assert!(!whole.contains(hidden), "{hidden}");
+        }
+        let impact = serde_json::to_string(&record.review_evidence(&[ReviewField::Impact]))?;
+        assert!(!impact.contains("exec"));
+        Ok(())
+    }
+
+    #[test]
+    fn the_first_opinion_needs_its_own_approval() -> TestResult {
+        let record = concluded()?;
+        let parts = &ReviewField::ALL[..5];
+        let evidence = record.review_evidence(parts);
+        assert_eq!(evidence.withheld, [ReviewField::Conclusion]);
+        assert!(evidence.conclusion.is_none());
+        let text = serde_json::to_string(&evidence)?;
+        for hidden in [
+            "triage_verdict",
+            "operator_answer",
+            "harmful_activity",
+            "inconclusive",
+            "allow_current",
+            "freeze\"",
+            "failed",
+        ] {
+            assert!(!text.contains(hidden), "{hidden}");
+        }
+        let receipts = evidence.receipts.ok_or("receipts")?;
+        assert_eq!(receipts.rows.len(), 1);
+        assert!(receipts.rows[0].confirmed_by_sample);
+
+        let evidence = record.review_evidence(&ReviewField::ALL);
+        assert!(evidence.withheld.is_empty());
+        let conclusion = evidence.conclusion.ok_or("conclusion")?;
+        assert_eq!(conclusion.hypotheses, [HypothesisKind::HarmfulActivity]);
+        assert_eq!(conclusion.assessments, [assessment().result]);
+        assert_eq!(
+            conclusion.proposals,
+            [AssignedOperation::EnforcementProposal {
+                action: DefenseAction::Freeze
+            }]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_unobserved_control_reaches_the_reviewer_as_unknown() -> TestResult {
+        let evidence = record()?.review_evidence(&[ReviewField::Containment]);
+        let rows = evidence.containment.ok_or("containment")?;
+        assert_eq!(rows.len(), 10);
+        assert!(rows.iter().all(|row| row.state == DimensionState::Unknown));
+        Ok(())
+    }
+
+    #[test]
+    fn a_review_gets_stale_with_the_facts_only() -> TestResult {
+        let mut record = record()?;
+        record.reviews = vec![review(b"work")];
+        record.revision += 1;
+        assert!(!record.view(1_300).reviews[0].stale);
+        record.facts.record += 1;
+        assert!(record.view(1_300).reviews[0].stale);
+        assert!(record.valid());
         Ok(())
     }
 

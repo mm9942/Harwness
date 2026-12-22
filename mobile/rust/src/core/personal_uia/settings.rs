@@ -564,6 +564,15 @@ reviewed_exchange!(
 
 #[cfg(feature = "onion")]
 reviewed_exchange!(
+    exchange_policy,
+    harw_protocol::uia::AssistantPolicyRequest,
+    harw_protocol::uia::AssistantPolicyReply,
+    connect_assistant_policy,
+    policy
+);
+
+#[cfg(feature = "onion")]
+reviewed_exchange!(
     exchange_cooperation,
     harw_protocol::uia::AssistantCooperationRequest,
     harw_protocol::uia::AssistantCooperationReply,

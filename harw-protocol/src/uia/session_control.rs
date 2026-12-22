@@ -56,7 +56,9 @@ pub enum AssistantSessionScope {
 }
 
 impl AssistantSessionScope {
-    fn valid(&self) -> bool {
+    /// Whether a selection is bounded, distinct and well-formed.
+    #[must_use]
+    pub fn valid(&self) -> bool {
         match self {
             Self::All {} => true,
             Self::Selected { sessions } => {
@@ -68,7 +70,9 @@ impl AssistantSessionScope {
         }
     }
 
-    fn covers(&self, session: &SessionId) -> bool {
+    /// Whether this one session is inside the scope.
+    #[must_use]
+    pub fn covers(&self, session: &SessionId) -> bool {
         match self {
             Self::All {} => true,
             Self::Selected { sessions } => sessions.contains(session),
@@ -195,7 +199,8 @@ impl AssistantSessionAction {
     }
 
     /// None for an action without one exact session.
-    fn session(&self) -> Option<&SessionId> {
+    #[must_use]
+    pub fn session(&self) -> Option<&SessionId> {
         match self {
             Self::Inspect {} | Self::List { .. } | Self::Notices { .. } => None,
             Self::History { session, .. } | Self::Follow { session, .. } => Some(session),
@@ -412,6 +417,12 @@ pub enum AssistantSessionResult {
         next: u64,
         /// The session is over and has no event after `next`.
         ended: bool,
+        /// Current state. None if the node did not report it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state: Option<AssistantSessionState>,
+        /// Last recorded change of the session. Only together with a state.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state_at: Option<Timestamp>,
     },
     Notices {
         rows: Vec<AssistantApprovalNotice>,
@@ -546,10 +557,14 @@ impl AssistantSessionReply {
                     session: found,
                     rows,
                     next,
+                    state,
+                    state_at,
                     ..
                 },
             ) => {
                 found == session
+                    && state_at.is_none_or(|at| at <= self.checked_at)
+                    && (state_at.is_none() || state.is_some())
                     && rows.len() <= ASSISTANT_SESSION_MESSAGES_PAGE
                     && rows.iter().all(|row| {
                         row.sequence() > *after
@@ -914,6 +929,8 @@ mod tests {
                     rows,
                     next,
                     ended: false,
+                    state: None,
+                    state_at: None,
                 },
             )?
             .validate_for(&follow)
@@ -937,6 +954,42 @@ mod tests {
         assert!(!followed(&both, vec![state(4)], 4)?);
         assert!(!followed(&both, vec![state(6), state(6)], 6)?);
         assert!(!followed(&both, (5..14).map(state).collect(), 13)?);
+
+        // The state needs no history, but its time needs a state.
+        let running = Some(AssistantSessionState::Running);
+        let now = Some(Timestamp::UNIX_EPOCH);
+        for (state, state_at, valid) in [
+            (running, now, true),
+            (running, None, true),
+            (None, now, false),
+            (running, Some(at(1)?), false),
+        ] {
+            let reply = result(
+                &follow,
+                &[Right::Follow],
+                AssistantSessionResult::Followed {
+                    session: session("s1")?,
+                    rows: vec![],
+                    next: 4,
+                    ended: false,
+                    state,
+                    state_at,
+                },
+            )?;
+            assert_eq!(reply.validate_for(&follow).is_ok(), valid);
+        }
+        // An older node reports neither, and nothing is added for it.
+        let old = json!({"kind":"followed","session":"s1","rows":[],"next":4,"ended":false});
+        let parsed: AssistantSessionResult = serde_json::from_value(old.clone())?;
+        assert!(matches!(
+            parsed,
+            AssistantSessionResult::Followed {
+                state: None,
+                state_at: None,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(&parsed)?, old);
 
         let history = select(AssistantSessionAction::History {
             session: session("s1")?,

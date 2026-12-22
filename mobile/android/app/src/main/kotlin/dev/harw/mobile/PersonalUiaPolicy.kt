@@ -392,6 +392,8 @@ private class PolicySession(
             }
             return false
         }
+        // The server answered after all, for example after loading again.
+        unsupported = false
         when (val result = page.reply.result) {
             is Result.View -> {
                 if (!page.live()) {

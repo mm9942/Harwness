@@ -7,9 +7,7 @@ use std::{
 
 use harw_protocol::{
     device_access::End,
-    uia::{
-        AssistantCapability, AssistantInstanceId, AssistantInstanceKey, is_safe_display_name,
-    },
+    uia::{AssistantCapability, AssistantInstanceId, AssistantInstanceKey, is_safe_display_name},
 };
 use harw_registry_defaults::ConfigAgents;
 use harw_session_host::{
@@ -61,6 +59,9 @@ pub(super) struct Inventory {
     pub(super) mounted: Vec<Mounted>,
     /// Retired here, or released to another gateway.
     pub(super) gone: Vec<AssistantInstanceKey>,
+    /// At least one assistant is paused, hosted elsewhere or unreadable, so
+    /// nothing here says that a device has no access to it.
+    pub(super) unseen: bool,
 }
 
 /// A paused assistant can be resumed, so it is not gone. A missing host key is
@@ -113,6 +114,7 @@ impl Local {
             return Ok(());
         }
         if !record.is_active() || !crate::personal_uia_lifecycle::hosted_here(&self.home, &record) {
+            inventory.unseen = true;
             return Ok(());
         }
         let grants = open_child(&slot.open_root(state, key)?, "grants")?;
@@ -168,6 +170,7 @@ impl Assistants for Local {
                 .add(&mut inventory, &state, &catalog, agents.as_ref(), key, slot)
                 .is_err()
             {
+                inventory.unseen = true;
                 tracing::warn!("a personal assistant is unreadable for device access");
             }
         }

@@ -186,6 +186,17 @@ struct Setup {
     denied: &'static [&'static str],
     /// The model of `coding` never answers.
     hanging: bool,
+    /// The external root is a root orchestrator, like in a hosted session, and
+    /// `coding` runs directly below it.
+    hosted: Option<HostedRoot>,
+    /// `executor` cannot start without `shell.exec`.
+    demanding: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HostedRoot {
+    Undefined,
+    Defined,
 }
 
 impl Default for Setup {
@@ -195,6 +206,8 @@ impl Default for Setup {
             root_tools: Some(&["fs.read", "shell.exec"]),
             denied: &[],
             hanging: false,
+            hosted: None,
+            demanding: false,
         }
     }
 }
@@ -230,9 +243,17 @@ fn grown(setup: &Setup) -> TestResult<Tree> {
         linked: linked.clone(),
         hanging: setup.hanging,
     });
+    let mut targets = catalog();
+    if setup.demanding {
+        for target in &mut targets {
+            if target.name == "executor" {
+                target.required_tools = vec!["shell.exec".to_owned()];
+            }
+        }
+    }
     let mut spawner = ManagedAgentSpawner::new(manager, ChildLimits::conservative())
         .with_approval_mode(mode.clone())
-        .with_delegation_catalog(catalog());
+        .with_delegation_catalog(targets);
     if setup.policy {
         spawner = spawner.with_grant_policy(permission_of, ["process.kill".to_owned()]);
     }
@@ -250,12 +271,26 @@ fn grown(setup: &Setup) -> TestResult<Tree> {
     for name in setup.denied {
         activation.disable_tool(ToolName::new(*name));
     }
-    let mut context = external_root_context(sandbox.clone(), AgentRoleId::UserInterface);
+    let role = if setup.hosted.is_some() {
+        AgentRoleId::RootOrchestrator
+    } else {
+        AgentRoleId::UserInterface
+    };
+    let mut context = external_root_context(sandbox.clone(), role);
     context.allowed_child_orchestrators = vec!["coding".to_owned()];
     let root = SessionId::new();
-    let spawner = spawner
+    let mut spawner = spawner
         .with_external_root_parent(root.clone(), context, None, activation)
         .map_err(ctx("the external root registers"))?;
+    if setup.hosted == Some(HostedRoot::Defined) {
+        let definition = test_role_ir(
+            "root-orchestrator",
+            "[tools]\nadmitted = [\"fs.read\"]\n[spawn]\nchild_orchestrators = [\"coding\"]",
+        )?;
+        spawner = spawner
+            .with_external_root_definition(&definition)
+            .map_err(ctx("the root takes its definition"))?;
+    }
     let spawner = Arc::new(spawner);
     linked
         .0
@@ -266,14 +301,18 @@ fn grown(setup: &Setup) -> TestResult<Tree> {
             .set_root_tools(names.iter().map(|name| (*name).to_owned()))
             .map_err(ctx("the root tools are stated once"))?;
     }
-    let top = spawner
-        .admit(
-            "root-orchestrator",
-            spawn_input(root.clone()),
-            sandbox.clone(),
-            None,
-        )
-        .map_err(ctx("the root orchestrator starts"))?;
+    let top = if setup.hosted.is_some() {
+        root.clone()
+    } else {
+        spawner
+            .admit(
+                "root-orchestrator",
+                spawn_input(root.clone()),
+                sandbox.clone(),
+                None,
+            )
+            .map_err(ctx("the root orchestrator starts"))?
+    };
     let coding = spawner
         .admit(
             "coding",
@@ -765,6 +804,56 @@ fn a_grant_goes_from_the_root_to_its_own_orchestrator() -> TestResult {
         &call,
         &json!({"run": tree.coding.as_str(), "targets": ["reader"], "reason": "x"}),
     ))?;
+    Ok(())
+}
+
+/// A hosted root without a definition is the assistant the user talks to. One
+/// with a definition gets its workers from there and gives nothing.
+#[test]
+fn a_hosted_root_gives_only_without_a_definition() -> TestResult {
+    let tree = grown(&Setup {
+        hosted: Some(HostedRoot::Undefined),
+        ..Setup::default()
+    })?;
+    refusal(tree.start("executor", &tree.coding))?;
+    tree.give_executor(1)?;
+    let executor = started(tree.start("executor", &tree.coding))?;
+    assert_eq!(tree.enabled(&executor)?, ["fs.read", "shell.exec"]);
+
+    let tree = grown(&Setup {
+        hosted: Some(HostedRoot::Defined),
+        ..Setup::default()
+    })?;
+    let message = refusal(tree.give(&json!({
+        "run": tree.coding.as_str(),
+        "targets": ["executor"],
+        "reason": "x",
+    })))?;
+    assert_eq!(
+        message,
+        "only the root assistant can give a temporary right"
+    );
+    Ok(())
+}
+
+/// The request of a worker that is not granted names no tool. The question
+/// still tells the user which tools it cannot start without.
+#[test]
+fn a_requested_worker_brings_the_tools_it_requires() -> TestResult {
+    let tree = grown(&Setup {
+        demanding: true,
+        ..Setup::default()
+    })?;
+    let request = tree.refused_executor()?;
+    let arguments = json!({"request_id": request, "reason": "x"});
+    let call = ToolCallId::new();
+    let question = tree
+        .review(&call, &arguments)
+        .map_err(TestError::Unexpected)?;
+    assert!(question.contains("shell.exec"), "{question}");
+    tree.give(&arguments).map_err(TestError::Unexpected)?;
+    let executor = started(tree.start("executor", &tree.coding))?;
+    assert!(tree.enabled(&executor)?.contains(&"shell.exec"));
     Ok(())
 }
 

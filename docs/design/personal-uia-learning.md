@@ -115,6 +115,16 @@ A note can be limited to one purpose or project. Some fields end a note after a 
 
 Notes grant no permission and do not change the Persona or its history. `--share-with-model` marks a note for later use by a model. No note is sent to a provider yet.
 
+## Share a lesson
+
+An Owner device can copy an active lesson note to a shared space from the phone, the web page or the terminal. First create the space in the memory settings and give this assistant the right to write lessons. Other assistants need the right to read. The review shows the exact text, the space and every assistant with a read right. Only the text, the name of the assistant and a digest of the note are stored in the space. The reason and the conversation stay private. A lesson from an excluded conversation cannot be shared. When the note changes or ends, the copy is marked for a check and stays until you take it back. Taking it back needs no write right and does not undo earlier answers.`
+
+### Needs of the reviewer
+
+1. 1. /root/harw-wt/pr180-integration/harw-protocol/src/uia.rs, `pub use learning_control::{...}` (l.220-231), REQUIRED: add in sorted order ASSISTANT_LEARNING_COPIES_PAGE, ASSISTANT_LEARNING_DESTINATION_NAMES, ASSISTANT_LEARNING_NOTES_PAGE, AssistantLearningConfidence, AssistantLearningCopyState, AssistantLearningDestination, AssistantLearningNote, AssistantLearningNoteAssertion, AssistantLearningNoteSource, AssistantLearningNoteState, AssistantLearningReader, AssistantLearningSharedCopy.
+2. 2. /root/harw-wt/pr180-integration/harwness-sdk/src/lib.rs, the existing uia re-export list (constants at l.212, learning types at l.266-274), REQUIRED: add the same 12 names in sorted order.
+3. 3a. /root/harw-wt/pr180-integration/harw-cli/src/personal_uia_memory/spaces/shared.rs, REQUIRED, nothing calls shared_write yet, so its shape can still change. Remove the three `#[allow(dead_code)]` lines at l.1012, 1019 and 1033. In `SharedRecord` replace the field `mutation_id` with `pub change: SharedChange,` and add `/// Proof of the destination that the owner reviewed.\n    pub destination: ContentDigest,
+
 ## Stop, undo or forget
 
 Preview and then repeat each control with its confirmation token.

@@ -84,7 +84,7 @@ eop-client = ["harw-runtime/eop-client", "dep:harw-onion", "harw-onion/client", 
 eop-agent-outbound = ["harw-runtime/eop-agent-outbound"]
 eop-agent-peer = ["harw-runtime/eop-agent-peer", "onion"]
 eop-client-gateway = ["harw-runtime/eop-client-gateway", "onion"]
-eop-dual-plane = ["harw-runtime/eop-dual-plane", "onion-internal-probe"]
+eop-dual-plane = ["harw-runtime/eop-dual-plane", "onion-internal-probe", "dep:harw-job-executor-oci"]
 eop-local-broker = ["harw-runtime/eop-local-broker"]
 
 [dependencies]
@@ -273,6 +273,7 @@ harw-killer = { path = "../harw-killer" }
 # Linux-only.
 harw-job-runtime = { path = "../harw-job-runtime", features = ["bwrap"] }
 harw-job-executor-bwrap = { path = "../harw-job-executor-bwrap", optional = true }
+harw-job-executor-oci = { path = "../harw-job-executor-oci", optional = true }
 harw-placement-model = { path = "../harw-placement-model", optional = true }
 
 [dev-dependencies]

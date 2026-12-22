@@ -57,7 +57,7 @@ impl Context<'_> {
             if policy.slot.work() {
                 access.work = true;
                 access.model |= policy.allow_model
-                    && processor(&config, self.record).is_ok_and(|route| {
+                    && processor(&config, self.directory, self.record).is_ok_and(|route| {
                         Some(ContentDigest::of(route.as_bytes())) == policy.processor
                     });
             } else {

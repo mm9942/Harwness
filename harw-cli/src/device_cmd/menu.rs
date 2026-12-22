@@ -264,10 +264,7 @@ fn request(gate: &Gate<'_>, row: &Row) -> Result<Option<String>, String> {
                 }
                 options.push((
                     Step::Change,
-                    words.text(
-                        "device_access.option_change",
-                        "Change role or permissions",
-                    ),
+                    words.text("device_access.option_change", "Change role or permissions"),
                 ));
             }
         }
@@ -330,10 +327,7 @@ enum Toggle {
 /// devices may have are named, never offered.
 fn change(gate: &Gate<'_>, row: &Row, offer: &Offer) -> Result<Option<Approval>, String> {
     let words = gate.words;
-    let asked = row
-        .assistant
-        .as_ref()
-        .filter(|_| row.kind != Kind::Join);
+    let asked = row.assistant.as_ref().filter(|_| row.kind != Kind::Join);
     let offered: Vec<AssistantCapability> = asked
         .into_iter()
         .flat_map(|assistant| assistant.permissions.iter().copied())
@@ -366,10 +360,8 @@ fn change(gate: &Gate<'_>, row: &Row, offer: &Offer) -> Result<Option<Approval>,
         let mut details = words.device_lines(row);
         details.extend(words.withheld(&offer.withheld));
         details.extend(hint.take());
-        let question = Question::request(words, details).text(words.text(
-            "device_access.ask_rights",
-            "What may this device do?",
-        ));
+        let question = Question::request(words, details)
+            .text(words.text("device_access.ask_rights", "What may this device do?"));
         match question.ask(gate, options)? {
             None => return Ok(None),
             Some(Toggle::Next) if draft.validate().is_ok() => return Ok(Some(draft)),
@@ -386,13 +378,14 @@ fn change(gate: &Gate<'_>, row: &Row, offer: &Offer) -> Result<Option<Approval>,
                     .copied()
                     .filter(|other| has(&draft, *other) != (*other == right))
                     .collect();
-                draft.assistant = asked
-                    .filter(|_| !permissions.is_empty())
-                    .map(|assistant| AssistantAccess {
-                        instance: assistant.instance.clone(),
-                        name: assistant.name.clone(),
-                        permissions,
-                    });
+                draft.assistant =
+                    asked
+                        .filter(|_| !permissions.is_empty())
+                        .map(|assistant| AssistantAccess {
+                            instance: assistant.instance.clone(),
+                            name: assistant.name.clone(),
+                            permissions,
+                        });
             }
         }
     }
@@ -420,7 +413,12 @@ fn defaults(gate: &Gate<'_>, listing: &Listing) -> Result<Option<String>, String
             // An owner role has no end.
             .filter(|(role, _)| *role != PermissionTier::Owner)
             .map(|(role, term)| {
-                let text = line("device_access.default_row", "{role}: {duration}", *role, *term);
+                let text = line(
+                    "device_access.default_row",
+                    "{role}: {duration}",
+                    *role,
+                    *term,
+                );
                 (Some((*role, *term)), text)
             }),
     );
@@ -485,6 +483,7 @@ fn revoke(gate: &Gate<'_>) -> Result<Option<String>, String> {
         stored
             .rows
             .into_iter()
+            // Without a review nothing can be revoked, as after the end of the role.
             .filter(|access| {
                 access.reviewed.is_some() && !matches!(access.end, End::At(unix) if unix <= now)
             })
@@ -535,7 +534,10 @@ fn revoke(gate: &Gate<'_>) -> Result<Option<String>, String> {
     };
     let options = vec![
         (false, back(words)),
-        (true, words.text("device_access.revoke_confirm", "Revoke now")),
+        (
+            true,
+            words.text("device_access.revoke_confirm", "Revoke now"),
+        ),
     ];
     if question.ask(gate, options)? != Some(true) {
         return Ok(None);

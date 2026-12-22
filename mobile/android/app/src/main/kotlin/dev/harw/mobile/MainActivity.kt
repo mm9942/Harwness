@@ -17,7 +17,6 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,7 +24,11 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.Surface
@@ -39,15 +42,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
@@ -456,6 +456,11 @@ internal open class MainActivity : HarwLocaleActivity() {
                 }
         }
         lifecycleScope.launch {
+            cloud.state.map { it.profileCatalog to (it.phase == ConnectionPhase.REVOKED) }
+                .distinctUntilChanged()
+                .collect { (catalog, revoked) -> window.monitorMemory.retain(catalog, revoked) }
+        }
+        lifecycleScope.launch {
             lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
                 combine(snapshotFlow { startupPin == null || startupAuthenticated }, cloud.state, terminalService) { unlocked, state, service ->
                     Triple(unlocked, PinnedOnionAnchor.of(state), service)
@@ -721,6 +726,8 @@ internal open class MainActivity : HarwLocaleActivity() {
             LaunchedEffect(route) { if (window.dodRoute == route) window.dodRoute = null }
             return
         }
+        // Outside the dialog, which has its own saved state.
+        val sections = rememberDodSectionState(route)
         DisposableEffect(route.visit) { onDispose { dodAuthorization.cancel() } }
         fun close() { if (window.dodRoute == route) window.dodRoute = null }
         Dialog(
@@ -728,9 +735,12 @@ internal open class MainActivity : HarwLocaleActivity() {
             properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnClickOutside = false),
         ) {
             Surface(Modifier.fillMaxSize()) {
-                Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+                Column(
+                    Modifier.fillMaxSize().dodSwipe(route.visit) { sections.swipe(it) }
+                        .windowInsetsPadding(WindowInsets.safeDrawing),
+                ) {
                     HarwHeader(title = stringResource(R.string.workspace_security_center), onBack = ::close) { ConnectionBadge(state) }
-                    DodScreen(cloud, state, dodAuthorization, route, Modifier.weight(1f)) {
+                    DodScreen(cloud, state, dodAuthorization, route, sections, Modifier.weight(1f)) {
                         window.dodRoute == route && route.current(dodAlertScope(cloud.state.value)) &&
                             !isFinishing && lifecycle.currentState == Lifecycle.State.RESUMED
                     }
@@ -821,7 +831,10 @@ internal open class MainActivity : HarwLocaleActivity() {
         var assistantSetup by rememberSaveable { mutableStateOf(false) }
         // True while a page is open that System setup led to. Back then returns there.
         var fromSystemSetup by rememberSaveable { mutableStateOf(false) }
+        // The page of what runs now. It never stays below another page.
+        var monitorOpen by rememberSaveable { mutableStateOf(false) }
         fun openSettings(route: SettingsRoute?) {
+            monitorOpen = false
             if (route != SettingsRoute.PersonalUia) {
                 cancelLocalUiaOpen()
                 startVisit = AssistantStartVisit.None
@@ -848,7 +861,8 @@ internal open class MainActivity : HarwLocaleActivity() {
         fun openOverviewSession(id: String, visit: OverviewVisit) {
             val current = if (visit.local) onDevice else cloud
             if (isFinishing || lifecycle.currentState != Lifecycle.State.RESUMED ||
-                settingsRouteName !in listOf(SettingsRoute.Jobs.name, SettingsRoute.Agents.name) ||
+                (settingsRouteName !in listOf(SettingsRoute.Jobs.name, SettingsRoute.Agents.name) &&
+                    !(monitorOpen && settingsRouteName == null)) ||
                 current.state.value.overviewVisit() != visit
             ) return
             // A cloud-only window and a local row may have the same session ID.
@@ -1319,7 +1333,7 @@ internal open class MainActivity : HarwLocaleActivity() {
         LaunchedEffect(start, landingSource, landingScope) {
             if (start == null) return@LaunchedEffect
             // Something else is open already, or the first run comes first.
-            fun taken() = settingsRouteName != null || viewChosen || window.sessionId != null ||
+            fun taken() = settingsRouteName != null || monitorOpen || viewChosen || window.sessionId != null ||
                 window.projectKey != null || window.alertTarget != null || window.newChat != null ||
                 window.dodRoute != null || window.cloudFiles != null || window.operatorCommands != null ||
                 window.remoteTerminal != null || personalAlert != null || localUiaOpening.reminder != null ||
@@ -1370,7 +1384,7 @@ internal open class MainActivity : HarwLocaleActivity() {
         val projectVisit = state.overviewVisit()
         fun currentProject() = !isFinishing && lifecycle.currentState == Lifecycle.State.RESUMED &&
             projectVisit != null && this@MainActivity.connection === connection &&
-            connection.state.value.overviewVisit() == projectVisit && settingsRouteName == null &&
+            connection.state.value.overviewVisit() == projectVisit && settingsRouteName == null && !monitorOpen &&
             window.dodRoute == null && window.projectKey == projectKey && window.sessionId == sessionId &&
             window.newChat == null
         var newProjectOpen by remember(connection, projectVisit) { mutableStateOf(false) }
@@ -1510,6 +1524,7 @@ internal open class MainActivity : HarwLocaleActivity() {
         BackHandler(newChatSourceCurrent && window.newChat != null && settingsRoute == null) {
             if (!(if (window.newChat?.local == true) localState else cloudState).creating) window.closeNewChat()
         }
+        BackHandler(enabled = monitorOpen && settingsRoute == null) { monitorOpen = false }
         DeviceApprovalHost()
         DeviceMemoryApprovalHost(window.deviceMemory)
         // Verwalten ist eine Server-Funktion: Hub, Modelle und Befehle sprechen immer mit der Cloud,
@@ -1554,6 +1569,19 @@ internal open class MainActivity : HarwLocaleActivity() {
             )
         }
         when {
+            monitorOpen && settingsRoute == null -> MonitorScreen(
+                cloudState = cloudState,
+                cloud = cloud,
+                localState = localState,
+                local = onDevice,
+                activeLocal = viewLocal,
+                memory = window.monitorMemory,
+                unlocked = { !isFinishing && monitorOpen && (startupPin == null || startupAuthenticated) },
+                onStartLocal = { startLocalChatHost() },
+                onOpenSession = ::openOverviewSession,
+                onProtect = ::preparePrivateWindow,
+                onBack = { monitorOpen = false },
+            )
             settingsRoute == SettingsRoute.PersonalUia && (startVisit == AssistantStartVisit.Choose ||
                 (startVisit == AssistantStartVisit.Server && !assistantSource)) -> {
                 fun setUp(preference: AssistantStartPreference, route: SettingsRoute) {
@@ -1654,6 +1682,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                         true
                     },
                     onBack = { openSettings(null) },
+                    onOpenMonitor = { openSettings(null); monitorOpen = true },
                 )
                 review?.let { request ->
                     AlertDialog(
@@ -2050,6 +2079,7 @@ internal open class MainActivity : HarwLocaleActivity() {
             projectKey == null && sessionId == null -> {
                 LaunchedEffect(state.online, state.generation) { if (state.online) connection.refreshProjects() }
                 val dodTab = window.dodRoute?.takeIf { it.scope == null }
+                val dodSections = dodTab?.let { rememberDodSectionState(it) }
                 val homeState = rememberSaveableStateHolder()
                 val homeDestination = when {
                     dodTab != null -> HomeDestination.Dod
@@ -2066,7 +2096,6 @@ internal open class MainActivity : HarwLocaleActivity() {
                         viewLocal = destination == HomeDestination.Local
                     }
                 }
-                val currentHomeSelection by rememberUpdatedState(selectHomeDestination)
                 BackHandler(enabled = dodTab != null) {
                     if (window.dodRoute == dodTab) window.dodRoute = null
                 }
@@ -2085,23 +2114,9 @@ internal open class MainActivity : HarwLocaleActivity() {
                     menuExpanded = homeMenuExpanded,
                     onMenuExpandedChange = { homeMenuExpanded = it },
                 ) { modifier ->
-                    Column(modifier.pointerInput(homeDestination, homeNavigationEnabled) {
-                        if (!homeNavigationEnabled) return@pointerInput
-                        val threshold = 64.dp.toPx()
-                        var distance = 0f
-                        detectHorizontalDragGestures(
-                            onDragStart = { distance = 0f },
-                            onHorizontalDrag = { _, amount -> distance += amount },
-                            onDragEnd = {
-                                val offset = when {
-                                    distance <= -threshold -> 1
-                                    distance >= threshold -> -1
-                                    else -> 0
-                                }
-                                if (offset != 0) HomeDestination.entries.getOrNull(homeDestination.ordinal + offset)
-                                    ?.let(currentHomeSelection)
-                            },
-                        )
+                    Column(modifier.dodSwipe(dodTab?.visit ?: homeDestination, homeNavigationEnabled) { offset ->
+                        if (dodSections != null) dodSections.swipe(offset) { selectHomeDestination(HomeDestination.Cloud) }
+                        else homeSwipeDestination(homeDestination, offset)?.let(selectHomeDestination)
                     }) {
                         val projectOwner = state.projectPreferenceScope()
                         val backendName = projectOwner ?: "unavailable"
@@ -2115,6 +2130,12 @@ internal open class MainActivity : HarwLocaleActivity() {
                                 else -> stringResource(R.string.unified_home_overview)
                             },
                         ) {
+                            IconButton(onClick = {
+                                // A late connection result must not close the page again.
+                                connectingFromSetup = false
+                                connectingLocalFromSetup = false
+                                monitorOpen = true
+                            }) { Icon(Icons.Outlined.Dns, contentDescription = stringResource(R.string.uia_monitor_open)) }
                             val badgeState = if (dodTab != null) cloudState else state
                             if (!badgeState.local) {
                                 if (badgeState.online) ChatRouteBadge(badgeState)
@@ -2127,9 +2148,9 @@ internal open class MainActivity : HarwLocaleActivity() {
                             pendingDod?.takeIf { it.scope == dodAlertScope(cloudState) }?.count,
                             selectHomeDestination,
                         )
-                        if (dodTab != null) {
+                        if (dodTab != null && dodSections != null) {
                             DisposableEffect(dodTab.visit) { onDispose { dodAuthorization.cancel() } }
-                            DodScreen(cloud, cloudState, dodAuthorization, dodTab, Modifier.weight(1f)) {
+                            DodScreen(cloud, cloudState, dodAuthorization, dodTab, dodSections, Modifier.weight(1f)) {
                                 window.dodRoute == dodTab && !isFinishing &&
                                     lifecycle.currentState == Lifecycle.State.RESUMED
                             }
@@ -2441,6 +2462,8 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
     val chatFiles = ChatFileDrafts(viewModelScope)
     val chatFileRequests = ChatFileRequests(viewModelScope)
     val deviceMemory = DeviceMemoryTurns()
+    /** The last read of each server for the monitor page. Only in memory. */
+    val monitorMemory = MonitorMemory()
     val workspacePick = WorkspaceDocumentPick()
     val statusHubFile = StatusHubFilePick<Uri>()
     val workExport = PersonalUiaDocumentPicker<PersonalUiaReceiptEntry, Uri>()

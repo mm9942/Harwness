@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_monitor_title">Was läuft gerade</string>
+    <string name="uia_monitor_open">Zeigen, was gerade läuft</string>
+    <string name="uia_monitor_filter_all">Alle</string>
+    <string name="uia_monitor_filter_active">Aktiv</string>
+    <string name="uia_monitor_filter_waiting">Wartend</string>
+    <string name="uia_monitor_filter_completed">Fertig</string>
+    <string name="uia_monitor_filter_stale">Veraltet</string>
+    <string name="uia_monitor_state_loading">Wird geprüft…</string>
+    <string name="uia_monitor_state_current">Aktuell</string>
+    <string name="uia_monitor_state_stale">Veraltet. Zuletzt geprüft: %1$s</string>
+    <string name="uia_monitor_state_unreachable">Nicht erreichbar. Was dort gerade läuft, ist unbekannt.</string>
+    <string name="uia_monitor_state_not_authorized">Dieses Gerät darf hier nicht lesen. Es wird nichts angezeigt.</string>
+    <string name="uia_monitor_state_not_connected">Nicht verbunden. Der Zustand ist unbekannt. Harw prüft nur den ausgewählten Server, verbinde dich also mit diesem, um ihn zu aktualisieren.</string>
+    <string name="uia_monitor_state_local_stopped">Der Geräte-Host ist nicht gestartet.</string>
+    <string name="uia_monitor_this_phone">Dieses Telefon</string>
+    <string name="uia_monitor_node">Knoten: %1$s</string>
+    <string name="uia_monitor_profile">Profil: %1$s</string>
+    <string name="uia_monitor_last_verified">Zuletzt geprüft: %1$s</string>
+    <string name="uia_monitor_never_verified">Seit dem Start der App nicht geprüft</string>
+    <string name="uia_monitor_last_known">Zuletzt bekannter Zustand</string>
+    <string name="uia_monitor_job">Hintergrundauftrag %1$s: %2$s</string>
+    <string name="uia_monitor_job_state_unknown">unbekannter Zustand</string>
+    <string name="uia_monitor_jobs_unknown">Ob Hintergrundaufträge laufen, ist unbekannt.</string>
+    <string name="uia_monitor_jobs_without_chat">Hintergrundaufträge ohne aufgeführten Chat</string>
+    <string name="uia_monitor_needs_approval">Braucht deine Freigabe</string>
+    <string name="uia_monitor_gap_sessions_truncated">Es gibt mehr Chats, als hier angezeigt werden.</string>
+    <string name="uia_monitor_gap_legacy_sessions">Dieser ältere Host meldet nur einen Teil seiner Chats.</string>
+    <string name="uia_monitor_gap_jobs_unsupported">Dieser Host meldet keine Hintergrundaufträge.</string>
+    <string name="uia_monitor_gap_jobs_unavailable">Die Hintergrundaufträge konnten nicht gelesen werden.</string>
+    <string name="uia_monitor_gap_jobs_truncated">Es gibt mehr Hintergrundaufträge, als hier angezeigt werden.</string>
+    <string name="uia_monitor_untitled">Chat ohne Titel</string>
+    <string name="uia_monitor_no_match">Kein Chat passt zu diesem Filter.</string>
+    <string name="uia_monitor_no_sessions">Diese Quelle meldet keine Chats.</string>
+    <string name="uia_monitor_open_needs_connection">Verbinde dich zuerst hiermit, um einen dieser Chats zu öffnen.</string>
+    <string name="uia_monitor_watch_check">Beobachtung prüfen</string>
+    <string name="uia_monitor_watch">Diesen Chat beobachten</string>
+    <string name="uia_monitor_unwatch">Beobachtung beenden</string>
+    <string name="uia_monitor_watch_exists">Dein Assistent beobachtet diesen Chat.</string>
+    <string name="uia_monitor_watch_none">Dein Assistent beobachtet diesen Chat nicht.</string>
+    <string name="uia_monitor_watch_unknown">Ob eine Beobachtung besteht, ist unbekannt.</string>
+    <string name="uia_monitor_watch_no_assistant">Um einen Chat zu beobachten, öffne zuerst einen Assistenten dieses Servers über die Onion-Verbindung.</string>
+    <string name="uia_monitor_watch_no_right">Dieses Gerät darf mit dem ausgewählten Assistenten keine Beobachtungen nutzen.</string>
+</resources>

@@ -80,11 +80,11 @@ It uses `dod_taint::pending_ask_reason`.
 |---|---|---|
 | TUI | shows the reason, labelled "Security rule" | own label, long text readable |
 | Phone, hosted | reason is part of `summary`, stored with the approval | check on the phone |
-| SDK remote | `describe` drops `summary` | keep it |
-| Web | panel exists but is not mounted | return the stored summary, mount the panel |
+| SDK remote | `describe` keeps `summary` as the reason | nothing |
+| Web | shows and answers requests of its own store | hosted sessions, through the session host |
 | Telegram | starts no agents | nothing |
 
-**Open, checked first in TG-E:** I found no code that wakes an idle hosted UIA when a child writes; a busy one gets the message in its next round. I also did not prove that a web answer resumes a waiting hosted session.
+**Checked in TG-E:** A right request of a child wakes an idle hosted UIA for one background turn; a busy one gets the message in its next round. **Open:** the security page of the web client does not yet show or answer requests of hosted sessions. They lie in another store and are bound to another approver, and only the session host can resume the waiting turn. The answer has to go through that host.
 
 ## Audit
 

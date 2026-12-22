@@ -3211,6 +3211,7 @@ dependencies = [
  "harw-infra-client",
  "harw-install",
  "harw-job-executor-bwrap",
+ "harw-job-executor-oci",
  "harw-job-runtime",
  "harw-job-store",
  "harw-killer",

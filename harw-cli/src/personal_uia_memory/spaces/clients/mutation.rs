@@ -50,6 +50,47 @@ impl Enrollment {
                     current: profile.map(|row| row.revision.get()),
                 })
             }
+            Request::Profile {
+                action:
+                    ProfileRequest::Select {
+                        expected,
+                        preset,
+                        automatic_recall,
+                        narrowed,
+                    },
+            } => {
+                profile::admit(state.namespace.mode, *preset, *automatic_recall)?;
+                let selected = state.profiles.get(&context.identity.slot()?);
+                let (read, write) = narrowed
+                    .as_ref()
+                    .map(|limit| (limit.read.clone(), limit.write.clone()))
+                    .unwrap_or_default();
+                if !self.covers_profile(selected) || read.iter().any(|space| !self.includes(space))
+                {
+                    return Err(unavailable());
+                }
+                if let Some(space) = &write {
+                    let until = self
+                        .write_expiry(state, context, space)
+                        .ok_or_else(unavailable)?;
+                    *deadline = (*deadline).min(until);
+                }
+                let pin = state.pin(&context.identity, profile::Conversation::Canonical)?;
+                Ok(Change {
+                    operation: Action::Profile(profile::Command::Pin {
+                        preset: (*preset).into(),
+                        expected_revision: *expected,
+                        thread: None,
+                        no_memory: narrowed.is_some() && read.is_empty() && write.is_none(),
+                        read,
+                        write,
+                        automatic_recall: *automatic_recall,
+                    }),
+                    body: None,
+                    expected: *expected,
+                    current: pin.map(|row| row.revision.get()),
+                })
+            }
             Request::Save {
                 space,
                 fact,

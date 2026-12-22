@@ -259,7 +259,7 @@ internal fun SettingsHub(
             workspaceOpen = true
         }
     }
-    var endpointOpen by remember(diagnosticsConnection) { mutableStateOf(false) }
+    var endpointOpen by remember(diagnosticsConnection) { mutableStateOf(endpointFileWaiting()) }
     var assignmentOpen by remember(diagnosticsConnection) { mutableStateOf(false) }
     var modelsFolderRevision by remember { mutableStateOf(0) }
 

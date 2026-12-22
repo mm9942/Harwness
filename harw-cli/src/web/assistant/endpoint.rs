@@ -166,11 +166,12 @@ impl Reviewed {
         })
     }
 
+    /// Never says 0 seconds before the deadline, however little is left.
     fn data(&self, now: Instant) -> Value {
-        let left = self.deadline.saturating_duration_since(now).as_millis();
+        let left = self.deadline.saturating_duration_since(now).as_nanos();
         json!({
             "digest":self.digest, "document":self.document, "size":self.document.len(),
-            "seconds":u16::try_from(left.div_ceil(1000)).unwrap_or(u16::MAX),
+            "seconds":u16::try_from(left.div_ceil(1_000_000_000)).unwrap_or(u16::MAX),
             "dropped":self.dropped.to_string(), "omitted":self.omitted.to_string(),
             "gap":self.gap, "exported":self.exported,
         })
@@ -810,8 +811,7 @@ impl Inspection {
                     .await?;
                 }
                 if let Some(id) = self.capture {
-                    self.request(visit, row, Op::CaptureStatus { id })
-                        .await?;
+                    self.request(visit, row, Op::CaptureStatus { id }).await?;
                 }
                 return Ok(());
             }
@@ -1306,6 +1306,9 @@ mod tests {
             assert!(matches!(inspection.chosen(&other), Err(Failure::Invalid)));
         }
         let late = now + Duration::from_secs(30);
+        let last = late - Duration::from_nanos(1);
+        let kept = inspection.reviewed(last).ok_or("last moment")?;
+        assert_eq!(kept.data(last)["seconds"], json!(1));
         assert!(inspection.reviewed(late).is_none());
         Ok(())
     }

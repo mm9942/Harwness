@@ -174,4 +174,16 @@
     <string name="endpoint_access_events">event pages</string>
     <string name="endpoint_access_live">live view</string>
     <string name="endpoint_access_recording">recording</string>
+    <string name="endpoint_file_consent">Allow the other device to save a diagnosis file. It holds event types, times and counters of this category, and no messages, names, addresses or keys.</string>
+    <string name="endpoint_file_prepare">Prepare diagnosis file</string>
+    <string name="endpoint_file_title">Diagnosis file</string>
+    <string name="endpoint_file_review">This is the whole file, exactly as it will be saved. It contains no chat text, file names, addresses or keys. Nothing is saved until you choose a place.</string>
+    <string name="endpoint_file_facts">%1$s events · %2$s bytes</string>
+    <string name="endpoint_file_missing">Older events not in this file: %1$s</string>
+    <string name="endpoint_file_save">Save file</string>
+    <string name="endpoint_file_discard">Discard</string>
+    <string name="endpoint_file_saved">The diagnosis file was saved. The copy in this app was removed.</string>
+    <string name="endpoint_file_failed">The file was not saved completely. Delete an empty or incomplete file at the chosen place.</string>
+    <string name="endpoint_file_expired">The time to save this file is over and it was removed from this app. Prepare a new one.</string>
+    <string name="endpoint_access_file">diagnosis file</string>
 </resources>

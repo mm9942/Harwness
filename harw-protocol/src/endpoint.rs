@@ -9,7 +9,7 @@ pub mod context;
 use harw_types::{ApprovalId, ContentDigest, DeviceId, NodeId, SessionId, TenantId, TurnId};
 use serde::{Deserialize, Serialize};
 
-use crate::HostedState;
+use crate::{HostedState, uia::AssistantInstanceId};
 
 pub const FEATURE: &str = "endpoint.diagnostics.v1";
 pub const METHOD: &str = "endpoint.exchange";
@@ -74,6 +74,23 @@ impl DiagnosticViewer {
             && visible_identifier(self.node.as_str())
             && self.key_fingerprint != [0; 32]
             && self.membership_revision != 0
+    }
+}
+
+/// The assistant for which the authenticated owner device reads, and the
+/// revision of the owner's grant for it. This is the word of that device. It
+/// proves nothing to the host and replaces no check of the viewer.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiagnosticRequester {
+    pub instance: AssistantInstanceId,
+    pub grant_revision: u64,
+}
+
+impl DiagnosticRequester {
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        self.grant_revision != 0
     }
 }
 
@@ -1588,6 +1605,12 @@ pub enum EndpointRequest {
     /// rows of that domain out, because an older viewer would lose its whole
     /// directory with them.
     Extend,
+    /// From now on this visit reads for an assistant of the same owner. It
+    /// only takes requests away, see [`Self::fits_requester`], and holds until
+    /// the visit ends. An older host refuses it as unknown.
+    ActFor {
+        requester: DiagnosticRequester,
+    },
 }
 
 #[must_use]
@@ -1673,6 +1696,49 @@ impl EndpointRequest {
                 grant,
             } => *runtime_epoch != 0 && *grant_revision != 0 && grant.valid(),
             Self::WithdrawStanding { id } => *id != 0,
+            Self::ActFor { requester } => requester.valid(),
+        }
+    }
+
+    /// Whether a visit may send this after [`Self::ActFor`]. It can read and
+    /// record under grants which exist. It can neither create nor end one,
+    /// and a bundle needs a person who reviews it.
+    #[must_use]
+    pub fn fits_requester(&self) -> bool {
+        match self {
+            Self::Discover
+            | Self::DiscoverV2
+            | Self::StandingGrants
+            | Self::Extend
+            | Self::ActFor { .. } => true,
+            Self::Query { operation, .. } => match operation {
+                DiagnosticOperation::Status
+                | DiagnosticOperation::Inspect { .. }
+                | DiagnosticOperation::InspectV2 { .. }
+                | DiagnosticOperation::Capabilities
+                | DiagnosticOperation::Snapshot { .. }
+                | DiagnosticOperation::Subscribe { .. }
+                | DiagnosticOperation::Next { .. }
+                | DiagnosticOperation::Unsubscribe { .. }
+                | DiagnosticOperation::StartCapture { .. }
+                | DiagnosticOperation::StartCaptureV2 { .. }
+                | DiagnosticOperation::StopCapture { .. }
+                | DiagnosticOperation::CaptureStatus { .. }
+                | DiagnosticOperation::StartCorrelated { .. }
+                | DiagnosticOperation::ReadCorrelated { .. } => true,
+                DiagnosticOperation::BundlePreview { .. }
+                | DiagnosticOperation::BundleExport { .. } => false,
+            },
+            Self::Announce { .. }
+            | Self::Withdraw { .. }
+            | Self::Invite { .. }
+            | Self::Review { .. }
+            | Self::Offer { .. }
+            | Self::OfferV2 { .. }
+            | Self::Poll { .. }
+            | Self::StandingPeers
+            | Self::OfferStanding { .. }
+            | Self::WithdrawStanding { .. } => false,
         }
     }
 
@@ -1691,6 +1757,7 @@ impl EndpointRequest {
                 | Self::StandingGrants
                 | Self::WithdrawStanding { .. }
                 | Self::Extend
+                | Self::ActFor { .. }
                 | Self::Query {
                     operation: DiagnosticOperation::Capabilities
                         | DiagnosticOperation::StartCaptureV2 { .. }
@@ -1773,6 +1840,9 @@ pub enum EndpointResponse {
     },
     /// Rows of [`DiagnosticDomain::Ui`] are listed from now on.
     Extended,
+    /// The visit now takes only what [`EndpointRequest::fits_requester`]
+    /// allows.
+    ActingFor,
 }
 
 /// Whether an accepted share is exactly the one that was offered.
@@ -1852,7 +1922,9 @@ impl EndpointResponse {
                                 .any(|other| other.target == endpoint.target)
                     })
             }
-            (Self::Invited, Req::Invite { .. }) | (Self::Extended, Req::Extend) => true,
+            (Self::Invited, Req::Invite { .. })
+            | (Self::Extended, Req::Extend)
+            | (Self::ActingFor, Req::ActFor { .. }) => true,
             (Self::Review { viewer }, Req::Review { .. }) => viewer.valid(),
             (
                 Self::Offered { endpoint },
@@ -3295,6 +3367,162 @@ mod tests {
         let mut grant = standing(true)?;
         grant.domain = DiagnosticDomain::Ui;
         assert!(offer_standing(grant).valid());
+        Ok(())
+    }
+
+    #[test]
+    fn an_assistant_visit_reads_but_shares_and_exports_nothing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use DiagnosticOperation as Op;
+        use EndpointRequest as Req;
+        let act = |grant_revision| {
+            Ok::<_, Box<dyn std::error::Error>>(Req::ActFor {
+                requester: DiagnosticRequester {
+                    instance: AssistantInstanceId::parse("helper")?,
+                    grant_revision,
+                },
+            })
+        };
+        let request = act(4)?;
+        assert_eq!(
+            serde_json::to_string(&request)?,
+            r#"{"request":"act_for","requester":{"instance":"helper","grant_revision":4}}"#
+        );
+        for refused in [
+            r#"{"request":"act_for","requester":{"instance":"a b","grant_revision":4}}"#,
+            r#"{"request":"act_for","requester":{"instance":"helper","grant_revision":4,"name":"x"}}"#,
+        ] {
+            assert!(serde_json::from_str::<Req>(refused).is_err());
+        }
+        assert!(request.valid() && request.requires_v2() && !act(0)?.valid());
+        assert_eq!(
+            serde_json::to_string(&EndpointResponse::ActingFor)?,
+            r#"{"response":"acting_for"}"#
+        );
+        assert!(EndpointResponse::ActingFor.valid_for(&request));
+        assert!(!EndpointResponse::ActingFor.valid_for(&act(0)?));
+        assert!(!EndpointResponse::ActingFor.valid_for(&Req::Extend));
+        assert!(!EndpointResponse::Extended.valid_for(&request));
+
+        let session = || SessionId::try_from_str("session");
+        let id = correlation(7)?;
+        for (operation, fits) in [
+            (Op::Status, true),
+            (Op::Snapshot { after: 0 }, true),
+            (
+                Op::Subscribe {
+                    id: 7,
+                    after: 0,
+                    duration_secs: 5,
+                },
+                true,
+            ),
+            (Op::Next { id: 7, after: 0 }, true),
+            (Op::Unsubscribe { id: 7 }, true),
+            (
+                Op::StartCapture {
+                    id: 7,
+                    duration_secs: 5,
+                },
+                true,
+            ),
+            (Op::StopCapture { id: 7 }, true),
+            (Op::CaptureStatus { id: 7 }, true),
+            (
+                Op::Inspect {
+                    session: session()?,
+                },
+                true,
+            ),
+            (Op::Capabilities, true),
+            (
+                Op::StartCaptureV2 {
+                    id: 7,
+                    purpose: CapturePurpose::Stalled,
+                    duration_secs: 5,
+                    max_events: 10,
+                    max_bytes: 1280,
+                },
+                true,
+            ),
+            (
+                Op::InspectV2 {
+                    session: session()?,
+                },
+                true,
+            ),
+            (correlated_start(id, 4096), true),
+            (Op::ReadCorrelated { id, after: 0 }, true),
+            (
+                Op::BundlePreview {
+                    captures: Vec::new(),
+                    destination: DiagnosticDestination::File,
+                    retention_secs: 30,
+                },
+                false,
+            ),
+            (
+                Op::BundleExport {
+                    digest: ContentDigest::of(b"bundle"),
+                },
+                false,
+            ),
+        ] {
+            let request = Req::Query {
+                target: target("phone")?,
+                operation,
+            };
+            assert!(request.valid());
+            assert_eq!(request.fits_requester(), fits, "{request:?}");
+        }
+        for request in [
+            Req::Discover,
+            Req::DiscoverV2,
+            Req::StandingGrants,
+            Req::Extend,
+            request,
+        ] {
+            assert!(request.fits_requester());
+        }
+        let code = 1_000_000_000_000_000;
+        for request in [
+            Req::Invite { code },
+            Req::Review { code },
+            Req::Offer {
+                code,
+                viewer: viewer()?,
+                runtime_epoch: 3,
+                grant_revision: 4,
+                domain: DiagnosticDomain::Stream,
+                allow_capture: true,
+                duration_secs: 60,
+            },
+            Req::OfferV2 {
+                code,
+                viewer: viewer()?,
+                runtime_epoch: 3,
+                grant_revision: 4,
+                domain: DiagnosticDomain::Stream,
+                terms: GrantTerms::legacy(true),
+                duration_secs: 60,
+            },
+            Req::Poll {
+                target: target("phone")?,
+                completed: None,
+            },
+            Req::Announce {
+                target: target("phone")?,
+                presence: EndpointPresence::Suspended,
+            },
+            Req::Withdraw {
+                target: target("phone")?,
+            },
+            Req::StandingPeers,
+            offer_standing(standing(true)?),
+            Req::WithdrawStanding { id: 7 },
+        ] {
+            assert!(request.valid() && !request.fits_requester(), "{request:?}");
+        }
         Ok(())
     }
 

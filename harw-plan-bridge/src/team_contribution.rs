@@ -57,6 +57,16 @@ const MAX_LEDGER_BYTES: usize = 1024 * 1024;
 pub const MAX_ARTIFACT_BYTES: u32 = 256 * 1024;
 pub const MAX_TEAM_BYTES: u64 = 16 * 1024 * 1024;
 
+/// The reserved team, plan and step for second opinions on security incidents
+/// of one owner. Such a review belongs to no project of the owner.
+pub const INCIDENT_TEAM: &str = "harw-dod-review";
+pub const INCIDENT_PLAN: &str = "dod-review";
+pub const INCIDENT_STEP: &str = "review";
+const INCIDENT_PROJECT: &str = "dod-review-";
+pub const MAX_INCIDENT_EVIDENCE_BYTES: u32 = 32 * 1024;
+/// For one owner in total. A ledger never drops an entry.
+pub const MAX_INCIDENT_REVIEWS: usize = MAX_ENTRIES;
+
 const WORKER: &str = "personal-uia-local-verify-v1";
 const FAILED: &str = "approved artifact could not be verified";
 const STOPPED: &str = "exact local contribution cancelled";
@@ -98,6 +108,59 @@ pub struct TeamPeer {
 pub struct ApprovedArtifact {
     pub digest: ContentDigest,
     pub max_bytes: NonZeroU32,
+}
+
+/// The reserved project label for the incident reviews of one owner.
+pub fn incident_project(owner: ContentDigest) -> String {
+    format!("{INCIDENT_PROJECT}{owner}")
+}
+
+/// The owner in a label of [`incident_project`]. None for every other label.
+pub fn incident_owner(project: &str) -> Option<ContentDigest> {
+    let text = project.strip_prefix(INCIDENT_PROJECT)?;
+    let owner: ContentDigest = text.parse().ok()?;
+    (owner.to_string() == text).then_some(owner)
+}
+
+/// Whether this is an incident review. The reserved team and the reserved
+/// project are only valid together.
+pub fn incident_review(team_id: &str, project: &str) -> TeamResult<bool> {
+    match (team_id == INCIDENT_TEAM, incident_owner(project).is_some()) {
+        (true, true) => Ok(true),
+        (false, false) => Ok(false),
+        _ => Err(TeamError::Denied),
+    }
+}
+
+/// The exact bytes which a reviewer of one incident gets to see.
+pub struct IncidentEvidence {
+    bytes: Vec<u8>,
+    artifact: ApprovedArtifact,
+}
+
+impl IncidentEvidence {
+    /// Refuses a projection that is too large instead of shortening it.
+    pub fn new(projection: &impl Serialize) -> TeamResult<Self> {
+        let bytes = serde_json::to_vec(projection)?;
+        let max_bytes = u32::try_from(bytes.len())
+            .ok()
+            .filter(|length| *length <= MAX_INCIDENT_EVIDENCE_BYTES)
+            .and_then(NonZeroU32::new)
+            .ok_or(TeamError::Evidence)?;
+        let artifact = ApprovedArtifact {
+            digest: ContentDigest::of(&bytes),
+            max_bytes,
+        };
+        Ok(Self { bytes, artifact })
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn artifact(&self) -> ApprovedArtifact {
+        self.artifact
+    }
 }
 
 /// Locally authenticated owner approval for one directed role and plan revision.
@@ -1655,6 +1718,69 @@ fn reserved(entries: &[ContributionReceipt]) -> TeamResult<u64> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod incident_tests {
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn evidence_is_bound_to_its_exact_bytes() -> TestResult {
+        let evidence = IncidentEvidence::new(&json!({"withheld": ["conclusion"]}))?;
+        let artifact = evidence.artifact();
+        assert_eq!(evidence.bytes(), br#"{"withheld":["conclusion"]}"#);
+        assert_eq!(artifact.digest, ContentDigest::of(evidence.bytes()));
+        assert_eq!(artifact.max_bytes.get() as usize, evidence.bytes().len());
+        Ok(())
+    }
+
+    #[test]
+    fn evidence_which_is_too_large_is_refused() -> TestResult {
+        // The quotes count too.
+        let most = MAX_INCIDENT_EVIDENCE_BYTES as usize - 2;
+        assert!(IncidentEvidence::new(&"x".repeat(most)).is_ok());
+        assert!(matches!(
+            IncidentEvidence::new(&"x".repeat(most + 1)),
+            Err(TeamError::Evidence)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_exact_label_names_an_owner() {
+        let owner = ContentDigest::of(b"owner");
+        let project = incident_project(owner);
+        assert!(label(&project) && label(INCIDENT_TEAM));
+        assert_eq!(incident_owner(&project), Some(owner));
+        let digest = owner.to_string();
+        for other in [
+            digest.clone(),
+            "dod-review-".to_owned(),
+            "dod-review-../../etc".to_owned(),
+            format!("dod-review-{}", &digest[1..]),
+            format!("dod-review-{}", "AB".repeat(32)),
+            format!("{project}/x"),
+            format!("x{project}"),
+        ] {
+            assert_eq!(incident_owner(&other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn the_reserved_team_and_project_belong_together() -> TestResult {
+        let project = incident_project(ContentDigest::of(b"owner"));
+        assert!(incident_review(INCIDENT_TEAM, &project)?);
+        assert!(!incident_review("travel", "harw")?);
+        for (team, project) in [(INCIDENT_TEAM, "harw"), ("travel", project.as_str())] {
+            assert!(matches!(
+                incident_review(team, project),
+                Err(TeamError::Denied)
+            ));
+        }
+        Ok(())
+    }
+}
 
 #[cfg(test)]
 mod job_tests {

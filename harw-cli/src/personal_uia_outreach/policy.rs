@@ -1,5 +1,6 @@
 //! The owner selects an exact fact, route and audience. No job, correction,
 //! delivery acknowledgement or model response can enqueue another opening.
+//! Every kind of opening has its own switch and its own evidence, a [`Basis`].
 
 use std::{cmp::Ordering, collections::BTreeSet, num::NonZeroU64};
 
@@ -8,11 +9,11 @@ use harw_ops::proactive::{
     ContactScope, QuietHours,
 };
 use harw_protocol::uia::{
-    ASSISTANT_CONTACT_MAX_HOURS, ASSISTANT_CONTACT_MIN_HOURS, AssistantInstanceKey,
-    is_personal_interaction_item_id,
+    ASSISTANT_CONTACT_MAX_HOURS, ASSISTANT_CONTACT_MIN_HOURS, AssistantContactKind,
+    AssistantInstanceKey, is_personal_interaction_item_id,
 };
 use harw_session_host::{AssistantInteractionReceipt, HostError, uia_catalog::PersonalUiaRecord};
-use harw_types::{ContentDigest, DeviceId, ItemId};
+use harw_types::{ContentDigest, DeviceId, ItemId, WorkId};
 use jiff::{SignedDuration, Timestamp, civil::Time, tz::TimeZone};
 use serde::{Deserialize, Serialize};
 
@@ -140,6 +141,189 @@ pub(super) enum Rule {
     ResearchInitiative,
 }
 
+/// The reason for one opening. Each has its own switch.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    clap::ValueEnum,
+)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum OutreachKind {
+    /// A question about one remembered topic.
+    #[default]
+    TopicQuestion,
+    /// One further question after an answered opening.
+    FollowUp,
+    /// A possible link between two remembered topics.
+    Connection,
+    /// A changed source of a reviewed check. The research switch controls it.
+    ResearchFinding,
+    /// One optional small idea about a remembered topic.
+    Suggestion,
+    /// The recorded result of a reviewed reflection.
+    ReflectionSummary,
+}
+
+impl OutreachKind {
+    pub fn contact(self) -> ContactKind {
+        match self {
+            Self::ResearchFinding => ContactKind::ResearchFinding,
+            Self::TopicQuestion
+            | Self::FollowUp
+            | Self::Connection
+            | Self::Suggestion
+            | Self::ReflectionSummary => ContactKind::PersonalConversation,
+        }
+    }
+
+    pub fn wire(self) -> AssistantContactKind {
+        match self {
+            Self::TopicQuestion => AssistantContactKind::TopicQuestion,
+            Self::FollowUp => AssistantContactKind::FollowUp,
+            Self::Connection => AssistantContactKind::Connection,
+            Self::ResearchFinding => AssistantContactKind::ResearchFinding,
+            Self::Suggestion => AssistantContactKind::Suggestion,
+            Self::ReflectionSummary => AssistantContactKind::ReflectionSummary,
+        }
+    }
+}
+
+/// The evidence of one opening besides its topic. Only IDs, revisions and
+/// digests, never prose or a URL.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Basis {
+    // The braces make serde refuse unknown fields here as well.
+    TopicQuestion {},
+    Suggestion {},
+    FollowUp {
+        /// Occurrence of the published opening that the owner answered.
+        previous: ContentDigest,
+    },
+    Connection {
+        other: Topic,
+        fact_revision: u64,
+        fact_digest: ContentDigest,
+        fact_grant_revision: NonZeroU64,
+    },
+    ResearchFinding {
+        schedule: WorkId,
+        work: WorkId,
+        evidence: ContentDigest,
+    },
+    ReflectionSummary {
+        schedule: WorkId,
+        work: WorkId,
+        evidence: ContentDigest,
+    },
+}
+
+impl Default for Basis {
+    fn default() -> Self {
+        Self::TopicQuestion {}
+    }
+}
+
+impl Basis {
+    pub fn kind(&self) -> OutreachKind {
+        match self {
+            Self::TopicQuestion {} => OutreachKind::TopicQuestion,
+            Self::Suggestion {} => OutreachKind::Suggestion,
+            Self::FollowUp { .. } => OutreachKind::FollowUp,
+            Self::Connection { .. } => OutreachKind::Connection,
+            Self::ResearchFinding { .. } => OutreachKind::ResearchFinding,
+            Self::ReflectionSummary { .. } => OutreachKind::ReflectionSummary,
+        }
+    }
+
+    /// The second topic. It needs the same rights as the first one.
+    pub fn other(&self) -> Option<&Topic> {
+        match self {
+            Self::Connection { other, .. } => Some(other),
+            _ => None,
+        }
+    }
+
+    fn is_topic_question(&self) -> bool {
+        matches!(self, Self::TopicQuestion {})
+    }
+
+    /// The same reason always gives the same occurrence, so it is used once.
+    pub fn occurrence(&self, authorization: &Authorization) -> Result<ContentDigest, HostError> {
+        let instance = authorization.instance;
+        match self {
+            // Unchanged, or a fact asked about before would be asked again.
+            Self::TopicQuestion {} => authorization.occurrence(),
+            Self::Suggestion {} => digest(&(
+                "harw.personal-uia.suggestion-opening/v1",
+                instance,
+                &authorization.topic,
+                authorization.fact_revision,
+                authorization.fact_digest,
+            )),
+            // An edited fact is no reason for a second follow-up.
+            Self::FollowUp { previous } => digest(&(
+                "harw.personal-uia.follow-up-opening/v1",
+                instance,
+                previous,
+            )),
+            Self::Connection {
+                other,
+                fact_revision,
+                fact_digest,
+                ..
+            } => {
+                let own = &authorization.topic;
+                let mut pair = [
+                    (
+                        own.key()?,
+                        own,
+                        authorization.fact_revision,
+                        authorization.fact_digest,
+                    ),
+                    (other.key()?, other, *fact_revision, *fact_digest),
+                ];
+                pair.sort_by_key(|(key, ..)| *key);
+                let [a, b] = pair.map(|(_, topic, revision, fact)| (topic, revision, fact));
+                digest(&("harw.personal-uia.connection-opening/v1", instance, a, b))
+            }
+            // Without the topic, so one result is told only once.
+            Self::ResearchFinding { schedule, work, .. }
+            | Self::ReflectionSummary { schedule, work, .. } => digest(&(
+                "harw.personal-uia.recorded-opening/v1",
+                instance,
+                schedule,
+                work,
+            )),
+        }
+    }
+
+    /// Whether this reason fits its rule. Stored rows from before the kinds
+    /// existed are topic questions under any rule.
+    fn valid(&self, authorization: &Authorization, rule: Option<Rule>) -> bool {
+        match self {
+            Self::TopicQuestion {} => true,
+            Self::ResearchFinding { .. } => rule == Some(Rule::ResearchInitiative),
+            Self::Connection { other, .. } => {
+                rule == Some(Rule::Personal)
+                    && other.valid()
+                    && *other != authorization.topic
+            }
+            Self::Suggestion {} | Self::FollowUp { .. } | Self::ReflectionSummary { .. } => {
+                rule == Some(Rule::Personal)
+            }
+        }
+    }
+}
+
 /// A topic the assistant may choose itself. The separate outreach right for
 /// the exact fact revision is still checked for each contact.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,6 +348,10 @@ pub(super) struct Standing {
     pub quiet: Option<Quiet>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub topics: Vec<AllowedTopic>,
+    /// The kinds of the personal mode. None allows only the topic question. A
+    /// research finding is never listed, because it has its own switch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kinds: Option<BTreeSet<OutreachKind>>,
     /// Last search for an occasion that found none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub considered_at: Option<Timestamp>,
@@ -178,6 +366,7 @@ impl Default for Standing {
             weekly_limit: None,
             quiet: None,
             topics: Vec::new(),
+            kinds: None,
             considered_at: None,
         }
     }
@@ -189,6 +378,10 @@ impl Standing {
             && self.weekly_limit.is_none_or(|limit| (1..=7).contains(&limit))
             && self.quiet.as_ref().is_none_or(Quiet::valid)
             && (self.quiet.is_some() || !(self.personal || self.research_initiative))
+            && self
+                .kinds
+                .as_ref()
+                .is_none_or(|kinds| !kinds.contains(&OutreachKind::ResearchFinding))
             && self.topics.len() <= MAX_TOPICS
             && self.topics.iter().enumerate().all(|(index, row)| {
                 row.topic.valid()
@@ -197,12 +390,29 @@ impl Standing {
                         .any(|other| other.topic == row.topic)
             })
     }
+
+    /// The switch of one kind. Whether the mode allows it is checked apart.
+    pub fn allows(&self, kind: OutreachKind) -> bool {
+        match (kind, &self.kinds) {
+            (OutreachKind::ResearchFinding, _) => self.research_initiative,
+            (_, Some(kinds)) => kinds.contains(&kind),
+            (_, None) => kind == OutreachKind::TopicQuestion,
+        }
+    }
+
+    /// Only the topic question is stored as None, as before the kinds existed.
+    fn set_kinds(&mut self, kinds: BTreeSet<OutreachKind>) {
+        let plain = kinds.len() == 1 && kinds.contains(&OutreachKind::TopicQuestion);
+        self.kinds = (!plain).then_some(kinds);
+    }
 }
 
 /// One change of the standing choice, for every way to make it.
 pub(super) enum Update {
     Mode(ContactMode),
     Research(bool),
+    /// One kind of opening. A research finding means the research switch.
+    Kind(OutreachKind, bool),
     Interval(u16),
     Weekly(Option<u8>),
     Quiet(Option<Quiet>),
@@ -328,6 +538,8 @@ pub(super) enum Suppression {
     Paused,
     Stopped,
     NoOpening,
+    /// The model answered, but the text failed the check of its kind.
+    OutputRejected,
     ConversationChanged,
     AlreadyPublished,
     Unanswered,
@@ -374,9 +586,20 @@ pub(super) struct Opening {
     /// None is a single approval by the owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule: Option<Rule>,
+    #[serde(default, skip_serializing_if = "Basis::is_topic_question")]
+    pub basis: Basis,
 }
 
 impl Opening {
+    /// A row without a stored kind under the research rule reads as a finding.
+    pub fn kind(&self) -> OutreachKind {
+        if self.basis.is_topic_question() && self.rule == Some(Rule::ResearchInitiative) {
+            OutreachKind::ResearchFinding
+        } else {
+            self.basis.kind()
+        }
+    }
+
     pub fn suppress(&mut self, reason: Suppression) {
         if self.state.cancellable() {
             self.state = State::Suppressed { reason };
@@ -478,7 +701,8 @@ impl Journal for Outbox {
                     && event.policy_revision > 0
                     && event.policy_revision <= self.revision
                     && ids.insert(event.occurrence)
-                    && event.authorization.occurrence().ok() == Some(event.occurrence)
+                    && event.basis.valid(&event.authorization, event.rule)
+                    && event.basis.occurrence(&event.authorization).ok() == Some(event.occurrence)
                     && event.attempted_at.is_none_or(|at| {
                         at >= event.created_at
                             && at < event.timing.expires_at
@@ -534,7 +758,14 @@ impl Outbox {
         now: Timestamp,
     ) -> Result<ContentDigest, HostError> {
         let revision = self.revision.checked_add(1).ok_or_else(invalid)?;
-        let occurrence = self.push(authorization, timing, None, revision, now)?;
+        let occurrence = self.push(
+            authorization,
+            Basis::default(),
+            timing,
+            None,
+            revision,
+            now,
+        )?;
         self.revision = revision;
         self.enabled = true;
         Ok(occurrence)
@@ -543,6 +774,7 @@ impl Outbox {
     fn push(
         &mut self,
         authorization: Authorization,
+        basis: Basis,
         timing: Timing,
         rule: Option<Rule>,
         revision: u64,
@@ -552,8 +784,12 @@ impl Outbox {
             now,
             authorization.expires_at.min(authorization.send_expires_at),
         )?;
-        let occurrence = authorization.occurrence()?;
-        if self.muted.contains(&authorization.topic.key()?) {
+        let occurrence = basis.occurrence(&authorization)?;
+        let mut muted = self.muted.contains(&authorization.topic.key()?);
+        if let Some(other) = basis.other() {
+            muted |= self.muted.contains(&other.key()?);
+        }
+        if muted {
             return Err(HostError::Denied(
                 "Dieses Gesprächsthema ist stummgeschaltet.".into(),
             ));
@@ -583,15 +819,17 @@ impl Outbox {
             attempted_at: None,
             delivery: ReadState::default(),
             rule,
+            basis,
         });
         Ok(occurrence)
     }
 
     /// Queue a contact that only the standing choice allows. This neither
     /// changes the choice nor sends anything. The caller stores the result.
-    pub fn propose(
+    pub fn propose_for(
         &mut self,
         candidate: &ContactCandidate,
+        basis: &Basis,
         authorization: &Authorization,
         horizon_free: bool,
         now: Timestamp,
@@ -608,7 +846,11 @@ impl Outbox {
         {
             return Ok(ContactDecision::StaleScopeOrPolicy);
         }
-        let occurrence = authorization.occurrence()?;
+        // This also ties the kind of the candidate to the evidence.
+        if !basis.valid(authorization, Some(rule)) {
+            return Ok(ContactDecision::SourceNotAuthorized);
+        }
+        let occurrence = basis.occurrence(authorization)?;
         if candidate.source != authorization.fact_digest
             || candidate.topic != authorization.topic.key()?.to_string()
             || candidate.dedup_key != occurrence
@@ -624,6 +866,12 @@ impl Outbox {
         let Some(quiet) = standing.quiet.clone() else {
             return Ok(ContactDecision::Disabled);
         };
+        if rule == Rule::Personal && !standing.allows(basis.kind()) {
+            return Ok(ContactDecision::Disabled);
+        }
+        if !self.partner_allowed(basis, authorization)? {
+            return Ok(ContactDecision::ExcludedTopic);
+        }
         let interval_hours = standing.interval_hours;
         let weekly_limit = standing.weekly_limit.unwrap_or(PROPOSAL_WEEKLY);
         let decision = self.judge(candidate, authorization, interval_hours, horizon_free, now)?;
@@ -647,6 +895,7 @@ impl Outbox {
         };
         self.push(
             authorization.clone(),
+            basis.clone(),
             timing,
             Some(rule),
             self.revision,
@@ -655,7 +904,22 @@ impl Outbox {
         Ok(ContactDecision::Eligible)
     }
 
-    /// An occasion from exactly this evidence under the current policy.
+    /// An occasion from exactly this evidence under the current policy. It
+    /// ends with the evidence, at `until`.
+    pub fn candidate_for(
+        &self,
+        authorization: &Authorization,
+        basis: &Basis,
+        until: Timestamp,
+        now: Timestamp,
+    ) -> Result<ContactCandidate, HostError> {
+        let latest = now.checked_add(MAX_PROPOSAL).map_err(|_| invalid())?;
+        let term = (now, now, latest.min(until));
+        self.project(authorization, basis, basis.kind().contact(), term)
+    }
+
+    /// [`Self::candidate_for`] a topic question, also under the research rule.
+    #[cfg(test)]
     pub fn candidate(
         &self,
         authorization: &Authorization,
@@ -663,13 +927,26 @@ impl Outbox {
         now: Timestamp,
     ) -> Result<ContactCandidate, HostError> {
         let latest = now.checked_add(MAX_PROPOSAL).map_err(|_| invalid())?;
-        self.project(authorization, kind, (now, now, latest))
+        self.project(authorization, &Basis::default(), kind, (now, now, latest))
+    }
+
+    /// [`Self::propose_for`] a topic question.
+    #[cfg(test)]
+    pub fn propose(
+        &mut self,
+        candidate: &ContactCandidate,
+        authorization: &Authorization,
+        horizon_free: bool,
+        now: Timestamp,
+    ) -> Result<ContactDecision, HostError> {
+        self.propose_for(candidate, &Basis::default(), authorization, horizon_free, now)
     }
 
     /// `term` is proposed at, not before and expires at.
     fn project(
         &self,
         authorization: &Authorization,
+        basis: &Basis,
         kind: ContactKind,
         term: (Timestamp, Timestamp, Timestamp),
     ) -> Result<ContactCandidate, HostError> {
@@ -679,15 +956,46 @@ impl Outbox {
             scope: authorization.scope()?,
             kind,
             source: authorization.fact_digest,
-            dedup_key: authorization.occurrence()?,
+            dedup_key: basis.occurrence(authorization)?,
             revision: u32::try_from(self.revision).map_err(|_| invalid())?,
             definition: authorization.catalog,
             topic: authorization.topic.key()?.to_string(),
             proposed_at,
             not_before,
             expires_at,
-            causal_depth: 0,
+            causal_depth: u8::from(basis.kind() == OutreachKind::FollowUp),
         })
+    }
+
+    /// Whether the second topic is still a standing one of the same device.
+    /// True for a reason with only one topic.
+    fn partner_allowed(
+        &self,
+        basis: &Basis,
+        authorization: &Authorization,
+    ) -> Result<bool, HostError> {
+        let Some(other) = basis.other() else {
+            return Ok(true);
+        };
+        Ok(!self.muted.contains(&other.key()?)
+            && self
+                .standing
+                .iter()
+                .flat_map(|standing| &standing.topics)
+                .any(|row| {
+                    row.topic == *other
+                        && row.device == authorization.device
+                        && row.owner == authorization.owner
+                }))
+    }
+
+    /// Whether the mode and the switch of this kind are both on.
+    pub fn open_to(&self, kind: OutreachKind) -> bool {
+        self.enabled
+            && self.standing.as_ref().is_some_and(|standing| {
+                standing.allows(kind)
+                    && (standing.personal || kind == OutreachKind::ResearchFinding)
+            })
     }
 
     /// The one policy check of a stored contact, before its admission and
@@ -721,7 +1029,10 @@ impl Outbox {
                 (event.created_at, event.created_at, end),
             ),
         };
-        let candidate = self.project(&event.authorization, kind, term)?;
+        if !self.partner_allowed(&event.basis, &event.authorization)? {
+            return Ok(ContactDecision::ExcludedTopic);
+        }
+        let candidate = self.project(&event.authorization, &event.basis, kind, term)?;
         self.judge(
             &candidate,
             &event.authorization,
@@ -794,12 +1105,17 @@ impl Outbox {
             .ok_or(HostError::NotFound)
     }
 
-    /// A later approval turns on follow-ups only. The limits stay.
+    /// A later approval turns on follow-ups only. The limits stay. Additional
+    /// kinds go, so that a later personal mode does not bring them back unseen.
     pub fn stop(&mut self) {
         self.enabled = false;
         if let Some(standing) = &mut self.standing {
             standing.personal = false;
             standing.research_initiative = false;
+            if let Some(mut kinds) = standing.kinds.take() {
+                kinds.retain(|kind| *kind == OutreachKind::TopicQuestion);
+                standing.set_kinds(kinds);
+            }
         }
         for event in &mut self.events {
             event.suppress(Suppression::Stopped);
@@ -841,6 +1157,11 @@ impl Outbox {
             Update::Research(false) => Effect::Reduces,
             Update::Research(true) if !self.enabled || standing.quiet.is_none() => Effect::Refused,
             Update::Research(true) => Effect::Raises,
+            Update::Kind(OutreachKind::ResearchFinding, on) => self.effect(&Update::Research(*on)),
+            Update::Kind(kind, on) if standing.allows(*kind) == *on => Effect::Unchanged,
+            Update::Kind(_, false) => Effect::Reduces,
+            // Without the personal mode this has no effect yet.
+            Update::Kind(_, true) => Effect::Raises,
             Update::Interval(hours) => match hours.cmp(&standing.interval_hours) {
                 _ if !interval_valid(*hours) => Effect::Refused,
                 Ordering::Equal => Effect::Unchanged,
@@ -879,10 +1200,13 @@ impl Outbox {
                 Update::Mode(_) => {
                     "Lege zuerst Ruhezeiten mit --time-zone, --quiet-from und --quiet-until fest."
                 }
-                Update::Research(_) if !self.enabled => {
+                Update::Research(_) | Update::Kind(OutreachKind::ResearchFinding, _)
+                    if !self.enabled =>
+                {
                     "Schalte zuerst Anschlussfragen oder persönliche Initiative ein."
                 }
-                Update::Research(_) => {
+                // The other kinds are never refused.
+                Update::Research(_) | Update::Kind(..) => {
                     "Lege zuerst Ruhezeiten mit --time-zone, --quiet-from und --quiet-until fest."
                 }
                 Update::Interval(_) => "Der Mindestabstand beträgt 24 bis 720 Stunden.",
@@ -941,12 +1265,32 @@ impl Outbox {
                     self.withdraw_rule(Rule::Personal);
                 }
             }
-            Update::Research(enabled) => {
+            Update::Research(enabled) | Update::Kind(OutreachKind::ResearchFinding, enabled) => {
                 if let Some(standing) = &mut self.standing {
                     standing.research_initiative = enabled;
                 }
                 if !enabled {
                     self.withdraw_rule(Rule::ResearchInitiative);
+                }
+            }
+            Update::Kind(kind, enabled) => {
+                let standing = self.standing_mut();
+                let mut kinds = standing
+                    .kinds
+                    .take()
+                    .unwrap_or_else(|| BTreeSet::from([OutreachKind::TopicQuestion]));
+                if enabled {
+                    kinds.insert(kind);
+                } else {
+                    kinds.remove(&kind);
+                }
+                standing.set_kinds(kinds);
+                if !enabled {
+                    for event in &mut self.events {
+                        if event.rule.is_some() && event.basis.kind() == kind {
+                            event.suppress(Suppression::Stopped);
+                        }
+                    }
                 }
             }
             Update::Interval(hours) => self.standing_mut().interval_hours = hours,
@@ -1002,7 +1346,9 @@ impl Outbox {
             standing.considered_at = None;
         }
         for event in &mut self.events {
-            if event.rule.is_some() && &event.authorization.topic == topic {
+            if event.rule.is_some()
+                && (&event.authorization.topic == topic || event.basis.other() == Some(topic))
+            {
                 event.suppress(Suppression::Withdrawn);
             }
         }
@@ -1012,7 +1358,7 @@ impl Outbox {
         self.paused_until.is_some_and(|until| now < until)
     }
 
-    /// Whether a search for a personal occasion can succeed now. This reads
+    /// Whether a search for an unrequested occasion can succeed now. This reads
     /// only the journal, because the wake asks every few seconds.
     pub fn may_open(&self, now: Timestamp) -> Result<bool, HostError> {
         let Some(standing) = &self.standing else {
@@ -1025,7 +1371,10 @@ impl Outbox {
             // A clock set back must not block the search for long.
             last <= now && now.duration_since(last) < CONSIDER_AGAIN
         });
-        if self.mode() != ContactMode::Personal
+        // Research initiative needs contact at all, but not the personal mode.
+        let chooses = self.mode() == ContactMode::Personal
+            || (self.enabled && standing.research_initiative);
+        if !chooses
             || recent
             || self.paused(now)
             || self.events.len() >= MAX_EVENTS
@@ -1119,7 +1468,7 @@ impl Outbox {
         }
         self.muted.insert(digest);
         for event in &mut self.events {
-            if &event.authorization.topic == topic {
+            if &event.authorization.topic == topic || event.basis.other() == Some(topic) {
                 event.suppress(Suppression::Muted);
             }
         }
@@ -1173,7 +1522,7 @@ impl Outbox {
         let standing = self.standing.clone().unwrap_or_default();
         let allowed = match event.rule {
             None => true,
-            Some(Rule::Personal) => standing.personal,
+            Some(Rule::Personal) => standing.personal && standing.allows(event.basis.kind()),
             Some(Rule::ResearchInitiative) => standing.research_initiative,
         };
         if !self.enabled
@@ -1184,6 +1533,7 @@ impl Outbox {
             || event.expired(now)
             || event.timing.not_before.is_some_and(|start| now < start)
             || self.muted.contains(&event.authorization.topic.key()?)
+            || !self.partner_allowed(&event.basis, &event.authorization)?
             || event.timing.quiet(now)?
         {
             return Ok(false);
@@ -1308,6 +1658,315 @@ mod feedback_tests {
             owner: authorization.owner,
         })?;
         assert!(store.approval_stands(key, end));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod kind_tests {
+    use super::super::tests::{approved, timing};
+    use super::*;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn now() -> TestResult<Timestamp> {
+        Ok("2026-05-01T10:00:00Z".parse()?)
+    }
+
+    fn allowed(authorization: &Authorization) -> AllowedTopic {
+        AllowedTopic {
+            topic: authorization.topic.clone(),
+            device: authorization.device.clone(),
+            owner: authorization.owner,
+        }
+    }
+
+    /// The personal mode with the topics "sketch" and "garden".
+    fn personal(now: Timestamp) -> TestResult<Outbox> {
+        let mut store = Outbox::default();
+        store.change(Update::Quiet(Some(Quiet {
+            zone: "Europe/Berlin".into(),
+            from: "22:00".parse()?,
+            until: "08:00".parse()?,
+        })))?;
+        for fact in ["sketch", "garden"] {
+            store.allow(allowed(&approved(fact, now)?))?;
+        }
+        store.change(Update::Mode(ContactMode::Personal))?;
+        Ok(store)
+    }
+
+    fn connection(other: &Authorization) -> Basis {
+        Basis::Connection {
+            other: other.topic.clone(),
+            fact_revision: other.fact_revision,
+            fact_digest: other.fact_digest,
+            fact_grant_revision: other.fact_grant_revision,
+        }
+    }
+
+    fn finding(work: &str) -> TestResult<Basis> {
+        Ok(Basis::ResearchFinding {
+            schedule: WorkId::try_from_str("check")?,
+            work: WorkId::try_from_str(work)?,
+            evidence: ContentDigest::of(b"evidence"),
+        })
+    }
+
+    fn offer(
+        store: &mut Outbox,
+        authorization: &Authorization,
+        basis: &Basis,
+        now: Timestamp,
+    ) -> TestResult<ContactDecision> {
+        let until = authorization.expires_at;
+        let candidate = store.candidate_for(authorization, basis, until, now)?;
+        Ok(store.propose_for(&candidate, basis, authorization, true, now)?)
+    }
+
+    #[test]
+    fn a_journal_from_before_the_kinds_is_written_back_unchanged() -> TestResult {
+        let now = now()?;
+        let auth = approved("sketch", now)?;
+        let mut store = personal(now)?;
+        assert_eq!(
+            offer(&mut store, &auth, &Basis::default(), now)?,
+            ContactDecision::Eligible
+        );
+        let old = serde_json::to_value(&store)?;
+        assert!(old["standing"].get("kinds").is_none());
+        assert!(old["events"][0].get("basis").is_none());
+        let loaded: Outbox = serde_json::from_value(old.clone())?;
+        assert!(loaded.valid() && loaded.events[0].kind() == OutreachKind::TopicQuestion);
+        assert_eq!(loaded.events[0].occurrence, auth.occurrence()?);
+        assert_eq!(serde_json::to_value(&loaded)?, old);
+        let mut unknown = old;
+        unknown["events"][0]["basis"] = serde_json::json!({"kind": "suggestion", "note": "x"});
+        assert!(serde_json::from_value::<Outbox>(unknown).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn every_kind_has_its_own_switch_and_only_the_topic_question_is_on() -> TestResult {
+        let now = now()?;
+        let auth = approved("sketch", now)?;
+        let extra = [
+            OutreachKind::FollowUp,
+            OutreachKind::Connection,
+            OutreachKind::Suggestion,
+            OutreachKind::ReflectionSummary,
+        ];
+        let mut store = personal(now)?;
+        assert!(store.open_to(OutreachKind::TopicQuestion));
+        for kind in extra {
+            assert!(!store.open_to(kind));
+            assert_eq!(store.effect(&Update::Kind(kind, false)), Effect::Unchanged);
+            assert_eq!(store.effect(&Update::Kind(kind, true)), Effect::Raises);
+        }
+        let suggestion = Basis::Suggestion {};
+        assert_eq!(
+            offer(&mut store, &auth, &suggestion, now)?,
+            ContactDecision::Disabled
+        );
+        store.change(Update::Kind(OutreachKind::Suggestion, true))?;
+        assert_eq!(
+            offer(&mut store, &auth, &suggestion, now)?,
+            ContactDecision::Eligible
+        );
+        assert!(store.valid() && store.permitted(&store.events[0], now)?);
+        // Its own attempt is no cooldown for the second check.
+        store.events[0].attempted_at = Some(now);
+        store.events[0].state = State::Composing {
+            epoch: NonZeroU64::MIN,
+        };
+        assert_eq!(
+            store.assess(&store.events[0], true, now)?,
+            ContactDecision::Eligible
+        );
+        assert_eq!(
+            offer(&mut store, &auth, &suggestion, now)?,
+            ContactDecision::Duplicate
+        );
+        let update = Update::Kind(OutreachKind::Suggestion, false);
+        assert_eq!(store.effect(&update), Effect::Reduces);
+        assert_eq!(store.change(update)?, 1);
+        assert!(!store.events[0].state.cancellable());
+        // Only the topic question is on again, as in an older journal.
+        assert!(store.standing.as_ref().ok_or("standing")?.kinds.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_finding_has_only_the_research_switch() -> TestResult {
+        let now = now()?;
+        let auth = approved("sketch", now)?;
+        let on = Update::Kind(OutreachKind::ResearchFinding, true);
+        assert_eq!(Outbox::default().effect(&on), Effect::Refused);
+        assert!(Outbox::default().change(on).is_err());
+
+        let mut store = personal(now)?;
+        // Findings need no personal mode.
+        store.change(Update::Mode(ContactMode::FollowUps))?;
+        assert!(!store.may_open(now)?);
+        let basis = finding("run")?;
+        assert_eq!(
+            offer(&mut store, &auth, &basis, now)?,
+            ContactDecision::SourceNotAuthorized
+        );
+        store.change(Update::Kind(OutreachKind::ResearchFinding, true))?;
+        let standing = store.standing.as_ref().ok_or("standing")?;
+        assert!(standing.research_initiative && standing.kinds.is_none());
+        assert!(store.may_open(now)? && !store.open_to(OutreachKind::TopicQuestion));
+        assert_ne!(
+            offer(&mut store, &auth, &Basis::default(), now)?,
+            ContactDecision::Eligible
+        );
+        assert_eq!(
+            offer(&mut store, &auth, &basis, now)?,
+            ContactDecision::Eligible
+        );
+        assert!(store.valid() && store.permitted(&store.events[0], now)?);
+        assert_eq!(
+            store.change(Update::Kind(OutreachKind::ResearchFinding, false))?,
+            1
+        );
+        let mut listed = store.standing.clone().ok_or("standing")?;
+        listed.kinds = Some(BTreeSet::from([OutreachKind::ResearchFinding]));
+        assert!(!listed.valid());
+        Ok(())
+    }
+
+    #[test]
+    fn stopping_drops_every_additional_kind_and_keeps_a_disabled_topic_question() -> TestResult {
+        let now = now()?;
+        let mut store = personal(now)?;
+        store.change(Update::Kind(OutreachKind::FollowUp, true))?;
+        store.stop();
+        store.change(Update::Mode(ContactMode::Personal))?;
+        assert!(!store.open_to(OutreachKind::FollowUp));
+        assert!(store.open_to(OutreachKind::TopicQuestion));
+
+        store.change(Update::Kind(OutreachKind::TopicQuestion, false))?;
+        store.stop();
+        store.change(Update::Mode(ContactMode::Personal))?;
+        assert!(!store.open_to(OutreachKind::TopicQuestion));
+        assert_eq!(
+            offer(&mut store, &approved("sketch", now)?, &Basis::default(), now)?,
+            ContactDecision::Disabled
+        );
+        // A single approval does not depend on the kinds.
+        store.issue(approved("sketch", now)?, timing(now)?, now)?;
+        assert!(store.valid() && store.permitted(&store.events[0], now)?);
+        Ok(())
+    }
+
+    #[test]
+    fn every_reason_has_its_own_stable_occurrence() -> TestResult {
+        let now = now()?;
+        let (sketch, garden) = (approved("sketch", now)?, approved("garden", now)?);
+        let previous = ContentDigest::of(b"previous");
+        let mut seen = BTreeSet::new();
+        for basis in [
+            Basis::TopicQuestion {},
+            Basis::Suggestion {},
+            Basis::FollowUp { previous },
+            connection(&garden),
+            finding("one")?,
+            finding("two")?,
+        ] {
+            assert!(seen.insert(basis.occurrence(&sketch)?));
+        }
+        assert_eq!(
+            connection(&garden).occurrence(&sketch)?,
+            connection(&sketch).occurrence(&garden)?
+        );
+        let mut edited = sketch.clone();
+        edited.fact_revision += 1;
+        let follow_up = Basis::FollowUp { previous };
+        assert_eq!(follow_up.occurrence(&sketch)?, follow_up.occurrence(&edited)?);
+        // One result is told once, whatever topic it matches.
+        assert_eq!(
+            finding("one")?.occurrence(&sketch)?,
+            finding("one")?.occurrence(&garden)?
+        );
+        let suggestion = Basis::Suggestion {};
+        assert_ne!(suggestion.occurrence(&sketch)?, suggestion.occurrence(&edited)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_connection_needs_both_topics_until_it_is_sent() -> TestResult {
+        let now = now()?;
+        let (sketch, garden) = (approved("sketch", now)?, approved("garden", now)?);
+        let queued = || -> TestResult<Outbox> {
+            let mut store = personal(now)?;
+            store.change(Update::Kind(OutreachKind::Connection, true))?;
+            assert_eq!(
+                offer(&mut store, &sketch, &connection(&garden), now)?,
+                ContactDecision::Eligible
+            );
+            assert!(store.valid() && store.permitted(&store.events[0], now)?);
+            Ok(store)
+        };
+        let mut store = queued()?;
+        store.mute(&garden.topic)?;
+        assert!(!store.events[0].state.cancellable());
+        let mut store = queued()?;
+        store.disallow(&garden.topic);
+        assert!(!store.events[0].state.cancellable());
+
+        // The checks do not depend on the withdrawal of the row.
+        let mut store = queued()?;
+        store.muted.insert(garden.topic.key()?);
+        assert!(!store.permitted(&store.events[0], now)?);
+        assert_eq!(
+            store.assess(&store.events[0], true, now)?,
+            ContactDecision::ExcludedTopic
+        );
+        let mut store = personal(now)?;
+        store.change(Update::Kind(OutreachKind::Connection, true))?;
+        let unlisted = connection(&approved("travel", now)?);
+        assert_eq!(
+            offer(&mut store, &sketch, &unlisted, now)?,
+            ContactDecision::ExcludedTopic
+        );
+        assert_eq!(
+            offer(&mut store, &sketch, &connection(&sketch), now)?,
+            ContactDecision::SourceNotAuthorized
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_reason_fits_only_its_own_rule() -> TestResult {
+        let now = now()?;
+        let auth = approved("sketch", now)?;
+        let mut store = Outbox::default();
+        store.issue(auth.clone(), timing(now)?, now)?;
+        let personal = Some(Rule::Personal);
+        let research = Some(Rule::ResearchInitiative);
+        let follow_up = Basis::FollowUp {
+            previous: ContentDigest::of(b"previous"),
+        };
+        for (basis, rules) in [
+            (Basis::TopicQuestion {}, [true, true, true]),
+            (Basis::Suggestion {}, [false, true, false]),
+            (follow_up, [false, true, false]),
+            (connection(&approved("garden", now)?), [false, true, false]),
+            (connection(&auth), [false, false, false]),
+            (finding("run")?, [false, false, true]),
+        ] {
+            store.events[0].occurrence = basis.occurrence(&auth)?;
+            store.events[0].basis = basis;
+            for (rule, valid) in [None, personal, research].into_iter().zip(rules) {
+                store.events[0].rule = rule;
+                assert_eq!(store.valid(), valid);
+            }
+        }
+        // A wrong occurrence never loads.
+        store.events[0].basis = Basis::default();
+        store.events[0].rule = None;
+        assert!(!store.valid());
         Ok(())
     }
 }

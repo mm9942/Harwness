@@ -77,11 +77,11 @@ pub(super) fn find(locked: &Locked<'_>, record: &IncidentRecord) -> Result<Found
     })
 }
 
-/// Checks the space for one more plan. Only a verified plan of an incident
-/// which no longer exists makes room.
-fn make_room(locked: &Locked<'_>, owner: &str) -> Result<()> {
+/// Checks the space for one more plan and names the files which have to go for
+/// it. Only a verified plan of an incident which no longer exists makes room.
+fn settled(locked: &Locked<'_>, owner: &str) -> Result<Vec<String>> {
     let prefix = format!("{owner}-");
-    let mut plans: Vec<ContentDigest> = read_dir_names(locked.remote.as_fd())
+    let plans: Vec<ContentDigest> = read_dir_names(locked.remote.as_fd())
         .map_err(|_| unreadable())?
         .into_iter()
         .filter_map(|name| name.into_string().ok())
@@ -91,30 +91,32 @@ fn make_room(locked: &Locked<'_>, owner: &str) -> Result<()> {
         })
         .collect();
     if plans.len() < MAX_PLANS {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let records = assessment::recorded(locked)?;
-    plans.retain(|id| {
-        let known = records
-            .iter()
-            .any(|record| record.id == *id || record.absorbed.contains(id));
-        let settled = !known
-            && matches!(
-                load(locked.remote, owner, *id),
-                Ok(Some(RecoveryPlan {
-                    verification: Some(_),
-                    ..
-                }))
-            );
-        let name = file_name(owner, *id);
-        !(settled && unlink_at(locked.remote.as_fd(), Path::new(&name)).is_ok())
-    });
-    if plans.len() >= MAX_PLANS {
+    let settled: Vec<String> = plans
+        .iter()
+        .filter(|id| {
+            let known = records
+                .iter()
+                .any(|record| record.id == **id || record.absorbed.contains(id));
+            !known
+                && matches!(
+                    load(locked.remote, owner, **id),
+                    Ok(Some(RecoveryPlan {
+                        verification: Some(_),
+                        ..
+                    }))
+                )
+        })
+        .map(|id| file_name(owner, *id))
+        .collect();
+    if plans.len() - settled.len() >= MAX_PLANS {
         return Err(denied(
             "Die Höchstzahl der Wiederherstellungspläne ist erreicht. Zuerst offene Pläne abschließen.",
         ));
     }
-    Ok(())
+    Ok(settled)
 }
 
 /// The only writer of the plans of one owner, as long as it exists.
@@ -122,11 +124,14 @@ pub(super) struct Writer<'a> {
     remote: &'a File,
     incident: ContentDigest,
     name: String,
+    /// Files which make room for a new one, removed only with the save.
+    settled: Vec<String>,
     _lock: File,
 }
 
 impl<'a> Writer<'a> {
-    /// Succeeds only if the stored plan is still exactly `held`.
+    /// Succeeds only if the stored plan is still exactly `held`. Changes no
+    /// plan, because the confirmation is checked after this.
     pub fn hold(
         locked: &Locked<'a>,
         record: &IncidentRecord,
@@ -137,13 +142,16 @@ impl<'a> Writer<'a> {
         if find(locked, record)?.plan.as_ref() != held {
             return Err(HostError::Revoked);
         }
-        if load(locked.remote, &owner, record.id)?.is_none() {
-            make_room(locked, &owner)?;
-        }
+        let settled = if load(locked.remote, &owner, record.id)?.is_none() {
+            settled(locked, &owner)?
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             remote: locked.remote,
             incident: record.id,
             name: file_name(&owner, record.id),
+            settled,
             _lock: lock,
         })
     }
@@ -152,6 +160,9 @@ impl<'a> Writer<'a> {
     pub fn save(&self, next: &RecoveryPlan) -> Result<()> {
         if !next.valid(self.incident) {
             return Err(uncertain());
+        }
+        for name in &self.settled {
+            unlink_at(self.remote.as_fd(), Path::new(name)).map_err(|_| uncertain())?;
         }
         files::save(self.remote, &self.name, next).map_err(|_| uncertain())
     }

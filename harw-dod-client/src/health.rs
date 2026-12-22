@@ -488,6 +488,28 @@ impl HealthReport {
         )
     }
 
+    /// A sensor which the owner switched off can still report its row. It is
+    /// known, so it must not make the whole roster unknown.
+    fn admit_unconfigured(&mut self) {
+        let Some(ids) = &mut self.expected_sensors else {
+            return;
+        };
+        if !harw_types::dod_health::valid_sensor_inventory(ids) {
+            return;
+        }
+        for row in &self.sensors {
+            let switched_off = row
+                .detail
+                .as_ref()
+                .is_some_and(|detail| detail.configured == Some(false));
+            if let Err(at) = ids.binary_search(&row.id)
+                && switched_off
+            {
+                ids.insert(at, row.id.clone());
+            }
+        }
+    }
+
     fn sanitized(mut self) -> Self {
         let label = |value: Option<String>| {
             value
@@ -507,6 +529,7 @@ impl HealthReport {
         self.profile = label(self.profile);
         self.sensors_truncated |= self.sensors.len() > MAX_SENSORS;
         self.sensors.truncate(MAX_SENSORS);
+        self.admit_unconfigured();
         if self.missing_sensors().is_none() {
             self.expected_sensors = None;
         }
@@ -669,6 +692,18 @@ mod tests {
         assert_eq!(report.missing_sensors(), Some(vec!["listener-0"]));
         report.sensors_truncated = true;
         assert_eq!(report.missing_sensors(), None);
+        report.sensors_truncated = false;
+        report.expected_sensors = Some(vec!["listener-0".into()]);
+        assert_eq!(report.missing_sensors(), None);
+        // A switched-off sensor is known, an unexplained row is not.
+        assert!(report.clone().sanitized().expected_sensors.is_none());
+        report.sensors[0].detail = Some(serde_json::from_value(
+            serde_json::json!({"configured": false}),
+        )?);
+        assert_eq!(
+            report.sanitized().missing_sensors(),
+            Some(vec!["listener-0"])
+        );
         for invalid in [
             vec![],
             vec!["x"],

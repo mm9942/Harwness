@@ -174,4 +174,16 @@
     <string name="endpoint_access_events">páginas de eventos</string>
     <string name="endpoint_access_live">vista en directo</string>
     <string name="endpoint_access_recording">grabación</string>
+    <string name="endpoint_file_consent">Permitir que el otro dispositivo guarde un archivo de diagnóstico. Contiene tipos de eventos, tiempos y contadores de esta categoría, y ningún mensaje, nombre, dirección ni clave.</string>
+    <string name="endpoint_file_prepare">Preparar archivo de diagnóstico</string>
+    <string name="endpoint_file_title">Archivo de diagnóstico</string>
+    <string name="endpoint_file_review">Este es el archivo completo, tal como se guardará. No contiene textos de chat, nombres de archivo, direcciones ni claves. No se guarda nada hasta que elijas un lugar.</string>
+    <string name="endpoint_file_facts">%1$s eventos · %2$s bytes</string>
+    <string name="endpoint_file_missing">Eventos anteriores que faltan en el archivo: %1$s</string>
+    <string name="endpoint_file_save">Guardar archivo</string>
+    <string name="endpoint_file_discard">Descartar</string>
+    <string name="endpoint_file_saved">El archivo de diagnóstico se guardó. La copia de esta aplicación se eliminó.</string>
+    <string name="endpoint_file_failed">El archivo no se guardó por completo. Elimina el archivo vacío o incompleto del lugar elegido.</string>
+    <string name="endpoint_file_expired">El plazo para guardar este archivo terminó y se eliminó de esta aplicación. Prepara uno nuevo.</string>
+    <string name="endpoint_access_file">archivo de diagnóstico</string>
 </resources>

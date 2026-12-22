@@ -195,7 +195,7 @@ impl Pending {
                 }
                 let (base, config) = installed_persona_base(home, target, record)?;
                 if !base.permits_learning(self.event.slot.field, false)
-                    || processor(&config, record)? != self.route
+                    || processor(&config, directory, record)? != self.route
                 {
                     return Err(HostError::Revoked);
                 }
@@ -227,12 +227,14 @@ impl Pending {
     }
 
     fn provider(&self, home: &Path, target: &Arc<Target>) -> Result<Reasoner, HostError> {
-        let config = self.with_current(home, target, |_, _, config| Ok(config.clone()))?;
-        let route = target
-            .record()
-            .model_route
-            .as_ref()
-            .ok_or(HostError::Revoked)?;
+        let (config, route) = self.with_current(home, target, |ctx, _, config| {
+            let route = crate::personal_uia_chat_settings::reflection_route(
+                config,
+                ctx.directory,
+                ctx.record,
+            )?;
+            Ok((config.clone(), route))
+        })?;
         let resolver =
             crate::secret_store::open_personal_uia_secret_resolver(home, &config, &route.provider)
                 .map_err(|_| HostError::Revoked)?;
@@ -339,7 +341,7 @@ pub(super) fn recover(
         && base.permits_learning(event.slot.field, false)
         && policy.processor
             == Some(ContentDigest::of(
-                processor(&config, ctx.record)?.as_bytes(),
+                processor(&config, ctx.directory, ctx.record)?.as_bytes(),
             ));
     let mut check = known.clone();
     check.verdict = match row.completion.as_ref().map(|receipt| &receipt.outcome) {

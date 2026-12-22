@@ -268,7 +268,7 @@ pub use harw_protocol::uia::{
     AssistantIntentsRequest, AssistantIntentsResult, AssistantLearnedField,
     AssistantLearnedPreference, AssistantLearnedValue, AssistantLearningAction,
     AssistantLearningActivityReason, AssistantLearningActivityRow, AssistantLearningActivityState,
-    AssistantLearningControlAction, AssistantLearningControlChange, AssistantLearningControlReply,
+    AssistantLearningDestination, AssistantLearningNote, AssistantLearningReader, AssistantLearningSharedCopy, AssistantLearningControlAction, AssistantLearningControlChange, AssistantLearningControlReply,
     AssistantLearningControlRequest, AssistantLearningControlResult, AssistantLearningEvidence,
     AssistantLearningField, AssistantLearningFieldRow, AssistantLearningMode,
     AssistantLearningPolicy, AssistantLearningProposal, AssistantLearningRefusal,

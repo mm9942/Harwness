@@ -425,6 +425,82 @@ pub enum DodRecoveryAction {
     },
 }
 
+/// Teil eines Vorfalls, den eine zweite Assistenz sehen darf.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum DodReviewField {
+    /// Regel, Schwere und Zeit der Beobachtungen.
+    Findings,
+    /// Höchste Schwere und Zahl der betroffenen Ziele.
+    Impact,
+    /// Beobachteter Zustand der Sperren.
+    Containment,
+    /// Arten der vorhandenen Belege, ohne deren Inhalt.
+    Evidence,
+    /// Schutzaktionen und ihr Ausgang.
+    Receipts,
+}
+
+#[cfg(all(target_os = "linux", feature = "onion"))]
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum DodReviewerAction {
+    /// Lässt eine zweite Assistenz genau einen Vorfall prüfen. Sie sieht nur die in der Vorschau
+    /// gezeigten Belege und erhält keine weitere Aufgabe. Ihr Widerspruch ändert nichts.
+    /// Ohne --confirm nur Vorschau.
+    Authorize {
+        /// Exakte Vorfall-ID.
+        #[arg(long)]
+        incident: String,
+        /// Exakte ID der zweiten Assistenz im selben Profil.
+        #[arg(long)]
+        reviewer: String,
+        /// Freigegebener Teil des Vorfalls, mehrfach möglich. Ohne Angabe alle fünf.
+        #[arg(long = "field", value_enum)]
+        fields: Vec<DodReviewField>,
+        /// Zusätzlich die erste Einschätzung mitgeben. Ohne diese Option erfährt die zweite
+        /// Assistenz nur, dass sie zurückgehalten wird.
+        #[arg(long)]
+        include_conclusion: bool,
+        /// Höchstzahl der Tokens für die Prüfung.
+        #[arg(
+            long,
+            default_value = "16000",
+            value_parser = clap::value_parser!(u32).range(2048..=100_000)
+        )]
+        max_tokens: u32,
+        /// Höchstdauer der Prüfung in Sekunden.
+        #[arg(
+            long,
+            default_value = "300",
+            value_parser = clap::value_parser!(u32).range(10..=3600)
+        )]
+        wall_secs: u32,
+        /// Optionales Ende nach RFC 3339, höchstens bis zum Ende des Leserechts.
+        #[arg(long)]
+        expires_at: Option<String>,
+        #[command(flatten)]
+        review: DodReview,
+    },
+    /// Zeigt Zweitprüfungen und offene Freigaben eines Vorfalls. Startet und wiederholt nichts.
+    Show {
+        /// Exakte Vorfall-ID.
+        #[arg(long)]
+        incident: String,
+    },
+    /// Nimmt eine offene Freigabe zurück und beendet ihre Prüfung. Gespeicherte Ergebnisse
+    /// bleiben erhalten. Ohne --confirm nur Vorschau.
+    Revoke {
+        /// Exakte Vorfall-ID.
+        #[arg(long)]
+        incident: String,
+        /// Exakte ID der zweiten Assistenz.
+        #[arg(long)]
+        reviewer: String,
+        #[command(flatten)]
+        review: DodReview,
+    },
+}
+
 /// Zugriff des angegebenen Geräts auf die Zuweisungen dieser Assistenz.
 #[cfg(all(target_os = "linux", feature = "onion"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, serde::Serialize)]
@@ -549,6 +625,14 @@ pub enum DodAssistantAction {
         /// Auszuführende Plan-Aktion.
         #[command(subcommand)]
         action: DodRecoveryAction,
+    },
+    /// Holt zu einem Vorfall die Meinung einer zweiten eigenen Assistenz ein. Sie sieht nur
+    /// freigegebene Belege, die erste Einschätzung nur mit --include-conclusion. Ein Widerspruch
+    /// wird angezeigt und ändert nichts.
+    Review {
+        /// Auszuführende Aktion der Zweitprüfung.
+        #[command(subcommand)]
+        action: DodReviewerAction,
     },
     /// Zeigt einen gespeicherten Vorfall mit seinen Vorschlägen. Ändert nichts.
     Incident {
@@ -819,11 +903,7 @@ mod tests {
         let backup = "--backup nightly /srv 2026-10-10T10:00:00Z sha256:c";
         let backup: Vec<_> = backup.split(' ').collect();
         assert!(with(&backup).is_ok());
-        for refused in [
-            &first[..3],
-            &backup[..4],
-            &["--not-needed", "package"],
-        ] {
+        for refused in [&first[..3], &backup[..4], &["--not-needed", "package"]] {
             assert!(with(refused).is_err(), "{refused:?}");
         }
         Ok(())
@@ -843,6 +923,63 @@ mod tests {
         assert!(recovery(&["verify", "--incident", "X"]).is_ok());
         assert!(recovery(&["verify"]).is_err());
         assert!(recovery(&["execute", "--incident", "X"]).is_err());
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    fn reviewer(arguments: &[&str]) -> Result<DodReviewerAction, clap::Error> {
+        #[derive(clap::Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            assistant: DodAssistantArgs,
+        }
+        let scope = "assistant --owner-device d --instance a --rule exec review";
+        let parsed = <Wrapper as clap::Parser>::try_parse_from(
+            scope.split_whitespace().chain(arguments.iter().copied()),
+        )?;
+        match parsed.assistant.action {
+            DodAssistantAction::Review { action } => Ok(action),
+            _ => Err(clap::Error::new(clap::error::ErrorKind::InvalidSubcommand)),
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    #[test]
+    fn a_second_opinion_needs_an_exact_incident_and_reviewer() -> Result<(), clap::Error> {
+        let named = ["authorize", "--incident", "X", "--reviewer", "b"];
+        let with = |arguments: &[&str]| reviewer(&[&named[..], arguments].concat());
+        let DodReviewerAction::Authorize {
+            fields,
+            include_conclusion,
+            max_tokens,
+            wall_secs,
+            expires_at,
+            ..
+        } = with(&["--field", "impact", "--field", "receipts"])?
+        else {
+            return Err(clap::Error::new(clap::error::ErrorKind::InvalidSubcommand));
+        };
+        assert_eq!(fields, [DodReviewField::Impact, DodReviewField::Receipts]);
+        // The first opinion has its own switch and is off.
+        assert!(!include_conclusion);
+        assert_eq!((max_tokens, wall_secs, expires_at), (16_000, 300, None));
+        assert!(with(&["--include-conclusion"]).is_ok());
+        for refused in [
+            ["--field", "conclusion"],
+            ["--max-tokens", "2047"],
+            ["--max-tokens", "100001"],
+            ["--wall-secs", "9"],
+            ["--wall-secs", "3601"],
+        ] {
+            assert!(with(&refused).is_err(), "{refused:?}");
+        }
+        for refused in [&named[..3], &["authorize", "--reviewer", "b"]] {
+            assert!(reviewer(refused).is_err(), "{refused:?}");
+        }
+        assert!(reviewer(&["revoke", "--incident", "X", "--reviewer", "b"]).is_ok());
+        assert!(reviewer(&["revoke", "--incident", "X"]).is_err());
+        assert!(reviewer(&["show", "--incident", "X"]).is_ok());
+        assert!(reviewer(&["show", "--incident", "X", "--confirm", "T"]).is_err());
+        Ok(())
     }
 
     #[cfg(all(target_os = "linux", feature = "onion"))]

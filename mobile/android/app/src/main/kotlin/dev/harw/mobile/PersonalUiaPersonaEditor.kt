@@ -1193,9 +1193,13 @@ private fun PersonaReviewed(review: Result.Review) {
 }
 
 @Composable
-private fun PersonaChanges(changes: List<Difference>, learned: List<LearnedDifference>) {
+internal fun PersonaChanges(
+    changes: List<Difference>,
+    learned: List<LearnedDifference>,
+    missing: Int = R.string.uia_persona_editor_no_own_value,
+) {
     changes.forEach { change ->
-        val unset = stringResource(R.string.uia_persona_editor_no_own_value)
+        val unset = stringResource(missing)
         PersonaChange(
             personaName(change.field, change.language),
             change.previous?.let { personaText(it) } ?: unset, change.current?.let { personaText(it) } ?: unset,

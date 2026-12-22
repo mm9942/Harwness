@@ -1,6 +1,7 @@
 package dev.harw.mobile
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -10,7 +11,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.InputChip
@@ -34,13 +38,64 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
+import uniffi.harw_mobile_ffi.MobileChatSettingsPurpose
+import uniffi.harw_mobile_ffi.MobileChatSettingsRestriction
 import uniffi.harw_mobile_ffi.MobilePersonalUiaMessageRole
 import uniffi.harw_mobile_ffi.personalMemoryMessage
 
 private const val MaxPersonalUiaMessageBytes = 4 * 1024
 
+/** Null lets the rules of the coordinator choose. The others are never offered for a message. */
+internal val PersonalUiaTurnPurposes: List<MobileChatSettingsPurpose?> = listOf(
+    null, MobileChatSettingsPurpose.CONVERSE, MobileChatSettingsPurpose.EXPLAIN,
+    MobileChatSettingsPurpose.EXPLORE_IDEA, MobileChatSettingsPurpose.DRAFT, MobileChatSettingsPurpose.PLAN,
+    MobileChatSettingsPurpose.RESEARCH, MobileChatSettingsPurpose.RECALL, MobileChatSettingsPurpose.EXECUTE,
+    MobileChatSettingsPurpose.FOLLOW_UP,
+)
+
+private val PersonalUiaTurnRestrictions: List<MobileChatSettingsRestriction?> = listOf(
+    null, MobileChatSettingsRestriction.DISCUSS_ONLY, MobileChatSettingsRestriction.NO_TOOLS,
+    MobileChatSettingsRestriction.READ_ONLY,
+)
+
+/** What the host reported as applied to one reply. Without a report nothing is shown. */
+internal class PersonalUiaAppliedTurn(
+    val purposes: List<MobileChatSettingsPurpose>,
+    val restriction: MobileChatSettingsRestriction?,
+)
+
+/**
+ * What the owner chose for the messages of one conversation. It stays until the owner changes it
+ * or selects another assistant. The host decides what it applies.
+ */
+internal class PersonalUiaTurnChoice {
+    private var slot: Any? = null
+
+    var purpose by mutableStateOf<MobileChatSettingsPurpose?>(null)
+    var restriction by mutableStateOf<MobileChatSettingsRestriction?>(null)
+
+    /** Only for the reply just received. */
+    var applied by mutableStateOf<PersonalUiaAppliedTurn?>(null)
+
+    val isDefault: Boolean get() = purpose == null && restriction == null
+
+    fun bind(slot: Any) {
+        if (this.slot === slot) return
+        this.slot = slot
+        purpose = null
+        restriction = null
+        applied = null
+    }
+
+    /** A message never leaves without its choice. */
+    fun sendable(permit: PersonalUiaComposerPermit): Boolean = isDefault || permit.choiceSupported
+}
+
 /** UI latch minted only for a newly confirmed native submit proof in this visit. */
-internal class PersonalUiaComposerPermit {
+internal class PersonalUiaComposerPermit(
+    /** The connection of this proof applies a purpose and a restriction. */
+    val choiceSupported: Boolean = false,
+) {
     var used by mutableStateOf(false)
         private set
 
@@ -114,8 +169,10 @@ internal fun PersonalUiaComposer(
     readingPart: () -> Boolean,
     onSubmit: (String) -> Unit,
     picks: PersonalUiaMemoryPicks? = null,
+    choice: PersonalUiaTurnChoice? = null,
 ) {
     if (permit.used) return
+    if (choice != null) PersonalUiaTurnChips(choice, permit)
     val currentProof by rememberUpdatedState(canSubmitNow)
     var expired by remember(permit) { mutableStateOf(false) }
     // A continuation temporarily borrows the native connection. Keep the draft
@@ -154,6 +211,7 @@ internal fun PersonalUiaComposer(
     }
     val valid = validPersonalUiaMessage(permit.draft)
     val fits = picks?.fits(permit.draft) ?: true
+    val sendable = choice?.sendable(permit) ?: true
     if (picks != null && (picks.rows.isNotEmpty() || picks.refused)) MemoryPickChips(picks)
     val command = picks != null && picks.rows.isNotEmpty() && permit.draft.trimStart().startsWith("/")
     // The names of the entries count toward the same limit.
@@ -178,7 +236,7 @@ internal fun PersonalUiaComposer(
             modifier = Modifier.weight(1f),
         )
         FilledIconButton(
-            enabled = valid && fits && !paused(),
+            enabled = valid && fits && sendable && !paused(),
             colors = IconButtonDefaults.filledIconButtonColors(
                 containerColor = palette.harwAccentButtonContainer(true),
                 contentColor = palette.harwAccentButtonContent(true),
@@ -189,13 +247,87 @@ internal fun PersonalUiaComposer(
                 val text = permit.draft
                 // Null keeps the draft and the proof while an entry has to be chosen again.
                 val message = if (picks == null) text else picks.compose(text)
-                if (message != null && !paused() && validPersonalUiaMessage(message) && canSubmitNow() && permit.consume()) {
+                val allowed = choice?.sendable(permit) ?: true
+                if (message != null && allowed && !paused() && validPersonalUiaMessage(message) && canSubmitNow() &&
+                    permit.consume()
+                ) {
                     permit.draft = ""
                     onSubmit(message)
                 }
             },
         ) { Icon(Icons.AutoMirrored.Outlined.Send, contentDescription = sendLabel) }
     }
+}
+
+/** The choice for the next message and what the host applied to the last one. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PersonalUiaTurnChips(choice: PersonalUiaTurnChoice, permit: PersonalUiaComposerPermit) {
+    val applied = choice.applied
+    if (applied != null) {
+        val purposes = applied.purposes.map { stringResource(it.turnLabel()) }.joinToString(", ")
+        val restriction = applied.restriction?.let { stringResource(it.chatSettingsLabel()) }
+        Text(
+            stringResource(R.string.uia_turn_applied, listOfNotNull(purposes, restriction).joinToString(" · ")),
+            style = MaterialTheme.typography.labelSmall,
+        )
+    }
+    val supported = permit.choiceSupported
+    if (!supported && choice.isDefault) return
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        TurnChip(
+            title = R.string.uia_turn_purpose,
+            value = choice.purpose,
+            options = if (supported) PersonalUiaTurnPurposes else listOf(null),
+            name = { it.turnLabel() },
+            onChoose = { choice.purpose = it },
+        )
+        TurnChip(
+            title = R.string.uia_turn_restriction,
+            value = choice.restriction,
+            options = if (supported) PersonalUiaTurnRestrictions else listOf(null),
+            name = { it.chatSettingsLabel() },
+            onChoose = { choice.restriction = it },
+        )
+    }
+    if (!supported) {
+        Text(
+            stringResource(R.string.uia_turn_unsupported),
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+        )
+    }
+}
+
+@Composable
+private fun <T : Any> TurnChip(title: Int, value: T?, options: List<T?>, name: (T?) -> Int, onChoose: (T?) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        FilterChip(
+            selected = value != null,
+            onClick = { open = true },
+            label = { Text(stringResource(title, stringResource(name(value)))) },
+        )
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            options.forEach { option ->
+                DropdownMenuItem(
+                    text = { Text(stringResource(name(option))) },
+                    onClick = {
+                        open = false
+                        onChoose(option)
+                    },
+                )
+            }
+        }
+    }
+}
+
+private fun MobileChatSettingsPurpose?.turnLabel(): Int = when (this) {
+    MobileChatSettingsPurpose.RESEARCH -> R.string.uia_turn_purpose_research
+    MobileChatSettingsPurpose.RECALL -> R.string.uia_turn_purpose_recall
+    MobileChatSettingsPurpose.EXECUTE -> R.string.uia_turn_purpose_execute
+    MobileChatSettingsPurpose.FOLLOW_UP -> R.string.uia_turn_purpose_follow_up
+    else -> chatSettingsLabel()
 }
 
 /** Entries of the next message. Each one stays until the owner removes it or chooses it again. */

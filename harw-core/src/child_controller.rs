@@ -11851,12 +11851,16 @@ mod tests {
     /// Lowert eine Test-Agent-IR aus einem TOML-Fragment (Sektionen `[spawn]`,
     /// `[spawn.budget]`, `[lifecycle]`, `[tools]`).
     fn test_agent_ir(sections: &str) -> TestResult<ExecutableAgentIr> {
+        test_role_ir("worker", sections)
+    }
+
+    fn test_role_ir(role: &str, sections: &str) -> TestResult<ExecutableAgentIr> {
         let raw = parse_toml(&format!(
             r#"
 schema = "harwness.agent/v1"
 id = "harwness.agent.child-controller-test@1"
 version = "1.0.0"
-role = "worker"
+role = "{role}"
 specialization = "child-controller-test"
 {sections}
 "#

@@ -205,9 +205,7 @@ Other roots:
 - **Personal UIA turn**: delegates nothing.
 - **Hosted session without a definition**: acts as a root orchestrator and may
   start every child orchestrator. It is offered the tools for temporary rights
-  and always asks, because it never runs in full mode. At present the spawner
-  accepts only a user interface as the giver, so until it also accepts this root
-  each such call is refused before any question.
+  and always asks, because it never runs in full mode.
 - **Root chosen with `--agent`**: the definition runs in the form the agent
   roster admitted, clamped to its base role, as it would as a child. The full
   id and a unique short name both work. An ambiguous name is refused with the

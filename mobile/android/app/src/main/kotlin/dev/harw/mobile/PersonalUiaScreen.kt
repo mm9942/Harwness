@@ -12,7 +12,11 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -229,11 +233,12 @@ internal fun PersonalUiaScreen(
     workUnlocked: () -> Boolean,
     onOpenSession: (String) -> Boolean,
     onBack: () -> Unit,
+    onOpenMonitor: (() -> Unit)? = null,
 ) {
     if (openLocal) {
         LocalPersonalUiaScreen(
             localConnection, localOpening, onOpenLocalUia, onNewLocalUiaWork, onCancelLocalUia, onOpenSettings,
-            viewingLocal, privateChatAvailable, onOpenPrivate, onBack,
+            viewingLocal, privateChatAvailable, onOpenPrivate, onBack, onOpenMonitor,
         )
         return
     }
@@ -384,6 +389,7 @@ internal fun PersonalUiaScreen(
     }
     Column(Modifier.fillMaxSize().imePadding()) {
         HarwHeader(presentation?.displayName ?: stringResource(R.string.personal_uia_title), onBack) {
+            MonitorAction(onOpenMonitor)
             if (presentation != null && workOwner != null && workOwner.nameFor(source) == presentation.displayName) {
                 visiblePersonalUiaBadge(workOwner.inbox)?.let { badge ->
                     PersonalUiaAvatar(badge, Modifier.size(32.dp))
@@ -591,6 +597,15 @@ private fun retirePersonalUiaVisit(
 
 /** The phone page. It shows no server state and touches no saved server selection. */
 @Composable
+private fun MonitorAction(onOpen: (() -> Unit)?) {
+    onOpen?.let { open ->
+        IconButton(onClick = open) {
+            Icon(Icons.Outlined.Dns, contentDescription = stringResource(R.string.uia_monitor_open))
+        }
+    }
+}
+
+@Composable
 private fun LocalPersonalUiaScreen(
     localConnection: HarwConnection,
     opening: LocalUiaOpening,
@@ -602,9 +617,13 @@ private fun LocalPersonalUiaScreen(
     privateChatAvailable: Boolean,
     onOpenPrivate: () -> Unit,
     onBack: () -> Unit,
+    onOpenMonitor: (() -> Unit)? = null,
 ) {
     Column(Modifier.fillMaxSize()) {
-        HarwHeader(stringResource(R.string.personal_uia_title), onBack) { AssistantModeBadge(AssistantMode.PrivateLocal) }
+        HarwHeader(stringResource(R.string.personal_uia_title), onBack) {
+            MonitorAction(onOpenMonitor)
+            AssistantModeBadge(AssistantMode.PrivateLocal)
+        }
         Column(
             Modifier.verticalScroll(rememberScrollState()).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),

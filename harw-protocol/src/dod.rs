@@ -931,6 +931,7 @@ pub struct FindingRow {
 
 mod assigned;
 mod attribution;
+pub mod containment_plan;
 mod dispatcher;
 mod history;
 pub mod incident;

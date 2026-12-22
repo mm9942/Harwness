@@ -3,6 +3,8 @@
 //! Recovery proceeds by the original job, then the original inbox event.
 
 use std::{
+    fs::File,
+    num::NonZeroU64,
     os::fd::AsFd as _,
     path::Path,
     time::{Duration, Instant},
@@ -11,19 +13,23 @@ use std::{
 use harw_fsutil::{ensure_owned_directory, open_dir_at};
 use harw_knowledge::workbench::assistant::Notebook;
 use harw_ops::workbench::agenda::{
-    Action, Binding, Entry, Gap, MAX_ACTIVE, Notification, Observation, Run, Status,
+    Action, Binding, Delta, Entry, Gap, MAX_ACTIVE, Notification, Observation, Run, Status,
+    WakeSource,
 };
 use harw_protocol::uia::{
     AssistantBackgroundMode, AssistantInstanceRef, AssistantNoticeKind, AssistantNoticeSource,
 };
-use harw_session_host::HostError;
+use harw_session_host::{
+    HostError,
+    uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord},
+};
 use harw_session_store::JobStore;
 use harw_types::{ContentDigest, DeviceId, WorkId};
 use jiff::{SignedDuration, Timestamp};
 
 use crate::{
     personal_uia_budget::{CheckBudget, Permit, reserve_check, reserve_wake},
-    personal_uia_grant::Target,
+    personal_uia_grant::{Target, require_delegate_owner},
     personal_uia_outreach::{
         enqueue_reminder,
         notices::{self, Writer},
@@ -530,19 +536,26 @@ fn allows_check(policy: &EffectivePolicy, row: &Entry, notes: &Notebook) -> bool
     else {
         return policy.runs(AssistantBackgroundMode::Observe);
     };
+    let labels = research_labels(row, notes, term);
+    let host = host_of(url).unwrap_or_default();
+    policy.research(&host, &labels, source_turn.is_none())
+}
+
+/// What names the topic of a source check.
+fn research_labels<'a>(row: &Entry, notes: &'a Notebook, term: &'a str) -> Vec<&'a str> {
     // A detached schedule outlives its note. Then only the term is left.
     let note = notes.resolve(&row.plan.source);
-    let labels: Vec<&str> = note
-        .and_then(|note| note.title.as_deref())
+    note.and_then(|note| note.title.as_deref())
         .into_iter()
         .chain(note.into_iter().flat_map(|note| &note.tags).map(String::as_str))
-        .chain([term.as_str()])
-        .collect();
-    let host = reqwest::Url::parse(url)
+        .chain([term])
+        .collect()
+}
+
+fn host_of(url: &str) -> Option<String> {
+    reqwest::Url::parse(url)
         .ok()
         .and_then(|url| url.host_str().map(str::to_owned))
-        .unwrap_or_default();
-    policy.research(&host, &labels, source_turn.is_none())
 }
 
 /// Only a readable pause holds a requested reminder or an anniversary, and
@@ -857,6 +870,174 @@ fn deliver(
     Ok(result)
 }
 
+/// A recorded result may back a message only while it is this fresh.
+pub(crate) const RECORDED_AGE: SignedDuration = SignedDuration::from_hours(7 * 24);
+
+/// One recorded result that may back a message in the chat. The labels only
+/// compare topics and are never sent, and page text is not included at all.
+pub(crate) struct Recorded {
+    pub(crate) schedule: WorkId,
+    pub(crate) work: WorkId,
+    pub(crate) completed_at: Timestamp,
+    /// Covers the approval and the complete stored observation.
+    pub(crate) evidence: ContentDigest,
+    pub(crate) labels: Vec<String>,
+    pub(crate) content: RecordedContent,
+}
+
+pub(crate) enum RecordedContent {
+    Finding {
+        host: String,
+        url: String,
+        observed_at: Timestamp,
+        change: Delta,
+    },
+    Reflection {
+        progress: String,
+        sources: Vec<WakeSource>,
+    },
+}
+
+/// Read the results that reached the inbox and still stand. This writes nothing
+/// and contacts nothing. The caller already holds the work directory and the
+/// send grant of this record. The notebook stays locked through `effect`, so no
+/// schedule can be withdrawn between this check and what it publishes.
+pub(crate) fn with_recorded<T>(
+    home: &Path,
+    target: &Target,
+    dir: &File,
+    catalog: &PersonalUiaCatalog,
+    record: &PersonalUiaRecord,
+    epoch: NonZeroU64,
+    effect: impl FnOnce(Vec<Recorded>) -> Result<T, HostError>,
+) -> Result<T, HostError> {
+    require_delegate_owner(target.remote_dir(), target.member())?;
+    let grant = target.current_send_grant()?;
+    let owner = Owner {
+        home,
+        dir,
+        catalog,
+        target,
+        record,
+        epoch,
+        grant: &grant,
+        scope: super::notebook_scope(record)?,
+    };
+    owner.require_live(grant.expires_at)?;
+    let Some(session) = Session::existing(dir, owner.scope)? else {
+        return effect(Vec::new());
+    };
+    match owner.enrollment(&session) {
+        Ok(binding) => effect(recorded(&owner, &session, &binding)?),
+        Err(HostError::Denied(_) | HostError::Revoked) => effect(Vec::new()),
+        Err(error) => Err(error),
+    }
+}
+
+fn recorded(
+    owner: &Owner<'_>,
+    session: &Session<'_>,
+    binding: &Binding,
+) -> Result<Vec<Recorded>, HostError> {
+    let now = Timestamp::now();
+    let state = &session.state;
+    let policy = personal_uia_policy::current(owner.catalog, owner.record);
+    let mut rows = Vec::new();
+    for row in &state.agenda.entries {
+        let Some(run) = tellable(row, now) else {
+            continue;
+        };
+        let revoked = state.scheduling.iter().any(|grant| {
+            grant.reminders.contains(&row.plan.id)
+                && grant.config_revision != owner.record.config_revision
+        });
+        if revoked
+            || authorized(owner, session, binding, &row.plan.id).is_err()
+            || !row.source_live(&state.notes)
+            || !allows_check(&policy, row, &state.notes)
+        {
+            continue;
+        }
+        let (labels, content) = match (&row.plan.action, &run.observation) {
+            (Action::Research { term, .. }, Observation::Measured(seen)) => {
+                let (Some(host), Some(change)) = (host_of(&seen.url), run.delta) else {
+                    continue;
+                };
+                let labels = research_labels(row, &state.notes, term);
+                (
+                    labels.into_iter().map(str::to_owned).collect(),
+                    RecordedContent::Finding {
+                        host,
+                        url: seen.url.clone(),
+                        observed_at: seen.observed_at,
+                        change,
+                    },
+                )
+            }
+            (Action::Reflect { processor, .. }, Observation::Wake(result)) => {
+                let Some(checkpoint) = &result.checkpoint else {
+                    continue;
+                };
+                let route = wake::route(owner.home, owner.target.profile_name(), owner.record)?;
+                if *processor != route || !wake::stands(owner, state, &result.sources)? {
+                    continue;
+                }
+                (
+                    Vec::new(),
+                    RecordedContent::Reflection {
+                        progress: checkpoint.progress.clone(),
+                        sources: result.sources.clone(),
+                    },
+                )
+            }
+            _ => continue,
+        };
+        rows.push(Recorded {
+            schedule: row.plan.id.clone(),
+            work: run.work_id.clone(),
+            completed_at: run.completed_at,
+            evidence: digest(&(
+                "harw.personal-uia.outreach-evidence/v1",
+                &row.approval,
+                &run.work_id,
+                &run.observation,
+            ))?,
+            labels,
+            content,
+        });
+    }
+    Ok(rows)
+}
+
+/// The newest result of a source check or reflection that is worth telling. A
+/// later unchanged check does not cancel a change. Nothing older replaces a
+/// newest one that did not reach the inbox.
+fn tellable(row: &Entry, now: Timestamp) -> Option<&Run> {
+    if matches!(
+        row.status,
+        Status::Cancelled | Status::Revoked | Status::SourceChanged
+    ) {
+        return None;
+    }
+    let mut newest = row.runs.iter().rev();
+    let run = match &row.plan.action {
+        Action::Research { .. } => {
+            newest.find(|run| run.delta.is_some_and(|delta| delta.material()))?
+        }
+        Action::Reflect { .. } => newest.find(
+            |run| matches!(&run.observation, Observation::Wake(wake) if wake.checkpoint.is_some()),
+        )?,
+        Action::Reminder
+        | Action::PersonaAnniversary { .. }
+        | Action::SetupHealth { .. }
+        | Action::Briefing { .. } => return None,
+    };
+    (run.inbox == Notification::Published
+        && run.completed_at <= now
+        && now.duration_since(run.completed_at) <= RECORDED_AGE)
+        .then_some(run)
+}
+
 pub(super) fn invalidate(
     owner: &Owner<'_>,
     row: &mut Entry,
@@ -1104,6 +1285,71 @@ mod tests {
         assert_eq!(allowed(&policy(|policy| policy.paused = true)), [false; 2]);
         assert_eq!(allowed(&off), [false; 2]);
         assert_eq!(allowed(&garden), [true, false]);
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_newest_fresh_and_published_result_may_be_told() -> TestResult {
+        let now = Timestamp::now();
+        let ago = |hours| now.checked_sub(SignedDuration::from_hours(hours));
+        let mut source = ended(research(None), now, ago(48)?)?;
+        // A first or unchanged result is no news.
+        assert!(tellable(&source, now).is_none());
+        source.runs[0].delta = Some(Delta::Changed);
+        assert!(tellable(&source, now).is_some());
+        let mut unchanged = source.runs[0].clone();
+        unchanged.delta = Some(Delta::Unchanged);
+        unchanged.completed_at = ago(24)?;
+        unchanged.inbox = Notification::None;
+        source.runs.push(unchanged);
+        let changed = source.runs[0].completed_at;
+        assert!(tellable(&source, now).is_some_and(|run| run.completed_at == changed));
+        let end = changed.checked_add(RECORDED_AGE)?;
+        assert!(tellable(&source, end).is_some());
+        let later = end.checked_add(SignedDuration::from_secs(1))?;
+        assert!(tellable(&source, later).is_none());
+
+        // A newer change that is still held does not fall back to the old one.
+        source.runs[1].delta = Some(Delta::Appeared);
+        source.runs[1].inbox = Notification::Pending;
+        assert!(tellable(&source, now).is_none());
+        source.runs[1].inbox = Notification::Published;
+        assert!(tellable(&source, now).is_some_and(|run| run.delta == Some(Delta::Appeared)));
+        for status in [Status::Cancelled, Status::Revoked, Status::SourceChanged] {
+            source.status = status;
+            assert!(tellable(&source, now).is_none());
+        }
+
+        let [briefing, reflect] = wakes();
+        let thought = |checkpoint| {
+            Observation::Wake(harw_ops::workbench::agenda::Wake {
+                until: now,
+                message: Some("Two offers remain.".into()),
+                checkpoint,
+                sources: Vec::new(),
+                tokens: None,
+            })
+        };
+        let state = harw_ops::workbench::agenda::Checkpoint {
+            revision: 1,
+            progress: "Two offers remain.".into(),
+            open: Vec::new(),
+            next_step: None,
+        };
+        let mut reflect = ended(reflect, now, ago(1)?)?;
+        reflect.runs[0].observation = thought(None);
+        assert!(tellable(&reflect, now).is_none());
+        reflect.runs[0].observation = thought(Some(state.clone()));
+        assert!(tellable(&reflect, now).is_some());
+        // A briefing, a setup check and a reminder never count.
+        let mut briefing = ended(briefing, now, ago(1)?)?;
+        briefing.runs[0].observation = thought(Some(state));
+        assert!(tellable(&briefing, now).is_none());
+        for action in [setup(), Action::Reminder] {
+            let mut row = ended(action, now, ago(1)?)?;
+            row.runs[0].delta = Some(Delta::Changed);
+            assert!(tellable(&row, now).is_none());
+        }
         Ok(())
     }
 

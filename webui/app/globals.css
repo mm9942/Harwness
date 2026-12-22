@@ -65,3 +65,8 @@ pre {
   font-family:
     ui-monospace, SFMono-Regular, "Cascadia Mono", Consolas, monospace;
 }
+
+.harw-data-block-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

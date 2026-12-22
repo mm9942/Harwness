@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use harw_protocol::project_memory::ProjectMemoryState;
 use harw_protocol::session_projection::displayable_id;
 use harw_protocol::session_wire::{
     AgentsListParams, AgentsListResult, DEFAULT_PAGE_LIMIT, HelloAck, MANAGE_WIRE_MINOR,
@@ -109,6 +110,40 @@ pub struct ObservationPageV1<T> {
     pub next_cursor: Option<ObservationCursorV1>,
 }
 
+/// Memory state of a project as the host verified it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ProjectMemoryStateV1 {
+    /// Normal memory, no separate part.
+    Ordinary,
+    /// Own memory, separate from general memory and other projects.
+    Isolated,
+    /// The folder no longer matches the project. The owner must decide.
+    Locked,
+    /// The deletion of the separate memory has started.
+    Deleting,
+    /// The separate memory was deleted.
+    Deleted,
+    /// Not verifiable right now. Never a reason to assume normal memory.
+    Unavailable,
+    /// A state outside this SDK's vocabulary.
+    Unknown,
+}
+
+impl ProjectMemoryStateV1 {
+    pub(super) fn from_wire(state: ProjectMemoryState) -> Self {
+        match state {
+            ProjectMemoryState::Ordinary => Self::Ordinary,
+            ProjectMemoryState::Isolated => Self::Isolated,
+            ProjectMemoryState::Locked => Self::Locked,
+            ProjectMemoryState::Deleting => Self::Deleting,
+            ProjectMemoryState::Deleted => Self::Deleted,
+            ProjectMemoryState::Unavailable => Self::Unavailable,
+            ProjectMemoryState::Unknown => Self::Unknown,
+        }
+    }
+}
+
 /// Project metadata. The host does not grant filesystem access in this view.
 #[derive(Clone)]
 #[non_exhaustive]
@@ -123,6 +158,9 @@ pub struct WorkspaceV1 {
     pub active_count: u32,
     /// Original timestamp including fractional seconds, in RFC 3339.
     pub last_activity: String,
+    /// Memory state of the project. None: the host makes no statement; never
+    /// read it as ordinary.
+    pub memory: Option<ProjectMemoryStateV1>,
 }
 
 /// A normal session row from an authorized page. No system or dream request
@@ -142,6 +180,9 @@ pub struct SessionRowV1 {
     pub updated_at: String,
     /// Number of turns if known.
     pub turns: Option<u64>,
+    /// Memory state of the session. None: the host makes no statement; never
+    /// read it as ordinary.
+    pub memory: Option<ProjectMemoryStateV1>,
 }
 
 /// Session-scoped graph of admitted agents. Agents may leave between reads.
@@ -231,6 +272,9 @@ impl RemoteHarwness {
                 session_count: row.session_count,
                 active_count: row.active_count,
                 last_activity: row.last_activity.to_string(),
+                memory: row
+                    .memory
+                    .map(|memory| ProjectMemoryStateV1::from_wire(memory.state)),
             })
             .collect();
         listing
@@ -278,6 +322,9 @@ impl RemoteHarwness {
                 state: hosted_state_word(&row.state).to_owned(),
                 updated_at: row.updated_at.to_string(),
                 turns: row.turns,
+                memory: row
+                    .memory
+                    .map(|memory| ProjectMemoryStateV1::from_wire(memory.state)),
             })
             .collect();
         listing.page(&self.origin, cursor, rows, reply.next_cursor)

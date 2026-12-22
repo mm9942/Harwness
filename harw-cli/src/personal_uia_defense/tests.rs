@@ -149,6 +149,7 @@ fn only_commands_which_take_something_back_count_as_withdrawal() -> TestResult {
         "share --access read",
         "share --access manage",
         "incident --id X",
+        "recovery verify --incident X",
         "decision --receipt R --usage pin",
         "decision --receipt R --usage normal",
         "decision --receipt R --usage ignore",

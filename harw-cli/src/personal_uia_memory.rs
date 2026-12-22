@@ -48,14 +48,21 @@ pub(crate) use persona::{
 pub(crate) use spaces::MemorySource;
 pub(crate) use spaces::ending;
 pub(crate) use spaces::install_memory;
+#[cfg(test)]
+pub(crate) use spaces::{LessonCopy, LessonDestination};
 pub(crate) use spaces::{OutreachFact, SpaceSelection, outreach_fact_stands, with_outreach_fact};
 pub(crate) use spaces::{SetupSpace, setup_space};
+pub(crate) use spaces::{
+    SharedAuthor, SharedChange, SharedLessons, SharedRecord, SharedWithdrawal,
+    shared_lesson_receipt, shared_lessons, shared_withdraw, shared_write,
+};
 #[cfg(test)]
 pub(crate) use storage::open_fact_store;
 #[cfg(test)]
 pub(crate) use storage::publish_test_standing;
 pub(crate) use storage::{
-    MemoryRecord, RecallDirectory, StandingPersona, standing, withdraw_standing,
+    MemoryRecord, RecallDirectory, StandingPersona, definition_disclosures, standing,
+    withdraw_standing,
 };
 
 // A private selector in its own digest domain. It is not a valid fact name.

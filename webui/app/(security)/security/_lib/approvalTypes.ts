@@ -4,7 +4,8 @@
 // Entsprechung im gelesenen Quelltext, keines ist erfunden:
 // - `harw-session-store/src/approval.rs` → ApprovalRecord,
 //   ApprovalResolutionRecord (Felder `request`/`session`/`call_id`/`actor`/
-//   `issued_at`, bzw. zusätzlich `decision`/`comment`/`resolved_at`).
+//   `issued_at`). Von der Auflösung sendet `approval.resolve` nur `id`,
+//   `session`, `decision`, `resolved_at` und `actor`.
 // - `harw-types/src/ids.rs`               → ApprovalActor
 //   (`Operator { id }` | `ChannelPeer { channel, peer }`, `tag = "kind"`,
 //   `rename_all = "snake_case"`).
@@ -15,14 +16,13 @@
 //   (`warden.freeze_cgroup`, `warden.release_cgroup`,
 //   `warden.isolate_network`, `warden.kill_process_tree`).
 //
-// # Wo der Anzeigeinhalt herkommt — noch offen
-// `ApprovalRecord` trägt keinen Befundtext und keine `WardenAction`/
-// `Reversibility` — nur `call_id`. Welche Operation `call_id` in einen
-// Anzeigeinhalt auflöst, ist (Stand dieses Knotens) nicht deklariert; siehe
-// `harw-web/src/security.rs`-Kopf (`PendingApprovalView`) und den
-// Abschlussbericht dieses Knotens. `PendingApprovalView` hier ist deshalb
-// bewusst so geschnitten, dass eine künftige Operation sie direkt liefern
-// kann, ohne dass diese Datei sich eine eigene Form ausdenkt.
+// # Wo der Anzeigeinhalt herkommt
+// `approval.pending` (`harw-ops/src/approval.rs`) liefert je offener Anfrage
+// den Datensatz und, falls gespeichert, den vollen Fragetext als `summary`.
+// Welche Aktion dahinter steht und ob sie umkehrbar ist, sagt die Operation
+// nicht: `actionKind` und `irreversible` sind dann `null`. `null` heißt
+// überall „nicht bekannt" und wird nie als „umkehrbar" oder als leerer Text
+// gelesen.
 //
 // # Vertrauensklasse
 // `rationale` stammt aus Sensordaten/Modellausgabe und ist
@@ -54,8 +54,7 @@ export interface ApprovalRecord {
 }
 
 /**
- * Anzeigeinhalt einer anstehenden Genehmigungsanfrage
- * (`harw_web::security::PendingApprovalView`).
+ * Anzeigeinhalt einer anstehenden Genehmigungsanfrage.
  *
  * `irreversible` muss der Bedienoberfläche **sichtbar** mitgeteilt werden —
  * „Prozessbaum beenden" und „cgroup einfrieren" sehen als Knopf gleich aus
@@ -63,29 +62,52 @@ export interface ApprovalRecord {
  */
 export interface PendingApprovalView {
   readonly record: ApprovalRecord;
-  readonly actionKind: WardenActionKind;
-  readonly irreversible: boolean;
-  /** Angreiferkontrollierter Befundtext — ausnahmslos über `DataBlock`. */
-  readonly rationale: string;
+  /** `null`: die Quelle nennt keine Warden-Aktion. */
+  readonly actionKind: WardenActionKind | null;
+  /** `null`: nicht bekannt — nie als umkehrbar behandeln. */
+  readonly irreversible: boolean | null;
+  /**
+   * Angreiferkontrollierter Befund- oder Fragetext — ausnahmslos über
+   * `DataBlock`. `null`: es gibt keinen lesbaren Text.
+   */
+  readonly rationale: string | null;
+  /** Ein Text ist gespeichert, aber nicht lesbar (nur mit `rationale: null`). */
+  readonly rationaleUnreadable?: true;
 }
 
-/** Aufgelöste Anfrage (`ApprovalResolutionRecord`). */
+/** Aufgelöste Anfrage, so wie `approval.resolve` sie bestätigt. */
 export interface ApprovalResolutionRecord {
   readonly request: string;
   readonly session: string;
-  readonly callId: string;
-  readonly actor: ApprovalActor;
   readonly decision: ReviewDecision;
-  readonly comment: string | null;
   readonly resolvedAt: string;
+  readonly actor: ApprovalActor;
 }
 
 /**
- * Ergebnis eines Auflösungsversuchs — dieselbe Drei-Wege-Unterscheidung wie
- * `SecurityFetchResult` in `_lib/types.ts` (Knoten UI-05), hier für einen
- * einzelnen Schreibaufruf statt einer Liste.
+ * Ergebnis eines Auflösungsversuchs.
+ *
+ * - `route-missing`: es gibt keinen Weg zum Server.
+ * - `ok`: die Entscheidung ist gespeichert.
+ * - `error`: sicher abgelehnt; ein neuer Versuch ist möglich.
+ * - `closed`: die Anfrage ist unbekannt, schon beantwortet oder abgelaufen.
+ * - `uncertain`: niemand weiß, ob die Entscheidung gespeichert wurde.
  */
 export type ApprovalSubmitResult =
   | { readonly status: "route-missing"; readonly operation: string }
   | { readonly status: "ok"; readonly resolution: ApprovalResolutionRecord }
-  | { readonly status: "error"; readonly operation: string; readonly message: string };
+  | { readonly status: "error"; readonly operation: string; readonly message: string }
+  | { readonly status: "closed"; readonly operation: string; readonly message: string }
+  | { readonly status: "uncertain"; readonly operation: string };
+
+/** Ladezustand der offenen Anfragen; ein `error` ist nie eine leere Liste. */
+export type PendingApprovalsResult =
+  | { readonly status: "loading" }
+  | { readonly status: "route-missing"; readonly operation: string }
+  | { readonly status: "error"; readonly operation: string; readonly message: string }
+  | {
+      readonly status: "ok";
+      readonly items: readonly PendingApprovalView[];
+      /** Mehr Anfragen liefert der Server nicht auf einmal. */
+      readonly limit: number;
+    };

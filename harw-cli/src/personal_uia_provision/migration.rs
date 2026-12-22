@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     STORE,
-    files::{self, unreadable},
+    files::{self, Stored, unreadable},
     installed_definition, load_profile, require_private_directory,
 };
 use crate::personal_uia_persona::remote_editor::differences;
@@ -149,7 +149,9 @@ fn facts(executable: &ExecutableAgentIr) -> Option<[(&'static str, Option<String
         ),
         (
             cap,
-            budget.and_then(|budget| budget.effort_cap()).and_then(single),
+            budget
+                .and_then(|budget| budget.effort_cap())
+                .and_then(single),
         ),
         (skills, list(executable.skills())),
         (
@@ -237,12 +239,10 @@ struct Rows {
 }
 
 impl Rows {
-    fn load(remote: &File) -> Result<Self, HostError> {
-        let Some(data) = files::load::<Self>(remote, FILE)? else {
-            return Ok(Self {
-                version: VERSION,
-                rows: Vec::new(),
-            });
+    fn load(remote: &File) -> Result<Stored<Self>, HostError> {
+        let data = match files::inspect::<Self>(remote, FILE)? {
+            Stored::Read(data) => data,
+            other => return Ok(other),
         };
         let valid = data.version == VERSION
             && data.rows.len() <= ROWS
@@ -251,17 +251,20 @@ impl Rows {
                 .iter()
                 .enumerate()
                 .all(|(index, row)| !data.rows[..index].iter().any(|o| o.digest == row.digest));
-        valid.then_some(data).ok_or_else(unreadable)
+        Ok(if valid {
+            Stored::Read(data)
+        } else {
+            Stored::Damaged
+        })
     }
 }
 
 /// None means that the old content is unknown, also if the copy cannot be read.
 pub(super) fn known(remote: &File, digest: ContentDigest) -> Option<Known> {
-    Rows::load(remote)
-        .ok()?
-        .rows
-        .into_iter()
-        .find(|row| row.digest == digest)
+    let Stored::Read(data) = Rows::load(remote).ok()? else {
+        return None;
+    };
+    data.rows.into_iter().find(|row| row.digest == digest)
 }
 
 /// Keep the facts of every installed definition, so that a later review can
@@ -278,17 +281,22 @@ pub(super) fn remember(remote: &File, installed: &ConfigAgents) -> Result<(), Ho
     keep(remote, current, used(remote).ok().as_ref())
 }
 
+/// Damaged content is replaced by the installed definitions and still
+/// reported. The lost copies stay unknown.
 fn keep(
     remote: &File,
     mut current: Vec<Known>,
     used: Option<&BTreeSet<ContentDigest>>,
 ) -> Result<(), HostError> {
     let _lock = files::exclusive(remote, FILE)?;
-    let earlier = Rows::load(remote)?;
+    let (earlier, damaged) = match Rows::load(remote)? {
+        Stored::Missing => (Vec::new(), false),
+        Stored::Damaged => (Vec::new(), true),
+        Stored::Read(data) => (data.rows, false),
+    };
     current.sort_unstable_by_key(|row| row.digest);
     current.dedup_by_key(|row| row.digest);
     let mut rows: Vec<Known> = earlier
-        .rows
         .iter()
         .filter(|row| {
             used.is_none_or(|used| used.contains(&row.digest))
@@ -301,14 +309,18 @@ fn keep(
     }
     rows.extend(current);
     rows.truncate(ROWS);
-    if rows == earlier.rows {
+    if !damaged && rows == earlier {
         return Ok(());
     }
     let data = Rows {
         version: VERSION,
         rows,
     };
-    files::save(remote, FILE, &data, || true)
+    files::save(remote, FILE, &data, || true)?;
+    if damaged {
+        return Err(unreadable());
+    }
+    Ok(())
 }
 
 /// The definition of every stored assistant, whoever owns it.
@@ -456,12 +468,7 @@ mod tests {
 
     const LIMIT: usize = 64 * 1024;
 
-    fn known_as(
-        content: &str,
-        name: &str,
-        policy: &[(&str, &str)],
-        tools: &[&str],
-    ) -> Known {
+    fn known_as(content: &str, name: &str, policy: &[(&str, &str)], tools: &[&str]) -> Known {
         Known {
             digest: ContentDigest::of(content.as_bytes()),
             persona: PersonaFields {
@@ -538,9 +545,10 @@ mod tests {
         );
         assert_eq!(policy.len(), FACTS.len() + 2);
         assert!(policy[1..].iter().all(|row| row["previous"] == "unknown"));
-        assert!(policy.contains(
-            &json!({"name": "max_tokens", "previous": "unknown", "current": "200"})
-        ));
+        assert!(
+            policy
+                .contains(&json!({"name": "max_tokens", "previous": "unknown", "current": "200"}))
+        );
         assert!(
             policy.contains(&json!({"name": "tools", "previous": "unknown", "current": "read"}))
         );
@@ -625,7 +633,11 @@ mod tests {
 
         std::fs::write(root.path().join(FILE), b"{").map_err(ctx("damage"))?;
         assert!(known(&remote, three.digest).is_none());
-        assert!(keep(&remote, vec![three], None).is_err());
+        // The damage is reported once and the installed content is kept again.
+        assert!(keep(&remote, vec![three.clone()], None).is_err());
+        assert!(known(&remote, three.digest).as_ref() == Some(&three));
+        assert!(known(&remote, one.digest).is_none());
+        keep(&remote, vec![three], None).map_err(ctx("repaired"))?;
         Ok(())
     }
 }

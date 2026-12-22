@@ -17,8 +17,7 @@
     <string name="dod_health_severity_rest">Medios %1$s · Bajos %2$s · Informativos %3$s</string>
     <string name="dod_health_severity_other">Otra gravedad · %1$s</string>
     <string name="dod_health_retained_severity_unknown">Distribución por gravedad de los hallazgos conservados no disponible.</string>
-    <string name="dod_health_open_incidents">Incidentes agrupados abiertos en triaje · %1$s</string>
-    <string name="dod_health_open_incidents_unknown">Número de incidentes abiertos no disponible.</string>
+    <string name="dod_health_open_incidents">Incidentes abiertos en valoración · %1$s</string>
     <string name="dod_health_journal_unavailable">Historial de incidentes no disponible.</string>
     <string name="dod_health_journal_incidents">ID de incidente distintos en esta página del registro · %1$d</string>
     <string name="dod_health_journal_gap">El registro ha cambiado. Se ha restablecido esta página.</string>

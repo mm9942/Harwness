@@ -1384,6 +1384,40 @@ fn read_standing(
     Ok(Some(record))
 }
 
+/// Approvals for exactly this definition that still stand. A row that cannot be
+/// read is an error, never zero.
+pub(crate) fn definition_disclosures(
+    instance: &File,
+    record: &PersonalUiaRecord,
+) -> Result<usize, HostError> {
+    let Some(directory) = open_disclosures(instance)? else {
+        return Ok(0);
+    };
+    let now = Timestamp::now();
+    let mut count = 0;
+    for name in read_dir_names(directory.as_fd())? {
+        let name = name.to_str().ok_or_else(storage_error)?;
+        if name.starts_with('.') || !name.ends_with(".json") {
+            continue;
+        }
+        let bytes = read_private_row(&directory, name)?.ok_or_else(storage_error)?;
+        let stands = if let Ok(row) = serde_json::from_slice::<MemoryRecord>(&bytes) {
+            !row.revoked
+                && row.expires_at > now
+                && row.instance == record.instance
+                && row.definition == record.definition
+        } else if let Ok(row) = serde_json::from_slice::<StandingPersona>(&bytes) {
+            !row.revoked && row.instance == record.instance && row.definition == record.definition
+        } else {
+            serde_json::from_slice::<StandingContext>(&bytes)
+                .map_err(|_| storage_error())?
+                .names(record)
+        };
+        count += usize::from(stands);
+    }
+    Ok(count)
+}
+
 fn read_context(directory: &File, device: &DeviceId) -> Result<Option<StandingContext>, HostError> {
     let Some(bytes) = read_private_row(directory, &context_name(device)?)? else {
         return Ok(None);
@@ -1466,8 +1500,8 @@ fn standing_name(device: &DeviceId) -> Result<String, HostError> {
 }
 
 fn context_name(device: &DeviceId) -> Result<String, HostError> {
-    let value = serde_json::to_vec(&(CONTEXT_DOMAIN, device, CONTEXT_SLOT))
-        .map_err(|_| storage_error())?;
+    let value =
+        serde_json::to_vec(&(CONTEXT_DOMAIN, device, CONTEXT_SLOT)).map_err(|_| storage_error())?;
     Ok(format!("{}.json", ContentDigest::of(&value)))
 }
 

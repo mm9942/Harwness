@@ -84,6 +84,10 @@ use crate::dialog_frame::{self, BodyScroll, DialogContent, PinnedRow};
 use crate::history_cell::{
     APPROVAL_COLLAPSED_ARGUMENT_LINES, ApprovalArgument, ApprovalArgumentValue, wrap_plain,
 };
+/// Werkzeug, mit dem die Assistentin ein befristetes Recht gibt; seine Frage
+/// hat eine eigene Beschriftung.
+pub(crate) const GRANT_TOOL: &str = "agent.grant";
+
 /// Kategorie, mit der der Auto-Modus meldet, dass sein Klassifizierer kein
 /// Urteil lieferte (`harw_extension_api::AutoVerdict::fallback_ask`).
 const CLASSIFIER_UNAVAILABLE: &str = "classifier-unavailable";
@@ -358,7 +362,8 @@ pub struct ApprovalDialog {
     /// Rückfrage (heute nur der DoD-Taint, „nach DoD-Abfrage in diesem
     /// Turn“); erscheint als Zeile „Sicherheitsregel: …“ vor dem Grund des
     /// Auto-Modus. Bewusst getrennt von [`Self::justification`], die der
-    /// Agent liefert.
+    /// Agent liefert. Bei [`GRANT_TOOL`] steht hier die Frage der Laufzeit
+    /// unter eigener Beschriftung; eine zweite Zeile ist der DoD-Taint.
     core_reason: Option<String>,
     /// Runde 6, Teil A1: warum der Auto-Modus fragt („<Kategorie> –
     /// <Grund>“); erscheint als Zeile „Auto-Modus: …“.
@@ -438,7 +443,9 @@ impl ApprovalDialog {
     /// eigener Beschriftung („Sicherheitsregel“) **vor** dem Grund des
     /// Auto-Modus und nie unter „Begründung“
     /// ([`ApprovalDialogRequest::justification`]). Fragen Taint und
-    /// Auto-Modus, zeigt das Panel beide Zeilen.
+    /// Auto-Modus, zeigt das Panel beide Zeilen. Bei `agent.grant` ist der
+    /// Text die Frage der Laufzeit und steht unter „Befristetes Recht“; eine
+    /// zweite Zeile darin ist der DoD-Taint und bleibt „Sicherheitsregel“.
     ///
     /// # Argumente
     /// - `reason` (`Option<String>`): der bereits escapte Grund; `None` oder
@@ -926,7 +933,19 @@ impl ApprovalDialog {
         // PL-100 O1: der vom Kern zugeschriebene Grund (DoD-Taint) steht vor
         // dem Grund des Auto-Modus, unter eigener Beschriftung.
         if let Some(reason) = &self.core_reason {
-            fields.push((tr("dialogs.core_reason", "Security rule"), reason.clone()));
+            let rule_label = tr("dialogs.core_reason", "Security rule");
+            if self.tool_name == GRANT_TOOL {
+                let (question, rule) = reason.split_once('\n').unwrap_or((reason.as_str(), ""));
+                fields.push((
+                    tr("dialogs.temporary_right", "Temporary right"),
+                    question.to_owned(),
+                ));
+                if !rule.trim().is_empty() {
+                    fields.push((rule_label, rule.to_owned()));
+                }
+            } else {
+                fields.push((rule_label, reason.clone()));
+            }
         }
         // Runde 6, Teil A1: der Grund des Auto-Modus steht vor cwd/Risiko.
         // R18 F2: fiel der Klassifizierer aus, steht dort in Klartext, dass
@@ -1542,6 +1561,73 @@ mod tests {
             let plain = render_dialog(&shell_dialog(None).with_core_reason(empty), 120, 30);
             assert!(!plain.contains("Security rule:"), "{plain}");
         }
+    }
+
+    /// Baut die Frage zu einem befristeten Recht mit dem gegebenen Kern-Grund.
+    fn grant_dialog(core_reason: String) -> ApprovalDialog {
+        ApprovalDialog::new(ApprovalDialogRequest {
+            call: tool_call(
+                GRANT_TOOL,
+                harw_tools::serde_json::json!({ "request_id": "r-1" }),
+            ),
+            cwd: None,
+            justification: None,
+            risk: None,
+            origin: None,
+            remember_rule: None,
+            deadline: Instant::now() + Duration::from_secs(300),
+            reason_input_enabled: true,
+        })
+        .with_core_reason(Some(core_reason))
+    }
+
+    /// Eine lange Frage zu einem befristeten Recht ist auch auf einem
+    /// schmalen Terminal durch Scrollen vollständig lesbar; die Optionen
+    /// bleiben in jedem Bild sichtbar.
+    #[test]
+    fn a_long_grant_question_is_fully_readable_on_a_narrow_terminal() {
+        let tokens: Vec<String> = (1..=60).map(|i| format!("tool-{i:02}")).collect();
+        let dialog = grant_dialog(format!(
+            "Allow these tools: {}. Reason given by the agent: \"final-word\"",
+            tokens.join(", ")
+        ));
+        let mut frames = Vec::new();
+        // Erst zeichnen, dann scrollen: die Scrollgrenze entsteht beim Zeichnen.
+        for _ in 0..200 {
+            frames.push(render_dialog(&dialog, 40, 12));
+            let before = dialog.body_offset();
+            dialog.scroll_body(false, 1);
+            if dialog.body_offset() == before {
+                break;
+            }
+        }
+        assert!(frames.len() > 1, "die Frage muss scrollen");
+        assert!(frames.len() < 200, "das Ende der Frage wird erreicht");
+        for token in tokens.iter().map(String::as_str).chain(["final-word"]) {
+            assert!(
+                frames.iter().any(|frame| frame.contains(token)),
+                "{token} war nie zu sehen"
+            );
+        }
+        for frame in &frames {
+            assert!(frame.contains("1. Yes"), "{frame}");
+            assert!(frame.contains("No (Esc)"), "{frame}");
+            assert!(!frame.contains("Security rule:"), "{frame}");
+        }
+        assert!(frames[0].contains("Temporary right:"), "{}", frames[0]);
+    }
+
+    /// Fragt auch der DoD-Taint, steht sein Grund unter „Sicherheitsregel“
+    /// und klebt nicht an der Frage zum befristeten Recht.
+    #[test]
+    fn a_grant_question_and_the_dod_reason_have_their_own_labels() {
+        let dialog = grant_dialog("question text\ntaint text".to_owned());
+        let rendered = render_dialog(&dialog, 100, 30);
+        assert!(
+            rendered.contains("Temporary right: question text"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("Security rule: taint text"), "{rendered}");
     }
 
     /// TUI-06 (R18 F2): fiel der Klassifizierer aus, nennt der Dialog das in

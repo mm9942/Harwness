@@ -12,9 +12,9 @@ use harw_config::ResolvedConfig;
 use harw_memory::routing::federation::MAX_SELECTION;
 use harw_protocol::uia::{
     ASSISTANT_SHARED_MEMORY_GRANTS, ASSISTANT_SHARED_MEMORY_RECORDS, AssistantInstanceId,
-    AssistantSharedMemoryAssistant, AssistantSharedMemoryGrant, AssistantSharedMemoryRecord,
-    AssistantSharedMemoryResult, AssistantSharedMemoryRight, AssistantSharedMemorySpace,
-    AssistantSharedMemoryState,
+    AssistantLearningReader, AssistantSharedMemoryAssistant, AssistantSharedMemoryGrant,
+    AssistantSharedMemoryRecord, AssistantSharedMemoryResult, AssistantSharedMemoryRight,
+    AssistantSharedMemorySpace, AssistantSharedMemoryState,
 };
 use harw_runtime::personal_recall::processor_route_for_config;
 use harw_session_host::{uia_catalog::PersonalUiaCatalog, uia_grants::UNTIL_REVOKED};
@@ -1008,48 +1008,77 @@ fn shared_record(fact: &str, record: &Record) -> Option<AssistantSharedMemoryRec
     })
 }
 
-/// The hosted assistant that writes, and the Owner device that reviewed it.
-#[allow(dead_code)] // Interface for shared lessons, which has no caller yet.
+/// The hosted assistant that acts, and the Owner device that reviewed it.
 pub(crate) struct SharedAuthor<'a> {
     pub home: &'a Path,
     pub catalog: &'a PersonalUiaRecord,
     pub member: &'a VerifiedUserMembership,
 }
 
-#[allow(dead_code)] // Interface for shared lessons, which has no caller yet.
+/// One reviewed change. The ID names exactly this content for ever.
+#[derive(Clone, Copy)]
+pub(crate) struct SharedChange {
+    pub id: ContentDigest,
+    pub content: ContentDigest,
+}
+
 pub(crate) struct SharedRecord<'a> {
     pub fact: &'a str,
-    /// Zero for a new record.
+    /// Zero for a new record. A forgotten one keeps its revision.
     pub expected_revision: u64,
     pub text: &'a str,
     pub source: ContentDigest,
-    /// Stable for one reviewed change. A repeat returns the first revision.
-    pub mutation_id: &'a str,
+    pub change: SharedChange,
 }
 
-/// Add a reviewed lesson under the author's own write grant for lessons. The
-/// caller holds the owner's review of exactly this text and rechecks it in
-/// `recheck` directly before publication. No store is ever created here.
-#[allow(dead_code)] // Interface for shared lessons, which has no caller yet.
-pub(crate) fn shared_write(
-    author: &SharedAuthor<'_>,
-    space: &str,
-    record: &SharedRecord<'_>,
-    recheck: impl FnOnce() -> Result<(), HostError>,
-) -> Result<NonZeroU64, HostError> {
-    let selector = RecordSelector {
-        space: space.to_owned(),
-        fact: record.fact.to_owned(),
-    };
-    if !selector.valid() || !valid_fact_name(record.mutation_id) {
-        return Err(unavailable());
-    }
+pub(crate) struct SharedWithdrawal<'a> {
+    pub fact: &'a str,
+    pub expected_revision: u64,
+    pub change: SharedChange,
+}
+
+/// A space with a live right of the author to write lessons.
+pub(crate) struct LessonDestination {
+    pub space: String,
+    pub until: Option<Timestamp>,
+    /// Changes with the right of the author and with every reader.
+    pub proof: ContentDigest,
+    /// Digest of every live text by the name of its record.
+    pub texts: BTreeMap<String, ContentDigest>,
+    /// Revision of every record, also of a forgotten one.
+    pub revisions: BTreeMap<String, u64>,
+}
+
+/// A lesson that the author itself wrote.
+pub(crate) struct LessonCopy {
+    pub space: String,
+    pub fact: String,
+    pub revision: u64,
+    pub updated: Timestamp,
+    pub digest: ContentDigest,
+    pub source: Option<ContentDigest>,
+    /// None means that the text cannot be read now.
+    pub text: Option<Zeroizing<String>>,
+}
+
+pub(crate) struct SharedLessons {
+    pub destinations: Vec<LessonDestination>,
+    pub copies: Vec<LessonCopy>,
+    /// Every assistant with a stored read right, by space.
+    pub readers: BTreeMap<String, Vec<AssistantLearningReader>>,
+}
+
+fn author_root(author: &SharedAuthor<'_>) -> Result<(std::path::PathBuf, File), HostError> {
     let remote = remote_state_dir(author.home).map_err(|_| HostError::Revoked)?;
     require_owner(&remote, author.member)?;
     let root = root(&remote)?;
-    let context = Context {
+    Ok((remote, root))
+}
+
+fn author_context<'a>(author: &SharedAuthor<'a>, root: &'a File) -> Context<'a> {
+    Context {
         home: author.home,
-        instance: &root,
+        instance: root,
         catalog: author.catalog,
         member: author.member,
         identity: Identity::from_member(author.member),
@@ -1058,29 +1087,169 @@ pub(crate) fn shared_write(
         processor: None,
         source_epoch: None,
         now: Timestamp::now(),
+    }
+}
+
+/// Key and request digest of the receipt of one change.
+fn lesson_request(
+    context: &Context<'_>,
+    namespace: &Namespace,
+    change: &SharedChange,
+) -> Result<(String, ContentDigest), HostError> {
+    let key = digest(&("uia-shared-lesson/v1", namespace, change.id))?.to_string();
+    let request = digest(&(
+        "uia-shared-lesson-request/v1",
+        &context.identity,
+        &context.catalog.instance,
+        change.content,
+    ))?;
+    Ok((key, request))
+}
+
+fn lesson_receipt(
+    state: &State,
+    key: &str,
+    request: ContentDigest,
+) -> Result<Option<NonZeroU64>, HostError> {
+    let Some(receipt) = state.receipts.get(key) else {
+        return Ok(None);
     };
+    if receipt.request != request {
+        return Err(HostError::Denied(
+            "Die Änderungs-ID ist bereits anders belegt.".into(),
+        ));
+    }
+    receipt.record_revision.map(Some).ok_or_else(unavailable)
+}
+
+/// The stored result of a change that was sent before.
+pub(crate) fn shared_lesson_receipt(
+    author: &SharedAuthor<'_>,
+    change: &SharedChange,
+) -> Result<Option<NonZeroU64>, HostError> {
+    let (_, root) = author_root(author)?;
+    let context = author_context(author, &root);
+    require_acting(&context)?;
+    let namespace = Namespace::shared(author.catalog, author.member)?;
+    let state = store::Store::existing(&root, &namespace, false)?.read()?;
+    let (key, request) = lesson_request(&context, &namespace, change)?;
+    lesson_receipt(&state, &key, request)
+}
+
+/// Where the author may share a lesson, who reads there, and its own copies.
+/// A missing or unreadable store is an error and never an empty answer.
+pub(crate) fn shared_lessons(author: &SharedAuthor<'_>) -> Result<SharedLessons, HostError> {
+    let (_, root) = author_root(author)?;
+    let context = author_context(author, &root);
+    require_acting(&context)?;
+    let namespace = Namespace::shared(author.catalog, author.member)?;
+    // The store stays open, so that the lock holds until every text is read.
+    let mut store = store::Store::existing(&root, &namespace, false)?;
+    let state = store.read()?;
+    let roster = Roster::load(&context)?;
+    let acting = &author.catalog.instance.instance_id;
+    let mut lessons = SharedLessons {
+        destinations: Vec::new(),
+        copies: Vec::new(),
+        readers: BTreeMap::new(),
+    };
+    for (name, space) in &state.spaces {
+        let readers: Vec<_> = state
+            .shared_grants(name, &roster, context.now)
+            .into_iter()
+            .filter(|grant| grant.right == AssistantSharedMemoryRight::Read)
+            .map(|grant| AssistantLearningReader {
+                instance: grant.instance,
+                state: grant.state,
+                provider: grant.provider,
+                model: grant.model,
+            })
+            .collect();
+        if space.online
+            && let Ok(grant) = state.acting_right(
+                &context,
+                name,
+                InstanceRight::Write,
+                InstancePurpose::Lessons,
+            )
+        {
+            lessons.destinations.push(LessonDestination {
+                space: name.clone(),
+                until: grant.expires_at,
+                proof: digest(&(
+                    "uia-shared-lesson-destination/v1",
+                    &namespace,
+                    name,
+                    &author.catalog.instance,
+                    grant.revision,
+                    grant.expires_at,
+                    &readers,
+                ))?,
+                texts: space
+                    .records
+                    .iter()
+                    .filter_map(|(fact, record)| {
+                        Some((fact.clone(), record.value.as_ref()?.digest))
+                    })
+                    .collect(),
+                revisions: space
+                    .records
+                    .iter()
+                    .map(|(fact, record)| (fact.clone(), record.revision.get()))
+                    .collect(),
+            });
+        }
+        for (fact, record) in &space.records {
+            let (Some(value), Some(wrote)) = (&record.value, &record.author) else {
+                continue;
+            };
+            if &wrote.instance != acting || wrote.purpose != InstancePurpose::Lessons {
+                continue;
+            }
+            let selector = RecordSelector {
+                space: name.clone(),
+                fact: fact.clone(),
+            };
+            lessons.copies.push(LessonCopy {
+                space: name.clone(),
+                fact: fact.clone(),
+                revision: record.revision.get(),
+                updated: record.updated,
+                digest: value.digest,
+                source: wrote.source,
+                text: state.open_body(&context, &selector).ok(),
+            });
+        }
+        lessons.readers.insert(name.clone(), readers);
+    }
+    Ok(lessons)
+}
+
+/// Add a reviewed lesson under the author's own write grant for lessons. The
+/// caller holds the owner's review of exactly this text and rechecks it in
+/// `recheck` directly before publication. No store is ever created here.
+pub(crate) fn shared_write(
+    author: &SharedAuthor<'_>,
+    space: &str,
+    record: SharedRecord<'_>,
+    recheck: impl FnOnce() -> Result<(), HostError>,
+) -> Result<NonZeroU64, HostError> {
+    let selector = RecordSelector {
+        space: space.to_owned(),
+        fact: record.fact.to_owned(),
+    };
+    if !selector.valid() {
+        return Err(unavailable());
+    }
+    let (remote, root) = author_root(author)?;
+    let context = author_context(author, &root);
     require_acting(&context)?;
     let namespace = Namespace::shared(author.catalog, author.member)?;
     let mut store = store::Store::existing(&root, &namespace, true)?;
     let mut state = store.read()?;
-    let key = digest(&("uia-shared-lesson/v1", &namespace, record.mutation_id))?.to_string();
-    let request = digest(&(
-        "uia-shared-lesson-request/v1",
-        &context.identity,
-        &author.catalog.instance,
-        &selector,
-        record.expected_revision,
-        ContentDigest::of(record.text.as_bytes()),
-        record.source,
-        record.mutation_id,
-    ))?;
-    if let Some(receipt) = state.receipts.get(&key) {
-        if receipt.request != request {
-            return Err(HostError::Denied(
-                "Die Änderungs-ID ist bereits anders belegt.".into(),
-            ));
-        }
-        return receipt.record_revision.ok_or_else(unavailable);
+    let (key, request) = lesson_request(&context, &namespace, &record.change)?;
+    if let Some(revision) = lesson_receipt(&state, &key, request)? {
+        return Ok(revision);
     }
     if !state.make_room(1, false) {
         return Err(HostError::Busy("Belegspeicher voll.".into()));
@@ -1096,6 +1265,57 @@ pub(crate) fn shared_write(
     let (revision, deadline) = state.write_shared(&context, &entry, true)?;
     state.settle_shared(key, request, next, revision, store.head());
     store.commit(&state, deadline, || {
+        require_root(&remote, &root)?;
+        require_owner(&remote, author.member)?;
+        require_acting(&context)?;
+        recheck()
+    })?;
+    Ok(revision)
+}
+
+/// Take back a lesson that the author itself wrote. This needs no write grant.
+pub(crate) fn shared_withdraw(
+    author: &SharedAuthor<'_>,
+    space: &str,
+    record: SharedWithdrawal<'_>,
+    recheck: impl FnOnce() -> Result<(), HostError>,
+) -> Result<NonZeroU64, HostError> {
+    let selector = RecordSelector {
+        space: space.to_owned(),
+        fact: record.fact.to_owned(),
+    };
+    if !selector.valid() {
+        return Err(unavailable());
+    }
+    let (remote, root) = author_root(author)?;
+    let context = author_context(author, &root);
+    require_acting(&context)?;
+    let namespace = Namespace::shared(author.catalog, author.member)?;
+    let mut store = store::Store::existing(&root, &namespace, true)?;
+    let mut state = store.read()?;
+    let (key, request) = lesson_request(&context, &namespace, &record.change)?;
+    if let Some(revision) = lesson_receipt(&state, &key, request)? {
+        return Ok(revision);
+    }
+    let own = state
+        .shared(space)?
+        .records
+        .get(record.fact)
+        .and_then(|stored| stored.author.as_ref())
+        .is_some_and(|wrote| {
+            wrote.instance == author.catalog.instance.instance_id
+                && wrote.purpose == InstancePurpose::Lessons
+        });
+    if !own {
+        return Err(unavailable());
+    }
+    if !state.make_room(1, true) {
+        return Err(HostError::Busy("Belegspeicher voll.".into()));
+    }
+    let next = increment(state.revision)?;
+    let revision = state.forget_shared(&context, &selector, record.expected_revision)?;
+    state.settle_shared(key, request, next, revision, store.head());
+    store.commit(&state, Timestamp::MAX, || {
         require_root(&remote, &root)?;
         require_owner(&remote, author.member)?;
         require_acting(&context)?;

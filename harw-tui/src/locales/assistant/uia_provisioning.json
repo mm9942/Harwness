@@ -734,8 +734,8 @@
   "uia_provisioning.after_restart": {
     "en": "The new UIA appears only after the next start of the gateway.",
     "de": "Die neue UIA erscheint erst nach dem nächsten Start des Gateways.",
-    "es": "La nueva UIA solo aparece después del próximo inicio de la puerta de enlace.",
-    "fr": "La nouvelle UIA n'apparaît qu'après le prochain démarrage de la passerelle.",
+    "es": "La nueva UIA solo aparece después del próximo inicio del gateway.",
+    "fr": "La nouvelle UIA n'apparaît qu'après le prochain démarrage du gateway.",
     "pt": "A nova UIA só aparece depois do próximo início do gateway.",
     "ja": "新しい UIA は、ゲートウェイの次の起動後にはじめて表示されます。",
     "zh-CN": "新的 UIA 只有在网关下次启动后才会出现。",
@@ -866,8 +866,8 @@
   "uia_provisioning.update_effect": {
     "en": "The UIA is not available from then on until the next start of the gateway. An answer that is being written can stop.",
     "de": "Danach ist die UIA bis zum nächsten Start des Gateways nicht erreichbar. Eine laufende Antwort kann abbrechen.",
-    "es": "Desde ese momento la UIA no está disponible hasta el próximo inicio de la puerta de enlace. Una respuesta en curso puede interrumpirse.",
-    "fr": "L'UIA n'est alors plus disponible jusqu'au prochain démarrage de la passerelle. Une réponse en cours peut s'interrompre.",
+    "es": "Desde ese momento la UIA no está disponible hasta el próximo inicio del gateway. Una respuesta en curso puede interrumpirse.",
+    "fr": "L'UIA n'est alors plus disponible jusqu'au prochain démarrage du gateway. Une réponse en cours peut s'interrompre.",
     "pt": "A partir daí a UIA fica indisponível até o próximo início do gateway. Uma resposta em andamento pode parar.",
     "ja": "その後、ゲートウェイの次の起動までこの UIA は利用できません。書きかけの返答が途中で止まることがあります。",
     "zh-CN": "此后直到网关下次启动，该 UIA 都不可用。正在生成的回答可能会中断。",
@@ -878,8 +878,8 @@
   "uia_provisioning.updated": {
     "en": "The UIA was updated. It is available again after the next start of the gateway.",
     "de": "Die UIA wurde aktualisiert. Nach dem nächsten Start des Gateways ist sie wieder erreichbar.",
-    "es": "La UIA se actualizó. Vuelve a estar disponible después del próximo inicio de la puerta de enlace.",
-    "fr": "L'UIA a été mise à jour. Elle est de nouveau disponible après le prochain démarrage de la passerelle.",
+    "es": "La UIA se actualizó. Vuelve a estar disponible después del próximo inicio del gateway.",
+    "fr": "L'UIA a été mise à jour. Elle est de nouveau disponible après le prochain démarrage du gateway.",
     "pt": "A UIA foi atualizada. Ela volta a ficar disponível depois do próximo início do gateway.",
     "ja": "UIA を更新しました。ゲートウェイの次の起動後に再び利用できます。",
     "zh-CN": "UIA 已更新。网关下次启动后即可再次使用。",

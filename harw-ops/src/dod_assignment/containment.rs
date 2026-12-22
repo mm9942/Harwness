@@ -7,6 +7,7 @@
 use std::{fmt, num::NonZeroU64};
 
 use harw_dod_client::is_uuid_v4;
+use harw_protocol::dod::containment_plan::{ProtectedTarget, TargetClass, TargetImpact};
 use harw_types::dod_audit::DefenseAuditRow;
 use harw_types::{CgroupId, ContentDigest, WorkId};
 use time::OffsetDateTime;
@@ -317,6 +318,157 @@ fn valid_boot_id(value: &str) -> bool {
             }
         })
         && value != "00000000-0000-0000-0000-000000000000"
+}
+
+/// One cgroup pinned by the reader. The path is relative to the cgroup mount
+/// and stays local, so this type can be neither printed nor sent.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ObservedTarget {
+    pub path: CgroupId,
+    pub kernel_id: NonZeroU64,
+    pub boot_id: String,
+    pub first_seen: OffsetDateTime,
+    pub digest: ContentDigest,
+    pub impact: TargetImpact,
+}
+
+impl ObservedTarget {
+    /// The same cgroup, also when its size changed since then.
+    #[must_use]
+    pub fn same(&self, other: &Self) -> bool {
+        self.path == other.path
+            && self.kernel_id == other.kernel_id
+            && self.boot_id == other.boot_id
+            && self.first_seen == other.first_seen
+            && self.digest == other.digest
+    }
+}
+
+/// Mirrors the built-in deny list of the Warden, `BUILTIN_DENY_PATTERNS` in
+/// `harw-dod-warden`. `warden.toml` can add more, and only the Warden decides.
+const PROTECTED: [(&str, ProtectedTarget); 15] = {
+    use ProtectedTarget::{DefenseService, Init, SystemService, UserManager, UserSession};
+    [
+        ("init.scope/**", Init),
+        ("system.slice/**", SystemService),
+        ("harw-dod.slice/**", DefenseService),
+        ("system.slice/harw-warden.service/**", DefenseService),
+        ("system.slice/harw-escalator.service/**", DefenseService),
+        ("system.slice/harw-sentinel.service/**", DefenseService),
+        ("system.slice/harw-probe-*.service/**", DefenseService),
+        ("user.slice/user-*.slice/session-*.scope/**", UserSession),
+        ("user.slice/user-*.slice/user@*.service", UserManager),
+        (
+            "user.slice/user-*.slice/user@*.service/init.scope/**",
+            UserManager,
+        ),
+        (
+            "user.slice/user-*.slice/user@*.service/*.slice",
+            UserManager,
+        ),
+        (
+            "user.slice/user-*.slice/user@*.service/session.slice/**",
+            UserSession,
+        ),
+        (
+            "user.slice/user-*.slice/user@*.service/*.service/**",
+            UserManager,
+        ),
+        (
+            "user.slice/user-*.slice/user@*.service/harw-dod-watch.service/**",
+            DefenseService,
+        ),
+        (
+            "user.slice/user-*.slice/user@*.service/*.slice/harw-dod-watch.service/**",
+            DefenseService,
+        ),
+    ]
+};
+
+/// Every pattern above has at most one `*` in a component.
+fn component_matches(pattern: &str, name: &str) -> bool {
+    match pattern.split_once('*') {
+        None => name == pattern,
+        Some((start, end)) => name
+            .strip_prefix(start)
+            .is_some_and(|rest| rest.ends_with(end)),
+    }
+}
+
+/// The exact target, an ancestor of a possible match, or with `/**` also
+/// everything below it.
+fn pattern_matches(pattern: &str, target: &[&str]) -> bool {
+    let (body, subtree) = match pattern.strip_suffix("/**") {
+        Some(body) => (body, true),
+        None => (pattern, false),
+    };
+    let names: Vec<_> = body.split('/').collect();
+    names
+        .iter()
+        .zip(target)
+        .all(|(name, part)| component_matches(name, part))
+        && (subtree || target.len() <= names.len())
+}
+
+/// None for a component which names no unit.
+fn unit_class(component: &str) -> Option<TargetClass> {
+    let named = |suffix: &str| {
+        component
+            .strip_suffix(suffix)
+            .is_some_and(|name| !name.is_empty())
+    };
+    if named(".slice") {
+        Some(TargetClass::SharedGroup)
+    } else if named(".service") {
+        Some(if component.starts_with("user@") {
+            TargetClass::SharedGroup
+        } else {
+            TargetClass::ServiceGroup
+        })
+    } else if named(".scope") {
+        Some(
+            if component == "init.scope" || component.starts_with("session-") {
+                TargetClass::SharedGroup
+            } else {
+                TargetClass::ServiceGroup
+            },
+        )
+    } else {
+        None
+    }
+}
+
+/// The class of a cgroup by its place in the tree, and which protected targets
+/// a measure on it would hit. The name proves no restriction of a job.
+#[must_use]
+pub fn classify(path: &CgroupId) -> (TargetClass, Vec<ProtectedTarget>) {
+    let parts: Vec<_> = path.as_str().split('/').collect();
+    if parts
+        .iter()
+        .any(|part| matches!(*part, "" | "." | "..") || part.chars().any(char::is_control))
+    {
+        return (TargetClass::Unsupported, Vec::new());
+    }
+    let job = parts
+        .last()
+        .and_then(|leaf| leaf.strip_prefix("harw-job-"))
+        .is_some_and(|attempt| !attempt.is_empty());
+    let class = if job {
+        TargetClass::JobCgroup
+    } else {
+        parts
+            .iter()
+            .rev()
+            .find_map(|part| unit_class(part))
+            .unwrap_or(TargetClass::Unsupported)
+    };
+    let mut protected = Vec::new();
+    for (pattern, kind) in PROTECTED {
+        if pattern_matches(pattern, &parts) && !protected.contains(&kind) {
+            protected.push(kind);
+        }
+    }
+    (class, protected)
 }
 
 #[cfg(test)]

@@ -344,6 +344,16 @@ On the phone, grant the display category with recording. It covers display and t
 
 A value that could not be measured stays unknown. `≈` marks an order that is not proven.
 
+## Save a diagnosis file
+
+A diagnosis file holds steps, times and states. It holds no chat text and no ID of a device, session, approval or capture. The grant must allow the export separately, for example with `harw diagnose allow --export` on the server. A standing grant never includes it.
+
+```sh
+harw diagnose --host "$ALIAS" bundle --device "$TARGET" --output diagnosis.json
+```
+
+The command shows the complete content and saves exactly that after you confirm. It never overwrites a file. With `--capture "$ID"` (up to four times) the file holds only the events of these captures. `--seconds` (10 to 600) sets how long the source keeps the reviewed content available. If events are missing, the file says so.
+
 ## Use your own phone as a test device
 
 A standing grant lets one of your computers read the phone's diagnosis until

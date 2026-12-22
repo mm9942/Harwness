@@ -984,16 +984,16 @@
     "hi": "ये नियम आपके बदलने तक लागू रहते हैं।"
   },
   "uia_policy.note_memories": {
-    "en": "An age limit for memories is not available yet.",
-    "de": "Eine Altersgrenze für Erinnerungen gibt es noch nicht.",
-    "es": "Todavía no hay un límite de antigüedad para los recuerdos.",
-    "fr": "Une limite d’âge pour les souvenirs n’est pas encore disponible.",
-    "pt": "Ainda não há limite de idade para memórias.",
-    "ja": "記憶の保持期間はまだ設定できません。",
-    "zh-CN": "记忆的保留期限尚不可用。",
-    "ko": "기억의 보관 기간은 아직 제공되지 않습니다.",
-    "vi": "Chưa có giới hạn thời gian cho ký ức.",
-    "hi": "यादों के लिए आयु सीमा अभी उपलब्ध नहीं है।"
+    "en": "An age limit for memories covers only the assistant's own memory spaces. Set it on the host.",
+    "de": "Eine Altersgrenze für Erinnerungen gilt nur für die eigenen Speicher des Assistenten. Sie wird am Host festgelegt.",
+    "es": "Un límite de antigüedad para los recuerdos solo afecta a las memorias propias del asistente. Se establece en el host.",
+    "fr": "Une limite d’âge pour les souvenirs ne concerne que les mémoires propres de l’assistant. Elle se définit sur l’hôte.",
+    "pt": "Um limite de idade para memórias vale só para as memórias próprias do assistente. Ele é definido no host.",
+    "ja": "記憶の保持期間は、アシスタント自身の記憶領域だけに適用されます。ホストで設定します。",
+    "zh-CN": "记忆的保留期限只适用于助理自有的记忆空间，并在主机上设置。",
+    "ko": "기억의 보관 기간은 어시스턴트 자체 기억 공간에만 적용되며 호스트에서 설정합니다.",
+    "vi": "Giới hạn thời gian cho ký ức chỉ áp dụng cho bộ nhớ riêng của trợ lý và được đặt trên máy chủ.",
+    "hi": "यादों की आयु सीमा केवल सहायक के अपने मेमोरी स्पेस पर लागू होती है। इसे होस्ट पर सेट किया जाता है।"
   },
   "uia_policy.reload": {
     "en": "Read the rules again",
@@ -1068,16 +1068,16 @@
     "hi": "नियम"
   },
   "uia_policy.memory_days": {
-    "en": "Stored age limit for memories in days: {count}. It has no effect yet and cannot be changed here.",
-    "de": "Gespeicherte Altersgrenze für Erinnerungen in Tagen: {count}. Sie wirkt noch nicht und ist hier nicht änderbar.",
-    "es": "Límite de antigüedad guardado para los recuerdos en días: {count}. Aún no tiene efecto y no se puede cambiar aquí.",
-    "fr": "Limite d’âge enregistrée pour les souvenirs en jours : {count}. Elle n’a pas encore d’effet et ne se change pas ici.",
-    "pt": "Limite de idade salvo para memórias em dias: {count}. Ainda não tem efeito e não pode ser alterado aqui.",
-    "ja": "保存済みの記憶の保持日数: {count}。まだ効果はなく、ここでは変更できません。",
-    "zh-CN": "已保存的记忆保留天数：{count}。它尚未生效，也不能在这里更改。",
-    "ko": "저장된 기억 보관 일수: {count}. 아직 효과가 없으며 여기에서 바꿀 수 없습니다.",
-    "vi": "Giới hạn số ngày giữ ký ức đã lưu: {count}. Nó chưa có tác dụng và không đổi được ở đây.",
-    "hi": "यादों के लिए सहेजी गई आयु सीमा, दिनों में: {count}। इसका अभी असर नहीं है और इसे यहाँ बदला नहीं जा सकता।"
+    "en": "Stored age limit for entries in the assistant's own memory spaces, in days: {count}. It cannot be changed here.",
+    "de": "Gespeicherte Altersgrenze für Einträge in den eigenen Speichern des Assistenten, in Tagen: {count}. Sie ist hier nicht änderbar.",
+    "es": "Límite de antigüedad guardado para las entradas de las memorias propias del asistente, en días: {count}. No se puede cambiar aquí.",
+    "fr": "Limite d’âge enregistrée pour les entrées des mémoires propres de l’assistant, en jours : {count}. Elle ne se change pas ici.",
+    "pt": "Limite de idade salvo para entradas das memórias próprias do assistente, em dias: {count}. Não pode ser alterado aqui.",
+    "ja": "アシスタント自身の記憶領域にある項目の保存済み保持日数: {count}。ここでは変更できません。",
+    "zh-CN": "助理自有记忆空间中条目的已保存保留天数：{count}。不能在这里更改。",
+    "ko": "어시스턴트 자체 기억 공간에 있는 항목의 저장된 보관 일수: {count}. 여기에서 바꿀 수 없습니다.",
+    "vi": "Giới hạn số ngày giữ đã lưu cho các mục trong bộ nhớ riêng của trợ lý: {count}. Không đổi được ở đây.",
+    "hi": "सहायक के अपने मेमोरी स्पेस की प्रविष्टियों के लिए सहेजी गई आयु सीमा, दिनों में: {count}। इसे यहाँ बदला नहीं जा सकता।"
   },
   "uia_policy.resume": {
     "en": "Continue",

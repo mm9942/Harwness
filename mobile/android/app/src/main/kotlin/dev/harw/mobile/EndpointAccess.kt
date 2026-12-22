@@ -135,7 +135,7 @@ internal class EndpointAccess(
     suspend fun share(
         visit: MobileEndpointVisit, anchor: PinnedOnionAnchor,
         reviewer: MobileEndpointReview, domain: Domain,
-        allowSubscribe: Boolean, allowCapture: Boolean, minutes: Int,
+        allowSubscribe: Boolean, allowCapture: Boolean, minutes: Int, allowExport: Boolean = false,
     ): Boolean {
         val seconds = endpointShareSeconds(minutes) ?: return false
         if (!current(visit, anchor) || sharing != null) return false
@@ -143,7 +143,7 @@ internal class EndpointAccess(
         try {
             visit.share(
                 reviewId = reviewer.reviewId, domain = domain, allowCapture = allowCapture,
-                durationSecs = seconds, allowSubscribe = allowSubscribe,
+                durationSecs = seconds, allowSubscribe = allowSubscribe, allowExport = allowExport,
             )
             currentCoroutineContext().ensureActive()
             if (!current(visit, anchor) || sharing != null) return false

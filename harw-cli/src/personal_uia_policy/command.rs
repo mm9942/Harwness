@@ -36,8 +36,6 @@ use crate::{
 const UNREADABLE: &str = "Die gespeicherte Richtlinie ist nicht lesbar. Hintergrundarbeit steht still. Setze sie mit „policy set --reset-unreadable“ zurück.";
 const UNCHANGED: &str = "Diese Angaben ändern nichts an der Richtlinie.";
 const INVALID: &str = "Ungültige Richtlinie. Prüfe Namen, Listen und Fristen (1 bis 3650 Tage).";
-const NO_MEMORY_RETENTION: &str =
-    "Das Löschen von Erinnerungen nach Alter ist noch nicht verfügbar. Es wurde nichts geändert.";
 
 #[derive(Debug, Args)]
 pub struct PolicyArgs {
@@ -205,7 +203,9 @@ struct SetArgs {
     /// Freigabehinweise bleiben.
     #[arg(long, value_name = "N|none", value_parser = limit)]
     notice_days: Option<Limit>,
-    /// Löscht Erinnerungen nach so vielen Tagen. Noch nicht verfügbar.
+    /// Vergisst Einträge in den eigenen Speichern des Assistenten, die so viele Tage
+    /// unverändert sind, samt allem daraus Abgeleiteten. Gemeinsame, eingebundene,
+    /// lokale und einzeln benannte Erinnerungen bleiben.
     #[arg(long, value_name = "N|none", value_parser = limit)]
     memory_days: Option<Limit>,
     /// Hinweisart, die nur still im Posteingang liegt, etwa research. Mehrfach
@@ -565,9 +565,6 @@ impl SetArgs {
         policy: &mut PersonalUiaPolicy,
         project: impl Fn(&Path) -> Result<String, HostError>,
     ) -> Result<(), HostError> {
-        if self.memory_days.is_some_and(|days| days.0.is_some()) {
-            return Err(HostError::Denied(NO_MEMORY_RETENTION.into()));
-        }
         if let Some(zone) = &self.zone {
             policy.zone = match zone.as_str() {
                 "none" => None,
@@ -669,6 +666,9 @@ impl SetArgs {
         if let Some(days) = self.notice_days {
             settings.retention.notice_days = narrow(days)?;
         }
+        if let Some(days) = self.memory_days {
+            settings.retention.memory_days = narrow(days)?;
+        }
         Ok(())
     }
 }
@@ -764,7 +764,7 @@ mod tests {
         }
         let mut policy = PersonalUiaPolicy::default();
         for refused in [
-            &["--memory-days", "30"][..],
+            &["--memory-days", "70000"][..],
             &["--zone", "Nowhere/City"],
             &["--concurrent", "70000"],
             &["--quiet", "research", "--quiet", "none"],

@@ -1094,6 +1094,34 @@ fn open_work(inventory: &RetirementInventory, decided: &BTreeMap<String, OpenWor
     }))
 }
 
+/// The current inventory for a review. Nothing is written. The caller holds
+/// the guards of its visit.
+pub(crate) fn read_inventory(target: &Target) -> RetirementInventory {
+    inventory(target, target.record(), &checkpoint(target))
+}
+
+/// Whether exactly this confirmed retirement has already started.
+pub(crate) fn begun(
+    target: &Target,
+    expected: ContentDigest,
+    choices: &RetirementChoices,
+) -> Result<bool, HostError> {
+    let Some(journal) = Journal::load(target)?
+        .filter(|journal| journal.receipt.inventory == expected && journal.choices == *choices)
+    else {
+        return Ok(false);
+    };
+    let epoch = RecordStore::new(&target.remote_dir().join("host")).durable_epoch()?;
+    Ok(journal
+        .require_current(
+            target.record(),
+            member_binding(target)?,
+            epoch,
+            pin(target)?,
+        )
+        .is_ok())
+}
+
 /// End what the reviewed inventory lists and publish the tombstone. The caller
 /// holds no guard and has confirmed exactly this inventory and these choices.
 ///

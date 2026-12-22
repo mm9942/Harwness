@@ -71,7 +71,7 @@ pub use assembly::{
     PersonalUiaBinding, PersonalUiaComposer, RootSession, RuntimeAssembly, RuntimeAssemblyBuilder,
     RuntimeNarrowing, RuntimeStores, SessionLifecycleHook, TurnLimits, default_approval_mode,
 };
-pub use assembly::{personal_data, personal_persona, personal_recall};
+pub use assembly::{personal_data, personal_persona, personal_recall, personal_tools};
 // Runde 5, Teil E.
 pub use auto_classifier::{AutoModeHandle, ModelClassifierBackend, PrefilterContext};
 pub use budget::child_limits;

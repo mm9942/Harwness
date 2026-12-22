@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_monitor_title">Ce qui est en cours</string>
+    <string name="uia_monitor_open">Afficher ce qui est en cours</string>
+    <string name="uia_monitor_filter_all">Tout</string>
+    <string name="uia_monitor_filter_active">Actif</string>
+    <string name="uia_monitor_filter_waiting">En attente</string>
+    <string name="uia_monitor_filter_completed">Terminé</string>
+    <string name="uia_monitor_filter_stale">Périmé</string>
+    <string name="uia_monitor_state_loading">Vérification…</string>
+    <string name="uia_monitor_state_current">À jour</string>
+    <string name="uia_monitor_state_stale">Périmé. Dernière vérification : %1$s</string>
+    <string name="uia_monitor_state_unreachable">Injoignable. Ce qui y est en cours est inconnu.</string>
+    <string name="uia_monitor_state_not_authorized">Cet appareil n’a pas le droit de lire ici. Rien n’est affiché.</string>
+    <string name="uia_monitor_state_not_connected">Non connecté. L’état est inconnu. Harw vérifie seulement le serveur sélectionné ; connectez-vous à celui-ci pour l’actualiser.</string>
+    <string name="uia_monitor_state_local_stopped">L’hôte de l’appareil n’est pas démarré.</string>
+    <string name="uia_monitor_this_phone">Ce téléphone</string>
+    <string name="uia_monitor_node">Nœud : %1$s</string>
+    <string name="uia_monitor_profile">Profil : %1$s</string>
+    <string name="uia_monitor_last_verified">Dernière vérification : %1$s</string>
+    <string name="uia_monitor_never_verified">Pas vérifié depuis le démarrage de l’application</string>
+    <string name="uia_monitor_last_known">Dernier état connu</string>
+    <string name="uia_monitor_job">Tâche en arrière-plan %1$s : %2$s</string>
+    <string name="uia_monitor_job_state_unknown">état inconnu</string>
+    <string name="uia_monitor_jobs_unknown">On ne sait pas si des tâches en arrière-plan sont en cours.</string>
+    <string name="uia_monitor_jobs_without_chat">Tâches en arrière-plan sans discussion affichée</string>
+    <string name="uia_monitor_needs_approval">Nécessite votre approbation</string>
+    <string name="uia_monitor_gap_sessions_truncated">Il y a plus de discussions que celles affichées ici.</string>
+    <string name="uia_monitor_gap_legacy_sessions">Cet hôte plus ancien ne signale qu’une partie de ses discussions.</string>
+    <string name="uia_monitor_gap_jobs_unsupported">Cet hôte ne signale pas les tâches en arrière-plan.</string>
+    <string name="uia_monitor_gap_jobs_unavailable">Les tâches en arrière-plan n’ont pas pu être lues.</string>
+    <string name="uia_monitor_gap_jobs_truncated">Il y a plus de tâches en arrière-plan que celles affichées ici.</string>
+    <string name="uia_monitor_untitled">Discussion sans titre</string>
+    <string name="uia_monitor_no_match">Aucune discussion ne correspond à ce filtre.</string>
+    <string name="uia_monitor_no_sessions">Cette source ne signale aucune discussion.</string>
+    <string name="uia_monitor_open_needs_connection">Connectez-vous d’abord ici pour ouvrir l’une de ces discussions.</string>
+    <string name="uia_monitor_watch_check">Vérifier la surveillance</string>
+    <string name="uia_monitor_watch">Surveiller cette discussion</string>
+    <string name="uia_monitor_unwatch">Mettre fin à la surveillance</string>
+    <string name="uia_monitor_watch_exists">Votre assistant surveille cette discussion.</string>
+    <string name="uia_monitor_watch_none">Votre assistant ne surveille pas cette discussion.</string>
+    <string name="uia_monitor_watch_unknown">On ne sait pas si une surveillance existe.</string>
+    <string name="uia_monitor_watch_no_assistant">Pour surveiller une discussion, ouvrez d’abord un assistant de ce serveur par la connexion Onion.</string>
+    <string name="uia_monitor_watch_no_right">Cet appareil n’a pas le droit d’utiliser des surveillances avec l’assistant sélectionné.</string>
+</resources>

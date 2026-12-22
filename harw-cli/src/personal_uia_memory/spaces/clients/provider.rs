@@ -177,7 +177,7 @@ pub(super) fn review(
     recheck()?;
     let namespace = Namespace::new(record, context.member, Mode::Hosted)?;
     // An action on the shared spaces only reads this store.
-    let exclusive = request.action.writes() && !request.action.requires_spaces_v2();
+    let exclusive = request.action.writes() && !request.action.manages_shared();
     let mut store = store::Store::existing(context.instance, &namespace, exclusive)?;
     let mut state = store.read()?;
     let mut enrollment = state
@@ -204,7 +204,8 @@ pub(super) fn review(
             recheck()
         });
     }
-    let partial = enrollment.narrow_projects(&state, context, &request.action);
+    let partial = enrollment.narrow_projects(&state, context, &request.action)
+        || enrollment.hides_selection(&state, context, &request.action);
     if enrollment.spaces.is_empty() && enrollment.projects.is_empty() {
         return Err(HostError::Revoked);
     }

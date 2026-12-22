@@ -1,7 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="dod_detail_show">Show details for %1$s</string>
-    <string name="dod_detail_hide">Hide details for %1$s</string>
     <string name="dod_detail_missing">Sensor details unknown. This host does not report them.</string>
     <string name="dod_detail_family">Family · %1$s</string>
     <string name="dod_detail_capability">Capability · %1$s</string>

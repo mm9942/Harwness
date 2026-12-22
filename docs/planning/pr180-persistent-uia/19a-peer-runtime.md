@@ -122,3 +122,27 @@ Three grants are required in order on the Owner and native worker, namely `start
 In `worker.toml`, select one [provider](../../../harw-config/src/provider_toml.rs) under `[provider]` and one [model](../../../harw-config/src/model_toml.rs) under `[model]`. Use the exact provider name and model ID from the signed worker's `[models]`. Supply a credential through `auth = "env:WORKER_TOKEN"` with that variable named in the artifact's `required_env`, or explicitly configure `auth_header = "none"` for a supported credential-free provider. Keep keys, literal headers and alternate providers out of this file. The [worker provider](../../../harw-runtime/src/deployment/network/worker/model.rs) uses a single dispatch with live HTTP admission. It reserves one token per estimated input byte before capping generation and requires measured prompt and output usage before settlement.
 
 The independent worker verifies both the authorized launch and a current Owner receipt before admitting one exact turn. The owner accepts one boot nonce across restarts. Initial Onion dialing allows up to 120 seconds and an AgentPeer publication allows up to 240 seconds within the same total worker budget. Each renewal uses a fresh signed challenge bound to the boot nonce. The worker checks again before model dispatch. A stale proof, expired lease, revoked enrollment or disconnected owner stops execution. A successful handoff records the digest and charged token count. The parent receives the text once it matches the digest in the signed handoff. Without `worker_body`, above its size or after an incomplete delivery, a non-empty answer ends the child as failed with its measured usage and no text. A lost piece may be sent once more. The handoff itself is never repeated. A failed or interrupted handoff retains uncertain spend and cannot start another worker, execute a local child or run a command. Native network profiles do not start an unbrokered container.
+
+#### Let the gateway start the worker
+
+Without further settings the gateway reports `awaiting_worker` and an operator starts the worker, as described above. The child policy can instead name a launch profile with `launch = { path = "…", digest = "…" }`. The gateway then starts one container for each admitted attempt and removes it afterwards. The child cannot choose or change any value of the profile.
+
+The private TOML or JSON file sets:
+
+- `engine`, `socket` and optional `peer_uid` of the local container engine. Without `peer_uid` the engine must run as the user of the gateway.
+- `image` by digest, `program` as the absolute path inside the image, and `network` (default `bridge`).
+- `memory_bytes`, `pids`, `boot_seconds`, `drain_seconds` and `stop_grace_seconds`.
+- `executable`, `publisher_key` and `signature` of the signed worker artifact, and `task`.
+- `slot`, `state`, `issuer_directory`, `owner_node`, `owner_transport_key`, `worker_transport_key` and `worker_transport_seed`, plus the enrollment and policy revisions.
+- `provider` and `model`, and the optional grants `body_bytes`, `progress`, `questions` and `messages`.
+- `idle_seconds`, the time a verified image stays trusted. No worker keeps running for it.
+
+Create the chosen slot directory below the attempt directory before the first start, private to the user of the gateway.
+
+Every attempt gets new keys and credentials. They reach the container only over its standard input, never through the image, arguments or environment. The gateway writes the launch record before it contacts the engine. At the end it withdraws the grant, stops the worker and asks the engine to confirm that no container is left. Without that confirmation the record stays `uncertain`, the worker is not started again and no other worker starts. After a restart the gateway settles leftovers and starts nothing by itself.
+
+Limits:
+
+- Only the `agent-outbound` worker profile, without `worker_address`.
+- No artifact with `required_env`. The provider needs `auth_header = "none"`, because a launched worker cannot read a provider token yet.
+- One launched worker at a time per gateway.

@@ -79,6 +79,8 @@ impl ChatApp {
         changed |= self.poll_goal_marker();
         // Plan R9, Teil F: Job-Ereignisse und Jobs-Gruppe (gedrosselt).
         changed |= jobs_glue::poll(self);
+        // Befristete Rechte: `agent.grant` läuft selbst in einem Turn.
+        changed |= super::agent_messages::refresh_grants(self);
         // PL-97 D5: DoD-Marke auch während eines Turns (nebenläufig).
         changed |= poll_dod_mark(self);
         // PL-97 M3: beendete Jobs beenden ihren Lebenszyklus (Regel 3).

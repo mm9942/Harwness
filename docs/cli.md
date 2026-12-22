@@ -431,6 +431,20 @@ the model's output budget. Reading never submits another prompt. An older gatewa
 may offer only an excerpt. After a lost connection, open a fresh history page
 and check the latest messages before sending.
 
+
+### Let a device create, update and retire assistants
+
+```text
+harw uia provisioning --device DEVICE --access allow [--confirm CODE]
+harw uia provisioning --device DEVICE --access off [--confirm CODE]
+```
+
+The right is off by default, works only for an owner device and lasts until
+revoked. A right given before updates existed must be given again. New and
+updated assistants are available after the next gateway start. An update keeps
+the conversation, your persona changes and learned values, but ends approvals
+that are bound to the old definition.
+
 ### Share one daily budget
 
 All personal instances of one owner on this gateway can share one budget for
@@ -474,8 +488,8 @@ harw uia budget --device A --instance studio set --zone Europe/Berlin \
 the day on which it is settled. A quota applies in addition to the pool and
 is checked first.
 
-**Foreground share.** Chat is never refused. Its usage is not metered yet, and
-both commands report `chat_metered: false`. Today the share only holds
+**Foreground share.** The shared budget never refuses chat and does not meter it.
+Both commands report `chat_metered: false`. Today the share only holds
 background work back.
 
 **Accounting.** The largest possible use of a job is reserved before it starts.
@@ -494,7 +508,9 @@ until the job record settles it. Damaged budget state blocks new background work
 ### Limit one assistant
 
 A policy limits what one personal instance does on its own, in the background.
-Without a policy nothing changes. Conversation always works.
+Without a policy nothing changes. A pause or a background setting never stops
+conversation. Only a daily limit that you set can refuse a reply, and only before
+it starts.
 
 ```text
 harw uia policy --device DEVICE [--instance I] show
@@ -516,8 +532,13 @@ its whole list. `none` removes a limit.
 | `--model-calls`, `--tokens`, `--cost-usd`, `--wall-secs` | Daily limits of this instance, in addition to the shared budget. |
 
 Topics limit research and conversation openings, not jobs, because a job has no
-topic. Conversation is not metered. Evidence of an active schedule stays until
-the schedule ends. `--memory-days` is not available yet. `pause` loses no work:
+topic. Replies count towards the daily limits of this instance. A running
+reply is never cut off. Use that a provider does not report is shown as unknown,
+and replies go on unmetered if the policy cannot be read. Evidence of an active schedule stays until
+the schedule ends. `--memory-days` forgets entries in the
+assistant's own memory spaces that have not changed for that many days, and everything derived
+from them. Shared, mounted, local and individually named memories stay. No limit is set unless
+you set one. `pause` loses no work:
 it continues after `resume`. `share` lets one device show, narrow or manage the
 policy. It ends with the access of that device.
 
@@ -528,6 +549,20 @@ assistants and shows their answers side by side. Every recipient needs its own
 grant. The budgets of all recipients together must fit the team limit. A
 critique of the answers starts only after `grant` and `publish` and a separate
 request.
+
+### Let one assistant ask another
+
+```text
+harw uia team --device DEVICE request allow --instance I --to J --team T \
+  --purpose analysis --mode standing --max-requests 5 --max-tokens 20000 --id NAME
+harw uia team --device DEVICE request withdraw --instance I --id NAME --expected REVISION
+harw uia team --device DEVICE request list --instance I
+```
+
+This lets assistant I ask assistant J for one bounded piece of work by itself. It
+is off by default and lasts until you withdraw it. Each request uses up one
+unused `grant` with `work` terms for the same two assistants, team and purpose.
+After a gateway start new work grants are needed before anything is offered.
 
 ### Share a plan between personal assistants
 
@@ -552,7 +587,7 @@ profile. Run them on the gateway with the account that owns its state.
 | `set-tier DEVICE TIER` | Change the role to `observer`, `operator`, `maintainer` or `owner`. `owner` needs `--yes-owner`. A stored end of the role stays in force for every role except `owner`. |
 | `revoke DEVICE` | End the device itself. New connections are refused at once. |
 | `requests` | List the requests for device access with ID, key code, state and end. |
-| `approve` | Answer the requests with questions in the terminal. The list also ends the access of a device to an assistant and sets the suggested duration per role. |
+| `approve` | Answer the requests with questions in the terminal. The list also ends the access of a device to an assistant while the role of the device lasts, and sets the suggested duration per role. |
 | `approve ID --for 30d` | Preview one approval for a script. `--until-revoked` replaces `--for`. |
 | `refuse ID` | Refuse one request. The present access stays as it is. |
 | `add [--file FILE]` | Add a new device with the code it shows. |

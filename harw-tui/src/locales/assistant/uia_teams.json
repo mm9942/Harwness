@@ -2362,5 +2362,29 @@
     "ko": "이 기여에는 답변을 비교할 작업이 없거나 기여가 더 이상 존재하지 않습니다.",
     "vi": "Đóng góp này không có nhiệm vụ nào để so sánh câu trả lời, hoặc nó không còn tồn tại.",
     "hi": "इस योगदान में ऐसा कोई काम नहीं है जिसके उत्तरों की तुलना हो सके, या यह अब मौजूद नहीं है।"
+  },
+  "uia_teams.do_allow_requests": {
+    "en": "Allow requests {id} to {member} in team {group}: at most {count}, tokens each {tokens}",
+    "de": "Anfragen {id} an {member} im Team {group} erlauben: höchstens {count}, Tokens je Anfrage {tokens}",
+    "es": "Permitir las solicitudes {id} a {member} en el equipo {group}: como máximo {count}, tokens por solicitud {tokens}",
+    "fr": "Autoriser les demandes {id} à {member} dans l’équipe {group} : {count} au plus, tokens par demande {tokens}",
+    "pt": "Permitir as solicitações {id} a {member} na equipe {group}: no máximo {count}, tokens por solicitação {tokens}",
+    "ja": "チーム {group} の {member} への依頼 {id} を許可: 最大 {count} 件、1 件あたりのトークン {tokens}",
+    "zh-CN": "允许在团队 {group} 中向 {member} 发出请求 {id}：最多 {count} 次，每次 {tokens} 个 token",
+    "ko": "팀 {group}의 {member}에게 보내는 요청 {id} 허용: 최대 {count}건, 요청당 토큰 {tokens}",
+    "vi": "Cho phép các yêu cầu {id} tới {member} trong nhóm {group}: tối đa {count}, token mỗi yêu cầu {tokens}",
+    "hi": "टीम {group} में {member} को अनुरोध {id} की अनुमति दें: अधिकतम {count}, प्रति अनुरोध टोकन {tokens}"
+  },
+  "uia_teams.do_withdraw_requests": {
+    "en": "Withdraw the permission for requests {id}, revision {revision}",
+    "de": "Erlaubnis für Anfragen {id} zurückziehen, Revision {revision}",
+    "es": "Retirar el permiso de solicitudes {id}, revisión {revision}",
+    "fr": "Retirer l’autorisation de demandes {id}, révision {revision}",
+    "pt": "Retirar a permissão de solicitações {id}, revisão {revision}",
+    "ja": "依頼 {id} の許可を取り消す（リビジョン {revision}）",
+    "zh-CN": "撤回请求 {id} 的许可，修订 {revision}",
+    "ko": "요청 {id} 권한 철회, 리비전 {revision}",
+    "vi": "Thu hồi quyền yêu cầu {id}, bản sửa đổi {revision}",
+    "hi": "अनुरोध {id} की अनुमति वापस लें, संशोधन {revision}"
   }
 }

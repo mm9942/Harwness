@@ -18,7 +18,7 @@ use jiff::Timestamp;
 
 use super::{
     digest, owner,
-    policy::{Authorization, Outbox, Topic},
+    policy::{Authorization, Basis, Outbox, Topic},
     storage,
 };
 use crate::{
@@ -26,7 +26,8 @@ use crate::{
     personal_uia_grant::{Target, active_device},
     personal_uia_lifecycle::hosted_here,
     personal_uia_memory::{
-        PERSONA_DISCLOSURE_SLOT, RecallDirectory, installed_persona_base, with_outreach_fact,
+        OutreachFact, PERSONA_DISCLOSURE_SLOT, RecallDirectory, installed_persona_base,
+        outreach_fact_stands, with_outreach_fact,
     },
     personal_uia_persona::{current, disclosure_digest, with_current_snapshot},
     personal_uia_policy,
@@ -162,6 +163,45 @@ pub(super) fn with_evidence<T>(
             })
         },
     )
+}
+
+/// The end of the rights to the second topic of a connection, None for every
+/// other reason. The caller is inside [`with_evidence`] and so already holds
+/// the send grant.
+pub(super) fn partner_stands(
+    home: &Path,
+    target: &Target,
+    directory: &File,
+    record: &PersonalUiaRecord,
+    authorization: &Authorization,
+    basis: &Basis,
+) -> Result<Option<Timestamp>, HostError> {
+    let Basis::Connection {
+        other,
+        fact_revision,
+        fact_digest,
+        fact_grant_revision,
+    } = basis
+    else {
+        return Ok(None);
+    };
+    outreach_fact_stands(
+        home,
+        target.remote_dir(),
+        directory,
+        record,
+        target.member(),
+        (authorization.send_revision, authorization.send_expires_at),
+        &OutreachFact {
+            space: &other.space,
+            fact: &other.fact,
+            revision: *fact_revision,
+            digest: *fact_digest,
+            grant_revision: *fact_grant_revision,
+            processor: &authorization.processor,
+        },
+    )
+    .map(Some)
 }
 
 /// What one optional security message may use while every guard is held.

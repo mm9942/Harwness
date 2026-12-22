@@ -120,6 +120,8 @@ enum Operation {
     Topics(slots::TopicsArguments),
     /// Zeigt Beobachtungen, legt sie nach Vorschau an oder beendet sie.
     Watches(slots::WatchesArguments),
+    /// Zeigt die Regeln für Hintergrundarbeit, pausiert sie oder schränkt sie nach Vorschau ein.
+    Policy(slots::PolicyArguments),
     /// Zeigt, worauf eigene Aufträge des Assistenten warten, und beantwortet es.
     Approvals(slots::ApprovalsArguments),
     /// Startet, beendet, pausiert und steuert Aufträge nach Vorschau.
@@ -527,6 +529,7 @@ struct Chat {
     defense: slots::DefenseState,
     topics: slots::TopicsState,
     watches: slots::WatchesState,
+    policy: slots::PolicyState,
     work_control: slots::WorkControlState,
     /// Live view of the selected conversation.
     live: submit::Live,
@@ -606,6 +609,7 @@ impl Chat {
             defense: slots::DefenseState::default(),
             topics: slots::TopicsState::default(),
             watches: slots::WatchesState::default(),
+            policy: slots::PolicyState::default(),
             work_control: slots::WorkControlState::default(),
             live: submit::Live::default(),
             servers: false,
@@ -678,6 +682,7 @@ impl Chat {
         self.defense = slots::DefenseState::default();
         self.topics = slots::TopicsState::default();
         self.watches = slots::WatchesState::default();
+        self.policy = slots::PolicyState::default();
         self.work_control.retire();
         self.live = submit::Live::default();
     }
@@ -970,6 +975,7 @@ impl Chat {
             Operation::Watches(arguments) => {
                 self.domain(Domain::Watches(arguments.action()?)).await
             }
+            Operation::Policy(arguments) => self.domain(Domain::Policy(arguments.action()?)).await,
             Operation::Approvals(arguments) => {
                 self.domain(Domain::Approvals(arguments.action()?)).await
             }

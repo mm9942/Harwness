@@ -31,28 +31,47 @@ pub(super) fn digest(value: &impl Serialize) -> Result<ContentDigest, HostError>
         .map_err(|_| HostError::Revoked)
 }
 
+/// What a private file holds. Damaged is a safely opened file whose content
+/// is too large or is not a `T`.
+pub(super) enum Stored<T> {
+    Missing,
+    Damaged,
+    Read(T),
+}
+
 /// None only for a file which does not exist. Anything unreadable is an error.
 pub(super) fn load<T: DeserializeOwned>(
     directory: &File,
     name: &str,
 ) -> Result<Option<T>, HostError> {
+    match inspect(directory, name)? {
+        Stored::Missing => Ok(None),
+        Stored::Damaged => Err(unreadable()),
+        Stored::Read(value) => Ok(Some(value)),
+    }
+}
+
+/// Like `load`, but damaged content is told apart from a file that could not
+/// be read safely.
+pub(super) fn inspect<T: DeserializeOwned>(
+    directory: &File,
+    name: &str,
+) -> Result<Stored<T>, HostError> {
     let path = Path::new(name);
     let file = match open_beneath(directory.as_fd(), path, OpenMode::read_only()) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Stored::Missing),
         other => other?,
     };
     ensure_private_regular(&file)?;
     let mut bytes = Zeroizing::new(Vec::<u8>::new());
     (&file).take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_BYTES
-        || file.metadata()?.nlink() != 1
-        || !same_file_at(directory.as_fd(), path, &file)?
-    {
+    if file.metadata()?.nlink() != 1 || !same_file_at(directory.as_fd(), path, &file)? {
         return Err(unreadable());
     }
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(|_| unreadable())
+    if bytes.len() > MAX_BYTES {
+        return Ok(Stored::Damaged);
+    }
+    Ok(serde_json::from_slice(&bytes).map_or(Stored::Damaged, Stored::Read))
 }
 
 /// Asks for the current authority once more directly before the rename. An

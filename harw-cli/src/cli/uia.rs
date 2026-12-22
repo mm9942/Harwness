@@ -9,6 +9,33 @@ fn context_session_id(id: &str) -> Result<String, String> {
         .ok_or_else(|| "Ungültige Sitzungskennung.".to_owned())
 }
 
+/// Was ein Gerät von den gewählten Sitzungen sieht. Keines dieser Rechte
+/// schließt ein anderes ein, und keines ändert eine Sitzung.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum SessionAccessArg {
+    /// Name, Status und Zeiten.
+    Observe,
+    /// Der Gesprächsverlauf, ohne Werkzeuge, Dateien und Denkschritte.
+    History,
+    /// Laufend mitverfolgen. Ohne `history` nur der Status.
+    Follow,
+    /// Hinweise auf offene Freigaben, ohne sie beantworten zu können.
+    ApprovalNotices,
+}
+
+#[cfg(all(target_os = "linux", feature = "onion"))]
+impl From<SessionAccessArg> for harw_protocol::uia::AssistantSessionRight {
+    fn from(access: SessionAccessArg) -> Self {
+        match access {
+            SessionAccessArg::Observe => Self::ObserveMetadata,
+            SessionAccessArg::History => Self::ReadHistory,
+            SessionAccessArg::Follow => Self::Follow,
+            SessionAccessArg::ApprovalNotices => Self::ApprovalNotices,
+        }
+    }
+}
+
 /// Liest eine Freigabedauer wie `12h` oder `30d` als Sekunden.
 #[cfg(all(target_os = "linux", feature = "onion"))]
 fn parse_grant_duration(value: &str) -> Result<u32, String> {
@@ -150,7 +177,7 @@ pub enum UiaAction {
         #[arg(long)]
         confirm: Option<String>,
     },
-    /// Erlaubt einem Owner-Gerät das Anlegen und Stilllegen eigener UIAs oder widerruft es.
+    /// Erlaubt einem Owner-Gerät das Anlegen, Aktualisieren und Stilllegen eigener UIAs oder widerruft es.
     #[cfg(all(target_os = "linux", feature = "onion"))]
     Provisioning(crate::personal_uia_provision::access::Args),
     /// Erteilt einem ausgewählten Gerät eine widerrufbare Personal-UIA-Freigabe.
@@ -184,7 +211,8 @@ pub enum UiaAction {
                 "allow_cancel_tasks",
                 "allow_steer_tasks",
                 "allow_start_tasks",
-                "allow_approval_answers"
+                "allow_approval_answers",
+                "allow_session_access"
             ]
         )]
         duration: Option<u32>,
@@ -259,6 +287,30 @@ pub enum UiaAction {
             conflicts_with = "expires_at"
         )]
         allow_approval_answers: bool,
+        /// Erlaubt einem Owner-Gerät mit approve, gewählte Sitzungen dieses Servers
+        /// anzusehen. Mehrere Rechte mit Komma trennen. Gilt bis zum Widerruf.
+        #[arg(
+            long,
+            value_enum,
+            value_name = "RECHTE",
+            value_delimiter = ',',
+            requires_all = ["instance", "read_conversation", "send_messages", "observe_activity"],
+            conflicts_with = "expires_at"
+        )]
+        allow_session_access: Vec<SessionAccessArg>,
+        /// Genau diese Sitzung für --allow-session-access. Für bis zu 32 Sitzungen
+        /// wiederholbar.
+        #[arg(
+            long,
+            value_name = "SITZUNG",
+            requires = "allow_session_access",
+            conflicts_with = "allow_all_sessions"
+        )]
+        allow_session: Vec<String>,
+        /// Alle eigenen Sitzungen dieses Servers für --allow-session-access, auch
+        /// künftige.
+        #[arg(long, requires = "allow_session_access")]
+        allow_all_sessions: bool,
         #[arg(long)]
         confirm: Option<String>,
     },
@@ -655,6 +707,7 @@ mod tests {
             "--allow-start-tasks=/srv/notes",
             "--allow-start-tasks=/srv/offers",
             "--allow-approval-answers",
+            "--allow-session-access=observe,history",
         ];
         let complete = base.into_iter().chain(required).chain(rights);
         let cli = Cli::try_parse_from(complete.clone()).map_err(ctx("rights over work"))?;
@@ -667,14 +720,19 @@ mod tests {
                     allow_steer_tasks: true,
                     allow_start_tasks,
                     allow_approval_answers: true,
+                    allow_session_access,
+                    allow_all_sessions: false,
                     ..
                 }
             }) if allow_start_tasks.len() == 2
+                && allow_session_access
+                    == [super::SessionAccessArg::Observe, super::SessionAccessArg::History]
         ));
-        // None of the other rights brings the answer right along.
-        let others = rights
-            .into_iter()
-            .filter(|right| *right != "--allow-approval-answers");
+        // None of the other rights brings the answer right or the sight of
+        // sessions along.
+        let others = rights.into_iter().filter(|right| {
+            *right != "--allow-approval-answers" && !right.starts_with("--allow-session-access")
+        });
         let cli = Cli::try_parse_from(base.into_iter().chain(required).chain(others))
             .map_err(ctx("other rights over work"))?;
         assert!(matches!(
@@ -683,10 +741,49 @@ mod tests {
                 action: super::UiaAction::GrantPersonal {
                     allow_steer_tasks: true,
                     allow_approval_answers: false,
+                    allow_session_access,
                     ..
                 }
-            })
+            }) if allow_session_access.is_empty()
         ));
+        // A selection needs a right, only one selection is possible, and no
+        // value can act on a session.
+        let basis = base.into_iter().chain(required);
+        for (args, valid) in [
+            (&["--allow-session=s1"][..], false),
+            (&["--allow-all-sessions"][..], false),
+            (
+                &["--allow-session-access=follow", "--allow-all-sessions"][..],
+                true,
+            ),
+            (
+                &[
+                    "--allow-session-access=follow,approval-notices",
+                    "--allow-session=s1",
+                    "--allow-session=s2",
+                ][..],
+                true,
+            ),
+            (
+                &[
+                    "--allow-session-access=follow",
+                    "--allow-session=s1",
+                    "--allow-all-sessions",
+                ][..],
+                false,
+            ),
+            (
+                &["--allow-session-access=steer", "--allow-all-sessions"][..],
+                false,
+            ),
+            (
+                &["--allow-session-access=cancel", "--allow-all-sessions"][..],
+                false,
+            ),
+        ] {
+            let args = basis.clone().chain(args.iter().copied());
+            assert_eq!(Cli::try_parse_from(args).is_ok(), valid);
+        }
         for right in rights {
             for end in ["--for=7d", "--expires-at=2027-01-01T10:00:00Z"] {
                 let args = base.into_iter().chain(required).chain([right, end]);

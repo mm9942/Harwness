@@ -191,6 +191,11 @@ impl StandingContext {
         !self.off && self.binds(catalog, member, processor_route)
     }
 
+    /// Whether a new definition of this assistant ends the approval.
+    pub(crate) fn names(&self, uia: &PersonalUiaRecord) -> bool {
+        !self.revoked && self.instance == uia.instance && self.definition == uia.definition
+    }
+
     pub(crate) fn model(&self) -> &PersonalUiaModelRoute {
         &self.model
     }
@@ -362,10 +367,10 @@ impl ContextRead {
                     .unwrap_or_else(|| Part::unavailable(*field, PLANNING)),
                 ContextField::Agenda => self.agenda(&jobs, until).await,
                 ContextField::Questions => self.questions(&jobs, until).await,
-                ContextField::Work => self.jobs(&jobs, until).await.map_or_else(
-                    || Part::unavailable(*field, WORK_LIST),
-                    work_part,
-                ),
+                ContextField::Work => self
+                    .jobs(&jobs, until)
+                    .await
+                    .map_or_else(|| Part::unavailable(*field, WORK_LIST), work_part),
             });
         }
         parts
@@ -453,8 +458,7 @@ impl ContextRead {
             self.connection.persistent_uia_approvals(request.clone())
         })
         .await;
-        if let Some(part) =
-            reply.and_then(|reply| questions_part(reply.checked_at, &reply.result))
+        if let Some(part) = reply.and_then(|reply| questions_part(reply.checked_at, &reply.result))
         {
             return part;
         }
@@ -591,7 +595,10 @@ fn goals_part(checked_at: Timestamp, result: &AssistantPlanningResult) -> Option
     };
     let mut rows = Vec::new();
     if let Some(goal) = goal
-        && !matches!(goal.status.as_str(), "achieved" | "abandoned" | "superseded")
+        && !matches!(
+            goal.status.as_str(),
+            "achieved" | "abandoned" | "superseded"
+        )
     {
         rows.push(json!({
             "type": "goal",
@@ -643,9 +650,7 @@ fn upcoming(result: AssistantAutomationResult) -> Option<(Vec<AssistantAutomatio
     else {
         return None;
     };
-    rows.retain(|row| {
-        row.status == AssistantAutomationStatus::Scheduled && row.next_due.is_some()
-    });
+    rows.retain(|row| row.status == AssistantAutomationStatus::Scheduled && row.next_due.is_some());
     rows.sort_by_key(|row| row.next_due);
     let more = rows.len() > MAX_AGENDA || next_offset.is_some();
     rows.truncate(MAX_AGENDA);
@@ -1133,9 +1138,7 @@ mod tests {
             assert!(!render(&[part]).contains("Finish the draft"));
         }
         // An answer of another shape is not an empty plan.
-        assert!(
-            goals_part(Timestamp::UNIX_EPOCH, &AssistantPlanningResult::Protected).is_none()
-        );
+        assert!(goals_part(Timestamp::UNIX_EPOCH, &AssistantPlanningResult::Protected).is_none());
         Ok(())
     }
 
@@ -1170,7 +1173,12 @@ mod tests {
         assert_eq!(rows[0]["text"], json!({ "state": "not_available" }));
         assert_eq!(rows[1]["text"], "Call the dentist");
         assert_eq!(rows[2]["text"], json!({ "state": "not_available" }));
-        for absent in ["schedule-id-1", "titled-note", "Changed afterwards", "Berlin"] {
+        for absent in [
+            "schedule-id-1",
+            "titled-note",
+            "Changed afterwards",
+            "Berlin",
+        ] {
             assert!(!body.contains(absent), "{absent}");
         }
         Ok(())
@@ -1243,7 +1251,10 @@ mod tests {
             assert_eq!(parts[0]["open"], open);
             assert_eq!(parts[0]["more"], more);
             let row = &parts[0]["rows"][0];
-            assert_eq!(row["question"], "Delete the old copies? They are 3 years old.");
+            assert_eq!(
+                row["question"],
+                "Delete the old copies? They are 3 years old."
+            );
             assert!(row.get("expires_at").is_none());
             for absent in ["work-handle", "digest", "private-workspace", "exact-scope"] {
                 assert!(!body.contains(absent), "{absent}");

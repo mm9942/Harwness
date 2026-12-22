@@ -1,9 +1,15 @@
 package dev.harw.mobile
 
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.system.Os
 import android.system.OsConstants
 import android.util.AtomicFile
+import androidx.activity.compose.LocalActivityResultRegistryOwner
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -43,6 +49,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -61,6 +68,7 @@ import java.time.format.FormatStyle
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -87,6 +95,7 @@ import uniffi.harw_mobile_ffi.MobileEndpointComparedEvent
 import uniffi.harw_mobile_ffi.MobileEndpointDestination
 import uniffi.harw_mobile_ffi.MobileEndpointEvent
 import uniffi.harw_mobile_ffi.MobileEndpointFeature
+import uniffi.harw_mobile_ffi.MobileEndpointFile
 import uniffi.harw_mobile_ffi.MobileEndpointFinding
 import uniffi.harw_mobile_ffi.MobileEndpointInspection
 import uniffi.harw_mobile_ffi.MobileEndpointLane
@@ -277,6 +286,157 @@ internal class StandingDiagnosis(private val scope: CoroutineScope) {
     }
 }
 
+private const val EndpointFileKey = "endpoint-diagnosis-file"
+private const val EndpointFileName = "harw-diagnosis.json"
+
+/** A reviewed diagnosis file. Kept only in the memory of this process and never past [expires]. */
+private class EndpointFileTicket(val file: MobileEndpointFile, private val expires: Long) {
+    fun remaining() = (expires - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
+}
+
+/** At most one file. The system save dialog pauses the app, which ends every visit, and the
+ * app lock can close the settings meanwhile. Only the reviewed file outlives both. */
+private object EndpointFiles {
+    var ticket by mutableStateOf<EndpointFileTicket?>(null)
+        private set
+    /** The system asks for a place, or the chosen place is being written. */
+    var choosing by mutableStateOf(false)
+        private set
+    var notice by mutableStateOf<Int?>(null)
+        private set
+    private var writing = false
+    private val main = Handler(Looper.getMainLooper())
+    private var expiry: Runnable? = null
+
+    fun begin(next: EndpointFileTicket) {
+        clear()
+        ticket = next
+        val end = Runnable {
+            if (ticket === next) {
+                ticket = null
+                expiry = null
+                notice = R.string.endpoint_file_expired
+            }
+        }
+        expiry = end
+        main.postDelayed(end, next.remaining())
+    }
+
+    /** False without a file or while the last choice is not settled. */
+    fun choose(): Boolean {
+        if (choosing || (ticket?.remaining() ?: 0L) == 0L) return false
+        notice = null
+        choosing = true
+        return true
+    }
+
+    /** The system dialog was closed without a place. The file stays for another try. */
+    fun cancelled() {
+        choosing = false
+    }
+
+    /** An answer comes before the app resumes. Without one by then, there is none. */
+    fun resumed() {
+        if (!writing) choosing = false
+    }
+
+    fun write() {
+        choosing = true
+        writing = true
+    }
+
+    fun written() {
+        writing = false
+        choosing = false
+    }
+
+    fun failed() {
+        notice = R.string.endpoint_file_failed
+    }
+
+    fun saved() {
+        forget()
+        notice = R.string.endpoint_file_saved
+    }
+
+    fun clear() {
+        forget()
+        notice = null
+        choosing = false
+    }
+
+    private fun forget() {
+        expiry?.let { main.removeCallbacks(it) }
+        expiry = null
+        ticket = null
+    }
+}
+
+/** The app lock can close the dialog while the system asks for a place. */
+internal fun endpointFileWaiting(): Boolean = EndpointFiles.choosing || EndpointFiles.ticket != null
+
+/** An answer that arrives while the dialog is gone waits in the registry until the same
+ * key is registered again. */
+@Composable
+private fun rememberEndpointFileSaver(receive: (Uri?) -> Unit): ActivityResultLauncher<String>? {
+    val registry = checkNotNull(LocalActivityResultRegistryOwner.current).activityResultRegistry
+    val callback by rememberUpdatedState(receive)
+    var launcher by remember(registry) { mutableStateOf<ActivityResultLauncher<String>?>(null) }
+    DisposableEffect(registry) {
+        val registered = registry.register(
+            EndpointFileKey, ActivityResultContracts.CreateDocument("application/json"),
+        ) { uri -> callback(uri) }
+        launcher = registered
+        onDispose { registered.unregister() }
+    }
+    return launcher
+}
+
+/** Shows the complete text that is written, never shortened or formatted again. */
+@Composable
+private fun EndpointFileReview(
+    ticket: EndpointFileTicket?, @StringRes notice: Int?, enabled: Boolean, onSave: () -> Unit, onDiscard: () -> Unit,
+) {
+    AlertDialog(
+        properties = DialogProperties(dismissOnClickOutside = false, securePolicy = SecureFlagPolicy.SecureOn),
+        onDismissRequest = onDiscard,
+        title = { Text(stringResource(R.string.endpoint_file_title)) },
+        text = {
+            Column(
+                Modifier.heightIn(max = 540.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                notice?.let { Text(stringResource(it)) }
+                if (ticket != null) {
+                    val file = ticket.file
+                    val size = remember(file) { file.text.encodeToByteArray().size }
+                    Text(stringResource(R.string.endpoint_file_review))
+                    Text(stringResource(R.string.endpoint_file_facts, file.events.toString(), size.toString()))
+                    if (file.missing > 0uL) {
+                        Text(
+                            stringResource(R.string.endpoint_file_missing, file.missing.toString()),
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    } else if (file.gap) {
+                        Text(stringResource(R.string.endpoint_gap), color = MaterialTheme.colorScheme.error)
+                    }
+                    Text(file.text, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        },
+        confirmButton = {
+            if (ticket != null) {
+                TextButton(enabled = enabled, onClick = onSave) { Text(stringResource(R.string.endpoint_file_save)) }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDiscard) {
+                Text(stringResource(if (ticket != null) R.string.endpoint_file_discard else R.string.harw_diagnostics_close))
+            }
+        },
+    )
+}
+
 @Composable
 internal fun EndpointDisclosureBar(access: EndpointAccess) {
     EndpointTimedBar(access)
@@ -406,6 +566,61 @@ internal fun EndpointDialog(
     val scope = rememberCoroutineScope()
     var working by remember(source) { mutableStateOf(false) }
     val confirming = remember { mutableStateOf<LocalUiaDevSession?>(null) }
+    val context = LocalContext.current
+    fun receive(uri: Uri?) {
+        if (uri == null) {
+            EndpointFiles.cancelled()
+            return
+        }
+        val ticket = EndpointFiles.ticket?.takeIf { it.remaining() > 0L }
+        if (ticket == null || uri.scheme != "content" ||
+            !personalDocumentProviderAllowed(uri.authority, context.packageName)
+        ) {
+            EndpointFiles.cancelled()
+            EndpointFiles.failed()
+            return
+        }
+        EndpointFiles.write()
+        // Undispatched, so that the end below also runs if the dialog closes at once.
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                val written = writeWorkReference(
+                    ticket.file.text.encodeToByteArray(),
+                    { EndpointFiles.ticket === ticket && ticket.remaining() > 0L },
+                ) { context.contentResolver.openOutputStream(uri, "wt") }
+                if (written) EndpointFiles.saved() else EndpointFiles.failed()
+            } catch (cancelled: CancellationException) {
+                // Possibly incomplete. The file stays for another try.
+                EndpointFiles.failed()
+                throw cancelled
+            } catch (_: Exception) {
+                EndpointFiles.failed()
+            } finally {
+                EndpointFiles.written()
+            }
+        }
+    }
+    val saver = rememberEndpointFileSaver(::receive)
+    fun saveFile() {
+        if (!EndpointFiles.choose()) return
+        try {
+            checkNotNull(saver).launch(EndpointFileName)
+        } catch (_: Exception) {
+            EndpointFiles.cancelled()
+            EndpointFiles.failed()
+        }
+    }
+    // After the registration above, which delivers a waiting answer at once.
+    DisposableEffect(lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) EndpointFiles.resumed()
+        }
+        lifecycle.addObserver(observer)
+        onDispose {
+            lifecycle.removeObserver(observer)
+            if (!EndpointFiles.choosing) EndpointFiles.clear()
+        }
+    }
     fun resumed() = lifecycle.currentState == Lifecycle.State.RESUMED
     fun current(open: MobileEndpointVisit) = resumed() && source != null && access.current(open, source)
 
@@ -414,9 +629,10 @@ internal fun EndpointDialog(
             when (event) {
                 Lifecycle.Event.ON_PAUSE -> {
                     access.suspendAll()
-                    if (confirming.value?.retainOnlyLockedBiometricPrompt() == true) {
-                        // Only the own system prompt of a confirmation overlaps. The visit has
-                        // ended all the same, but the chosen device stays until the answer.
+                    if (confirming.value?.retainOnlyLockedBiometricPrompt() == true || EndpointFiles.choosing) {
+                        // Only the own system prompt of a confirmation or the system save dialog
+                        // overlaps. The visit has ended all the same, but the chosen device or
+                        // the reviewed file stays until the answer.
                         visit = null
                         endpoints = null
                         selected = null
@@ -427,7 +643,7 @@ internal fun EndpointDialog(
                         failed = true
                     } else onClose()
                 }
-                Lifecycle.Event.ON_STOP -> onClose()
+                Lifecycle.Event.ON_STOP -> if (!EndpointFiles.choosing) onClose()
                 else -> Unit
             }
         }
@@ -505,7 +721,13 @@ internal fun EndpointDialog(
                     failed -> Text(stringResource(R.string.endpoint_unavailable))
                     open == null || rows == null -> Text(stringResource(R.string.harw_diagnostics_refreshing))
                     choice != null -> key(choice) {
-                        EndpointReader(open, choice, state, access.captures, lookupStarted, { current(open) }) {
+                        EndpointReader(
+                            open, choice, state, access.captures, lookupStarted, { current(open) },
+                            onFile = { reviewed ->
+                                EndpointFiles.begin(reviewed)
+                                saveFile()
+                            },
+                        ) {
                             selected = null
                             scope.launch { refresh(open) }
                         }
@@ -582,6 +804,15 @@ internal fun EndpointDialog(
         },
         confirmButton = { TextButton(onClick = ::close) { Text(stringResource(R.string.harw_diagnostics_close)) } },
     )
+    // Saving again needs no visit, because the source has already released this exact file.
+    val reviewed = EndpointFiles.ticket
+    val notice = EndpointFiles.notice
+    if (!EndpointFiles.choosing && (reviewed != null || notice != null)) {
+        EndpointFileReview(reviewed, notice, enabled = true, onSave = ::saveFile, onDiscard = {
+            EndpointFiles.clear()
+            if (visit == null) onClose()
+        })
+    }
 }
 
 /** Null hides the list, also for a server without standing grants. */
@@ -891,6 +1122,7 @@ private fun EndpointOffer(
     var domain by remember { mutableStateOf(Domain.STREAM) }
     var subscribe by remember { mutableStateOf(true) }
     var trace by remember { mutableStateOf(false) }
+    var export by remember { mutableStateOf(false) }
     var minutes by remember { mutableStateOf(DefaultEndpointShareMinutes) }
     var working by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
@@ -949,6 +1181,10 @@ private fun EndpointOffer(
             Checkbox(checked = trace, enabled = ready, onCheckedChange = { trace = it })
             Text(stringResource(R.string.endpoint_capture_consent))
         }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(checked = export, enabled = ready, onCheckedChange = { export = it })
+            Text(stringResource(R.string.endpoint_file_consent))
+        }
         Text(stringResource(R.string.endpoint_deadline), style = MaterialTheme.typography.titleSmall)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             for (choice in EndpointShareMinutes) {
@@ -967,6 +1203,7 @@ private fun EndpointOffer(
                     val shared = access.share(
                         visit = visit, anchor = anchor, reviewer = exact, domain = domain,
                         allowSubscribe = subscribe, allowCapture = trace, minutes = minutes,
+                        allowExport = export,
                     )
                     if (shared) onShared() else failed = true
                 } catch (cancelled: CancellationException) {
@@ -978,6 +1215,7 @@ private fun EndpointOffer(
                     review = null
                     subscribe = true
                     trace = false
+                    export = false
                     minutes = DefaultEndpointShareMinutes
                 }
             }
@@ -1035,7 +1273,7 @@ internal fun endpointPage(
 private fun EndpointReader(
     visit: MobileEndpointVisit, endpoint: MobileEndpoint, state: WorkspaceState,
     receipts: EndpointCaptureReceipts, lookupStarted: Long,
-    current: () -> Boolean, onBack: () -> Unit,
+    current: () -> Boolean, onFile: (EndpointFileTicket) -> Unit, onBack: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     var working by remember { mutableStateOf(false) }
@@ -1056,6 +1294,8 @@ private fun EndpointReader(
     var inspect by remember { mutableStateOf<String?>(null) }
     var coverageGap by remember { mutableStateOf(false) }
     var captureSeconds by remember { mutableStateOf<UShort?>(null) }
+    // The file under review. Nothing is saved before the person confirms it.
+    var draft by remember { mutableStateOf<EndpointFileTicket?>(null) }
     val sessions = state.sessions.takeIf {
         !endpoint.android && state.profile?.serverNodeId == endpoint.node &&
             state.sessionsLoaded && state.sessionSummariesGeneration == state.generation
@@ -1151,6 +1391,56 @@ private fun EndpointReader(
     fun run(action: Action) {
         if (!working) scope.launch { perform(action) }
     }
+    suspend fun prepareFile() {
+        if (working || !current()) return
+        val started = SystemClock.elapsedRealtime()
+        val seconds = endpointDuration(endpoint.remainingSecs, lookupStarted, started)
+        if (seconds == 0u.toUShort()) {
+            status = Status.UNAVAILABLE
+            return
+        }
+        working = true
+        try {
+            val answer = visit.previewFile(endpoint, seconds)
+            if (!current()) return
+            status = answer.status
+            draft = answer.file?.let { EndpointFileTicket(it, started + seconds.toLong() * 1_000L) }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            status = Status.UNAVAILABLE
+        } finally {
+            working = false
+        }
+    }
+    // The source releases exactly the reviewed file before the system asks for a place,
+    // because that dialog ends the visit.
+    suspend fun releaseFile(reviewed: EndpointFileTicket) {
+        if (working || !current()) return
+        working = true
+        try {
+            val answer = visit.exportFile(endpoint, reviewed.file.digest)
+            // Discarded, expired or left meanwhile.
+            if (!current() || draft !== reviewed) return
+            if (answer.file == reviewed.file) onFile(reviewed)
+            else status = answer.status.takeUnless { it == Status.READY } ?: Status.UNAVAILABLE
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            status = Status.UNAVAILABLE
+        } finally {
+            draft = null
+            working = false
+        }
+    }
+    LaunchedEffect(draft) {
+        val reviewed = draft ?: return@LaunchedEffect
+        delay(reviewed.remaining())
+        if (draft === reviewed) {
+            draft = null
+            status = Status.UNAVAILABLE
+        }
+    }
     LaunchedEffect(endpoint) {
         // Only a v2 server knows this read. The status below stays visible.
         if (endpoint.presence != null) perform(Action.CAPABILITIES)
@@ -1159,7 +1449,7 @@ private fun EndpointReader(
     LaunchedEffect(subscription, following) {
         while (subscription != null && following && current()) {
             delay(1_500)
-            if (following && !working) perform(Action.NEXT)
+            if (following && !working && draft == null) perform(Action.NEXT)
         }
     }
     EndpointLabel(endpoint)
@@ -1241,6 +1531,11 @@ private fun EndpointReader(
             }
         }
     }
+    if (limited && endpoint.rights?.export == true) {
+        TextButton(enabled = !working && duration > 0u.toUShort(), onClick = {
+            if (!working) scope.launch { prepareFile() }
+        }) { Text(stringResource(R.string.endpoint_file_prepare)) }
+    }
     if (sessions.isNotEmpty()) {
         Text(stringResource(R.string.endpoint_inspect))
         Column(Modifier.heightIn(max = 124.dp).verticalScroll(rememberScrollState())) {
@@ -1289,6 +1584,11 @@ private fun EndpointReader(
             TextButton(onClick = { confirm = false }) { Text(stringResource(R.string.harw_diagnostics_close)) }
         },
     )
+    draft?.let { reviewed ->
+        EndpointFileReview(reviewed, notice = null, enabled = !working, onSave = {
+            if (!working) scope.launch { releaseFile(reviewed) }
+        }, onDiscard = { draft = null })
+    }
 }
 
 /** A reviewed comparison. Both devices record under one number for at most [seconds]. */
@@ -1675,6 +1975,7 @@ private val MobileEndpointAccessKind.endpointLabel: Int
         MobileEndpointAccessKind.EVENTS -> R.string.endpoint_access_events
         MobileEndpointAccessKind.LIVE_VIEW -> R.string.endpoint_access_live
         MobileEndpointAccessKind.RECORDING -> R.string.endpoint_access_recording
+        MobileEndpointAccessKind.FILE -> R.string.endpoint_access_file
     }
 
 private val MobileEndpointPurpose.endpointLabel: Int

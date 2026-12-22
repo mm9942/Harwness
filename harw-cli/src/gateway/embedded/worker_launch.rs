@@ -26,9 +26,9 @@ use harw_job_executor_oci::{
     EngineKind, ImageDigest, OciConfig, OciExecutor, PeerPolicy, PoolKey, WarmPool,
 };
 use harw_job_runtime::{
-    Coordinator, CoordinatorConfig, HandedStdio, JobSpec, JobSpecEnvelope, OutputCapture,
-    Persistence, ResourceRequest, RunnerId, SandboxProfileName, SandboxRequirement, StdioHandoff,
-    SubmitOptions,
+    Coordinator, CoordinatorConfig, JobSpec, JobSpecEnvelope, Persistence, ResourceRequest,
+    RunnerId, SandboxProfileName, SandboxRequirement, SubmitOptions,
+    coordinator::{HandedStdio, OutputCapture, StdioHandoff},
 };
 use harw_job_store::{FsJobRecordStore, RecordLock, RecordStore};
 use harw_node_transport::{ML_DSA_65_PUBLIC_KEY_LEN, node_key_fingerprint};
@@ -396,11 +396,10 @@ impl Profile {
                 .is_none_or(|needed| needed > terms.wall_seconds.get())
             || document.owner_node == terms.worker
             || !route_admitted(agent, &document.provider, &document.model)
-            || directories.iter().enumerate().any(|(index, path)| {
-                directories[..index]
-                    .iter()
-                    .any(|other| !apart(path, other))
-            })
+            || directories
+                .iter()
+                .enumerate()
+                .any(|(index, path)| directories[..index].iter().any(|other| !apart(path, other)))
         {
             return None;
         }
@@ -1402,10 +1401,7 @@ async fn ended(job: &mut Option<Job>) {
     }
 }
 
-async fn deliver(
-    handed: oneshot::Receiver<HandedStdio>,
-    bundle: Zeroizing<Vec<u8>>,
-) -> Option<()> {
+async fn deliver(handed: oneshot::Receiver<HandedStdio>, bundle: Zeroizing<Vec<u8>>) -> Option<()> {
     let mut stdin = handed.await.ok()?.stdin?;
     // A container that never reads blocks only this thread. Its end closes
     // the stream.
@@ -1458,10 +1454,7 @@ impl Launcher {
         }
     }
 
-    async fn prepare(
-        &self,
-        asked: &mut watch::Receiver<Option<Cause>>,
-    ) -> Result<Prepared, Cause> {
+    async fn prepare(&self, asked: &mut watch::Receiver<Option<Cause>>) -> Result<Prepared, Cause> {
         tokio::select! {
             biased;
             cause = stopped(asked) => return Err(cause),
@@ -1738,7 +1731,10 @@ pub(super) async fn recover(profile: Arc<Profile>) {
 
 async fn settle(profile: Arc<Profile>) -> Option<()> {
     let shared = profile.clone();
-    let Some(mut ledger) = spawn_blocking(move || Ledger::resume(&shared)).await.ok()?? else {
+    let Some(mut ledger) = spawn_blocking(move || Ledger::resume(&shared))
+        .await
+        .ok()??
+    else {
         return Some(());
     };
     let (shared, key) = (profile.clone(), ledger.record.key.clone());
@@ -1824,7 +1820,15 @@ mod tests {
         fn new() -> TestResult<Self> {
             let home = tempfile::tempdir().map_err(ctx("owner"))?;
             let root = home.path().to_path_buf();
-            for name in ["", "state", "issuer", "job", "keys", "attempts", "attempts/3"] {
+            for name in [
+                "",
+                "state",
+                "issuer",
+                "job",
+                "keys",
+                "attempts",
+                "attempts/3",
+            ] {
                 private(&root.join(name))?;
             }
             let issuer = IssuerRecord {
@@ -1910,10 +1914,7 @@ mod tests {
                     max_seconds: some_or(NonZeroU32::new(30), "seconds")?,
                 },
                 wall_seconds: some_or(NonZeroU32::new(60), "wall")?,
-                valid_until_ms: some_or(
-                    millis(expiry).and_then(NonZeroU64::new),
-                    "valid until",
-                )?,
+                valid_until_ms: some_or(millis(expiry).and_then(NonZeroU64::new), "valid until")?,
             };
             Ok(Self {
                 home,
@@ -2037,7 +2038,10 @@ mod tests {
             ("owner_node", json!("worker")),
             ("owner_transport_key", json!(root.join("keys/worker.pub"))),
             ("worker_transport_key", json!(root.join("keys/owner.pub"))),
-            ("worker_transport_seed", json!(root.join("issuer/issuer.seed"))),
+            (
+                "worker_transport_seed",
+                json!(root.join("issuer/issuer.seed")),
+            ),
             ("signature", json!(root.join("keys/publisher.pub"))),
             ("state", json!(root.join("job"))),
             ("state", json!(root.join("attempts/3"))),
@@ -2064,7 +2068,10 @@ mod tests {
         ] {
             let mut document = owner.document.clone();
             document["provider"][field] = value.clone();
-            assert!(owner.load(&document)?.is_none(), "provider {field} = {value}");
+            assert!(
+                owner.load(&document)?.is_none(),
+                "provider {field} = {value}"
+            );
         }
         Ok(())
     }

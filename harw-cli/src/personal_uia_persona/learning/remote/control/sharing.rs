@@ -14,9 +14,7 @@ use harw_runtime::personal_persona::claim::{
     Assertion, Claim, ClaimSource, ClaimState, Confidence, Destination,
 };
 
-use super::super::super::sharing::{
-    copy_stands, fact_name, remembered_source, shareable, wording,
-};
+use super::super::super::sharing::{copy_stands, fact_name, remembered_source, shareable, wording};
 use super::*;
 use crate::personal_uia_memory::{
     SharedAuthor, SharedChange, SharedLessons, SharedRecord, SharedWithdrawal,
@@ -51,8 +49,8 @@ pub(super) struct Plan {
 
 type Planned = Result<Plan, Outcome>;
 
-fn refused(reason: Refusal) -> Planned {
-    Err(Outcome::Refused { reason })
+fn refused(reason: Refusal) -> Outcome {
+    Outcome::Refused { reason }
 }
 
 impl Control<'_> {
@@ -65,11 +63,7 @@ impl Control<'_> {
     }
 
     fn source_remembered(&self, claim: &Claim) -> bool {
-        remembered_source(
-            self.directory,
-            &self.device.record.canonical_session,
-            claim,
-        )
+        remembered_source(self.directory, &self.device.record.canonical_session, claim)
     }
 
     /// What waits for the owner comes first, then the newest note. Expired
@@ -221,7 +215,7 @@ impl Control<'_> {
             Change::Share { note, space, text } => {
                 let lesson = match self.lesson(*note, text.as_deref())? {
                     Ok(lesson) => lesson,
-                    Err(reason) => return Ok(refused(reason)),
+                    Err(reason) => return Ok(Err(refused(reason))),
                 };
                 self.plan_share(lesson, space, &shared_lessons(&self.author())?)
             }
@@ -273,7 +267,7 @@ impl Control<'_> {
             .iter()
             .find(|destination| destination.space == space)
         else {
-            return Ok(refused(Refusal::NoDestination));
+            return Ok(Err(refused(Refusal::NoDestination)));
         };
         let text = ContentDigest::of(lesson.text.as_bytes());
         let copy = lessons
@@ -319,10 +313,12 @@ impl Control<'_> {
         revision: u64,
         lessons: &SharedLessons,
     ) -> Result<Planned, HostError> {
-        let Some(copy) = lessons.copies.iter().find(|copy| {
-            copy.space == space && copy.fact == fact && copy.revision == revision
-        }) else {
-            return Ok(refused(Refusal::DestinationChanged));
+        let Some(copy) = lessons
+            .copies
+            .iter()
+            .find(|copy| copy.space == space && copy.fact == fact && copy.revision == revision)
+        else {
+            return Ok(Err(refused(Refusal::DestinationChanged)));
         };
         let readers = readers(lessons, space);
         Ok(Ok(Plan {

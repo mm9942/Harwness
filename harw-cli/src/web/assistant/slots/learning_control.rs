@@ -3,7 +3,8 @@
 //! step repeats. Every change needs a preview of the host. A change that only
 //! takes something away from learning needs no code, every other one needs a
 //! fresh code from the enrolled device. A change without an answer stays
-//! uncertain. Only the owner can send exactly the same change again.
+//! uncertain. Only the owner can send exactly the same change again. Sharing a
+//! lesson needs a code and its review names the exact text and every reader.
 
 use std::{
     num::NonZeroU64,
@@ -16,8 +17,10 @@ use harwness_sdk::{
     AssistantLearningActivityRow as ActivityRow, AssistantLearningControlAction as Call,
     AssistantLearningControlChange as Change, AssistantLearningControlReply as Reply,
     AssistantLearningControlRequest as Request, AssistantLearningControlResult as Outcome,
-    AssistantLearningEvidence as Evidence, AssistantLearningMode as Mode,
-    AssistantLearningPolicy as Policy, AssistantLearningSlotRow as SlotRow, SdkError,
+    AssistantLearningDestination as Destination, AssistantLearningEvidence as Evidence,
+    AssistantLearningMode as Mode, AssistantLearningNote as Note,
+    AssistantLearningPolicy as Policy, AssistantLearningReader as Reader,
+    AssistantLearningSharedCopy as SharedCopy, AssistantLearningSlotRow as SlotRow, SdkError,
 };
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -44,6 +47,14 @@ enum Operation {
     Activity {
         from: Option<Next>,
     },
+    Notes {
+        from: Option<Next>,
+    },
+    /// The spaces for a lesson and the own copies. A later page starts at this
+    /// copy.
+    Sharing {
+        from: Option<u16>,
+    },
     Preview {
         expected: String,
         change: Change,
@@ -58,7 +69,8 @@ enum Operation {
     },
 }
 
-/// A later page of the activity belongs to the state of the first one.
+/// A later page of the activity or the notes belongs to the state of the first
+/// one.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Next {
@@ -126,7 +138,9 @@ fn supported(change: &Change) -> bool {
         | Change::Pin { .. }
         | Change::Unpin { .. }
         | Change::Correct { .. }
-        | Change::Forget { .. } => true,
+        | Change::Forget { .. }
+        | Change::Share { .. }
+        | Change::Unshare { .. } => true,
     }
 }
 
@@ -177,6 +191,13 @@ async fn visit(
         // The host answers only for the canonical conversation.
         Operation::Show {} => (Call::Status { thread: None }, None),
         Operation::Activity { from } => (activity(from)?, None),
+        Operation::Notes { from } => (notes(from)?, None),
+        Operation::Sharing { from } => {
+            let call = Call::Sharing {
+                offset: from.unwrap_or(0),
+            };
+            (call, None)
+        }
         Operation::Preview { expected, change } => {
             let call = Call::Preview {
                 expected: number(&expected)?,
@@ -220,8 +241,12 @@ async fn visit(
         Call::Activity {
             expected: Some(_),
             ..
+        } | Call::Notes {
+            expected: Some(_),
+            ..
         } | Call::Preview { .. }
     );
+    let missing = unavailable(&call);
     let previewed = match &call {
         Call::Preview { change, .. } => Some(change.clone()),
         _ => None,
@@ -239,7 +264,8 @@ async fn visit(
             {
                 return Err(lost);
             }
-            return failed(writes, continues, reason).map(|status| json!({"status":status}));
+            return failed(writes, continues, missing, reason)
+                .map(|status| json!({"status":status}));
         }
     };
     match &reply.result {
@@ -259,16 +285,8 @@ async fn visit(
             preferences_removed,
         } => {
             let left = lease(session, &reply, reply.expires_at.min(*review_until), start)?;
-            let mut confirm = Confirm {
-                expected: reply.generation.to_string(),
-                change: previewed.ok_or(Failure::Changed)?,
-                review: review.clone(),
-                review_until: review_until.to_string(),
-                // Made once for this review and never again.
-                request_id: token()?,
-                handle: String::new(),
-            };
-            confirm.handle = proof(session, grant, &confirm)?;
+            let change = previewed.ok_or(Failure::Changed)?;
+            let confirm = reviewed(session, grant, &reply, change, review, *review_until)?;
             let narrows = confirm.change.narrows();
             if !narrows {
                 offer(session, home, &confirm)?;
@@ -279,10 +297,61 @@ async fn visit(
                 "confirm":confirm,
             }))
         }
+        Outcome::ShareReview {
+            review,
+            review_until,
+            ..
+        } => {
+            let left = lease(session, &reply, reply.expires_at.min(*review_until), start)?;
+            let change = previewed.ok_or(Failure::Changed)?;
+            // The facts come first. Without the text no code is offered.
+            let mut shown = share_review(&reply.result, &change).ok_or(Failure::Changed)?;
+            let confirm = reviewed(session, grant, &reply, change, review, *review_until)?;
+            let narrows = confirm.change.narrows();
+            if !narrows {
+                offer(session, home, &confirm)?;
+            }
+            shown["valid_ms"] = json!(left.as_millis());
+            shown["narrows"] = json!(narrows);
+            shown["change"] = json!(confirm.change);
+            shown["confirm"] = json!(confirm);
+            Ok(shown)
+        }
+        Outcome::Notes { rows, next_offset } => {
+            let left = lease(session, &reply, reply.expires_at, start)?;
+            Ok(json!({
+                "status":"notes", "valid_ms":left.as_millis(), "writable":reply.writable,
+                "generation":reply.generation.to_string(),
+                "rows":rows.iter().map(note).collect::<Vec<_>>(), "next":next_offset,
+            }))
+        }
+        Outcome::Sharing {
+            destinations,
+            copies,
+            next_offset,
+        } => {
+            let left = lease(session, &reply, reply.expires_at, start)?;
+            Ok(json!({
+                "status":"sharing", "valid_ms":left.as_millis(), "writable":reply.writable,
+                "generation":reply.generation.to_string(),
+                "destinations":destinations.iter().map(destination).collect::<Vec<_>>(),
+                "copies":copies.iter().map(copy).collect::<Vec<_>>(), "next":next_offset,
+            }))
+        }
         // The change is stored, so a late answer is still the truth.
         Outcome::Applied {
             receipt, replayed, ..
         } => Ok(json!({"status":"applied", "receipt":receipt, "replayed":replayed})),
+        Outcome::Shared {
+            receipt, replayed, ..
+        } => {
+            let withdrawn = confirm
+                .as_ref()
+                .is_some_and(|confirm| matches!(confirm.change, Change::Unshare { .. }));
+            Ok(json!({
+                "status":"shared", "withdrawn":withdrawn, "receipt":receipt, "replayed":replayed,
+            }))
+        }
         Outcome::Refused { reason } => Ok(json!({"status":"refused", "reason":reason})),
         Outcome::Unchanged {} => Ok(json!({"status":"unchanged"})),
         Outcome::Protected {} => Ok(json!({"status":"protected"})),
@@ -301,6 +370,41 @@ fn activity(from: Option<Next>) -> Result<Call> {
             expected: Some(number(&next.expected)?),
         },
     })
+}
+
+fn notes(from: Option<Next>) -> Result<Call> {
+    Ok(match from {
+        None => Call::Notes {
+            offset: 0,
+            expected: None,
+        },
+        Some(next) => Call::Notes {
+            offset: next.offset,
+            expected: Some(number(&next.expected)?),
+        },
+    })
+}
+
+/// The confirmation of one host review. The request ID is made once for this
+/// review and never again.
+fn reviewed(
+    session: &Session,
+    grant: NonZeroU64,
+    reply: &Reply,
+    change: Change,
+    review: &str,
+    until: Timestamp,
+) -> Result<Confirm> {
+    let mut confirm = Confirm {
+        expected: reply.generation.to_string(),
+        change,
+        review: review.to_owned(),
+        review_until: until.to_string(),
+        request_id: token()?,
+        handle: String::new(),
+    };
+    confirm.handle = proof(session, grant, &confirm)?;
+    Ok(confirm)
 }
 
 /// One exchange. It is never repeated here.
@@ -428,6 +532,66 @@ fn check(row: &ActivityRow) -> Value {
     })
 }
 
+/// Every unknown member is null, so that the page never has to guess.
+fn note(row: &Note) -> Value {
+    json!({
+        "id":row.id, "field":row.field, "text":row.text, "reason":row.reason,
+        "sources":row.sources, "assertion":row.assertion, "scope":row.scope,
+        "project":row.project, "confidence":row.confidence,
+        "observed_at":row.observed_at.map(|time| time.to_string()),
+        "valid_until":row.valid_until.map(|time| time.to_string()), "expired":row.expired,
+        "sensitivity":row.sensitivity, "for_model":row.for_model, "state":row.state,
+        "shareable":row.shareable,
+    })
+}
+
+fn destination(row: &Destination) -> Value {
+    json!({
+        "space":row.space, "until":row.until.map(|time| time.to_string()),
+        "readers":row.readers, "reader_count":row.reader_count,
+    })
+}
+
+fn copy(row: &SharedCopy) -> Value {
+    json!({
+        "space":row.space, "fact":row.fact, "revision":row.revision,
+        "updated":row.updated.to_string(), "text":row.text, "state":row.state,
+    })
+}
+
+fn reader(row: &Reader) -> Value {
+    json!({
+        "instance":row.instance, "state":row.state, "provider":row.provider, "model":row.model,
+    })
+}
+
+/// What leaves and who receives it. None for another result, and for a share
+/// without its text, because nobody confirms a text that is not shown.
+fn share_review(result: &Outcome, change: &Change) -> Option<Value> {
+    let Outcome::ShareReview {
+        space,
+        text,
+        readers,
+        until,
+        sources,
+        replaces,
+        duplicate,
+        ..
+    } = result
+    else {
+        return None;
+    };
+    if text.is_none() && !matches!(change, Change::Unshare { .. }) {
+        return None;
+    }
+    Some(json!({
+        "status":"share_review", "space":space, "text":text,
+        "readers":readers.iter().map(reader).collect::<Vec<_>>(),
+        "until":until.map(|time| time.to_string()), "sources":sources,
+        "replaces":replaces, "duplicate":duplicate,
+    }))
+}
+
 /// The time that remains for one answer.
 fn lease(session: &Session, reply: &Reply, expires: Timestamp, start: Instant) -> Result<Duration> {
     let until = grant_deadline(start, reply.checked_at, expires)?
@@ -499,7 +663,8 @@ fn offer(session: &Session, home: &Path, confirm: &Confirm) -> Result<()> {
         .map_err(|()| Failure::Review)
 }
 
-/// The kind of the change and its field only, never a value.
+/// The kind of the change and its field only, never a value, a text or the
+/// name of a shared space.
 fn summary(instance: &str, confirm: &Confirm) -> String {
     let change = match &confirm.change {
         Change::Configure { slot, .. } => {
@@ -513,11 +678,13 @@ fn summary(instance: &str, confirm: &Confirm) -> String {
         Change::Conversation { remember: true, .. } => {
             "Gespräch wieder für Lernen und Gedächtnis zulassen".into()
         }
+        Change::Share { .. } => "Lernen: Lehre teilen".into(),
         // These need no code and are never offered to the device.
         Change::SetManual { .. }
         | Change::Pause {}
         | Change::Pin { .. }
         | Change::Forget { .. }
+        | Change::Unshare { .. }
         | Change::Conversation {
             remember: false, ..
         } => "Lernen: weniger zulassen".into(),
@@ -534,14 +701,31 @@ fn field_name(field: Field) -> &'static str {
     }
 }
 
+/// An older host refuses these two like a wrong request. The page must neither
+/// show that as an empty list nor claim a cause.
+fn unavailable(call: &Call) -> &'static str {
+    match call {
+        Call::Notes { .. } => "notes_unavailable",
+        Call::Sharing { .. } => "sharing_unavailable",
+        Call::Status { .. } | Call::Activity { .. } | Call::Preview { .. } | Call::Apply { .. } => {
+            "unavailable"
+        }
+    }
+}
+
 /// A missing function must neither end the login nor close the conversation,
 /// and a change without an answer may have taken effect. The host refuses a
 /// further step when its state has changed.
-fn failed(writes: bool, continues: bool, reason: Failure) -> Result<&'static str> {
+fn failed(
+    writes: bool,
+    continues: bool,
+    missing: &'static str,
+    reason: Failure,
+) -> Result<&'static str> {
     match reason {
         _ if writes => Ok("uncertain"),
         Failure::Denied if continues => Ok("conflict"),
-        Failure::Denied | Failure::Unsupported | Failure::Invalid => Ok("unavailable"),
+        Failure::Denied | Failure::Unsupported | Failure::Invalid => Ok(missing),
         _ => Err(reason),
     }
 }
@@ -576,6 +760,14 @@ mod tests {
         })
     }
 
+    fn share() -> Value {
+        json!({"kind":"share", "note":"a1".repeat(32), "space":"team", "text":"Check it first"})
+    }
+
+    fn unshare() -> Value {
+        json!({"kind":"unshare", "space":"team", "fact":"lesson-1", "revision":2})
+    }
+
     /// Every kind of change, and whether it needs a code.
     fn changes() -> Vec<(Value, bool)> {
         vec![
@@ -584,10 +776,12 @@ mod tests {
             (json!({"kind":"set_manual","slot":style()}), false),
             (json!({"kind":"forget","slot":style()}), false),
             (json!({"kind":"conversation","remember":false}), false),
+            (unshare(), false),
             (json!({"kind":"resume"}), true),
             (json!({"kind":"unpin","field":"interests"}), true),
             (correct(), true),
             (configure(), true),
+            (share(), true),
             (json!({"kind":"conversation","remember":true}), true),
         ]
     }
@@ -623,6 +817,10 @@ mod tests {
             json!({"op":"activity"}),
             json!({"op":"activity","from":null}),
             json!({"op":"activity","from":{"offset":32,"expected":"7"}}),
+            json!({"op":"notes"}),
+            json!({"op":"notes","from":{"offset":16,"expected":"7"}}),
+            json!({"op":"sharing"}),
+            json!({"op":"sharing","from":16}),
         ];
         for (change, _) in changes() {
             known.push(json!({"op":"preview","expected":"0","change":change}));
@@ -639,6 +837,9 @@ mod tests {
             json!({"op":"configure"}),
             json!({"op":"activity","from":{"offset":32}}),
             json!({"op":"activity","from":{"offset":32,"expected":7}}),
+            json!({"op":"notes","from":{"offset":16}}),
+            json!({"op":"sharing","from":-1}),
+            json!({"op":"sharing","from":{"offset":16,"expected":"7"}}),
             json!({"op":"preview","expected":3,"change":{"kind":"pause"}}),
             json!({"op":"preview","expected":"3","change":{"kind":"pause","slot":style()}}),
             json!({"op":"preview","expected":"3","change":{"kind":"reset"}}),
@@ -664,7 +865,13 @@ mod tests {
                 assert!(!(SLOT.needs_device)(&other), "{other}");
             }
         }
-        for other in [json!({"op":"show"}), json!({"op":"activity"}), Value::Null] {
+        for other in [
+            json!({"op":"show"}),
+            json!({"op":"activity"}),
+            json!({"op":"notes"}),
+            json!({"op":"sharing"}),
+            Value::Null,
+        ] {
             assert!(!(SLOT.needs_device)(&other));
         }
     }
@@ -801,6 +1008,8 @@ mod tests {
             let text = summary("mira-1", &confirm);
             assert!(text.contains("mira-1") && text.ends_with(&confirm.handle));
             assert!(!text.contains("formal") && !text.contains("förmlich"));
+            // Neither the shared text nor the space or the copy.
+            assert!(!text.contains("Check") && !text.contains("team") && !text.contains("lesson"));
             assert_eq!(needed, !text.contains("weniger zulassen"), "{text}");
         }
         Ok(())
@@ -815,19 +1024,96 @@ mod tests {
             Failure::Invalid,
             Failure::Busy,
         ] {
-            assert!(matches!(failed(true, false, reason), Ok("uncertain")));
+            assert!(matches!(
+                failed(true, false, "unavailable", reason),
+                Ok("uncertain")
+            ));
         }
         assert!(matches!(
-            failed(false, true, Failure::Denied),
+            failed(false, true, "unavailable", Failure::Denied),
             Ok("conflict")
         ));
         for reason in [Failure::Denied, Failure::Unsupported, Failure::Invalid] {
-            assert!(matches!(failed(false, false, reason), Ok("unavailable")));
+            assert!(matches!(
+                failed(false, false, "unavailable", reason),
+                Ok("unavailable")
+            ));
         }
         assert!(matches!(
-            failed(false, false, Failure::Offline),
+            failed(false, false, "unavailable", Failure::Offline),
             Err(Failure::Offline)
         ));
+    }
+
+    #[test]
+    fn an_unreadable_sharing_state_is_not_an_empty_one() {
+        let sharing = unavailable(&Call::Sharing { offset: 0 });
+        let notes = unavailable(&Call::Notes {
+            offset: 0,
+            expected: None,
+        });
+        assert_eq!(sharing, "sharing_unavailable");
+        assert_eq!(notes, "notes_unavailable");
+        // This is how an older host answers.
+        assert!(matches!(
+            failed(false, false, sharing, Failure::Invalid),
+            Ok("sharing_unavailable")
+        ));
+        assert_eq!(unavailable(&Call::Status { thread: None }), "unavailable");
+    }
+
+    #[test]
+    fn a_repeated_share_is_the_identical_request() -> TestResult {
+        for change in [share(), unshare()] {
+            let first: Confirm = serde_json::from_value(confirm(change.clone()))?;
+            let second: Confirm = serde_json::from_value(serde_json::to_value(&first)?)?;
+            let calls = [first.call(), second.call()]
+                .map(|call| call.map(|call| serde_json::to_value(&call).ok()));
+            let [Ok(Some(one)), Ok(Some(two))] = calls else {
+                return Err("call".into());
+            };
+            assert_eq!(one, two);
+            assert_eq!(one["change"], change);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_share_review_has_the_text_and_every_reader() -> TestResult {
+        let review = |text: Value| -> serde_json::Result<Outcome> {
+            let mut review = json!({
+                "kind":"share_review", "review":"cd".repeat(32), "review_until":UNTIL,
+                "space":"team", "sources":["verified_work"], "replaces":false,
+                "duplicate":false, "readers":[
+                    {"instance":"assistant-2", "state":"active", "provider":"local",
+                     "model":"small"},
+                    {"instance":"assistant-3", "state":"unavailable"},
+                ],
+            });
+            if !text.is_null() {
+                review["text"] = text;
+            }
+            serde_json::from_value(review)
+        };
+        let (share, unshare) = (
+            serde_json::from_value(share())?,
+            serde_json::from_value(unshare())?,
+        );
+        let shown = share_review(&review(json!("Check it first"))?, &share).ok_or("review")?;
+        assert_eq!(shown["text"], json!("Check it first"));
+        assert_eq!(shown["space"], json!("team"));
+        assert_eq!(
+            shown["readers"],
+            json!([
+                {"instance":"assistant-2", "state":"active", "provider":"local", "model":"small"},
+                {"instance":"assistant-3", "state":"unavailable", "provider":null, "model":null},
+            ])
+        );
+        assert_eq!(shown.get("until"), Some(&Value::Null));
+        assert!(share_review(&review(Value::Null)?, &share).is_none());
+        let back = share_review(&review(Value::Null)?, &unshare).ok_or("withdrawal")?;
+        assert_eq!(back.get("text"), Some(&Value::Null));
+        Ok(())
     }
 
     #[test]
@@ -862,6 +1148,19 @@ mod tests {
             assert_eq!(row.get(member), Some(&Value::Null), "{member}");
         }
         assert_eq!(row["evidence"].get("observed_at"), Some(&Value::Null));
+        let row = note(&serde_json::from_value(json!({
+            "id":"a1".repeat(32), "field":"lessons_learned", "text":"Check it first",
+            "reason":"Two plans had gaps", "sources":["owner_entry"], "assertion":"stated",
+            "scope":"instance", "expired":false, "sensitivity":"normal", "for_model":false,
+            "state":"active", "shareable":true,
+        }))?);
+        for member in ["project", "confidence", "observed_at", "valid_until"] {
+            assert_eq!(row.get(member), Some(&Value::Null), "{member}");
+        }
+        let row = copy(&serde_json::from_value(json!({
+            "space":"team", "fact":"lesson-1", "revision":2, "updated":UNTIL, "state":"current",
+        }))?);
+        assert_eq!(row.get("text"), Some(&Value::Null));
         Ok(())
     }
 }

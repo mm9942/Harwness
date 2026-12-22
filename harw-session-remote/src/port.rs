@@ -25,6 +25,15 @@ use harw_protocol::methods::{
     METHOD_ARCHIVE_CHECKPOINT_DESCRIBE, METHOD_ARCHIVE_CHECKPOINT_ISSUE,
     METHOD_ARCHIVE_CHECKPOINT_PAGE, METHOD_ARCHIVE_CHECKPOINT_PREVIOUS, METHOD_FORK_INCLUSIVE,
 };
+use harw_protocol::methods::{
+    METHOD_PROJECT_CREATE, METHOD_PROJECT_MEMORY_DELETE, METHOD_PROJECT_MEMORY_GET,
+    METHOD_PROJECT_MEMORY_RELINK, METHOD_PROJECT_MEMORY_SOURCES, METHOD_PROJECT_MEMORY_UPDATE,
+};
+use harw_protocol::project_memory::{
+    self, ProjectCreateParams, ProjectCreateResult, ProjectMemoryChange, ProjectMemoryDeleteParams,
+    ProjectMemoryRelinkParams, ProjectMemorySourcesResult, ProjectMemoryTarget,
+    ProjectMemoryUpdateParams, ProjectMemoryView,
+};
 use harw_protocol::session_wire::{
     AgentSelectParams, AgentStopParams, AgentsListParams, AgentsListResult, JobDetail,
     JobTargetParams, JobsListParams, JobsListResult,
@@ -141,6 +150,61 @@ impl RemotePort {
             Err(harw_protocol::PortError::Denied(
                 "archive checkpoint feature was not granted".into(),
             ))
+        }
+    }
+
+    fn require_project_memory(&self) -> Result<(), harw_protocol::PortError> {
+        if project_memory::negotiated(self.connection.hello_ack()) {
+            Ok(())
+        } else {
+            Err(harw_protocol::PortError::Denied(
+                "project memory not negotiated".into(),
+            ))
+        }
+    }
+
+    /// One read on this connection: a separate query visit is never granted
+    /// the feature. The error text never quotes the answer.
+    async fn read_project_memory<R: serde::de::DeserializeOwned>(
+        &self,
+        method: &'static str,
+        target: &ProjectMemoryTarget,
+    ) -> Result<R, harw_protocol::PortError> {
+        let result: serde_json::Value = self.connection.call(method, target, Effect::None).await?;
+        serde_json::from_value(result).map_err(|_| {
+            harw_protocol::PortError::Protocol("invalid project memory response".into())
+        })
+    }
+
+    /// Sends one owner change once. Whatever leaves its outcome open is
+    /// `unknown`; an error means that nothing was sent or that the host
+    /// refused.
+    async fn change_project_memory<P, R>(
+        &self,
+        method: &'static str,
+        params: &P,
+        unknown: R,
+        check: impl FnOnce(&R) -> Result<(), harw_protocol::PortError> + Send,
+    ) -> Result<R, harw_protocol::PortError>
+    where
+        P: serde::Serialize + Sync,
+        R: serde::de::DeserializeOwned + Send,
+    {
+        // Already dead: nothing is sent, so the outcome is not in doubt.
+        self.connection.require_live()?;
+        let result: Result<serde_json::Value, _> =
+            self.connection.call(method, params, Effect::None).await;
+        match result {
+            Ok(value) => Ok(serde_json::from_value(value)
+                .ok()
+                .filter(|reply| check(reply).is_ok())
+                .unwrap_or(unknown)),
+            // A lost reply, a retired route or an internal host error.
+            Err(harw_protocol::PortError::Transport(_)) => Ok(unknown),
+            Err(harw_protocol::PortError::Revoked) if self.connection.require_live().is_err() => {
+                Ok(unknown)
+            }
+            Err(error) => Err(error),
         }
     }
 
@@ -524,6 +588,107 @@ impl SessionPort for RemotePort {
                         harw_protocol::PortError::Protocol("invalid device access reply".into())
                     }
                 })
+        })
+    }
+
+    fn project_create(&self, params: ProjectCreateParams) -> PortFuture<'_, ProjectCreateResult> {
+        Box::pin(async move {
+            self.require_project_memory()?;
+            params.validate()?;
+            self.change_project_memory(
+                METHOD_PROJECT_CREATE,
+                &params,
+                ProjectCreateResult::Unknown,
+                |reply: &ProjectCreateResult| reply.validate_for(&params),
+            )
+            .await
+        })
+    }
+
+    fn project_memory(&self, params: ProjectMemoryTarget) -> PortFuture<'_, ProjectMemoryView> {
+        Box::pin(async move {
+            self.require_project_memory()?;
+            params.validate()?;
+            let view: ProjectMemoryView = self
+                .read_project_memory(METHOD_PROJECT_MEMORY_GET, &params)
+                .await?;
+            view.validate_for(&params)?;
+            Ok(view)
+        })
+    }
+
+    fn project_memory_update(
+        &self,
+        params: ProjectMemoryUpdateParams,
+    ) -> PortFuture<'_, ProjectMemoryChange> {
+        Box::pin(async move {
+            self.require_project_memory()?;
+            params.validate()?;
+            self.change_project_memory(
+                METHOD_PROJECT_MEMORY_UPDATE,
+                &params,
+                ProjectMemoryChange::Unknown,
+                |reply: &ProjectMemoryChange| {
+                    reply.validate_for(&params.target, Some(params.expected_revision))
+                },
+            )
+            .await
+        })
+    }
+
+    fn project_memory_sources(
+        &self,
+        params: ProjectMemoryTarget,
+    ) -> PortFuture<'_, ProjectMemorySourcesResult> {
+        Box::pin(async move {
+            self.require_project_memory()?;
+            params.validate()?;
+            let reply: ProjectMemorySourcesResult = self
+                .read_project_memory(METHOD_PROJECT_MEMORY_SOURCES, &params)
+                .await?;
+            reply.validate()?;
+            Ok(reply)
+        })
+    }
+
+    fn project_memory_relink(
+        &self,
+        params: ProjectMemoryRelinkParams,
+    ) -> PortFuture<'_, ProjectMemoryChange> {
+        Box::pin(async move {
+            self.require_project_memory()?;
+            params.validate()?;
+            let target = ProjectMemoryTarget {
+                project_key: params.project_key.clone(),
+                instance_id: None,
+            };
+            // A separate folder answers with the revision of another project.
+            self.change_project_memory(
+                METHOD_PROJECT_MEMORY_RELINK,
+                &params,
+                ProjectMemoryChange::Unknown,
+                |reply: &ProjectMemoryChange| reply.validate_for(&target, None),
+            )
+            .await
+        })
+    }
+
+    fn project_memory_delete(
+        &self,
+        params: ProjectMemoryDeleteParams,
+    ) -> PortFuture<'_, ProjectMemoryChange> {
+        Box::pin(async move {
+            self.require_project_memory()?;
+            params.validate()?;
+            self.change_project_memory(
+                METHOD_PROJECT_MEMORY_DELETE,
+                &params,
+                ProjectMemoryChange::Unknown,
+                |reply: &ProjectMemoryChange| {
+                    reply.validate_for(&params.target, Some(params.expected_revision))
+                },
+            )
+            .await
         })
     }
 
@@ -1620,12 +1785,19 @@ mod tests {
     use harw_protocol::dod;
     use harw_protocol::methods::{
         METHOD_CATALOG_GET, METHOD_COMMAND_RUN, METHOD_COMMANDS_LIST, METHOD_CONFIG_GET,
-        METHOD_CONFIG_RESET, METHOD_CONFIG_SET, METHOD_DOD_SNAPSHOT, METHOD_SECRET_PUT,
+        METHOD_CONFIG_RESET, METHOD_CONFIG_SET, METHOD_DOD_SNAPSHOT, METHOD_PROJECT_CREATE,
+        METHOD_PROJECT_MEMORY_DELETE, METHOD_PROJECT_MEMORY_GET, METHOD_PROJECT_MEMORY_RELINK,
+        METHOD_PROJECT_MEMORY_SOURCES, METHOD_PROJECT_MEMORY_UPDATE, METHOD_SECRET_PUT,
         METHOD_STEPUP_CANCEL, METHOD_STEPUP_CONFIRM,
+    };
+    use harw_protocol::project_memory::{
+        PartId, ProjectCreateParams, ProjectCreateResult, ProjectFolderDecision, ProjectId,
+        ProjectMemoryChange, ProjectMemoryChoice, ProjectMemoryDeleteParams,
+        ProjectMemoryRelinkParams, ProjectMemoryTarget, ProjectMemoryUpdateParams,
     };
     use harw_protocol::session_wire::{HelloAck, SESSION_WIRE_MINOR, error_codes, features};
     use harw_protocol::{ClientCaps, PortError, SessionPort};
-    use harw_session_ws::codec::{Inbound, decode, encode_response, ok_response};
+    use harw_session_ws::codec::{Inbound, decode, encode_response, error_response, ok_response};
     use harw_session_ws::{Role, WebSocketStream, WsLimits};
     use harw_types::ContentDigest;
 
@@ -1638,6 +1810,13 @@ mod tests {
 
     /// A port whose host granted `granted`, and the raw server side of it.
     async fn device_access_port(granted: &[&str]) -> Result<(RemotePort, Server), TestError> {
+        port_granting(granted, ClientCaps::OBSERVE).await
+    }
+
+    async fn port_granting(
+        granted: &[&str],
+        caps: ClientCaps,
+    ) -> Result<(RemotePort, Server), TestError> {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let mut server = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
         let ws = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
@@ -1659,7 +1838,7 @@ mod tests {
                 wire_minor: SESSION_WIRE_MINOR,
                 features,
                 host_epoch: 1,
-                granted: ClientCaps::OBSERVE,
+                granted: caps,
             };
             let response = ok_response(
                 hello.id,
@@ -1678,8 +1857,17 @@ mod tests {
     /// Count the requests of one connection. Answer each with `reply`, or
     /// close the connection when there is none.
     async fn count_requests(
-        mut server: Server,
+        server: Server,
         reply: Option<serde_json::Value>,
+    ) -> Result<usize, &'static str> {
+        count_calls(server, device_access::METHOD, reply.map(Ok)).await
+    }
+
+    /// Like [`count_requests`] for `method`; an `Err` answers with that code.
+    async fn count_calls(
+        mut server: Server,
+        method: &'static str,
+        reply: Option<Result<serde_json::Value, i32>>,
     ) -> Result<usize, &'static str> {
         let mut requests = 0;
         while let Some(Ok(message)) = server.next().await {
@@ -1692,11 +1880,14 @@ mod tests {
             else {
                 return Err("expected a request");
             };
-            if request.method != device_access::METHOD {
+            if request.method != method {
                 return Err("unexpected method");
             }
             if let Some(reply) = &reply {
-                let response = ok_response(request.id, reply.clone());
+                let response = match reply {
+                    Ok(value) => ok_response(request.id, value.clone()),
+                    Err(code) => error_response(request.id, *code, "refused"),
+                };
                 server
                     .send(encode_response(&response).map_err(|_| "encode response")?)
                     .await
@@ -1867,6 +2058,287 @@ mod tests {
             seen,
             [serde_json::json!({"include_origin": true, "history": {}})]
         );
+        Ok(())
+    }
+
+    /// The four changes; the reads are checked on their own.
+    const CHANGES: [&str; 4] = [
+        METHOD_PROJECT_CREATE,
+        METHOD_PROJECT_MEMORY_UPDATE,
+        METHOD_PROJECT_MEMORY_RELINK,
+        METHOD_PROJECT_MEMORY_DELETE,
+    ];
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Outcome {
+        Done,
+        Confirm,
+        Unknown,
+        Other,
+    }
+
+    fn notes() -> ProjectMemoryTarget {
+        ProjectMemoryTarget {
+            project_key: "notes".into(),
+            instance_id: None,
+        }
+    }
+
+    fn notes_id() -> Result<ProjectId, PortError> {
+        ProjectId::parse(&"a1".repeat(16))
+    }
+
+    fn update_notes() -> Result<ProjectMemoryUpdateParams, PortError> {
+        Ok(ProjectMemoryUpdateParams {
+            target: notes(),
+            project_id: Some(notes_id()?),
+            expected_revision: 3,
+            read_general: Some(true),
+            include_unknown_origin: None,
+            read_projects: None,
+            released: None,
+            sources: None,
+            confirmation: None,
+        })
+    }
+
+    /// The host's view of the project after a change from revision 3.
+    fn isolated_notes() -> serde_json::Value {
+        serde_json::json!({
+            "project_key": "notes", "label": "Notes", "project_id": "a1".repeat(16),
+            "part_id": "b2".repeat(32), "revision": 4, "state": "isolated",
+            "settings": {"read_general": true, "include_unknown_origin": false,
+                         "read_projects": false, "released": false}
+        })
+    }
+
+    /// `memory` as the successful answer to `method`.
+    fn done(method: &str, memory: &serde_json::Value) -> serde_json::Value {
+        let result = if method == METHOD_PROJECT_CREATE {
+            "created"
+        } else {
+            "applied"
+        };
+        serde_json::json!({"result": result, "memory": memory})
+    }
+
+    /// Call the change `method` once with a valid request.
+    async fn change(port: &RemotePort, method: &str) -> Result<Outcome, PortError> {
+        let change = match method {
+            METHOD_PROJECT_CREATE => {
+                let created = port
+                    .project_create(ProjectCreateParams {
+                        request_id: "r-1".into(),
+                        name: "Notes".into(),
+                        memory: ProjectMemoryChoice::Isolated,
+                        read_general: true,
+                        read_projects: false,
+                        released: false,
+                        instance_id: None,
+                        confirmation: None,
+                    })
+                    .await?;
+                return Ok(match created {
+                    ProjectCreateResult::Created { .. } => Outcome::Done,
+                    ProjectCreateResult::ConfirmationRequired { .. } => Outcome::Confirm,
+                    ProjectCreateResult::Unknown => Outcome::Unknown,
+                    ProjectCreateResult::Refused { .. } => Outcome::Other,
+                });
+            }
+            METHOD_PROJECT_MEMORY_UPDATE => port.project_memory_update(update_notes()?).await?,
+            METHOD_PROJECT_MEMORY_RELINK => {
+                port.project_memory_relink(ProjectMemoryRelinkParams {
+                    project_key: "notes".into(),
+                    project_id: notes_id()?,
+                    expected_revision: 3,
+                    decision: ProjectFolderDecision::Moved,
+                    confirmation: None,
+                })
+                .await?
+            }
+            METHOD_PROJECT_MEMORY_DELETE => {
+                port.project_memory_delete(ProjectMemoryDeleteParams {
+                    target: notes(),
+                    project_id: notes_id()?,
+                    part_id: PartId::parse(&"b2".repeat(32))?,
+                    expected_revision: 3,
+                    name: "Notes".into(),
+                    delete_chats: false,
+                    confirmation: None,
+                })
+                .await?
+            }
+            _ => return Err(PortError::NotFound),
+        };
+        Ok(match change {
+            ProjectMemoryChange::Applied { .. } => Outcome::Done,
+            ProjectMemoryChange::ConfirmationRequired { .. } => Outcome::Confirm,
+            ProjectMemoryChange::Unknown => Outcome::Unknown,
+            ProjectMemoryChange::Conflict { .. } | ProjectMemoryChange::Unavailable => {
+                Outcome::Other
+            }
+        })
+    }
+
+    /// Outcome and number of requests of one change that is answered with
+    /// `reply`.
+    async fn change_answered(
+        method: &'static str,
+        reply: Result<serde_json::Value, i32>,
+    ) -> Result<(Result<Outcome, PortError>, usize), TestError> {
+        let (port, server) =
+            port_granting(&[features::PROJECT_MEMORY_V1], ClientCaps::OPERATE).await?;
+        let peer = tokio::spawn(count_calls(server, method, Some(reply)));
+        let outcome = change(&port, method).await;
+        drop(port);
+        Ok((outcome, requests_of(peer).await?))
+    }
+
+    #[tokio::test]
+    async fn project_memory_without_the_full_grant_sends_nothing() -> Result<(), TestError> {
+        let grants: [(&[&str], ClientCaps); 2] = [
+            (&[], ClientCaps::OPERATE),
+            (&[features::PROJECT_MEMORY_V1], ClientCaps::OBSERVE),
+        ];
+        for (granted, caps) in grants {
+            let (port, server) = port_granting(granted, caps).await?;
+            let peer = tokio::spawn(count_calls(server, METHOD_PROJECT_CREATE, None));
+            let denied = Some(PortError::Denied("project memory not negotiated".into()));
+            for method in CHANGES {
+                assert_eq!(change(&port, method).await.err(), denied, "{method}");
+            }
+            assert_eq!(port.project_memory(notes()).await.err(), denied);
+            assert_eq!(port.project_memory_sources(notes()).await.err(), denied);
+            drop(port);
+            assert_eq!(requests_of(peer).await?, 0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_invalid_project_memory_request_is_not_sent() -> Result<(), TestError> {
+        let (port, server) =
+            port_granting(&[features::PROJECT_MEMORY_V1], ClientCaps::OPERATE).await?;
+        let peer = tokio::spawn(count_calls(server, METHOD_PROJECT_MEMORY_GET, None));
+        let invalid = Some(PortError::Protocol("invalid project memory request".into()));
+        let nameless = || ProjectMemoryTarget {
+            project_key: String::new(),
+            instance_id: None,
+        };
+        assert_eq!(port.project_memory(nameless()).await.err(), invalid);
+        assert_eq!(port.project_memory_sources(nameless()).await.err(), invalid);
+        let mut unchanged = update_notes()?;
+        unchanged.read_general = None;
+        assert_eq!(port.project_memory_update(unchanged).await.err(), invalid);
+        drop(port);
+        assert_eq!(requests_of(peer).await?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_project_change_is_unknown_and_never_repeated_after_a_lost_connection()
+    -> Result<(), TestError> {
+        for method in CHANGES {
+            let (port, server) =
+                port_granting(&[features::PROJECT_MEMORY_V1], ClientCaps::OPERATE).await?;
+            let peer = tokio::spawn(count_calls(server, method, None));
+            assert_eq!(change(&port, method).await?, Outcome::Unknown, "{method}");
+            // The connection is known to be dead now, so nothing is in doubt.
+            assert!(change(&port, method).await.is_err(), "{method}");
+            drop(port);
+            assert_eq!(requests_of(peer).await?, 1, "{method}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_mismatching_answer_to_a_project_change_is_unknown() -> Result<(), TestError> {
+        for method in CHANGES {
+            let good = done(method, &isolated_notes());
+            let (outcome, requests) = change_answered(method, Ok(good.clone())).await?;
+            assert_eq!((outcome?, requests), (Outcome::Done, 1), "{method}");
+
+            let mut empty = good;
+            if let Some(answer) = empty.as_object_mut() {
+                answer.remove("memory");
+            }
+            let mut foreign = isolated_notes();
+            if method == METHOD_PROJECT_CREATE {
+                // A new key is the host's choice, other settings are not.
+                foreign["settings"]["released"] = serde_json::json!(true);
+            } else {
+                foreign["project_key"] = serde_json::json!("private");
+            }
+            let mut replies = vec![empty, done(method, &foreign), serde_json::json!(null)];
+            if matches!(
+                method,
+                METHOD_PROJECT_MEMORY_UPDATE | METHOD_PROJECT_MEMORY_DELETE
+            ) {
+                let mut unchanged = isolated_notes();
+                unchanged["revision"] = serde_json::json!(3);
+                replies.push(done(method, &unchanged));
+            }
+            for reply in replies {
+                let (outcome, requests) = change_answered(method, Ok(reply)).await?;
+                assert_eq!((outcome?, requests), (Outcome::Unknown, 1), "{method}");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_a_conclusive_refusal_of_a_project_change_is_an_error() -> Result<(), TestError> {
+        for method in CHANGES {
+            let (outcome, requests) = change_answered(method, Err(error_codes::DENIED)).await?;
+            assert_eq!(outcome.err(), Some(PortError::Denied("refused".into())));
+            assert_eq!(requests, 1, "{method}");
+            let (outcome, requests) = change_answered(method, Err(error_codes::INTERNAL)).await?;
+            assert_eq!((outcome?, requests), (Outcome::Unknown, 1), "{method}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_project_change_never_confirms_itself() -> Result<(), TestError> {
+        let question = serde_json::json!({
+            "result": "confirmation_required",
+            "challenge": {"confirmation": "c3".repeat(32), "expires_at": "2026-12-22T00:00:00Z"}
+        });
+        for method in CHANGES {
+            let (outcome, requests) = change_answered(method, Ok(question.clone())).await?;
+            assert_eq!((outcome?, requests), (Outcome::Confirm, 1), "{method}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_project_memory_read_hides_the_answer() -> Result<(), TestError> {
+        let unreadable = Some(PortError::Protocol("invalid project memory response".into()));
+        let mut foreign = isolated_notes();
+        foreign["project_key"] = serde_json::json!("private");
+        let garbled = serde_json::json!({"project_key": "notes", "sources": "private"});
+        for reply in [garbled.clone(), foreign] {
+            let (port, server) =
+                port_granting(&[features::PROJECT_MEMORY_V1], ClientCaps::OPERATE).await?;
+            let peer = tokio::spawn(count_calls(
+                server,
+                METHOD_PROJECT_MEMORY_GET,
+                Some(Ok(reply)),
+            ));
+            assert_eq!(port.project_memory(notes()).await.err(), unreadable);
+            drop(port);
+            assert_eq!(requests_of(peer).await?, 1);
+        }
+        let (port, server) =
+            port_granting(&[features::PROJECT_MEMORY_V1], ClientCaps::OPERATE).await?;
+        let peer = tokio::spawn(count_calls(
+            server,
+            METHOD_PROJECT_MEMORY_SOURCES,
+            Some(Ok(garbled)),
+        ));
+        assert_eq!(port.project_memory_sources(notes()).await.err(), unreadable);
+        drop(port);
+        assert_eq!(requests_of(peer).await?, 1);
         Ok(())
     }
 

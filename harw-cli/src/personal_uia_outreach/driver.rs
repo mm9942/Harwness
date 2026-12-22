@@ -24,7 +24,7 @@ use std::{
 use harw_config::UiLanguage;
 use harw_fsutil::open_dir_at;
 use harw_local_host::build_personal_uia_composer;
-use harw_ops::proactive::{ContactCandidate, ContactDecision, ContactKind};
+use harw_ops::proactive::{ContactCandidate, ContactDecision};
 use harw_protocol::{
     dod::{ExportSource, ReadState as SourceState, Snapshot, SnapshotRequest},
     uia::{AssistantBackgroundMode, AssistantInstanceRef, AssistantNoticeKind},
@@ -51,23 +51,31 @@ use crate::{
     },
     personal_uia_provision::{STORE, open_private},
     personal_uia_recall::ProcessorRoutePolicy,
-    personal_uia_workbench::setup::{Source, identity},
+    personal_uia_workbench::{
+        Recorded,
+        setup::{Source, identity},
+        with_recorded,
+    },
     session_serve_remote::personal_uia::load_profile,
 };
 
 use super::{
     authority::{self, Evidence, SecurityWriter},
-    inbox::{ReadState, Reminder, Reminders},
+    inbox::{ReadState, Reminder, Reminders, canonical_texts},
+    kinds::{self, Grounds, Support},
     notices::{self, SecurityNotice, SecurityNotices},
     owner,
     policy::{
-        AllowedTopic, Authorization, CONVERSATION_GAP, Opening, Outbox, State, Suppression, Topic,
+        AllowedTopic, Authorization, Basis, CONVERSATION_GAP, Opening, Outbox, OutreachKind, State,
+        Suppression, Topic,
     },
     storage::{self, Transaction},
 };
 
 /// Reserved wall time of one opening.
 const OPENING_WALL_SECS: u64 = 45;
+/// Limit of one published opening, source line included.
+const MAX_MESSAGE_BYTES: usize = 1024;
 
 pub(crate) fn tick(
     home: &Path,
@@ -149,6 +157,15 @@ fn allows(policy: &EffectivePolicy, topic: &Topic) -> bool {
     policy.runs(AssistantBackgroundMode::Observe) && policy.topic(&[&topic.fact, &topic.space])
 }
 
+/// [`allows`] for every topic of one opening.
+fn covers(policy: &EffectivePolicy, topic: &Topic, basis: &Basis) -> bool {
+    allows(policy, topic) && basis.other().is_none_or(|other| allows(policy, other))
+}
+
+fn language(home: &Path) -> UiLanguage {
+    crate::onboarding::setup_language(home).unwrap_or(UiLanguage::English)
+}
+
 fn advance(
     home: &Path,
     host: &SessionHost,
@@ -166,7 +183,13 @@ fn advance(
         return consider(home, host, remote, instance, dir, &preview, policy);
     }
     let _worker = storage::exclusive(dir, ".outreach-driver.lock")?;
-    let Some((occurrence, authorized, publishing)) = select(host, instance, dir, policy)? else {
+    let Some(Selected {
+        occurrence,
+        authorized,
+        basis,
+        publishing,
+    }) = select(host, instance, dir, policy)?
+    else {
         return Ok(());
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -203,6 +226,7 @@ fn advance(
         directory: (pinned.dev(), pinned.ino()),
         occurrence,
         authorized,
+        basis,
         held_back: AtomicBool::new(false),
         admitted: AtomicBool::new(false),
     });
@@ -254,8 +278,12 @@ fn advance(
         return requeue(host, instance, dir, occurrence);
     }
     let outcome = match composed {
-        Ok(Some(text)) => attempt.publish(&prepared.horizon, &text),
-        Ok(None) => suppress(host, instance, dir, occurrence, Suppression::NoOpening),
+        Ok(Composed::Message(text)) => attempt.publish(&prepared.horizon, &text),
+        Ok(Composed::Silence) => suppress(host, instance, dir, occurrence, Suppression::NoOpening),
+        // The request was used, so nothing asks the model again.
+        Ok(Composed::Refused) => {
+            suppress(host, instance, dir, occurrence, Suppression::OutputRejected)
+        }
         Err(error) => Err(error),
     };
     if let Some(reservation) = reservation {
@@ -275,8 +303,9 @@ fn advance(
     outcome
 }
 
-/// Look for one occasion among the standing topics. This only queues it. A
-/// later wake delivers it on the same path as a single approval.
+/// Look for one occasion among the standing topics, recorded results first.
+/// This only queues it. A later wake delivers it on the same path as a single
+/// approval.
 fn consider(
     home: &Path,
     host: &SessionHost,
@@ -332,12 +361,29 @@ fn consider(
             target: &target,
             directory: (pinned.dev(), pinned.ino()),
         };
-        for row in topics.iter().filter(|row| row.device == first.device) {
-            match mount.offer(row) {
-                Ok(ContactDecision::Eligible) => return Ok(()),
-                Ok(_) | Err(HostError::Revoked | HostError::NotFound | HostError::Denied(_)) => {}
-                Err(error @ HostError::Busy(_)) => return Err(error),
-                Err(error) => failure = Some(error),
+        let rows: Vec<&AllowedTopic> = topics
+            .iter()
+            .copied()
+            .filter(|row| row.device == first.device)
+            .collect();
+        for pass in [Pass::Recorded, Pass::Chosen] {
+            if !pass.kinds().iter().any(|kind| preview.open_to(*kind)) {
+                continue;
+            }
+            for (index, row) in rows.iter().enumerate() {
+                let others = match pass {
+                    Pass::Recorded => Vec::new(),
+                    Pass::Chosen => {
+                        kinds::pairs(&preview, row, rows.get(index + 1..).unwrap_or_default())
+                    }
+                };
+                match mount.offer(pass, row, &others) {
+                    Ok(ContactDecision::Eligible) => return Ok(()),
+                    Ok(_) => {}
+                    Err(error) if gone(&error) => {}
+                    Err(error @ HostError::Busy(_)) => return Err(error),
+                    Err(error) => failure = Some(error),
+                }
             }
         }
     }
@@ -351,24 +397,82 @@ fn consider(
     failure.map_or(Ok(()), Err)
 }
 
+/// One look over the standing topics of a device.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pass {
+    /// Results which the notebook already holds.
+    Recorded,
+    /// Reasons from the topics themselves.
+    Chosen,
+}
+
+impl Pass {
+    fn kinds(self) -> &'static [OutreachKind] {
+        match self {
+            Self::Recorded => &[
+                OutreachKind::ResearchFinding,
+                OutreachKind::ReflectionSummary,
+            ],
+            Self::Chosen => &[
+                OutreachKind::FollowUp,
+                OutreachKind::Connection,
+                OutreachKind::TopicQuestion,
+                OutreachKind::Suggestion,
+            ],
+        }
+    }
+}
+
+/// A right or a source that is no longer there is no failure of the search.
+fn gone(error: &HostError) -> bool {
+    matches!(
+        error,
+        HostError::Revoked | HostError::NotFound | HostError::Denied(_)
+    )
+}
+
 /// The only entry for a contact that no single approval covers. It queues an
 /// eligible one, never sends and never raises the contact mode. The caller
 /// holds the evidence guard and the outbox lock.
 pub(super) fn propose(
     store: &mut Transaction<'_, Outbox>,
     candidate: &ContactCandidate,
+    basis: &Basis,
     evidence: &Evidence<'_>,
     horizon: &AssistantInteractionHorizon,
     now: Timestamp,
 ) -> Result<ContactDecision, HostError> {
-    let decision =
-        store
-            .data
-            .propose(candidate, &evidence.authorization, horizon.available(), now)?;
+    let decision = store.data.propose_for(
+        candidate,
+        basis,
+        &evidence.authorization,
+        horizon.available(),
+        now,
+    )?;
     if decision == ContactDecision::Eligible {
         store.save()?;
     }
     Ok(decision)
+}
+
+/// The one opening that this wake works on.
+struct Selected {
+    occurrence: ContentDigest,
+    authorized: Authorization,
+    basis: Basis,
+    /// Its publication was interrupted and is only reconciled.
+    publishing: bool,
+}
+
+impl Selected {
+    fn of(event: &Opening, publishing: bool) -> Self {
+        Self {
+            occurrence: event.occurrence,
+            authorized: event.authorization.clone(),
+            basis: event.basis.clone(),
+            publishing,
+        }
+    }
 }
 
 fn select(
@@ -376,7 +480,7 @@ fn select(
     instance: &AssistantInstanceRef,
     dir: &File,
     policy: &EffectivePolicy,
-) -> Result<Option<(ContentDigest, Authorization, bool)>, HostError> {
+) -> Result<Option<Selected>, HostError> {
     let mut store = Transaction::<Outbox>::begin(dir, &instance.key)?;
     let now = Timestamp::now();
     if store.data.recover(now) {
@@ -389,11 +493,13 @@ fn select(
         .iter()
         .find(|row| matches!(row.state, State::Publishing { .. }))
     {
-        return Ok(Some((event.occurrence, event.authorization.clone(), true)));
+        return Ok(Some(Selected::of(event, true)));
     }
     for event in &store.data.events {
-        if allows(policy, &event.authorization.topic) && store.data.permitted(event, now)? {
-            return Ok(Some((event.occurrence, event.authorization.clone(), false)));
+        if covers(policy, &event.authorization.topic, &event.basis)
+            && store.data.permitted(event, now)?
+        {
+            return Ok(Some(Selected::of(event, false)));
         }
     }
     Ok(None)
@@ -478,35 +584,103 @@ impl Mount<'_> {
         owner(record, self.target.member())
     }
 
-    fn offer(&self, row: &AllowedTopic) -> Result<ContactDecision, HostError> {
+    /// Hold the recorded results through `effect`, but open the notebook only
+    /// for a kind that rests on them.
+    fn with_records<T>(
+        &self,
+        wanted: bool,
+        (dir, catalog): (&File, &PersonalUiaCatalog),
+        record: &PersonalUiaRecord,
+        epoch: NonZeroU64,
+        effect: impl FnOnce(Vec<Recorded>) -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        if wanted {
+            with_recorded(self.home, self.target, dir, catalog, record, epoch, effect)
+        } else {
+            effect(Vec::new())
+        }
+    }
+
+    /// Queue the first eligible reason for `row`. `others` may be its second
+    /// topic. Locks are taken in the order evidence, notebook, outbox.
+    fn offer(
+        &self,
+        pass: Pass,
+        row: &AllowedTopic,
+        others: &[&AllowedTopic],
+    ) -> Result<ContactDecision, HostError> {
         self.target
             .with_current_work_directory_at_live_epoch(|dir, catalog, record, epoch| {
-                if self.require(dir, record, epoch)? != row.owner
-                    || !allows(&personal_uia_policy::current(catalog, record), &row.topic)
-                {
+                let policy = personal_uia_policy::current(catalog, record);
+                if self.require(dir, record, epoch)? != row.owner || !allows(&policy, &row.topic) {
                     return Err(HostError::Revoked);
                 }
+                let mut partners = Vec::new();
+                for other in others.iter().filter(|other| allows(&policy, &other.topic)) {
+                    match kinds::partner(self.home, self.target, dir, record, &other.topic) {
+                        Ok(partner) => partners.push(partner),
+                        Err(error) if gone(&error) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
                 authority::with_evidence(self.home, self.target, dir, record, &row.topic, |input| {
-                    let mut store = Transaction::<Outbox>::begin(dir, &self.instance.key)?;
-                    let horizon = self.host.inspect_persistent_uia_interaction(
-                        &AssistantInteractionCheck {
-                            instance: self.instance,
-                            record: self.target.record(),
-                            member: self.target.member(),
-                            grant_revision: input.authorization.send_revision,
-                            grant_expiry: input.authorization.send_expires_at,
-                            occurrence: input.authorization.occurrence()?,
-                        },
-                    )?;
-                    let now = Timestamp::now();
-                    let candidate = store.data.candidate(
-                        &input.authorization,
-                        ContactKind::PersonalConversation,
-                        now,
-                    )?;
-                    propose(&mut store, &candidate, &input, &horizon, now)
+                    let wanted = pass == Pass::Recorded;
+                    self.with_records(wanted, (dir, catalog), record, epoch, |records| {
+                        let mut store = Transaction::<Outbox>::begin(dir, &self.instance.key)?;
+                        let grounds = Grounds {
+                            store: &store.data,
+                            authorization: &input.authorization,
+                            language: language(self.home),
+                            now: Timestamp::now(),
+                        };
+                        let reasons = match pass {
+                            Pass::Recorded => grounds.recorded(&records)?,
+                            Pass::Chosen => grounds.chosen(&partners)?,
+                        };
+                        self.propose_first(&mut store, dir, record, &input, reasons)
+                    })
                 })
             })
+    }
+
+    /// The caller holds every guard of [`Self::offer`].
+    fn propose_first(
+        &self,
+        store: &mut Transaction<'_, Outbox>,
+        dir: &File,
+        record: &PersonalUiaRecord,
+        input: &Evidence<'_>,
+        reasons: Vec<(Basis, Timestamp)>,
+    ) -> Result<ContactDecision, HostError> {
+        let auth = &input.authorization;
+        // Without a reason nothing authorizes a contact.
+        let mut decision = ContactDecision::SourceNotAuthorized;
+        for (basis, until) in reasons {
+            let partner =
+                authority::partner_stands(self.home, self.target, dir, record, auth, &basis);
+            let until = match partner {
+                Ok(end) => end.map_or(until, |end| until.min(end)),
+                Err(error) if gone(&error) => continue,
+                Err(error) => return Err(error),
+            };
+            let horizon =
+                self.host
+                    .inspect_persistent_uia_interaction(&AssistantInteractionCheck {
+                        instance: self.instance,
+                        record: self.target.record(),
+                        member: self.target.member(),
+                        grant_revision: auth.send_revision,
+                        grant_expiry: auth.send_expires_at,
+                        occurrence: basis.occurrence(auth)?,
+                    })?;
+            let now = Timestamp::now();
+            let candidate = store.data.candidate_for(auth, &basis, until, now)?;
+            decision = propose(store, &candidate, &basis, input, &horizon, now)?;
+            if decision == ContactDecision::Eligible {
+                break;
+            }
+        }
+        Ok(decision)
     }
 }
 
@@ -518,6 +692,7 @@ struct Attempt {
     directory: (u64, u64),
     occurrence: ContentDigest,
     authorized: Authorization,
+    basis: Basis,
     /// The policy refused a request of this attempt.
     held_back: AtomicBool,
     /// A request was admitted, so it may have been sent.
@@ -528,6 +703,17 @@ struct Prepared {
     horizon: AssistantInteractionHorizon,
     persona: PersonalPersonaOverrides,
     text: Zeroizing<String>,
+    /// What the kind of the opening adds to its topic.
+    support: Option<Zeroizing<String>>,
+    /// Added to a finding by the host, never sent to the model.
+    source: Option<String>,
+}
+
+enum Composed {
+    Message(String),
+    Silence,
+    /// The complete answer failed the check of its kind.
+    Refused,
 }
 
 impl Attempt {
@@ -542,20 +728,23 @@ impl Attempt {
         }
     }
 
+    fn mount(&self) -> Mount<'_> {
+        Mount {
+            home: &self.home,
+            host: &self.host,
+            instance: &self.instance,
+            target: &self.target,
+            directory: self.directory,
+        }
+    }
+
     fn require_target(
         &self,
         dir: &File,
         record: &PersonalUiaRecord,
         epoch: NonZeroU64,
     ) -> Result<(), HostError> {
-        let mount = Mount {
-            home: &self.home,
-            host: &self.host,
-            instance: &self.instance,
-            target: &self.target,
-            directory: self.directory,
-        };
-        if mount.require(dir, record, epoch)? != self.authorized.owner {
+        if self.mount().require(dir, record, epoch)? != self.authorized.owner {
             return Err(HostError::Revoked);
         }
         Ok(())
@@ -577,7 +766,7 @@ impl Attempt {
             .with_current_work_directory_at_live_epoch(|dir, catalog, record, epoch| {
                 self.require_target(dir, record, epoch)?;
                 let policy = personal_uia_policy::current(catalog, record);
-                if !allows(&policy, &self.authorized.topic) {
+                if !covers(&policy, &self.authorized.topic, &self.basis) {
                     return Ok(Decision::Waiting(Refusal::Scope));
                 }
                 Budget::of(remote, dir, catalog, record)
@@ -597,7 +786,7 @@ impl Attempt {
         self.target
             .with_current_work_directory_at_live_epoch(|_, catalog, record, _| {
                 let policy = personal_uia_policy::current(catalog, record);
-                Ok(allows(&policy, &self.authorized.topic))
+                Ok(covers(&policy, &self.authorized.topic, &self.basis))
             })
     }
 
@@ -606,14 +795,28 @@ impl Attempt {
         self.held_back.load(Ordering::Acquire) && !self.admitted.load(Ordering::Acquire)
     }
 
+    /// Check the whole authority again, also the evidence of the kind, and
+    /// hold it through `apply`. Locks are taken in the order evidence,
+    /// notebook, outbox.
     fn guarded<T>(
         &self,
         expected: State,
-        apply: impl FnOnce(Evidence<'_>, &mut Transaction<'_, Outbox>, usize) -> Result<T, HostError>,
+        apply: impl FnOnce(
+            Evidence<'_>,
+            Support,
+            &mut Transaction<'_, Outbox>,
+            usize,
+        ) -> Result<T, HostError>,
     ) -> Result<T, HostError> {
         self.target
-            .with_current_work_directory_at_live_epoch(|dir, _, record, epoch| {
+            .with_current_work_directory_at_live_epoch(|dir, catalog, record, epoch| {
                 self.require_target(dir, record, epoch)?;
+                // This takes the send grant itself, so it cannot run below.
+                let partner = self
+                    .basis
+                    .other()
+                    .map(|topic| kinds::partner(&self.home, &self.target, dir, record, topic))
+                    .transpose()?;
                 authority::with_evidence(
                     &self.home,
                     &self.target,
@@ -624,16 +827,48 @@ impl Attempt {
                         if input.authorization != self.authorized {
                             return Err(HostError::Revoked);
                         }
-                        let mut store = Transaction::<Outbox>::begin(dir, &self.instance.key)?;
-                        let index = store.data.index(self.occurrence)?;
-                        let event = &store.data.events[index];
-                        if event.authorization != self.authorized
-                            || event.state != expected
-                            || !store.data.permitted(event, Timestamp::now())?
-                        {
-                            return Err(HostError::Revoked);
-                        }
-                        apply(input, &mut store, index)
+                        authority::partner_stands(
+                            &self.home,
+                            &self.target,
+                            dir,
+                            record,
+                            &self.authorized,
+                            &self.basis,
+                        )?;
+                        let wanted = Pass::Recorded.kinds().contains(&self.basis.kind());
+                        let mount = self.mount();
+                        mount.with_records(wanted, (dir, catalog), record, epoch, |records| {
+                            let mut store = Transaction::<Outbox>::begin(dir, &self.instance.key)?;
+                            let index = store.data.index(self.occurrence)?;
+                            let event = &store.data.events[index];
+                            let now = Timestamp::now();
+                            if event.authorization != self.authorized
+                                || event.basis != self.basis
+                                // A finding always names its stored result.
+                                || event.kind() != self.basis.kind()
+                                || event.state != expected
+                                || !store.data.permitted(event, now)?
+                            {
+                                return Err(HostError::Revoked);
+                            }
+                            let grounds = Grounds {
+                                store: &store.data,
+                                authorization: &self.authorized,
+                                language: language(&self.home),
+                                now,
+                            };
+                            let mut support =
+                                grounds.support(&self.basis, partner.as_ref(), &records)?;
+                            // Only the request needs the earlier message itself.
+                            if expected == State::Queued
+                                && let Some(receipt) = support.earlier.take()
+                            {
+                                let instance = self.target.instance_dir();
+                                let texts = canonical_texts(&instance, dir, record, &[&receipt])?;
+                                support.text = texts.into_iter().next().map(Zeroizing::new);
+                            }
+                            apply(input, support, &mut store, index)
+                        })
                     },
                 )
             })
@@ -646,7 +881,7 @@ impl Attempt {
     }
 
     fn prepare(&self) -> Result<Option<Prepared>, HostError> {
-        self.guarded(State::Queued, |input, store, index| {
+        self.guarded(State::Queued, |input, support, store, index| {
             let horizon = self
                 .host
                 .inspect_persistent_uia_interaction(&self.check())?;
@@ -694,6 +929,8 @@ impl Attempt {
                 horizon,
                 persona: input.persona.clone(),
                 text: Zeroizing::new(input.text.to_owned()),
+                support: support.text,
+                source: support.source,
             }))
         })
     }
@@ -707,7 +944,7 @@ impl Attempt {
             }
             Err(_) => return false,
         }
-        let checked = self.guarded(self.composing(), |_, store, index| {
+        let checked = self.guarded(self.composing(), |_, _, store, index| {
             let current = self
                 .host
                 .inspect_persistent_uia_interaction(&self.check())?;
@@ -726,7 +963,7 @@ impl Attempt {
         checked.is_ok()
     }
 
-    async fn compose(self: &Arc<Self>, prepared: &Prepared) -> Result<Option<String>, HostError> {
+    async fn compose(self: &Arc<Self>, prepared: &Prepared) -> Result<Composed, HostError> {
         let record = self.target.record();
         let route = record.model_route.as_ref().ok_or(HostError::Revoked)?;
         let profile = harw_home::profile_dir(&self.home, self.target.profile_name())
@@ -751,23 +988,37 @@ impl Attempt {
         let attempt = Arc::clone(self);
         let horizon = prepared.horizon.clone();
         let check = Arc::new(move || attempt.still_current(&horizon));
-        composer
+        let sources: Vec<&str> = [Some(&prepared.text), prepared.support.as_ref()]
+            .into_iter()
+            .flatten()
+            .map(|text| text.as_str())
+            .collect();
+        let kind = self.basis.kind();
+        let opening = composer
             .compose_personal_interaction(
                 &self.authorized.processor,
                 &prepared.persona,
                 self.authorized.persona_digest,
-                &prepared.text,
+                kind.wire(),
+                &sources,
                 check,
             )
             .await
-            .map_err(|_| HostError::Revoked)
+            .map_err(|_| HostError::Revoked)?;
+        if opening.refused {
+            return Ok(Composed::Refused);
+        }
+        Ok(match opening.text {
+            Some(text) => complete(kind, text, prepared.source.as_deref()),
+            None => Composed::Silence,
+        })
     }
 
     fn publish(&self, expected: &AssistantInteractionHorizon, text: &str) -> Result<(), HostError> {
         if !self.allowed()? {
             return Err(HostError::Revoked);
         }
-        self.guarded(self.composing(), |_, store, index| {
+        self.guarded(self.composing(), |_, _, store, index| {
             // The policy decides again after the model call, directly before
             // the durable intent. An answer or another opening ends it here.
             let current = self
@@ -822,6 +1073,18 @@ impl Attempt {
                         store.save()
                     })
             })
+    }
+}
+
+/// Add the source of a finding to its text. One without its source, or one
+/// that is too long with it, is never sent.
+fn complete(kind: OutreachKind, text: String, source: Option<&str>) -> Composed {
+    if kind != OutreachKind::ResearchFinding {
+        return Composed::Message(text);
+    }
+    match source.map(|source| format!("{text} {source}")) {
+        Some(whole) if whole.len() <= MAX_MESSAGE_BYTES => Composed::Message(whole),
+        _ => Composed::Refused,
     }
 }
 
@@ -1239,6 +1502,52 @@ mod tests {
             stored: None,
         };
         assert!(!allows(&unreadable, &topic));
+    }
+
+    #[test]
+    fn the_policy_must_allow_both_topics_of_a_connection() {
+        let topic = |fact: &str| Topic {
+            space: "ideas".into(),
+            fact: fact.into(),
+        };
+        let mut policy = PersonalUiaPolicy {
+            revision: 1,
+            ..PersonalUiaPolicy::default()
+        };
+        policy.settings.topics = Some(vec!["garden".into()]);
+        let policy = EffectivePolicy {
+            status: AssistantPolicyStatus::Stored,
+            stored: Some(policy),
+        };
+        let pair = |fact| Basis::Connection {
+            other: topic(fact),
+            fact_revision: 1,
+            fact_digest: ContentDigest::of(b"fact"),
+            fact_grant_revision: NonZeroU64::MIN,
+        };
+        assert!(covers(&policy, &topic("garden"), &Basis::default()));
+        assert!(!covers(&policy, &topic("garden"), &pair("travel")));
+        assert!(!covers(&policy, &topic("travel"), &pair("garden")));
+    }
+
+    #[test]
+    fn a_finding_is_only_complete_with_its_source_in_one_line() {
+        let finding = OutreachKind::ResearchFinding;
+        let text = || "The source changed.".to_owned();
+        assert!(matches!(
+            complete(finding, text(), Some("Source: docs.example.org.")),
+            Composed::Message(whole) if whole == "The source changed. Source: docs.example.org."
+        ));
+        assert!(matches!(complete(finding, text(), None), Composed::Refused));
+        let long = "x".repeat(MAX_MESSAGE_BYTES);
+        assert!(matches!(
+            complete(finding, text(), Some(&long)),
+            Composed::Refused
+        ));
+        assert!(matches!(
+            complete(OutreachKind::Suggestion, text(), None),
+            Composed::Message(whole) if whole == text()
+        ));
     }
 
     #[test]

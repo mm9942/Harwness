@@ -13,9 +13,7 @@ use std::{
 
 use harw_node_listener::{DeviceRecord, DeviceRegistry};
 use harw_protocol::{
-    device_access::{
-        Approval, AssistantAccess, Choice, Enrollment, Kind, Reply, Row, State, Term,
-    },
+    device_access::{Approval, AssistantAccess, Choice, Enrollment, Kind, Reply, Row, State, Term},
     uia::{AssistantCapability, AssistantInstanceId},
 };
 use harw_types::PermissionTier;
@@ -157,10 +155,7 @@ fn refused(words: Words, error: CodeError) -> String {
 // ── The questions and the writes ────────────────────────────────────────
 
 fn cancelled(words: Words) -> String {
-    words.text(
-        "device_access.cancelled",
-        "Cancelled. Nothing was changed.",
-    )
+    words.text("device_access.cancelled", "Cancelled. Nothing was changed.")
 }
 
 fn question(words: Words, text: String, details: Vec<String>) -> Question {
@@ -265,12 +260,16 @@ pub(super) fn add(gate: &Gate<'_>, enrollment: &Enrollment) -> Result<String, St
     let access = if settled.row.state == State::Applied {
         grant_assistant(gate, &settled.row, &assistant, term)?
     } else {
-        words.text(
-            "device_access.add_assistant_open",
-            "The device has no access to an assistant yet. It can ask for it itself once it is added.",
-        )
+        assistant_open(words)
     };
     Ok(format!("{done}\n{access}"))
+}
+
+fn assistant_open(words: Words) -> String {
+    words.text(
+        "device_access.add_assistant_open",
+        "The device has no access to an assistant yet. It can ask for it itself once it is added.",
+    )
 }
 
 /// A device that was not added is an error; one that waits is not.
@@ -494,6 +493,8 @@ fn grant_assistant(
     };
     let row = match ask_for(gate, joined, &access) {
         Ok(row) => row,
+        // The chosen assistant does not fit this device. Nobody typed an ID.
+        Err(Trouble::Missing) => return Ok(assistant_open(words)),
         Err(trouble) => return Ok(gate.explain(trouble, &name)),
     };
     let choice = gate.approvals(&row).map(|approvals| {
@@ -588,8 +589,7 @@ fn add_owner(
             return Err(stopped(settled.note));
         }
     }
-    if !as_owner
-        || super::set_tier(gate.dir, device.as_str(), PermissionTier::Owner, true).is_err()
+    if !as_owner || super::set_tier(gate.dir, device.as_str(), PermissionTier::Owner, true).is_err()
     {
         return Err(format!(
             "{}\n{}",

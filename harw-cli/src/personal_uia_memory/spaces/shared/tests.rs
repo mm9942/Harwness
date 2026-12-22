@@ -421,3 +421,175 @@ fn the_acting_assistant_and_every_listed_state_follow_the_catalog() -> TestResul
     assert!(state.shared_revision(&read)?.is_none());
     Ok(())
 }
+
+const LESSON: &str = "The owner prefers short answers in the morning.";
+
+/// The filled space, the owner's device and a right of the second assistant to
+/// store lessons.
+fn taught() -> TestResult<Rig> {
+    let rig = filled()?;
+    let fixture = rig.f.context(false);
+    harw_node_listener::DeviceRegistry::new(&remote_state_dir(fixture.home)?).enroll(
+        &harw_node_listener::DeviceRecord {
+            node_id: fixture.member.node.clone(),
+            device: fixture.member.device.clone(),
+            tenant: fixture.member.tenant.clone(),
+            tier: harw_types::PermissionTier::Owner,
+            revoked: false,
+            label: "fixture".into(),
+            approve_optin: true,
+        },
+    )?;
+    rig.change(&rig.first, "lessons", permit(lessons(&rig), None), None)?;
+    Ok(rig)
+}
+
+fn lessons(rig: &Rig) -> Access {
+    Access {
+        purpose: InstancePurpose::Lessons,
+        ..access(&rig.second, InstanceRight::Write)
+    }
+}
+
+fn author<'a>(rig: &'a Rig, catalog: &'a PersonalUiaRecord) -> SharedAuthor<'a> {
+    let fixture = rig.f.context(false);
+    SharedAuthor {
+        home: fixture.home,
+        catalog,
+        member: fixture.member,
+    }
+}
+
+fn change(id: &str, text: &str) -> SharedChange {
+    SharedChange {
+        id: ContentDigest::of(id.as_bytes()),
+        content: ContentDigest::of(text.as_bytes()),
+    }
+}
+
+fn share(rig: &Rig, id: &str, expected_revision: u64, text: &str) -> Result<u64, HostError> {
+    let record = SharedRecord {
+        fact: "mornings",
+        expected_revision,
+        text,
+        source: ContentDigest::of(b"note"),
+        change: change(id, text),
+    };
+    shared_write(&author(rig, &rig.second), "family", record, || Ok(())).map(NonZeroU64::get)
+}
+
+fn withdraw(
+    rig: &Rig,
+    catalog: &PersonalUiaRecord,
+    fact: &str,
+    expected_revision: u64,
+) -> Result<u64, HostError> {
+    let record = SharedWithdrawal {
+        fact,
+        expected_revision,
+        change: change(&format!("withdraw-{fact}-{expected_revision}"), fact),
+    };
+    shared_withdraw(&author(rig, catalog), "family", record, || Ok(())).map(NonZeroU64::get)
+}
+
+#[test]
+fn a_shared_lesson_is_written_once_and_its_change_id_names_one_content() -> TestResult {
+    let rig = taught()?;
+    let by = author(&rig, &rig.second);
+    assert!(shared_lesson_receipt(&by, &change("one", LESSON))?.is_none());
+    assert_eq!(share(&rig, "one", 0, LESSON)?, 1);
+    assert_eq!(share(&rig, "one", 0, LESSON)?, 1);
+    assert_eq!(
+        rig.state()?.spaces["family"].records["mornings"]
+            .revision
+            .get(),
+        1
+    );
+    assert_eq!(
+        shared_lesson_receipt(&by, &change("one", LESSON))?.map(NonZeroU64::get),
+        Some(1)
+    );
+    assert!(share(&rig, "one", 0, "Another text.").is_err());
+
+    // The owner withdrew the right between the review and the change.
+    let record = SharedRecord {
+        fact: "mornings",
+        expected_revision: 1,
+        text: "Another text.",
+        source: ContentDigest::of(b"note"),
+        change: change("refused", "Another text."),
+    };
+    assert!(shared_write(&by, "family", record, || Err(HostError::Revoked)).is_err());
+
+    let found = shared_lessons(&by)?;
+    assert_eq!(found.destinations.len(), 1);
+    let copy = found.copies.first().ok_or("copy")?;
+    assert_eq!((copy.fact.as_str(), copy.revision), ("mornings", 1));
+    assert_eq!(copy.text.as_ref().map(|text| text.as_str()), Some(LESSON));
+    // The record for conversations is no lesson.
+    assert_eq!(found.copies.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn an_author_takes_back_only_its_own_lessons_also_without_the_right_to_write() -> TestResult {
+    let rig = taught()?;
+    share(&rig, "one", 0, LESSON)?;
+    assert!(withdraw(&rig, &rig.first, "mornings", 1).is_err());
+    assert!(withdraw(&rig, &rig.second, "heating", 1).is_err());
+
+    let access = lessons(&rig);
+    let revision = rig.state()?.shared_revision(&access)?.ok_or("grant")?;
+    let revoke = Command::Revoke {
+        access: access.clone(),
+        expected_revision: revision.get(),
+    };
+    rig.change(&rig.first, "stop", revoke, None)?;
+    assert!(
+        shared_lessons(&author(&rig, &rig.second))?
+            .destinations
+            .is_empty()
+    );
+    assert!(share(&rig, "two", 1, "Another text.").is_err());
+    assert_eq!(withdraw(&rig, &rig.second, "mornings", 1)?, 2);
+    assert!(
+        shared_lessons(&author(&rig, &rig.second))?
+            .copies
+            .is_empty()
+    );
+
+    // Sharing again continues after the withdrawn revision.
+    rig.change(&rig.first, "again", permit(access, None), None)?;
+    assert!(share(&rig, "three", 0, LESSON).is_err());
+    assert_eq!(share(&rig, "four", 2, LESSON)?, 3);
+    Ok(())
+}
+
+#[test]
+fn a_new_reader_or_a_renewed_right_needs_a_new_review() -> TestResult {
+    let rig = taught()?;
+    let proof = || -> TestResult<ContentDigest> {
+        let found = shared_lessons(&author(&rig, &rig.second))?;
+        Ok(found.destinations.first().ok_or("destination")?.proof)
+    };
+    let first = proof()?;
+    assert_eq!(proof()?, first);
+    let access = lessons(&rig);
+    let revision = rig.state()?.shared_revision(&access)?.ok_or("grant")?;
+    let revoke = Command::Revoke {
+        access: access.clone(),
+        expected_revision: revision.get(),
+    };
+    rig.change(&rig.first, "stop", revoke, None)?;
+    rig.change(&rig.first, "again", permit(access, None), None)?;
+    assert_ne!(proof()?, first);
+    Ok(())
+}
+
+#[test]
+fn a_missing_shared_store_is_an_error_and_is_never_created() -> TestResult {
+    let rig = Rig::new(Fixture::new(Mode::Hosted)?)?;
+    assert!(shared_lessons(&author(&rig, &rig.first)).is_err());
+    assert!(rig.state()?.spaces.is_empty());
+    Ok(())
+}

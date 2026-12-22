@@ -17,7 +17,10 @@ use harw_fsutil::{
     ensure_private_regular, open_beneath, open_dir_nofollow, same_file_at,
     write_atomic_at_with_outcome,
 };
-use harw_protocol::uia::{AssistantCapability, AssistantInstanceKey, AssistantInstanceRef};
+use harw_protocol::uia::{
+    AssistantCapability, AssistantInstanceKey, AssistantInstanceRef, AssistantSessionRight,
+    AssistantSessionScope,
+};
 use harw_types::{ContentDigest, DeviceId, NodeId};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -80,6 +83,10 @@ struct GrantRow {
     work_start: Option<Vec<WorkStart>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     approval_scope: Option<ContentDigest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_scope: Option<ContentDigest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_access: Option<SessionAccess>,
     revoked: bool,
 }
 
@@ -93,14 +100,45 @@ pub struct WorkStart {
     pub path: PathBuf,
 }
 
-/// The rights over work which no capability names. The v1 permission reply
-/// does not report them, and no capability implies one of them.
+/// The separately granted sight of hosted sessions. Never a right to act.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionAccess {
+    pub rights: Vec<AssistantSessionRight>,
+    /// One selection for all of these rights.
+    pub scope: AssistantSessionScope,
+}
+
+impl SessionAccess {
+    /// Steering and cancelling have no effect on this host, so they are never
+    /// stored. A stored right without an effect would later grow by itself.
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        use AssistantSessionRight::{
+            ApprovalNotices, Cancel, Follow, ObserveMetadata, ReadHistory, Steer,
+        };
+        !self.rights.is_empty()
+            && self.rights.iter().enumerate().all(|(index, right)| {
+                let grantable = match right {
+                    ObserveMetadata | ReadHistory | Follow | ApprovalNotices => true,
+                    Steer | Cancel => false,
+                };
+                grantable && !self.rights[..index].contains(right)
+            })
+            && self.scope.valid()
+    }
+}
+
+/// The rights which no capability names. The v1 permission reply does not
+/// report them, and no capability implies one of them.
 #[derive(Clone, Copy, Default)]
 pub struct HostRights<'a> {
     /// The directories in which the device may start work.
     pub start: &'a [WorkStart],
     /// Answers the questions and approvals that work waits for.
     pub answer: bool,
+    /// The sight of hosted sessions. No right over work.
+    pub sessions: Option<&'a SessionAccess>,
 }
 
 /// The separate rights of one device over the work of an assistant.
@@ -203,6 +241,7 @@ struct OwnerScopes {
     control: Option<ContentDigest>,
     start: Option<Vec<WorkStart>>,
     approvals: Option<ContentDigest>,
+    sessions: Option<(ContentDigest, SessionAccess)>,
 }
 
 enum GrantRead {
@@ -505,15 +544,16 @@ impl PersonalUiaGrantStore {
     }
 
     /// Issue only under an exact local Owner review of an active instance. The
-    /// rights to stop, to steer and to start work and to answer its approvals
-    /// have no timed form, and no other publisher can grant them. Each is
-    /// reviewed on its own, and the delegation right implies none of them.
-    /// `rights` names those that are no capability: the exact directories for
-    /// new work and the answer right.
+    /// rights to stop, to steer and to start work, to answer its approvals and
+    /// to see hosted sessions have no timed form, and no other publisher can
+    /// grant them. Each is reviewed on its own, and the delegation right
+    /// implies none of them. `rights` names those that are no capability: the
+    /// exact directories for new work, the answer right and the session access.
     ///
     /// # Errors
-    /// Refuses a timed grant, a grant without one of the four rights, an
-    /// invalid directory list and everything the other publishers refuse.
+    /// Refuses a timed grant, a grant without one of these rights, an invalid
+    /// directory list or session access and everything the other publishers
+    /// refuse.
     pub fn try_publish_control_grant(
         &self,
         member: &VerifiedUserMembership,
@@ -529,7 +569,7 @@ impl PersonalUiaGrantStore {
             || !record.lifecycle.visible_at(epoch)
             || !record.is_active()
             || !valid_capabilities(capabilities)
-            || !(controls || rights.answer)
+            || !(controls || rights.answer || rights.sessions.is_some())
             || expires_at != UNTIL_REVOKED
         {
             return Err(denied());
@@ -544,10 +584,14 @@ impl PersonalUiaGrantStore {
             devices: permits_devices(capabilities)
                 .then(|| devices_scope(record))
                 .transpose()?,
-            // The answer right alone is no control of work.
+            // The answer right or the session access alone is no control of work.
             control: controls.then(|| control_scope(record)).transpose()?,
             start: (!rights.start.is_empty()).then(|| rights.start.to_vec()),
             approvals: rights.answer.then(|| approval_scope(record)).transpose()?,
+            sessions: rights
+                .sessions
+                .map(|access| Ok::<_, HostError>((session_scope(record)?, access.clone())))
+                .transpose()?,
         };
         self.publish_grant(member, expected, expires_at, capabilities, scopes, false)
     }
@@ -693,6 +737,36 @@ impl PersonalUiaGrantStore {
         Ok(row.approval_scope == Some(scope))
     }
 
+    /// The session access in this exact current grant, or `None` without it.
+    /// It creates nothing, waits for nobody and is safe inside a delivery of
+    /// the same store. Another host has none, even if the row survived.
+    ///
+    /// # Errors
+    /// Refuses maintenance stores, foreign records, changed memberships or
+    /// grants and a contended or unreadable store.
+    pub fn session_access(
+        &self,
+        member: &VerifiedUserMembership,
+        revision: NonZeroU64,
+        expires_at: Timestamp,
+        record: &crate::uia_catalog::PersonalUiaRecord,
+    ) -> Result<Option<SessionAccess>, HostError> {
+        if self.live_epoch.is_none() || !self.owns_record(record) || !self.valid_member(member) {
+            return Err(denied());
+        }
+        self.with_member(member, || {
+            let _lock = self.read_lock(GrantRead::Delivery)?;
+            let scope = session_scope(record)?;
+            let row = self
+                .current_row(member)?
+                .filter(|row| row.revision == revision && row.expires_at == expires_at)
+                .ok_or(HostError::Revoked)?;
+            Ok(row
+                .session_access
+                .filter(|_| row.session_scope == Some(scope)))
+        })
+    }
+
     /// Whether this exact current grant includes the management of devices for
     /// this record. It creates nothing, waits for nobody and is safe inside a
     /// delivery of the same store.
@@ -821,11 +895,17 @@ impl PersonalUiaGrantStore {
                 scopes.start.as_deref(),
             )
             || (scopes.approvals.is_some() && !observes_work(capabilities))
+            || !valid_sessions(
+                capabilities,
+                scopes.sessions.is_some(),
+                scopes.sessions.as_ref().map(|(_, access)| access),
+            )
             || (self.live_epoch.is_none()
                 && !matches!(capabilities, [AssistantCapability::Discover]))
         {
             return Err(denied());
         }
+        let (session_scope, session_access) = scopes.sessions.unzip();
         self.with_member(member, || {
             let _lock = self.mutation_lock(wait)?;
             if Timestamp::now() >= expires_at {
@@ -857,6 +937,8 @@ impl PersonalUiaGrantStore {
                     control_scope: scopes.control,
                     work_start: scopes.start,
                     approval_scope: scopes.approvals,
+                    session_scope,
+                    session_access,
                     revoked: false,
                 },
             )?;
@@ -983,6 +1065,11 @@ impl PersonalUiaGrantStore {
                 row.work_start.as_deref(),
             )
             || (row.approval_scope.is_some() && !observes_work(&row.capabilities))
+            || !valid_sessions(
+                &row.capabilities,
+                row.session_scope.is_some(),
+                row.session_access.as_ref(),
+            )
         {
             return Err(corrupt());
         }
@@ -1251,6 +1338,17 @@ fn valid_control(
         && start.is_none_or(|start| observes_work(capabilities) && valid_starts(start))
 }
 
+/// The scope and the access exist only together, and only next to the rights
+/// to see the work. They are no control of it.
+fn valid_sessions(
+    capabilities: &[AssistantCapability],
+    scoped: bool,
+    access: Option<&SessionAccess>,
+) -> bool {
+    scoped == access.is_some()
+        && access.is_none_or(|access| observes_work(capabilities) && access.valid())
+}
+
 /// Whether a list of start directories can be granted. Names follow the rule
 /// of the wire, which carries nothing else of an entry.
 #[must_use]
@@ -1296,6 +1394,13 @@ fn approval_scope(
     record: &crate::uia_catalog::PersonalUiaRecord,
 ) -> Result<ContentDigest, HostError> {
     host_scope("harw.personal-uia.approval-answers/v1", record)
+}
+
+/// Bound like [`devices_scope`], but to the sight of hosted sessions.
+fn session_scope(
+    record: &crate::uia_catalog::PersonalUiaRecord,
+) -> Result<ContentDigest, HostError> {
+    host_scope("harw.personal-uia.session-observation/v1", record)
 }
 
 fn host_scope(
@@ -1837,6 +1942,7 @@ mod tests {
     const ANSWER: HostRights<'static> = HostRights {
         start: &[],
         answer: true,
+        sessions: None,
     };
 
     /// Whether the store reports the answer right and runs an effect with it.
@@ -1922,7 +2028,11 @@ mod tests {
             (WATCHER.to_vec(), &start[..]),
         ] {
             for answer in [false, true] {
-                let rights = HostRights { start, answer };
+                let rights = HostRights {
+                    start,
+                    answer,
+                    sessions: None,
+                };
                 let revision = issue(expected, forever, &capabilities, rights)?;
                 expected = Some(revision);
                 assert_eq!(answers(&store, &member, revision, &record)?, answer);
@@ -2043,6 +2153,222 @@ mod tests {
             .ok_or("capabilities")?
             .retain(|capability| *capability != "observe_activity");
         std::fs::write(&path, serde_json::to_vec(&stored)?)?;
+        assert!(store.current_grant(&instance, &member).is_err());
+        Ok(())
+    }
+
+    /// Every grantable right for exactly one session.
+    fn sight() -> TestResult<SessionAccess> {
+        use AssistantSessionRight::{ApprovalNotices, Follow, ObserveMetadata, ReadHistory};
+        Ok(SessionAccess {
+            rights: vec![ObserveMetadata, ReadHistory, Follow, ApprovalNotices],
+            scope: AssistantSessionScope::Selected {
+                sessions: vec![harw_types::SessionId::try_from_str("s1")?],
+            },
+        })
+    }
+
+    #[test]
+    fn session_access_is_reviewed_and_used_on_its_own() -> TestResult {
+        use AssistantCapability::{
+            CancelTasks, Configure, DelegateTasks, ManageDevices, ManageLifecycle, SteerTasks,
+        };
+        use AssistantSessionRight::{Cancel, Follow, Steer};
+
+        let (directory, instance, member, roster) = fixture()?;
+        let store = PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster)?;
+        let record = active_record(&instance)?;
+        let forever = UNTIL_REVOKED;
+        let expiry = Timestamp::now().checked_add(jiff::SignedDuration::from_hours(1))?;
+        let access = sight()?;
+        let with = |extra: &[AssistantCapability]| {
+            let mut capabilities = WATCHER.to_vec();
+            capabilities.extend_from_slice(extra);
+            capabilities
+        };
+        let issue = |expected,
+                     expires_at,
+                     capabilities: &[AssistantCapability],
+                     sessions: &SessionAccess| {
+            store.try_publish_control_grant(
+                &member,
+                expected,
+                expires_at,
+                capabilities,
+                HostRights {
+                    sessions: Some(sessions),
+                    ..HostRights::default()
+                },
+                &record,
+            )
+        };
+        let seen = |revision| store.session_access(&member, revision, forever, &record);
+
+        // No timed form, no partial basis, no right to act and no empty list.
+        assert!(issue(None, expiry, &WATCHER, &access).is_err());
+        for missing in 0..WATCHER.len() {
+            let mut partial = WATCHER.to_vec();
+            partial.remove(missing);
+            assert!(issue(None, forever, &partial, &access).is_err());
+        }
+        for rights in [
+            vec![],
+            vec![Steer],
+            vec![Follow, Cancel],
+            vec![Follow, Follow],
+        ] {
+            let refused = SessionAccess {
+                rights,
+                scope: access.scope.clone(),
+            };
+            assert!(!refused.valid());
+            assert!(issue(None, forever, &WATCHER, &refused).is_err());
+        }
+        let nothing = SessionAccess {
+            rights: access.rights.clone(),
+            scope: AssistantSessionScope::Selected { sessions: vec![] },
+        };
+        assert!(issue(None, forever, &WATCHER, &nothing).is_err());
+
+        // Alone it is no right over the work and answers nothing.
+        let alone = issue(None, forever, &WATCHER, &access)?;
+        assert!(seen(alone)?.as_ref() == Some(&access));
+        assert!(
+            store.work_control(&member, alone, forever, &record)? == WorkControlGrant::default()
+        );
+        assert!(!answers(&store, &member, alone, &record)?);
+        assert!(
+            store
+                .session_access(&member, alone, expiry, &record)
+                .is_err()
+        );
+
+        // The other separate rights do not bring it along.
+        let start = starts(&["notes"]);
+        let others = store.try_publish_control_grant(
+            &member,
+            Some(alone),
+            forever,
+            &with(&[CancelTasks, SteerTasks]),
+            HostRights {
+                start: &start,
+                answer: true,
+                sessions: None,
+            },
+            &record,
+        )?;
+        assert!(seen(others)?.is_none());
+
+        // No other publisher yields it, with whatever capabilities.
+        let sent = store.grant(&member, Some(others), forever, &WATCHER)?;
+        assert!(seen(sent)?.is_none());
+        let delegated = store.grant(&member, Some(sent), forever, &with(&[DelegateTasks]))?;
+        assert!(seen(delegated)?.is_none());
+        let coordinated =
+            store.try_publish_coordinator_grant(&member, Some(delegated), forever, &WATCHER)?;
+        assert!(seen(coordinated)?.is_none());
+        let settings = store.try_publish_settings_grant(
+            &member,
+            Some(coordinated),
+            forever,
+            &with(&[Configure]),
+            &record,
+        )?;
+        assert!(seen(settings)?.is_none());
+        let lifecycle = store.try_publish_lifecycle_grant(
+            &member,
+            Some(settings),
+            forever,
+            &with(&[ManageLifecycle]),
+            &record,
+        )?;
+        assert!(seen(lifecycle)?.is_none());
+        let devices = store.try_publish_devices_grant(
+            &member,
+            Some(lifecycle),
+            forever,
+            &with(&[ManageDevices]),
+            &record,
+        )?;
+        assert!(seen(devices)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn session_access_ends_with_the_grant_and_with_the_host() -> TestResult {
+        let (directory, instance, member, roster) = fixture()?;
+        let store = PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster)?;
+        let record = active_record(&instance)?;
+        let access = sight()?;
+        let revision = store.try_publish_control_grant(
+            &member,
+            None,
+            UNTIL_REVOKED,
+            &WATCHER,
+            HostRights {
+                sessions: Some(&access),
+                ..HostRights::default()
+            },
+            &record,
+        )?;
+        let seen = |record: &crate::uia_catalog::PersonalUiaRecord| {
+            store.session_access(&member, revision, UNTIL_REVOKED, record)
+        };
+        let mut redefined = record.clone();
+        redefined.definition.digest = ContentDigest::of(b"other definition");
+        assert!(seen(&redefined)?.is_some());
+        let mut moved = record.clone();
+        moved.lifecycle.host = Some(ContentDigest::of(b"other host"));
+        moved.lifecycle.minimum_epoch = Some(instance.coordinator.epoch);
+        assert!(seen(&moved)?.is_none());
+
+        store.revoke(&member.device, revision)?;
+        assert!(matches!(seen(&record), Err(HostError::Revoked)));
+        Ok(())
+    }
+
+    #[test]
+    fn stored_session_access_is_optional_but_complete_and_never_acts() -> TestResult {
+        let (directory, instance, member, roster) = fixture()?;
+        let store = PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster)?;
+        let record = active_record(&instance)?;
+        let path = directory.path().join(store.record_name(&member.device)?);
+
+        // An earlier row is read and written back in exactly the same form.
+        let ordinary = store.grant(&member, None, UNTIL_REVOKED, &WATCHER)?;
+        let text = std::fs::read_to_string(&path)?;
+        assert!(!text.contains("session_"));
+        let row: GrantRow = serde_json::from_str(&text)?;
+        assert_eq!(serde_json::to_string(&row)?, text);
+
+        let access = sight()?;
+        store.try_publish_control_grant(
+            &member,
+            Some(ordinary),
+            UNTIL_REVOKED,
+            &WATCHER,
+            HostRights {
+                sessions: Some(&access),
+                ..HostRights::default()
+            },
+            &record,
+        )?;
+        let stored: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        assert!(stored.get("control_scope").is_none());
+        assert!(stored.get("approval_scope").is_none());
+        assert!(store.current_grant(&instance, &member)?.is_some());
+        for field in ["session_scope", "session_access"] {
+            let mut damaged = stored.clone();
+            damaged
+                .as_object_mut()
+                .and_then(|row| row.remove(field))
+                .ok_or("missing field")?;
+            std::fs::write(&path, serde_json::to_vec(&damaged)?)?;
+            assert!(store.current_grant(&instance, &member).is_err(), "{field}");
+        }
+        let mut acting = stored;
+        acting["session_access"]["rights"] = serde_json::json!(["follow", "steer"]);
+        std::fs::write(&path, serde_json::to_vec(&acting)?)?;
         assert!(store.current_grant(&instance, &member).is_err());
         Ok(())
     }

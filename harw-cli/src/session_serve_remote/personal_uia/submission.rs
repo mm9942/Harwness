@@ -7,7 +7,7 @@ use std::{
 
 use harw_core::{
     CoreError, CoreResult, ModelError, TurnOutcome, cancel::CancelToken,
-    turn_loop::PersonalTurnPurpose,
+    turn_loop::{PersonalTurnContext, PersonalTurnPurpose},
 };
 use harw_local_host::{
     build_personal_uia_composer,
@@ -189,8 +189,9 @@ pub(super) struct Message {
     pub(super) text: String,
     pub(super) config_revision: NonZeroU64,
     pub(super) purpose: PersonalTurnPurpose,
-    /// Whether the message may teach a preference and start follow-ups.
-    pub(super) learn: bool,
+    /// What the owner asked of this reply. A restriction also means that it
+    /// teaches nothing and starts no follow-up.
+    pub(super) context: PersonalTurnContext,
 }
 
 impl Submission {
@@ -213,8 +214,9 @@ impl Submission {
             text,
             config_revision,
             purpose,
-            learn,
+            context,
         } = message;
+        let learn = context.restriction().is_none();
         if self.follow.is_some() && !self.ready(config_revision) {
             let end = if cancel.is_cancelled() {
                 TurnEnd::Stopped { user_message: None }
@@ -292,6 +294,7 @@ impl Submission {
             .and_then(|snapshot| composer.display_name(&snapshot.fields))
             .map(str::to_owned);
         composer.name_next_turn(name.as_deref());
+        composer.guide_next_turn(Some(context));
         let turn_persona = snapshot.and_then(|snapshot| {
             crate::personal_uia_recall::TurnPersona::read(&composer, message.purpose, snapshot)
         });
@@ -344,6 +347,22 @@ impl Submission {
             ));
         }
         let data = super::turn::open(sections).await?;
+        // A restricted message gets no tools. Without the processor route no
+        // answer could be shown later, so nothing is offered then.
+        let tools = if learn && composer.recall_processor_route().is_some() {
+            let home = self.processor.spec().home.clone();
+            let (admission, record) = (admission.clone(), self.record.clone());
+            let id = budget_id.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::personal_uia_chat_tools::for_turn(&home, &admission, &record, &id)
+            })
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
+        composer.tools_next_turn(tools);
         // The limits decide only here. An admitted reply runs to its end. A
         // stop or a refusal until now sent and stored nothing.
         let _ = composer.take_meter();

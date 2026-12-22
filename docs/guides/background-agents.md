@@ -61,6 +61,8 @@ In the TUI:
 | `/agent` | agent tree with live values (root "UIA · \<name\>") |
 | `/agent bg` | list background agents with progress |
 | `/agent cancel <id>` | cancel your own background agent |
+| `/agent grants` | show temporary rights and open requests |
+| `/agent revoke <id> [reason]` | take back a temporary right or refuse a request |
 | `/agent stream <orchestrators\|all\|none>` | live block of children in the transcript (default from `[tui] child_stream`) |
 
 The live stream shows a child's tool calls, reasoning and text as an
@@ -74,8 +76,10 @@ indented block under its agent line. `/agents` no longer exists.
 | `agent.result` | `{child_id, offset?, max_bytes?, part?}` | none (read-only) | unabridged response text of one's own finished child, paginated (at most 48 KiB per page); `part: "journal"` returns the activity journal, even for running or cancelled children |
 | `agent.message` | `{child_id, text}` | none | message to a running child of the current session |
 | `agent.cancel` | `{child_id}` | **always** in `ask`/`auto` (`ALWAYS_ASK_TOOLS`); none under `full` | cancel a background run of the current session |
+| `agent.grant` | `{request_id \| run, tools?, targets?, workers?, hosts?, uses?, minutes?, until_run_ends?, reason}` | **always** in `ask`/`auto`; none under `full`, but the same check | give a running orchestrator a temporary right to pass on; one start within 15 minutes by default |
+| `agent.revoke_grant` | `{id, explanation?}` | none | take the right back or refuse an open request |
 
-All four only know about children of the current session. The calling
+All six only know about children of the current session. The calling
 session comes from the execution context, never from model arguments;
 foreign and unknown IDs get the same message.
 
@@ -87,7 +91,8 @@ the `child_id`.
 
 ```text
 agent.message  { child_id, text }              // parent → own, running child
-parent.message { text, kind?: info|question }  // child → direct parent
+parent.message { text, kind?: info|question|right_request, request_id? }
+                                               // child → direct parent; right_request → root assistant
 ```
 
 - The child reads an `agent.message` at its next turn boundary as

@@ -26,6 +26,8 @@ pub(crate) enum AccessKind {
     Events,
     LiveView,
     Recording,
+    /// A diagnosis file was read.
+    File,
 }
 
 impl AccessKind {
@@ -34,6 +36,7 @@ impl AccessKind {
         match operation {
             Op::Status => Some(Self::Status),
             Op::Snapshot { .. } => Some(Self::Events),
+            Op::BundlePreview { .. } | Op::BundleExport { .. } => Some(Self::File),
             Op::Subscribe { .. } | Op::Next { .. } => Some(Self::LiveView),
             Op::StartCapture { .. }
             | Op::StartCaptureV2 { .. }

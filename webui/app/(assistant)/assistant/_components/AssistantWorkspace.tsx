@@ -24,7 +24,7 @@ import { useAssistant, type Notice, type Run, type State } from "./useAssistant"
 import "./assistant.css";
 
 // Certain ends of a send without a saved reply.
-type Unsent = "stopped" | "withdrawn_message" | "queue_full" | "failed" | "facts_changed";
+type Unsent = "stopped" | "withdrawn_message" | "queue_full" | "failed" | "facts_changed" | "choice_unsupported";
 
 const notices: Record<Notice | Unsent, string> = {
   stopped: "Die Antwort wurde gestoppt. Laufende Aufträge laufen weiter.",
@@ -32,6 +32,7 @@ const notices: Record<Notice | Unsent, string> = {
   queue_full: "Die Warteschlange ist voll. Die Nachricht wurde nicht angenommen.",
   failed: "Es wurde keine Antwort gespeichert. Prüfe den Verlauf.",
   facts_changed: "Ein ausgewählter Eintrag ist nicht mehr verfügbar. Es wurde nichts gesendet.",
+  choice_unsupported: "Dieser Dienst kann Zweck und Einschränkung nicht anwenden. Es wurde nichts gesendet.",
   idle: "Für diese Ansicht liegt keine autorisierte UIA-Auswahl vor.",
   signed_out: "Du bist abgemeldet. Die Ansicht wurde geleert.",
   cleanup_failed: "Du bist abgemeldet. Das verbundene Gerät konnte die Löschung der Prüfbelege nicht bestätigen.",
@@ -58,6 +59,36 @@ const notices: Record<Notice | Unsent, string> = {
 function availability(view: View): string {
   const word = { available: "Verfügbar", connecting: "Verbindet", offline: "Offline" }[view.availability];
   return view.unread ? word + " · " + view.unread + " ungelesen" : word;
+}
+
+// Wire words of the second submit version. The empty choice sends nothing.
+const purposes: readonly (readonly [string, string])[] = [
+  ["", "Automatisch"], ["converse", "Gespräch"], ["explain", "Erklären"], ["explore_idea", "Idee weiterdenken"],
+  ["draft", "Entwurf schreiben"], ["plan", "Plan erstellen"], ["research", "Recherchieren"],
+  ["recall", "Früheres abrufen"], ["execute", "Etwas erledigen"], ["follow_up", "Daran anknüpfen"],
+];
+const restrictions: readonly (readonly [string, string])[] = [
+  ["", "Keine"], ["discuss_only", "Nur besprechen"], ["no_tools", "Keine Werkzeuge"], ["read_only", "Nur lesen"],
+];
+
+/** An unknown word stays as the host sent it. */
+function choiceName(rows: typeof purposes, value: string) {
+  return rows.find(([word]) => word === value)?.[1] ?? value;
+}
+
+function appliedTurn(turn: { purposes: readonly string[]; restriction?: string | null }) {
+  const names = turn.purposes.map(word => choiceName(purposes, word)).join(", ");
+  return turn.restriction ? names + " · " + choiceName(restrictions, turn.restriction) : names;
+}
+
+function ChoiceField({ label, rows, value, disabled, onChoose }: {
+  label: string; rows: typeof purposes; value: string; disabled: boolean; onChoose: (value: string) => void;
+}) {
+  return <label>{label}{" "}
+    <select value={value} disabled={disabled} onChange={event => onChoose(event.currentTarget.value)}>
+      {rows.map(([word, name]) => <option key={word} value={word}>{name}</option>)}
+    </select>
+  </label>;
 }
 
 type Message = { text: string; facts: readonly RecallFact[] };
@@ -95,7 +126,10 @@ function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook,
   const [facts, setFacts] = useState<readonly RecallFact[]>([]);
   const [ended, setEnded] = useState(false);
   const [held, setHeld] = useState<string>();
-  const [refused, setRefused] = useState<Message>();
+  const [refused, setRefused] = useState<Message & { choice: boolean }>();
+  // They stay for this conversation and end with its selection.
+  const [purpose, setPurpose] = useState("");
+  const [restriction, setRestriction] = useState("");
   const underway = useRef<Message | undefined>(undefined);
   // A bridge may name an outcome this page does not list yet.
   const notice: string | undefined = state.notice;
@@ -111,7 +145,8 @@ function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook,
     const message = underway.current;
     underway.current = undefined;
     // After every other outcome the text may have arrived. Never offer it.
-    if (message && notice === "facts_changed") setRefused(message);
+    if (!message || (notice !== "facts_changed" && notice !== "choice_unsupported")) return;
+    setRefused({ ...message, choice: notice === "choice_unsupported" });
   }, [notice, busy]);
   function toggle(fact: RecallFact) {
     setEnded(false);
@@ -131,11 +166,12 @@ function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook,
     setHeld(undefined);
     setRefused(undefined);
     setEnded(false);
-    underway.current = facts.length ? { text, facts } : undefined;
+    underway.current = facts.length || purpose || restriction ? { text, facts } : undefined;
     setFacts([]);
     setSent(text);
     void run({ action: "send", text, head: history.head, ...(recover ? { recover: true } : {}),
-      ...(facts.length ? { facts: facts.map(row => row.handle) } : {}) })
+      ...(facts.length ? { facts: facts.map(row => row.handle) } : {}),
+      ...(purpose ? { purpose } : {}), ...(restriction ? { restriction } : {}) })
       .finally(() => setSent(undefined));
   }
   function discardReview() {
@@ -267,7 +303,7 @@ function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook,
             {ended && <p role="status">Die Auswahl der Einträge ist abgelaufen. Wähle sie erneut aus.</p>}
             {held !== undefined && <p role="alert">Entferne zuerst die Einträge, wenn du einen Befehl mit / senden möchtest.</p>}
             {refused && <aside>
-              <p role="alert">Ein ausgewählter Eintrag ist nicht mehr verfügbar. Es wurde nichts gesendet.</p>
+              <p role="alert">{refused.choice ? notices.choice_unsupported : notices.facts_changed}</p>
               <div className="assistant-bar">
                 {refused.facts.map(({ space, fact }) => <button key={space + "/" + fact} disabled={disabled || session.pending} onClick={() => {
                   show("manage");
@@ -275,6 +311,11 @@ function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook,
                 }}>„{space} / {fact}“ erneut anzeigen</button>)}
               </div>
             </aside>}
+            {state.turn && <small>Angewendet: {appliedTurn(state.turn)}</small>}
+            <div className="assistant-bar">
+              <ChoiceField label="Zweck" rows={purposes} value={purpose} disabled={!!busy} onChoose={setPurpose} />
+              <ChoiceField label="Einschränkung" rows={restrictions} value={restriction} disabled={!!busy} onChoose={setRestriction} />
+            </div>
             <ChatComposer pending={busy === "send"} byteLimit={4096 - recallPrefixBytes(facts)}
               draftTool={props => <>
                 {unsent !== undefined && <UnsentText text={unsent} draft={props.text} disabled={props.disabled} onTake={text => {

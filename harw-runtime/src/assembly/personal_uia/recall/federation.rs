@@ -20,6 +20,8 @@ impl From<PersonalRecallInput> for PersonalRecallSelection {
 /// commit. Stacking unrelated grant locks can re-enter sender admission.
 pub struct PersonalSpaceDisclosure {
     pub evidence: Vec<AuthorizedEvidence>,
+    /// Part of the allowed sources could not be searched or shown.
+    pub partial: bool,
     pub provider_check: PersonalRecallSendCheck,
     pub commit_gate: PersonalRecallCommitGate,
     pub expires_at: jiff::Timestamp,
@@ -66,6 +68,7 @@ impl BoundPersonalRecall {
             self.binding.instance.coordinator.node.as_str(),
             &disclosure.evidence,
             MAX_FACT_BYTES,
+            disclosure.partial,
         )
         .ok_or_else(denied)?;
         let expires_at = disclosure.expires_at;
@@ -153,6 +156,7 @@ mod tests {
             let commit = Arc::clone(&self.0);
             Some(PersonalSpaceDisclosure {
                 evidence,
+                partial: false,
                 provider_check: Arc::new(move || send.load(Ordering::Acquire)),
                 commit_gate: Arc::new(move |append| {
                     if !commit.load(Ordering::Acquire) {

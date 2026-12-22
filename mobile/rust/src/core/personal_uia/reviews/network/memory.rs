@@ -598,7 +598,9 @@ pub(super) fn project(
             let (view, next) = project_shared(result, reply.checked_at)?;
             (view, Some(Binding::Memory(next)))
         }
-        Outcome::Shared { .. } => return Err(Status::Unavailable),
+        Outcome::Shared { .. } | Outcome::Profile { .. } => {
+            return Err(Status::Unavailable);
+        }
     };
     Ok(Projection {
         grant: reply.grant_revision,

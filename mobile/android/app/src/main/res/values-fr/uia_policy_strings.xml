@@ -74,7 +74,7 @@
     <string name="uia_policy_notice_days">Avis</string>
     <string name="uia_policy_days">%1$s jours</string>
     <string name="uia_policy_days_none">jusqu’à la suppression</string>
-    <string name="uia_policy_memory_days">Limite d’âge enregistrée pour les souvenirs : %1$s jours. Elle ne s’applique pas encore et ne peut pas être modifiée ici.</string>
+    <string name="uia_policy_memory_days">Limite d’âge enregistrée pour les entrées des mémoires propres de l’assistant, en jours : %1$s. Elle ne se change pas ici.</string>
     <string name="uia_policy_quiet">Alertes par type</string>
     <string name="uia_policy_silent">seulement dans la boîte de réception</string>
     <string name="uia_policy_loud">avec une alerte</string>
@@ -112,5 +112,5 @@
     <string name="uia_policy_note_projects">Les projets et les sessions limitent les tâches.</string>
     <string name="uia_policy_note_quiet">Les avis sans alerte restent dans la boîte de réception. Les alertes de sécurité arrivent toujours.</string>
     <string name="uia_policy_note_duration">Ces règles s’appliquent jusqu’à ce que vous les modifiiez.</string>
-    <string name="uia_policy_note_memories">Une limite d’âge pour les souvenirs n’est pas encore disponible.</string>
+    <string name="uia_policy_note_memories">Une limite d’âge pour les souvenirs ne concerne que les mémoires propres de l’assistant. Elle se définit sur l’hôte.</string>
 </resources>

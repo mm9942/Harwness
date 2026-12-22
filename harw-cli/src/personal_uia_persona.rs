@@ -13,7 +13,7 @@ use std::{
     path::Path,
 };
 
-pub(crate) use store::{HistoryPage, Snapshot};
+pub(crate) use store::{HistoryPage, Snapshot, learning_policies, rebind};
 pub(crate) use transfer::Import;
 
 use harw_agent_dsl::persona::{AnniversaryPreference, Initiative, LocalizedAddress, PersonaAge};

@@ -1170,8 +1170,8 @@ impl AssistantSubmitV2Provider for Provider {
             let purpose = selected_purpose(&request.text, &request.purposes, defaults.purpose)
                 .unwrap_or(purpose);
             let restriction = defaults.restricted(request.restriction);
-            // This composer has no tools. A restricted message also teaches
-            // nothing and starts no follow-up.
+            // A restricted message gets no tools, teaches nothing and starts no
+            // follow-up.
             let message = Message {
                 request_id: request.request_id,
                 text: request.text,

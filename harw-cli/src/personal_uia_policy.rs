@@ -204,7 +204,11 @@ pub(crate) fn maintain(
         return Ok(());
     };
     let retention = policy.settings.retention;
-    if (retention.research_days, retention.notice_days) == (None, None)
+    if (
+        retention.memory_days,
+        retention.research_days,
+        retention.notice_days,
+    ) == (None, None, None)
         || !maintenance_due(&record.instance)
     {
         return Ok(());
@@ -216,7 +220,8 @@ pub(crate) fn maintain(
     };
     let research = run(retention.research_days, |expiry| expiry.research(true));
     let notices = run(retention.notice_days, |expiry| expiry.notices(true));
-    let removed = research?.saturating_add(notices?);
+    let memories = run(retention.memory_days, |expiry| expiry.memories(true));
+    let removed = research?.saturating_add(notices?).saturating_add(memories?);
     if removed > 0 {
         tracing::info!(removed, "Personal UIA retention removed old records");
     }

@@ -182,16 +182,17 @@ pub use cooperation::{
     ASSISTANT_BRIEF_BYTES, ASSISTANT_CONTRIBUTION_ARTIFACTS, ASSISTANT_CONTRIBUTION_CRITERIA,
     ASSISTANT_CONTRIBUTION_DEPENDENCIES, ASSISTANT_CONTRIBUTION_FINDINGS,
     ASSISTANT_COOPERATION_PAGE, ASSISTANT_COOPERATION_ROWS, ASSISTANT_GROUP_MEMBERS,
-    ASSISTANT_PROPOSAL_PAGE, ASSISTANT_TASK_RECIPIENTS, AssistantBlockedReason,
-    AssistantCheckOutcome, AssistantComparedTask, AssistantComparisonRow, AssistantContribution,
-    AssistantContributionCheck, AssistantContributionKind, AssistantContributionReceipt,
-    AssistantContributionResult, AssistantContributionSpec, AssistantContributionState,
-    AssistantCooperationAction, AssistantCooperationChange, AssistantCooperationGrant,
-    AssistantCooperationReply, AssistantCooperationRequest, AssistantCooperationResult,
-    AssistantGroup, AssistantGroupBudget, AssistantGroupContent, AssistantGroupGoal,
-    AssistantGroupMember, AssistantGroupRole, AssistantProposalGrant, AssistantResultComparison,
-    AssistantSharedItem, AssistantStepEvidence, AssistantStepProposal, AssistantTask,
-    AssistantTaskOutcome, AssistantTaskRecipient,
+    ASSISTANT_PROPOSAL_PAGE, ASSISTANT_REQUESTS_MAX, ASSISTANT_TASK_RECIPIENTS,
+    AssistantBlockedReason, AssistantCheckOutcome, AssistantComparedTask, AssistantComparisonRow,
+    AssistantContribution, AssistantContributionCheck, AssistantContributionKind,
+    AssistantContributionReceipt, AssistantContributionResult, AssistantContributionSpec,
+    AssistantContributionState, AssistantCooperationAction, AssistantCooperationChange,
+    AssistantCooperationGrant, AssistantCooperationReply, AssistantCooperationRequest,
+    AssistantCooperationResult, AssistantGroup, AssistantGroupBudget, AssistantGroupContent,
+    AssistantGroupGoal, AssistantGroupMember, AssistantGroupRole, AssistantProposalGrant,
+    AssistantRequestGrant, AssistantRequestMode, AssistantResultComparison, AssistantSharedItem,
+    AssistantStepEvidence, AssistantStepProposal, AssistantTask, AssistantTaskOutcome,
+    AssistantTaskRecipient,
 };
 mod defense;
 pub use defense::{
@@ -223,14 +224,18 @@ pub use intents::{
 };
 mod learning_control;
 pub use learning_control::{
-    ASSISTANT_LEARNING_ACTIVITY_PAGE, ASSISTANT_LEARNING_MAX_SLOTS, AssistantConversationMemory,
-    AssistantLearnedField, AssistantLearnedPreference, AssistantLearnedValue,
-    AssistantLearningActivityReason, AssistantLearningActivityRow, AssistantLearningActivityState,
+    ASSISTANT_LEARNING_ACTIVITY_PAGE, ASSISTANT_LEARNING_COPIES_PAGE,
+    ASSISTANT_LEARNING_DESTINATION_NAMES, ASSISTANT_LEARNING_MAX_SLOTS,
+    ASSISTANT_LEARNING_NOTES_PAGE, AssistantConversationMemory, AssistantLearnedField,
+    AssistantLearnedPreference, AssistantLearnedValue, AssistantLearningActivityReason,
+    AssistantLearningActivityRow, AssistantLearningActivityState, AssistantLearningConfidence,
     AssistantLearningControlAction, AssistantLearningControlChange, AssistantLearningControlReply,
-    AssistantLearningControlRequest, AssistantLearningControlResult, AssistantLearningEvidence,
-    AssistantLearningFieldRow, AssistantLearningMode, AssistantLearningPolicy,
-    AssistantLearningRefusal, AssistantLearningSlot, AssistantLearningSlotRow,
-    AssistantLearningSource, AssistantSensitivity,
+    AssistantLearningControlRequest, AssistantLearningControlResult, AssistantLearningCopyState,
+    AssistantLearningDestination, AssistantLearningEvidence, AssistantLearningFieldRow,
+    AssistantLearningMode, AssistantLearningNote, AssistantLearningNoteAssertion,
+    AssistantLearningNoteSource, AssistantLearningNoteState, AssistantLearningPolicy,
+    AssistantLearningReader, AssistantLearningRefusal, AssistantLearningSharedCopy,
+    AssistantLearningSlot, AssistantLearningSlotRow, AssistantLearningSource, AssistantSensitivity,
 };
 mod notebook2;
 pub use notebook2::{

@@ -1,6 +1,6 @@
 # Harw-DoD (Detect · Orient · Defend)
 
-> Source guidance updated 2026-12-21. Installed acceptance remains open. See the [disposable VM checklist](../planning/pr180-persistent-uia/vm-walkthrough.md).
+> Source guidance updated 2026-12-22. Installed acceptance remains open. See the [disposable VM checklist](../planning/pr180-persistent-uia/vm-walkthrough.md).
 
 Harw-DoD monitors host activity around agent operations, including process
 starts, network connections, configured integrity watches, authentication
@@ -1274,6 +1274,113 @@ original ledger for independent review and wait for normal timer recovery.
 After the VM exercise, stop only the synthetic fixtures. Remove the
 temporary copy and the test Sentinel drop-in after the relevant IDs,
 effects and recovery have been recorded. Restore the disposable snapshot.
+
+## Security view in the phone app
+
+This section is described from the source. It has not yet been tested on a
+phone or a virtual machine.
+
+The view has six tabs: Overview, Sensors, Findings, Incidents, Decisions and
+Inbox. A swipe moves one tab. Swiping back from Overview goes to Cloud, and
+nothing follows Inbox.
+
+### States and what to do
+
+| State | Colour | What to do |
+|---|---|---|
+| New reports are not being checked (stopped) | red | Run `harw dod doctor` on the server, then restart Harw there. For the reason `state_not_durable`, check the free storage space first. |
+| Waiting for the next check | neutral up to 5 minutes or with no start time, amber over 5 minutes, red over 1 hour; amber if the server clock was set back | If it stays, run `harw dod doctor`. |
+| Sensor report is old | amber, red after 1 hour | If it stays, run `harw dod doctor`. |
+| Source, age of the sensor data or state of the check not confirmed | amber | If it stays, run `harw dod doctor`. |
+| Older reports not fully checked (open gap) | amber | Nothing to do now. Look again later. |
+| Closed gap | neutral | Nothing. It is a sentence about the past. |
+| Old server that gives no reasons | amber | Update Harw on the server. |
+| Not set up | neutral | Run `harw dod config suggest`, then `sudo harw dod enable`. |
+| No automatic check | neutral | The app shows no advice. |
+| Working | green | Nothing. |
+
+**Hide on this phone** hides the warning box only. A status line with **Show
+details** stays. The warning returns for another cause, for a more serious
+level, or for a new start time more than one hour after it was hidden. Hiding
+changes nothing on the server. A red state can raise a phone notification
+under the existing notification categories.
+
+### History of reports
+
+The server keeps the file `history.v1` in the dispatcher's state directory
+(for the Owner profile `/var/lib/harw-dod-watch/owner/watch-v1`). An entry is
+a dispatcher group, else a repeated activity, else a single report. For the
+limits and what is removed first, see
+[Logging and disk use](#logging-and-disk-use). The entry whose newest report
+is the oldest leaves first.
+
+- The app shows up to 32 entries per page; **Show older** continues.
+- The history follows the export itself, also while the dispatcher is stopped.
+  At the start, and again after a gap, it is filled from the retained export
+  (at most 32 MiB or 16384 lines).
+- An entry from the dispatcher journal whose report is gone shows **Details no
+  longer stored**.
+- Unreadable lines are counted. A list that is still being filled or could not
+  be saved is marked as possibly incomplete.
+- A damaged file is moved once to `history.v1.damaged`. If that name is taken,
+  both files are left as they are and the new history is not saved.
+- Without a history from the server, the app lists only what the dispatch log
+  still holds.
+
+### Origin of a report
+
+The app can show computer, sensor, user, program, service, container, port,
+connection type, local address, contacted address (outgoing only) and file.
+Each fact is one of these:
+
+- observed;
+- derived (service and container come from the cgroup path);
+- not known, with a reason: no permission, process ended, not recorded,
+  several sources, withheld or unverified source.
+
+An unverified export gives only the reason "unverified source". Older lines
+count as not recorded. No sensor reports the remote address of an incoming
+connection.
+
+The program that uses another user's port is usually not visible:
+`harw-sentinel` runs as its own user without capabilities and cannot read
+another user's `/proc/<pid>/fd`. For a new port, the user shown is the owner
+of the port. That does not prove which program opened it.
+
+Names, addresses and file paths go over the session to devices that have the
+DoD read right. The cgroup path itself does not. For the export field
+`origin`, see [Exports read by harw](#exports-read-by-harw).
+
+### Sensors, rollback and versions
+
+- A virtual machine may lack thermal and GPU sensors. Only these two can be
+  `not_present` (see [Exports read by harw](#exports-read-by-harw)). The app
+  lists them under **Not available on this device**, not as a fault.
+- After returning to an older sentinel, ports it already knew under entries
+  that the newer one had replaced are reported once again. Upgrading does not
+  report known ports again.
+- New app, old server: the app requests no origin and no history, uses what it
+  has and says what is missing.
+- Old app or terminal client, new server: it keeps working and ignores the
+  added answer fields.
+- New gateway, old owner service: a read is repeated once without the new
+  fields. Answers are never repeated.
+
+### Acceptance of the security view
+
+A point is changed only after someone has checked it on the phone and on a
+virtual machine.
+
+| # | Point | Status |
+|---|---|---|
+| 1 | Each tab shows its own content on the first screen, in four languages and with large font. | not yet tested |
+| 2 | A stopped dispatcher says since when, why and what to do, also when it cannot save its own state. After hiding, the status line stays and the warning returns on a change. | not yet tested |
+| 3 | On a virtual machine without a thermal sensor nothing is red because of it, and Sensors lists it as not available. | not yet tested |
+| 4 | A new open port shows user, address, port and program, or why the program is not known. | not yet tested |
+| 5 | On a server that only notifies, every stored event is reachable, down to the oldest. | not yet tested |
+| 6 | Swiping follows the described order, also in the header, with TalkBack and over horizontal lists. | not yet tested |
+| 7 | An old server with a new app, and the reverse, show useful pages. | not yet tested |
+| 8 | No name, address or path appears in the text log or in a notification. | not yet tested |
 
 ## Current status and limitations
 

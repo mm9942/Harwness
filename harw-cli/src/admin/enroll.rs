@@ -444,6 +444,7 @@ impl EnrollState {
     /// identischer Geräteidentität und Bezeichnung behält die ausstehende
     /// Anfrage-ID und deren ursprüngliche Frist. Mit `resume` gilt der Versuch
     /// nur dieser offenen Anfrage und legt nie eine neue an.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn submit(
         &mut self,
         nonce_hex: &str,

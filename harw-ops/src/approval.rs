@@ -8,7 +8,16 @@
 //! [`harw_web::security::list_pending_approvals`] und
 //! [`harw_web::security::resolve_approval`]. Diese Datei macht sie über
 //! `Surface::Web` erreichbar, ohne die Logik zu duplizieren, und formt das
-//! Ergebnis als [`OpOutput`] mit Text **und** strukturierter `data`-Nutzlast.
+//! Ergebnis als [`OpOutput`] (siehe „Antwortform").
+//!
+//! # Antwortform
+//! `OpOutput::text` trägt dasselbe JSON wie `data`, weil der Web-Client nur
+//! den Text erhält. Jede offene Anfrage ist der unveränderte Datensatz und,
+//! falls gespeichert, zusätzlich der volle Fragetext als `summary`. Ein
+//! fehlendes `summary` heißt „zu dieser Anfrage ist kein Fragetext
+//! gespeichert", `summary: null` heißt „gespeichert, aber nicht lesbar". Aus
+//! der Nutzlast geht nur dieser Text hinaus, nie Argumente oder Diffs. Die
+//! Nutzlast wird erst nach Mandantenfilter und Kappung gelesen.
 //!
 //! # Warum `approval.resolve` selbst keine Bestätigung verlangt
 //! `approval.resolve` **ändert** einen Zustand (ein `ApprovalRecord` wird
@@ -205,6 +214,48 @@ fn resolution_data(resolution: &ApprovalResolutionRecord) -> Result<serde_json::
     }))
 }
 
+/// Eine offene Anfrage, wie die Seite sie zeigt: der unveränderte Datensatz
+/// und, falls gespeichert, der volle Fragetext als `summary`.
+///
+/// # Description
+/// Ohne gespeicherte Nutzlast fehlt das Feld; `null` heißt, dass eine
+/// Nutzlast da ist, ihr Text aber nicht lesbar ist. Argumente und andere
+/// Teile der Nutzlast werden nie ausgegeben. Eine defekte Nutzlast bricht
+/// die Liste nicht ab.
+///
+/// # Errors
+/// [`OpError::Execution`], wenn der Datensatz nicht serialisierbar ist.
+fn pending_data(
+    store: &ApprovalStore,
+    record: &ApprovalRecord,
+) -> Result<serde_json::Value, OpError> {
+    let mut item = serde_json::to_value(record)
+        .map_err(|error| OpError::Execution(format!("Anfragen nicht serialisierbar: {error}")))?;
+    let question = match store.payload(&record.session, &record.request) {
+        Ok(None) => return Ok(item),
+        Ok(Some(payload)) => payload
+            .get("summary")
+            .filter(|summary| summary.is_string())
+            .filter(|_| {
+                payload.get("id").and_then(serde_json::Value::as_str)
+                    == Some(record.request.as_str())
+            })
+            .cloned()
+            .unwrap_or_default(),
+        Err(_) => {
+            tracing::warn!(
+                request = %record.request,
+                "approval payload unreadable; question not shown"
+            );
+            serde_json::Value::Null
+        }
+    };
+    if let Some(fields) = item.as_object_mut() {
+        fields.insert("summary".to_owned(), question);
+    }
+    Ok(item)
+}
+
 /// Wache vor `approval.resolve` für mandantengebundene Aufrufer.
 ///
 /// # Description
@@ -262,8 +313,9 @@ pub struct ApprovalPendingArgs {}
 /// - `_args` (`ApprovalPendingArgs`): leer.
 ///
 /// # Returns
-/// `OpOutput` mit einer Textzeile je Anfrage und
-/// `data = {"pending": [ApprovalRecord…], "limit": PENDING_LIMIT}`.
+/// `OpOutput` mit `data = {"pending": [Anfrage…], "limit": PENDING_LIMIT}`
+/// und demselben JSON als Text. Eine Anfrage ist ein `ApprovalRecord`, ggf.
+/// mit `summary` (siehe [`pending_data`]).
 ///
 /// # Errors
 /// - [`OpError::NotAvailable`]: kein Genehmigungsspeicher im Kontext.
@@ -298,26 +350,17 @@ async fn approval_pending(
         visible.truncate(PENDING_LIMIT);
         visible
     };
+    // Erst ab hier: nur die gefilterten, gekappten Anfragen.
+    let pending = records
+        .iter()
+        .map(|record| pending_data(&store, record))
+        .collect::<Result<Vec<_>, _>>()?;
     let data = serde_json::json!({
-        "pending": serde_json::to_value(&records).map_err(|error| {
-            OpError::Execution(format!("Anfragen nicht serialisierbar: {error}"))
-        })?,
+        "pending": pending,
         "limit": PENDING_LIMIT,
     });
-    let text = if records.is_empty() {
-        "Keine offenen Genehmigungsanfragen.".to_owned()
-    } else {
-        let mut buf = format!("{} offene Genehmigungsanfrage(n):\n", records.len());
-        for record in &records {
-            buf.push_str(&format!(
-                "· {} (Sitzung {}, Aufruf {}, Genehmiger {:?}, ausgestellt {})\n",
-                record.request, record.session, record.call_id, record.actor, record.issued_at
-            ));
-        }
-        buf
-    };
     Ok(OpOutput {
-        text,
+        text: data.to_string(),
         data: Some(data),
     })
 }
@@ -383,8 +426,9 @@ impl harw_operations::FromRawArgs for ApprovalResolveArgs {
 ///   optionaler Kommentar.
 ///
 /// # Returns
-/// `OpOutput` mit Text und
-/// `data = {"id", "session", "decision", "resolved_at", "actor"}`.
+/// `OpOutput` mit
+/// `data = {"id", "session", "decision", "resolved_at", "actor"}` und
+/// demselben JSON als Text.
 ///
 /// # Errors
 /// - [`OpError::NotAvailable`]: kein Speicher/Principal im Kontext; Principal
@@ -440,14 +484,7 @@ async fn approval_resolve(ctx: &OpContext, args: ApprovalResolveArgs) -> Result<
 
     let data = resolution_data(&resolution)?;
     Ok(OpOutput {
-        text: format!(
-            "Anfrage {} (Sitzung {}) aufgelöst als {:?} durch {:?} um {}.",
-            resolution.request,
-            resolution.session,
-            resolution.decision,
-            resolution.actor,
-            resolution.resolved_at
-        ),
+        text: data.to_string(),
         data: Some(data),
     })
 }
@@ -476,6 +513,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     const ISSUED_SECS: i64 = 1_700_000_000;
+    const SECRET_ARGUMENT: &str = "argument-never-shown";
 
     // Feste Serveruhr, als `Arc<dyn Clock>`-Service injiziert.
     struct FixedClock(Timestamp);
@@ -593,15 +631,67 @@ mod tests {
         tenant: Option<&str>,
     ) -> TestResult {
         store
-            .issue(&ApprovalRecord {
-                request: ItemId::from_str(request),
-                session: SessionId::from_str(session),
-                call_id: ToolCallId::from_str("call-1"),
-                actor: owner(),
-                issued_at: issued,
-                tenant: tenant.map(TenantId::from_str),
-            })
+            .issue(&record_for(session, request, issued, tenant))
             .map_err(ctx("issue pending approval"))
+    }
+
+    fn record_for(
+        session: &str,
+        request: &str,
+        issued: Timestamp,
+        tenant: Option<&str>,
+    ) -> ApprovalRecord {
+        ApprovalRecord {
+            request: ItemId::from_str(request),
+            session: SessionId::from_str(session),
+            call_id: ToolCallId::from_str("call-1"),
+            actor: owner(),
+            issued_at: issued,
+            tenant: tenant.map(TenantId::from_str),
+        }
+    }
+
+    /// Die Nutzlast eines Hosts: neben dem Fragetext auch Argumente.
+    fn payload_for(request: &str, summary: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": request,
+            "summary": summary,
+            "kind": {
+                "type": "dynamic_tool",
+                "tool_name": "agent.grant",
+                "arguments": {"note": SECRET_ARGUMENT},
+            },
+        })
+    }
+
+    /// Text und `data` einer Antwort sind dasselbe JSON.
+    fn answer(output: harw_operations::OpOutput) -> TestResult<serde_json::Value> {
+        let data = output
+            .data
+            .ok_or(TestError::Missing("structured payload"))?;
+        let text: serde_json::Value =
+            serde_json::from_str(&output.text).map_err(ctx("text is JSON"))?;
+        assert_eq!(text, data);
+        Ok(data)
+    }
+
+    /// Ruft `approval.pending` ohne Mandanten-Scope auf.
+    async fn list_open(
+        store: &Arc<ApprovalStore>,
+        now: Timestamp,
+    ) -> TestResult<Vec<serde_json::Value>> {
+        let (op_ctx, ws_root) = test_context(Services {
+            store: Some(Arc::clone(store)),
+            clock: Some(now),
+            ..Services::default()
+        })?;
+        let output = approval_pending(&op_ctx, ApprovalPendingArgs::default()).await;
+        std::fs::remove_dir_all(ws_root).ok();
+        let data = answer(output.map_err(ctx("list succeeds"))?)?;
+        data["pending"]
+            .as_array()
+            .cloned()
+            .ok_or(TestError::Missing("pending array"))
     }
 
     fn resolver_owner() -> Arc<dyn ApprovalActorResolver> {
@@ -694,10 +784,7 @@ mod tests {
             .await
             .map_err(crate::test_support::ctx("list succeeds on empty store"))?;
         cleanup(&store_root, ws_root);
-        assert_eq!(output.text, "Keine offenen Genehmigungsanfragen.");
-        let data = output
-            .data
-            .ok_or(TestError::Missing("structured payload"))?;
+        let data = answer(output)?;
         assert_eq!(data["pending"], serde_json::json!([]));
         assert_eq!(data["limit"], serde_json::json!(PENDING_LIMIT));
         Ok(())
@@ -746,14 +833,12 @@ mod tests {
         std::fs::remove_dir_all(ws_resolve).ok();
         cleanup(&store_root, ws_root);
 
-        assert!(output.text.contains("2 offene"));
         assert!(!output.text.contains("stale"));
-        let data = output
-            .data
-            .ok_or(TestError::Missing("structured payload"))?;
+        let data = answer(output)?;
         let pending = data["pending"]
             .as_array()
             .ok_or(TestError::Missing("pending array"))?;
+        assert_eq!(pending.len(), 2);
         let requests: Vec<&str> = pending
             .iter()
             .filter_map(|record| record["request"].as_str())
@@ -764,6 +849,174 @@ mod tests {
             pending[0]["actor"],
             serde_json::json!({"kind": "operator", "id": "owner"})
         );
+        Ok(())
+    }
+
+    /// Der gespeicherte Fragetext erscheint wörtlich, sonst nichts aus der
+    /// Nutzlast; das Listen verändert den Speicher nicht.
+    #[tokio::test]
+    async fn test_approval_pending_shows_the_stored_question_in_full() -> TestResult {
+        let store_root = unique_root("harw-ops-approval-question");
+        let store = Arc::new(ApprovalStore::new(&store_root));
+        let question = format!(
+            "tool 'agent.grant' requires approval; {}\n  zweite Zeile <b>\"x\"</b> ",
+            "langer Grund ".repeat(60)
+        );
+        let record = record_for("session-1", "approval-1", issued_at(), None);
+        let payload = payload_for("approval-1", &question);
+        store
+            .issue_with_payload(&record, &payload)
+            .map_err(ctx("issue with payload"))?;
+
+        let pending = list_open(&store, at_offset(SignedDuration::from_mins(1))?).await?;
+        let record_after = store
+            .pending(&record.session, &record.request)
+            .map_err(ctx("record readable"))?;
+        let payload_after = store
+            .payload(&record.session, &record.request)
+            .map_err(ctx("payload readable"))?;
+        std::fs::remove_dir_all(&store_root).ok();
+
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0]["summary"].as_str(), Some(question.as_str()));
+        assert!(pending[0].get("kind").is_none());
+        assert!(pending[0].get("arguments").is_none());
+        assert!(!pending[0].to_string().contains(SECRET_ARGUMENT));
+        assert_eq!(record_after, record);
+        assert_eq!(payload_after, Some(payload));
+        Ok(())
+    }
+
+    /// Ohne Nutzlast fehlt `summary`; der Datensatz bleibt sichtbar.
+    #[tokio::test]
+    async fn test_approval_pending_without_payload_has_no_question_field() -> TestResult {
+        let store_root = unique_root("harw-ops-approval-no-question");
+        let store = Arc::new(ApprovalStore::new(&store_root));
+        issue_pending(&store, "session-1", "approval-1", issued_at())?;
+
+        let pending = list_open(&store, at_offset(SignedDuration::from_mins(1))?).await?;
+        std::fs::remove_dir_all(&store_root).ok();
+
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].get("summary"), None);
+        assert_eq!(pending[0]["call_id"], serde_json::json!("call-1"));
+        assert_eq!(pending[0]["session"], serde_json::json!("session-1"));
+        Ok(())
+    }
+
+    /// Eine unbrauchbare Nutzlast ist `null`, nicht „kein Fragetext", und
+    /// verdrängt weder ihre Zeile noch die Liste.
+    #[tokio::test]
+    async fn test_approval_pending_marks_an_unreadable_question_as_null() -> TestResult {
+        let store_root = unique_root("harw-ops-approval-bad-question");
+        let store = Arc::new(ApprovalStore::new(&store_root));
+        let mut numeric = payload_for("numeric", "x");
+        numeric["summary"] = serde_json::json!(7);
+        for (request, payload) in [
+            ("foreign-id", payload_for("another", "fremder Text")),
+            ("numeric", numeric),
+            ("absent", serde_json::json!({"id": "absent"})),
+            ("corrupt", payload_for("corrupt", "x")),
+        ] {
+            store
+                .issue_with_payload(
+                    &record_for("session-1", request, issued_at(), None),
+                    &payload,
+                )
+                .map_err(ctx("issue with payload"))?;
+        }
+        std::fs::write(
+            store_root
+                .join("approvals")
+                .join("session-1")
+                .join("corrupt.payload.json"),
+            "{",
+        )
+        .map_err(ctx("overwrite payload"))?;
+
+        let pending = list_open(&store, at_offset(SignedDuration::from_mins(1))?).await?;
+        std::fs::remove_dir_all(&store_root).ok();
+
+        assert_eq!(pending.len(), 4);
+        for item in &pending {
+            assert_eq!(
+                item.get("summary"),
+                Some(&serde_json::Value::Null),
+                "{item}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Weder Kennung noch Fragetext eines fremden Mandanten verlassen die
+    /// Operation.
+    #[tokio::test]
+    async fn test_approval_pending_never_shows_a_foreign_question() -> TestResult {
+        let store_root = unique_root("harw-ops-approval-foreign-question");
+        let store = Arc::new(ApprovalStore::new(&store_root));
+        for (session, request, tenant, question) in [
+            ("session-a", "own", "tenant-a", "eigene Frage"),
+            ("session-b", "foreign", "tenant-b", "geheime Frage"),
+        ] {
+            store
+                .issue_with_payload(
+                    &record_for(session, request, issued_at(), Some(tenant)),
+                    &payload_for(request, question),
+                )
+                .map_err(ctx("issue with payload"))?;
+        }
+        let (scoped_ctx, ws_root) = test_context(Services {
+            store: Some(Arc::clone(&store)),
+            clock: Some(at_offset(SignedDuration::from_mins(1))?),
+            tenant: Some(TenantId::from_str("tenant-a")),
+            ..Services::default()
+        })?;
+        let output = approval_pending(&scoped_ctx, ApprovalPendingArgs::default()).await;
+        cleanup(&store_root, ws_root);
+
+        let data = answer(output.map_err(ctx("scoped list succeeds"))?)?;
+        assert_eq!(
+            data["pending"][0]["summary"],
+            serde_json::json!("eigene Frage")
+        );
+        let shown = data.to_string();
+        assert!(!shown.contains("foreign"));
+        assert!(!shown.contains("geheime Frage"));
+        Ok(())
+    }
+
+    /// Eine Hosted-Anfrage ist an den Genehmiger ihres Hosts gebunden; der
+    /// Web-Genehmiger kann sie nicht beantworten und sie bleibt offen.
+    #[tokio::test]
+    async fn test_approval_resolve_refuses_a_hosted_request_of_another_approver() -> TestResult {
+        let store_root = unique_root("harw-ops-approval-hosted");
+        let store = Arc::new(ApprovalStore::new(&store_root));
+        let record = ApprovalRecord {
+            actor: ApprovalActor::Operator {
+                id: "uid:1000".to_owned(),
+            },
+            ..record_for("session-1", "approval-1", issued_at(), None)
+        };
+        store
+            .issue_with_payload(&record, &payload_for("approval-1", "Frage"))
+            .map_err(ctx("issue with payload"))?;
+        store
+            .mark_hosted_turn(&record.session, &record.request)
+            .map_err(ctx("mark hosted turn"))?;
+        let now = at_offset(SignedDuration::from_mins(1))?;
+        let (web_ctx, ws_root) = test_context(web_services(&store, now))?;
+
+        let result = approval_resolve(&web_ctx, approve_args("approval-1")).await;
+        let resolution = store
+            .resolution(&record.session, &record.request)
+            .map_err(ctx("readable"))?;
+        let pending = list_open(&store, now).await?;
+        cleanup(&store_root, ws_root);
+
+        assert!(matches!(result, Err(OpError::NotAvailable(_))));
+        assert_eq!(resolution, None);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0]["request"], serde_json::json!("approval-1"));
         Ok(())
     }
 
@@ -921,13 +1174,11 @@ mod tests {
         cleanup(&store_root, ws_root);
 
         assert!(output.text.contains("approval-1"));
-        assert!(output.text.contains("ApprovedOnce"));
+        assert!(output.text.contains("approved_once"));
         assert!(output.text.contains("owner"));
         assert_eq!(durable.resolved_at, now);
 
-        let data = output
-            .data
-            .ok_or(TestError::Missing("structured payload"))?;
+        let data = answer(output)?;
         let expected = serde_json::json!({
             "id": "approval-1",
             "session": "session-1",

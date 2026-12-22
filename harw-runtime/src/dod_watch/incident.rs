@@ -24,7 +24,7 @@ use harw_protocol::dod::incident::{
     CandidateEntry, ContainmentReadback, EvidenceRef, FactRevisions, FindingOccurrence,
     IncidentAssessment, IncidentGrouping, IncidentHypothesis, IncidentPhase, IncidentReceipt,
     IncidentRecord, MAX_ABSORBED, MAX_INCIDENT_ASSESSMENTS, MAX_INCIDENT_CANDIDATES,
-    MAX_INCIDENT_EVIDENCE, MAX_INCIDENT_OCCURRENCES, MAX_INCIDENT_RECEIPTS,
+    MAX_INCIDENT_EVIDENCE, MAX_INCIDENT_OCCURRENCES, MAX_INCIDENT_RECEIPTS, RecoveryPlanRef,
     SecurityActionCandidate, confirms, containment_state,
 };
 use harw_types::{ContentDigest, NodeId, dod_audit::DefenseAction};
@@ -233,10 +233,11 @@ impl Document {
     /// needed receipt goes only when it is old and settled.
     fn evict(&mut self, at: i64) -> Result<()> {
         let idle = |record: &IncidentRecord| {
-            !record
-                .receipts
-                .iter()
-                .any(|receipt| record.referenced(receipt))
+            record.recovery.is_none()
+                && !record
+                    .receipts
+                    .iter()
+                    .any(|receipt| record.referenced(receipt))
                 && !record
                     .candidates
                     .iter()
@@ -478,6 +479,40 @@ pub fn append_assessment(
     owner.save(&document)?;
     record.record = written;
     Ok(())
+}
+
+/// Names the current recovery plan of an incident. It moves no fact counter and
+/// proves nothing. The same plan is written once.
+///
+/// # Errors
+/// `Stale` for an unknown incident and `Refused` for an older plan.
+pub fn record_recovery(
+    owner: &IncidentOwner,
+    incident: ContentDigest,
+    plan: RecoveryPlanRef,
+) -> Result<()> {
+    let _lock = owner.lock()?;
+    let mut document = owner.load()?;
+    let stored = document
+        .incidents
+        .iter_mut()
+        .find(|record| record.id == incident)
+        .ok_or(IncidentError::Stale)?;
+    if stored.recovery.as_ref() == Some(&plan) {
+        return Ok(());
+    }
+    if plan.revision == 0
+        || stored
+            .recovery
+            .as_ref()
+            .is_some_and(|old| old.revision > plan.revision)
+    {
+        return Err(IncidentError::Refused);
+    }
+    stored.recovery = Some(plan);
+    stored.revision = next(stored.revision)?;
+    stored.updated_unix = stored.updated_unix.max(clock());
+    owner.save(&document)
 }
 
 /// Notes once that a proposal reached the owner, after checking it against the

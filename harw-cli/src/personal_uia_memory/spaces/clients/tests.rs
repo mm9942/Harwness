@@ -2,6 +2,7 @@
 //! already authenticated connection and granted catalog are synthetic.
 
 mod assistants;
+mod conversation;
 mod projects;
 
 use std::{cell::Cell, error::Error};

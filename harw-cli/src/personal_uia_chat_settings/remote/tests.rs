@@ -15,6 +15,7 @@ use harw_types::{DeviceId, NodeId};
 
 use super::*;
 use crate::{
+    personal_uia_context::ContextField,
     personal_uia_memory::publish_test_standing,
     personal_uia_model::{model_route as route, profile_destination},
     personal_uia_policy::tests::{EPOCH, TestResult, instance, store_policy},
@@ -470,6 +471,85 @@ fn an_interrupted_revocation_is_found_again_after_another_change() -> TestResult
     assert_eq!(
         settings.restriction,
         Some(AssistantTurnRestriction::NoTools)
+    );
+    Ok(())
+}
+
+#[test]
+fn an_existing_working_context_approval_is_paused_resumed_and_revoked() -> TestResult {
+    type Shown = (AssistantWorkingContext, Vec<AssistantChatDisclosure>);
+    let fixture = Fixture::new()?;
+    let shown = || -> TestResult<Shown> {
+        match fixture.validated(&Action::Inspect {}, true)? {
+            Outcome::View {
+                working_context,
+                disclosures,
+                ..
+            } => Ok((working_context, disclosures)),
+            _ => Err("expected a view".into()),
+        }
+    };
+    let switch = |enabled| Change::WorkingContext { enabled };
+    let (state, disclosures) = shown()?;
+    assert!(matches!(state, AssistantWorkingContext::NotGranted) && disclosures.is_empty());
+
+    let model = route(PROVIDER, "assistant")?;
+    let processor = processor_route_for_config(
+        &fixture.config,
+        &model.provider,
+        &model.model,
+        fixture.record.config_revision,
+    )?;
+    let row = StandingContext::grant(
+        &fixture.record,
+        &fixture.member,
+        processor,
+        [ContextField::Work].into(),
+        NonZeroU64::MIN,
+    )?;
+    StandingContext::publish(&fixture.directory, &fixture.path, None, &row)?;
+    let (state, disclosures) = shown()?;
+    assert!(matches!(state, AssistantWorkingContext::On));
+    assert!(matches!(
+        disclosures.as_slice(),
+        [AssistantChatDisclosure {
+            kind: AssistantChatDisclosureKind::WorkingContext,
+            current: true,
+            ..
+        }]
+    ));
+
+    let (pause, _) = fixture.reviewed(0, &switch(false), "pause")?;
+    fixture.validated(&pause, true)?;
+    assert!(matches!(shown()?.0, AssistantWorkingContext::Off));
+    let (resume, _) = fixture.reviewed(1, &switch(true), "resume")?;
+    fixture.validated(&resume, true)?;
+    let (state, disclosures) = shown()?;
+    assert!(matches!(state, AssistantWorkingContext::On));
+    let same = Action::Preview {
+        expected: 2,
+        change: switch(true),
+    };
+    assert!(matches!(
+        fixture.validated(&same, true)?,
+        Outcome::Unchanged {}
+    ));
+
+    let reference = disclosures.first().ok_or("no approval")?.reference;
+    let (revoke, invalidates) =
+        fixture.reviewed(2, &Change::RevokeDisclosure { reference }, "revoke")?;
+    assert_eq!(invalidates, 1);
+    fixture.validated(&revoke, true)?;
+    let (state, disclosures) = shown()?;
+    assert!(matches!(state, AssistantWorkingContext::NotGranted) && disclosures.is_empty());
+    // The switch never creates an approval.
+    let again = Action::Preview {
+        expected: 3,
+        change: switch(true),
+    };
+    assert_eq!(
+        reason(&fixture.validated(&again, true)?),
+        Some(Refusal::NotGranted)
     );
     Ok(())
 }

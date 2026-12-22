@@ -136,6 +136,7 @@ internal class HarwConnectionService : Service() {
         notifications = checkNotNull(getSystemService(NotificationManager::class.java))
         installPersonalUiaChannel(harwDisplayContext(), notifications)
         cancelPersonalUiaAlert(notifications)
+        installAccessRequestChannel(harwDisplayContext(), notifications)
         // A killed process leaves notifications behind but no route authority.
         activeSessionTags().forEach { notifications.cancel(it, ScopedAlertNotificationId) }
         notifications.createNotificationChannel(
@@ -149,36 +150,32 @@ internal class HarwConnectionService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         latestStart = startId
         val action = intent?.action
-        if (action == null || action == DisconnectAction || action == ConnectAction || action == ConnectSelectedAction) {
+        // From here the periodic check must not close a connection it opened.
+        if (action != DisconnectAction) accessCheckLease.adopt()
+        if (action == null || action == RestoreAction || action == DisconnectAction ||
+            action == ConnectAction || action == ConnectSelectedAction
+        ) {
             restoration?.cancel()
         }
         when (action) {
-            null -> {
-                if (!canRestoreCloud()) {
+            null, RestoreAction -> {
+                if (action == null && !canRestoreCloud()) {
                     finishForeground(startId)
                     return START_NOT_STICKY
                 }
                 try {
+                    // Android ends the app if a requested foreground start does not become one.
                     ensureForeground()
-                    restoration = scope.launch {
-                        try {
-                            connection.state.first { !it.setupPending }
-                            val current = connection.state.value
-                            if (!canRestoreCloud() || !current.profileReady ||
-                                current.phase == ConnectionPhase.REVOKED || !connection.connect()
-                            ) return@launch
-                            startObservation()
-                            // The native connection driver owns bounded Onion retries,
-                            // for both ordinary connects and sticky service restoration.
-                            // Keep the foreground service alive until that initial run settles.
-                            connection.state.first { it.phase != ConnectionPhase.CONNECTING }
-                        } finally {
-                            if (kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]?.isCancelled != true &&
-                                !holdWorkspaceConnection(connection.state.value, localConnection.state.value)
-                            ) {
-                                finishForeground(latestStart)
-                            }
+                    if (!canRestoreCloud()) {
+                        if (!holdWorkspaceConnection(connection.state.value, localConnection.state.value)) {
+                            finishForeground(startId)
                         }
+                        return START_NOT_STICKY
+                    }
+                    connectWhenReady {
+                        val current = connection.state.value
+                        canRestoreCloud() && current.profileReady &&
+                            current.phase != ConnectionPhase.REVOKED && connection.connect()
                     }
                 } catch (error: Exception) {
                     connection.reportServiceError(error)
@@ -191,6 +188,7 @@ internal class HarwConnectionService : Service() {
                 // This notification action is an explicit stop, unlike removing
                 // an Activity/task or Android reclaiming the service.
                 writeManualDisconnect(this, true)
+                AccessRequestCheckJob.cancel(this)
                 PrivateAssistantAttemptAdmission.cancelOnProfileChange(null)
                 (application as HarwApplication).localAutostart.suppress()
                 terminalOwner.retireVisits()
@@ -205,11 +203,11 @@ internal class HarwConnectionService : Service() {
                     ensureForeground()
                     when (action) {
                         ConnectAction -> {
-                            intent?.profileVisit()?.let { connection.connect(expected = it) }
+                            intent?.profileVisit()?.let(::connectSelected)
                             localConnection.connectLocal()
                         }
                         ConnectSelectedAction -> {
-                            intent?.profileVisit()?.let { connection.connect(expected = it) }
+                            intent?.profileVisit()?.let(::connectSelected)
                         }
                         ConnectLocalAction -> {
                             if (localConnection.connectLocal()) {
@@ -237,6 +235,34 @@ internal class HarwConnectionService : Service() {
     }
 
     private fun canRestoreCloud(): Boolean = readAutoConnect(this) && !readManualDisconnect(this)
+
+    /** While the periodic check closes its connection, a connect would find the old one and do nothing. */
+    private fun connectSelected(expected: SessionProfileVisit) {
+        if (accessCheckLease.closing.value) connectWhenReady { connection.connect(expected = expected) }
+        else connection.connect(expected = expected)
+    }
+
+    /** Keeps the foreground service alive while [connect] has to wait and until its first run settles. */
+    private fun connectWhenReady(connect: () -> Boolean) {
+        restoration = scope.launch {
+            try {
+                connection.state.first { !it.setupPending }
+                accessCheckLease.closing.first { !it }
+                if (!connect()) return@launch
+                startObservation()
+                // The native connection driver owns bounded Onion retries,
+                // for both ordinary connects and sticky service restoration.
+                // Keep the foreground service alive until that initial run settles.
+                connection.state.first { it.phase != ConnectionPhase.CONNECTING }
+            } finally {
+                if (kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]?.isCancelled != true &&
+                    !holdWorkspaceConnection(connection.state.value, localConnection.state.value)
+                ) {
+                    finishForeground(latestStart)
+                }
+            }
+        }
+    }
 
     private fun startObservation() {
         if (observation?.isActive != true) observeConnection()
@@ -345,6 +371,17 @@ internal class HarwConnectionService : Service() {
                     } catch (error: Exception) {
                         if (error is kotlinx.coroutines.CancellationException) throw error
                         android.util.Log.w("HarwDoD", "DoD notification observer stopped.")
+                    }
+                }
+                launch {
+                    val service = this@HarwConnectionService
+                    try {
+                        observeAccessRequests(service, connection, notifications) { owner ->
+                            if (owner) AccessRequestCheckJob.schedule(service) else AccessRequestCheckJob.cancel(service)
+                        }
+                    } catch (error: Exception) {
+                        if (error is kotlinx.coroutines.CancellationException) throw error
+                        android.util.Log.w("HarwAccess", "Device request observer stopped.")
                     }
                 }
             }
@@ -483,6 +520,7 @@ internal class HarwConnectionService : Service() {
         private const val ConnectLocalAction = "dev.harw.mobile.CONNECT_LOCAL"
         private const val HoldExistingAction = "dev.harw.mobile.HOLD_WORKSPACE"
         private const val DisconnectAction = "dev.harw.mobile.DISCONNECT"
+        private const val RestoreAction = "dev.harw.mobile.RESTORE"
 
         // Only an Activity may request a new foreground service here. The
         // Local autostart job never tries to bypass Android's background limit.
@@ -494,7 +532,15 @@ internal class HarwConnectionService : Service() {
         fun startLocalFrom(activity: android.app.Activity) = startFrom(activity, ConnectLocalAction)
         fun holdFrom(activity: android.app.Activity) = startFrom(activity, HoldExistingAction)
 
+        /** After a restart of the phone. The service checks again whether it may connect. */
+        fun restoreAfterBoot(context: android.content.Context) {
+            ContextCompat.startForegroundService(
+                context, Intent(context, HarwConnectionService::class.java).setAction(RestoreAction),
+            )
+        }
+
         fun observeVpnHub(context: android.content.Context) {
+            accessCheckLease.adopt()
             runCatching {
                 ContextCompat.startForegroundService(
                     context,
@@ -511,6 +557,8 @@ internal class HarwConnectionService : Service() {
         }
 
         private fun startFrom(activity: android.app.Activity, action: String, expected: SessionProfileVisit? = null) {
+            // Before the intent arrives the periodic check could otherwise still close the connection.
+            accessCheckLease.adopt()
             if (expected != null && Build.VERSION.SDK_INT >= 29) {
                 val connection = (activity.application as HarwApplication).connection
                 val current = connection.state.value

@@ -74,7 +74,7 @@
     <string name="uia_policy_notice_days">Notices</string>
     <string name="uia_policy_days">%1$s days</string>
     <string name="uia_policy_days_none">until deleted</string>
-    <string name="uia_policy_memory_days">Stored age limit for memories: %1$s days. It is not applied yet and cannot be changed here.</string>
+    <string name="uia_policy_memory_days">Stored age limit for entries in the assistant\'s own memory spaces, in days: %1$s. It cannot be changed here.</string>
     <string name="uia_policy_quiet">Alerts by kind</string>
     <string name="uia_policy_silent">only in the inbox</string>
     <string name="uia_policy_loud">with an alert</string>
@@ -112,5 +112,5 @@
     <string name="uia_policy_note_projects">Projects and sessions limit jobs.</string>
     <string name="uia_policy_note_quiet">Notices without an alert stay in the inbox. Security alerts always arrive.</string>
     <string name="uia_policy_note_duration">These rules apply until you change them.</string>
-    <string name="uia_policy_note_memories">An age limit for memories is not available yet.</string>
+    <string name="uia_policy_note_memories">An age limit for memories covers only the assistant\'s own memory spaces. Set it on the host.</string>
 </resources>

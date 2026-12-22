@@ -1,7 +1,47 @@
 //! Search is metadata only. Opening a fact is a second, exact request with
 //! its own content permission and the same underlying source read grant.
 
+use harw_protocol::uia::{
+    AssistantMemoryDisclosure, AssistantMemoryNarrowing, AssistantMemoryPreset,
+    AssistantMemoryProcessor, AssistantMemoryProfileSource, AssistantMemoryProfileView,
+    AssistantMemoryRetention, AssistantMemorySourceKind, AssistantMemorySourceResidence,
+    AssistantMemoryTranscript, AssistantPolicyStatus, AssistantTranscriptResidence,
+};
+use harw_session_host::uia_catalog::PersonalUiaCatalog;
+
 use super::*;
+use crate::{
+    personal_uia_policy::{self, EffectivePolicy},
+    personal_uia_provision::{STORE, open_private},
+    session_serve_remote::remote_state_dir,
+};
+
+/// The owner's policy for this record. The caller of a visit already holds
+/// the catalog lock, so this takes none. Every failure is unknown.
+fn owner_policy(context: &Context<'_>) -> Option<EffectivePolicy> {
+    let root = open_private(&remote_state_dir(context.home).ok()?.join(STORE)).ok()?;
+    let directory = super::super::super::storage::open_private_child(&root, "catalog").ok()?;
+    let catalog = PersonalUiaCatalog::from_directory(directory).ok()?;
+    // Another active profile has a catalog of its own, where an absent policy
+    // says nothing about this assistant.
+    let record = catalog.read(&context.catalog.instance).ok()??;
+    (&record == context.catalog).then(|| personal_uia_policy::current(&catalog, &record))
+}
+
+/// Retention of the own memory spaces, and whether preferences are learned.
+fn policy_terms(policy: Option<EffectivePolicy>) -> (AssistantMemoryRetention, Option<bool>) {
+    let Some(policy) = policy.filter(|row| row.status != AssistantPolicyStatus::Unreadable) else {
+        return (AssistantMemoryRetention::Unknown, None);
+    };
+    let days = policy
+        .stored
+        .as_ref()
+        .and_then(|row| row.settings.retention.memory_days);
+    let retention = days.map_or(AssistantMemoryRetention::UntilDeleted, |days| {
+        AssistantMemoryRetention::Days { days }
+    });
+    (retention, Some(policy.captures_memory()))
+}
 
 impl Enrollment {
     pub(super) fn write_expiry(
@@ -35,13 +75,38 @@ impl Enrollment {
         })
     }
 
-    fn overview(
+    /// Whether the device selected a space that this approval does not show.
+    /// The reply says only that, never a name or a count.
+    pub(super) fn hides_selection(
+        &self,
+        state: &State,
+        context: &Context<'_>,
+        action: &Request,
+    ) -> bool {
+        let hidden = |space: &str| {
+            !self.includes(space) && self.projects.iter().all(|row| row.selector.space != space)
+        };
+        matches!(
+            action,
+            Request::Profile {
+                action: ProfileRequest::Inspect
+            }
+        ) && state.profile(&context.identity).is_ok_and(|profile| {
+            profile
+                .read
+                .iter()
+                .chain(&profile.write)
+                .any(|space| hidden(space.as_str()))
+        })
+    }
+
+    /// Spaces of this approval, the same ones for overview and profile.
+    fn source_rows(
         &self,
         state: &State,
         context: &Context<'_>,
         deadline: &mut Timestamp,
-    ) -> Result<ResultView, HostError> {
-        let profile = state.profiles.get(&context.identity.slot()?);
+    ) -> Result<Vec<AssistantMemorySource>, HostError> {
         let mut sources = Vec::with_capacity(self.spaces.len());
         for name in &self.spaces {
             let space = state
@@ -73,6 +138,98 @@ impl Enrollment {
                 });
             }
         }
+        Ok(sources)
+    }
+
+    /// The canonical conversation as it is now. A pin and its revision belong
+    /// to this device alone, so nothing here tells of another one.
+    fn profile_view(
+        &self,
+        state: &State,
+        context: &Context<'_>,
+        deadline: &mut Timestamp,
+    ) -> Result<ResultView, HostError> {
+        let conversation = profile::Conversation::Canonical;
+        let selection = state.profiles.get(&context.identity.slot()?);
+        let effective = state.effective(context, conversation)?;
+        let rows = self.source_rows(state, context, deadline)?;
+        let shown = |space: &str| rows.iter().any(|row| row.space == space);
+        let names = |list: &[String]| -> Vec<String> {
+            let list = list.iter().filter(|space| shown(space.as_str()));
+            list.cloned().collect()
+        };
+        let narrowed = state
+            .pin(&context.identity, conversation)?
+            .and_then(|pin| pin.narrowed.as_ref())
+            .map(|limit| AssistantMemoryNarrowing {
+                read: names(&limit.read),
+                write: limit.write.clone().filter(|space| shown(space.as_str())),
+            });
+        let sources = rows
+            .iter()
+            .map(|row| AssistantMemoryProfileSource {
+                space: row.space.clone(),
+                kind: if row.project {
+                    AssistantMemorySourceKind::Project
+                } else if row.shared {
+                    AssistantMemorySourceKind::Shared
+                } else {
+                    AssistantMemorySourceKind::Personal
+                },
+                // Only a device-local store can refer to another host.
+                residence: AssistantMemorySourceResidence::Host,
+                online: row.online,
+                writable: row.writable,
+                locked: None,
+                // The store or the exact project file was read for this reply.
+                verified_at: row.online.then_some(context.now),
+            })
+            .collect();
+        let (retention, capture) = policy_terms(owner_policy(context));
+        let class = effective.class;
+        let view = AssistantMemoryProfileView {
+            preset: effective.preset,
+            class,
+            revision: effective.revision,
+            pinned: effective.pinned,
+            automatic_recall: effective.automatic_recall,
+            automatic_recall_available: profile::AUTOMATIC_RECALL,
+            narrowed,
+            selection_revision: selection.map_or(0, |row| row.revision.get()),
+            read: names(&effective.read),
+            write: effective.write.filter(|space| shown(space.as_str())),
+            sources,
+            runtime_node: context.catalog.coordinator_node.as_str().to_owned(),
+            processor: context.catalog.model_route.as_ref().and_then(|route| {
+                // The host does not know where this endpoint runs its model.
+                AssistantMemoryProcessor::shown(route.provider.as_str(), route.model.as_str(), None)
+            }),
+            transcript: AssistantMemoryTranscript {
+                residence: AssistantTranscriptResidence::Host,
+                synced: true,
+            },
+            disclosure: AssistantMemoryDisclosure::PerApproval,
+            retention,
+            capture,
+            allowed_presets: AssistantMemoryPreset::ALL
+                .into_iter()
+                .filter(|preset| preset.allowed_for(class))
+                .collect(),
+            can_change: self.access.select && self.covers_profile(selection),
+        };
+        Ok(ResultView::Profile {
+            profile: Box::new(view),
+        })
+    }
+
+    fn overview(
+        &self,
+        state: &State,
+        context: &Context<'_>,
+        deadline: &mut Timestamp,
+    ) -> Result<ResultView, HostError> {
+        let profile = state.profiles.get(&context.identity.slot()?);
+        let sources = self.source_rows(state, context, deadline)?;
         let read = profile
             .into_iter()
             .flat_map(|row| row.read.iter())
@@ -212,6 +369,9 @@ impl Enrollment {
         }
         match action {
             Request::Overview => self.overview(state, context, deadline),
+            Request::Profile {
+                action: ProfileRequest::Inspect,
+            } => self.profile_view(state, context, deadline),
             Request::Search { query, offset } => {
                 self.search(state, context, query, *offset, deadline)
             }

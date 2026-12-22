@@ -151,6 +151,7 @@ impl HostConnection {
         // Previews are for an already observed chat. Do not accidentally
         // kick off the uncapped profile replay/head discovery for a new ID.
         let granted = self.granted()?;
+        self.check_session_memory(session)?;
         let slot = self.host.loaded_slot(session).ok_or(HostError::NotFound)?;
         let share = match self.host.share() {
             Some(_) => Some(
@@ -189,7 +190,7 @@ impl HostConnection {
             let metadata = std::fs::symlink_metadata(store.transcript_path(session)?)?;
             if !metadata.is_file()
                 || metadata.len() > MAX_SCAN_BYTES
-                || share.index.row(session)?.is_none()
+                || self.shared_row(share, session)?.is_none()
             {
                 return Err(HostError::NotFound);
             }

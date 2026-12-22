@@ -3547,6 +3547,7 @@ dependencies = [
  "harw-onion",
  "harw-protocol",
  "harw-provider-http",
+ "harw-sealed-files",
  "harw-secrets",
  "harw-session-host",
  "harw-session-remote",

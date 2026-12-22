@@ -333,7 +333,8 @@ mod tests {
         session_wire::{ClientCaps, HelloAck, HelloParams, SESSION_WIRE_MINOR},
         uia::{
             AssistantMemoryAccess, AssistantMemoryAction, AssistantMemoryProfileAction,
-            AssistantMemoryResult, AssistantMemorySource, AssistantSharedMemoryAction, AssistantSharedMemoryResult,
+            AssistantMemoryResult, AssistantMemorySource, AssistantSharedMemoryAction,
+            AssistantSharedMemoryResult,
         },
     };
     use harw_session_ws::{

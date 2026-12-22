@@ -399,6 +399,7 @@ fn at(call: &Call, offset: u16) -> Option<Call> {
         Call::Receipt { .. }
         | Call::Compare { .. }
         | Call::Preview { .. }
+        | Call::Requests { .. }
         | Call::Apply { .. } => return None,
     })
 }
@@ -666,6 +667,7 @@ async fn page(
         Call::Receipt { .. }
         | Call::Compare { .. }
         | Call::Preview { .. }
+        | Call::Requests { .. }
         | Call::Apply { .. } => return Err(Failure::Changed),
     };
     let mut visit = Visit {
@@ -988,6 +990,14 @@ fn summary(change: &Change) -> String {
         Change::LinkEvidence { plan_revision, .. } => {
             format!("Team, Ergebnisse an Planrevision {plan_revision} anhängen")
         }
+        Change::AllowRequests {
+            max_requests,
+            max_tokens,
+            ..
+        } => format!(
+            "Team, Anfragen zwischen Assistenten erlauben: höchstens {max_requests} · je {max_tokens} Tokens"
+        ),
+        Change::WithdrawRequests { .. } => "Team, Erlaubnis für Anfragen zurückziehen".to_owned(),
     }
 }
 
@@ -1604,6 +1614,23 @@ impl Visit {
                 group,
                 plan_revision,
             } => json!({"kind":"link", "team":group, "revision":plan_revision.to_string()}),
+            Change::AllowRequests {
+                id,
+                group,
+                to,
+                purpose,
+                mode,
+                max_requests,
+                max_tokens,
+                expires_at,
+            } => json!({
+                "kind":"allow_requests", "id":id, "team":group, "recipient":self.who(to),
+                "purpose":purpose, "mode":mode, "max_requests":max_requests,
+                "max_tokens":max_tokens.to_string(), "expires_at":expires_at,
+            }),
+            Change::WithdrawRequests { id, expected } => {
+                json!({"kind":"withdraw_requests", "id":id, "revision":expected.to_string()})
+            }
         }
     }
 
@@ -1643,6 +1670,9 @@ impl Visit {
                 "status":"saved", "what":"evidence", "replay":false, "count":linked,
                 "plan_revision":plan_revision.to_string(),
             }),
+            Outcome::RequestsSaved { replay, .. } => {
+                json!({"status":"saved", "what":"requests", "replay":replay})
+            }
             // Null means that the entry no longer exists.
             Outcome::Conflict { current_revision } => {
                 json!({"status":"conflict", "current_revision":count(*current_revision)})
@@ -1655,6 +1685,7 @@ impl Visit {
             | Outcome::Comparison { .. }
             | Outcome::Proposals { .. }
             | Outcome::Evidence { .. }
+            | Outcome::Requests { .. }
             | Outcome::Review { .. } => return Err(Failure::Changed),
         })
     }
@@ -1911,8 +1942,8 @@ mod tests {
             ("other", Row::Grant(other)),
             ("silent", Row::Grant(silent)),
         ])?;
-        let change = planned(&visit, assign(&[("g", "500"), ("h", "50")], &["12"]))?
-            .ok_or("task")?;
+        let change =
+            planned(&visit, assign(&[("g", "500"), ("h", "50")], &["12"]))?.ok_or("task")?;
         let shown = visit.show_change(&change);
         assert_eq!(shown["kind"], json!("assign"));
         assert_eq!(shown["recipients"][0]["recipient"]["name"], json!("TWO"));

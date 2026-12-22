@@ -6,6 +6,7 @@ use harw_protocol::dod::{
     AnswerReceipt, DefenseAuditState, FeedCursor, FindingBasis, LiveContainment,
     MAX_CONTAINMENT_AGE_SECS, QuestionTicket, SensorRow, SensorState, Snapshot,
     TerminalDisposition, TriageAnswer,
+    containment_plan::ContainmentPlan,
     incident::{
         CandidateDraft, CandidateOperation, DiagnosticCheck, EvidenceRef, EvidenceSource,
         FindingOccurrence, HypothesisKind, IncidentHypothesis, IncidentRecord,
@@ -27,7 +28,7 @@ use serde_json::{Value, json};
 use crate::cli::DodDecisionUse;
 
 use super::{
-    Action, Frame, Result, commit, denied, digest, processor, recovery, show_end,
+    Action, Frame, Result, commit, containment, denied, digest, processor, recovery, show_end,
     state::{Assignment, Locked, MAX_DECISIONS, now},
 };
 
@@ -119,6 +120,10 @@ pub(super) struct Evidence {
     pub coverage_incomplete: bool,
     pub(super) terminal: Option<TerminalDisposition>,
     pub(super) ticket: Option<QuestionTicket>,
+    /// For the local view and the plan only. It is part of no digest and
+    /// reaches no processor.
+    #[serde(skip)]
+    pub(super) containment: Option<containment::Reading>,
 }
 
 /// Sampling a fresh finding does not renew the independent network readback
@@ -284,6 +289,7 @@ impl Evidence {
                 || audit.is_none_or(|history| history.truncated),
             terminal,
             ticket,
+            containment: None,
         })
     }
 
@@ -336,8 +342,9 @@ impl Evidence {
     }
 
     /// The typed form of a proposal. Anything unknown asks for evidence, never
-    /// for a defense action, and nothing here ends or releases a process.
-    fn operation(&self, proposal: Proposal) -> CandidateOperation {
+    /// for a defense action, and nothing here ends or releases a process. Only
+    /// the containment plan decides whether a measure is `offered`.
+    fn operation(&self, proposal: Proposal, offered: Option<DefenseAction>) -> CandidateOperation {
         let verify = CandidateOperation::Diagnostic {
             check: DiagnosticCheck::VerifyEvidence,
         };
@@ -359,20 +366,11 @@ impl Evidence {
                         ticket,
                     })
             }
-            Proposal::ReviewProtectionWithOperator => {
-                let Some(live) = self.live.as_ref().filter(|_| self.target.is_some()) else {
-                    return verify;
-                };
-                let open_network = [live.network_ingress, live.network_egress];
-                let action = match live.kernel_frozen {
-                    Some(false) => DefenseAction::Freeze,
-                    Some(true) if open_network.contains(&Some(false)) => {
-                        DefenseAction::IsolateNetwork
-                    }
-                    Some(true) | None => return verify,
-                };
-                CandidateOperation::EnforcementProposal { action }
-            }
+            Proposal::ReviewProtectionWithOperator => offered
+                .filter(|_| self.target.is_some())
+                .map_or(verify, |action| CandidateOperation::EnforcementProposal {
+                    action,
+                }),
             Proposal::CompareWithApprovedBaseline => CandidateOperation::Classification,
         }
     }
@@ -517,7 +515,7 @@ impl Evidence {
     }
 }
 
-fn incident_error(error: IncidentError) -> HostError {
+pub(super) fn incident_error(error: IncidentError) -> HostError {
     match error {
         IncidentError::Busy => HostError::Busy("Vorfallprotokoll ist belegt.".into()),
         IncidentError::Conflict | IncidentError::Stale => HostError::Revoked,
@@ -536,7 +534,7 @@ fn incident_error(error: IncidentError) -> HostError {
 
 /// The store belongs to the owner, not to one assistant, so its records
 /// outlive a change of assistant.
-fn incident_owner(locked: &Locked<'_>) -> Result<IncidentOwner> {
+pub(super) fn incident_owner(locked: &Locked<'_>) -> Result<IncidentOwner> {
     let assistant = &locked.principal.assistant;
     IncidentOwner::open(
         locked.remote,
@@ -660,10 +658,8 @@ impl Proposal {
                 "Der Operator kann die Originalfrage zur Triage prüfen. Das ändert keine Schutzmaßnahme.",
                 "Nur ein passender gespeicherter Beleg bestätigt die Routing-Antwort.",
             ),
-            Self::ReviewProtectionWithOperator => (
-                "Der Operator prüft Auswirkungen auf weitere Prozesse und geschützte Dienste vor jeder Maßnahme.",
-                "Kernelzustand und beide Netzwerkrichtungen am unveränderten Ziel getrennt prüfen.",
-            ),
+            // The plan replaces this with the measure it offers.
+            Self::ReviewProtectionWithOperator => containment::review(None),
             Self::CompareWithApprovedBaseline => (
                 "Abweichung mit dem genehmigten Sollzustand vergleichen.",
                 "Versions- und Konfigurationsnachweise unabhängig bestätigen.",
@@ -756,6 +752,10 @@ pub(super) fn present(
     {
         return remember(locked, frame, evidence, receipt, review);
     }
+    let reading = evidence
+        .containment
+        .as_ref()
+        .filter(|reading| reading.current(now()));
     let mut result = json!({
         "state":"observed", "source":a.source, "assistant":a.principal.assistant,
         "assignment_revision":a.revision, "grant_revision":grant.revision,
@@ -765,7 +765,8 @@ pub(super) fn present(
         "severity":evidence.severity, "basis":evidence.basis,
         "source_gap":evidence.gap, "sensor_bound":evidence.sensor_bound,
         "target_digest":evidence.target, "process_digest":evidence.process, "live":evidence.live,
-        "unknown_controls":["filesystem","ipc","devices","inherited_handles","prior_side_effects"],
+        "unknown_controls":containment::unknown_controls(reading),
+        "controls":containment::shown(reading),
         "defense_authority":false,
     });
     // The record is additional. Only a stored recommendation depends on it.
@@ -815,6 +816,22 @@ pub(super) fn present(
         frame.revalidate(&a.source)?;
         a.authorize(&locked.principal, action, now())?;
         let created_unix = now();
+        let deadline_unix = grant
+            .expires_unix
+            .min(created_unix.saturating_add(PROPOSAL_SECS));
+        let plan = containment::plan(
+            reading.filter(|reading| reading.current(created_unix)),
+            evidence,
+            incident.record(),
+            created_unix,
+            deadline_unix,
+        );
+        if proposal == Proposal::ReviewProtectionWithOperator {
+            let (effect, verification) = containment::review(plan.as_ref());
+            result["proposal"]["proposed_effect"] = json!(effect);
+            result["proposal"]["verification"] = json!(verification);
+        }
+        let offered = plan.as_ref().and_then(ContainmentPlan::offered);
         let mut supporting = evidence.supporting(frame.snapshot.as_of_unix)?;
         supporting.truncate(MAX_CANDIDATE_EVIDENCE);
         let mut contradicting = evidence.contradicting(frame)?;
@@ -823,14 +840,12 @@ pub(super) fn present(
             assistant: a.principal.assistant.key.instance_id.as_str().to_owned(),
             record_digest: evidence.record,
             position: evidence.position.clone(),
-            operation: evidence.operation(proposal),
+            operation: evidence.operation(proposal, offered),
             evidence: supporting,
             counterevidence: contradicting,
             uncertainty: evidence.uncertainty(),
             created_unix,
-            deadline_unix: grant
-                .expires_unix
-                .min(created_unix.saturating_add(PROPOSAL_SECS)),
+            deadline_unix,
         };
         let candidate =
             SecurityActionCandidate::propose(incident.record(), draft).ok_or(HostError::Revoked)?;
@@ -840,6 +855,12 @@ pub(super) fn present(
         let candidate = hand_over(&mut incident, revision, id, now()).map_err(incident_error)?;
         result["proposal"]["candidate"] = json!(candidate);
         result["incident"] = json!(incident.record().view(now()));
+        result["containment_plan"] = plan.map_or(Value::Null, |plan| {
+            let mut view = containment::view(&plan, incident.record().facts, now());
+            // Nothing keeps the plan yet, only the proposal is in the record.
+            view["stored"] = json!(false);
+            view
+        });
         return Ok(result);
     }
     // Stored first, so that the record shown below contains the entry.
@@ -899,11 +920,26 @@ pub(super) mod tests {
             coverage_incomplete: false,
             terminal: None,
             ticket: None,
+            containment: None,
         }
     }
 
     #[test]
-    fn a_defense_proposal_needs_a_known_open_control() {
+    fn a_defense_proposal_needs_a_known_open_control()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use harw_protocol::dod::{
+            containment_plan::TargetClass, incident::ContainmentDimension as Dimension,
+        };
+
+        use super::super::containment::tests::{reading, record};
+
+        let record = record()?;
+        let offered = |evidence: &Evidence| {
+            let reading = evidence.containment.as_ref();
+            containment::plan(reading, evidence, &record, 100, 200)
+                .as_ref()
+                .and_then(ContainmentPlan::offered)
+        };
         let verify = CandidateOperation::Diagnostic {
             check: DiagnosticCheck::VerifyEvidence,
         };
@@ -939,15 +975,46 @@ pub(super) mod tests {
                 live.network_ingress = ingress;
                 live.network_egress = egress;
             }
-            assert!(evidence.proposal() == Proposal::ReviewProtectionWithOperator);
-            assert_eq!(evidence.operation(evidence.proposal()), expected);
+            let known = [
+                (Dimension::KernelFrozen, kernel),
+                (Dimension::NetworkIngress, ingress),
+                (Dimension::NetworkEgress, egress),
+            ];
+            let proposal = evidence.proposal();
+            assert!(proposal == Proposal::ReviewProtectionWithOperator);
+            for (class, expected) in [
+                (TargetClass::JobCgroup, &expected),
+                (TargetClass::SharedGroup, &verify),
+                (TargetClass::Unsupported, &verify),
+            ] {
+                evidence.containment = Some(reading(class, &known));
+                assert_eq!(
+                    evidence.operation(proposal, offered(&evidence)),
+                    *expected,
+                    "{class:?}"
+                );
+            }
         }
         let mut lost = evidence();
-        lost.live = None;
-        assert_eq!(
-            lost.operation(Proposal::ReviewProtectionWithOperator),
-            verify
-        );
+        let review = Proposal::ReviewProtectionWithOperator;
+        assert_eq!(lost.operation(review, offered(&lost)), verify);
+        lost.target = None;
+        assert_eq!(lost.operation(review, Some(DefenseAction::Freeze)), verify);
+        Ok(())
+    }
+
+    #[test]
+    fn a_reading_of_the_target_changes_no_digest() -> Result<()> {
+        use harw_protocol::dod::containment_plan::TargetClass;
+
+        let mut evidence = evidence();
+        let before = (digest(&evidence)?, evidence.context()?);
+        evidence.containment = Some(super::super::containment::tests::reading(
+            TargetClass::JobCgroup,
+            &[],
+        ));
+        assert_eq!((digest(&evidence)?, evidence.context()?), before);
+        Ok(())
     }
 
     #[test]
@@ -961,7 +1028,7 @@ pub(super) mod tests {
             outcome: DefenseOutcome::Unresolved,
         });
         assert_eq!(
-            evidence.operation(evidence.proposal()),
+            evidence.operation(evidence.proposal(), None),
             CandidateOperation::Diagnostic {
                 check: DiagnosticCheck::ReconcileReceipt {
                     action: DefenseAction::Freeze,

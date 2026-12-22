@@ -129,6 +129,7 @@ use personal_uia::PersonalAssemblySelection;
 pub use personal_uia::data as personal_data;
 pub use personal_uia::persona as personal_persona;
 pub use personal_uia::recall as personal_recall;
+pub use personal_uia::tools as personal_tools;
 pub use personal_uia::{
     PersonalContextDisclosure, PersonalTurnAuthority, PersonalTurnCheck, PersonalTurnDisclosure,
     PersonalTurnFuture, PersonalTurnLease, PersonalTurnMessage, PersonalTurnMeter,
@@ -3473,9 +3474,9 @@ impl RuntimeAssemblyBuilder {
             None
         } else {
             if isolated_project
-                && plan_services.as_ref().is_some_and(|plan| {
-                    plan.findings.root() != home_project.plans_dir().as_path()
-                })
+                && plan_services
+                    .as_ref()
+                    .is_some_and(|plan| plan.findings.root() != home_project.plans_dir().as_path())
             {
                 return Err(RuntimeError::Config {
                     detail: "the given plan services do not belong to this isolated project"
@@ -4532,18 +4533,15 @@ impl RuntimeAssemblyBuilder {
             // Ohne Schreibwurzel hat kein Plan einen Ort: von den Werkzeugen
             // bleibt nur die Rückfrage. Das Tor des Plan-Modus bleibt immer.
             let provider: Arc<dyn harw_extension_api::ToolProvider> = Arc::new(provider);
-            let provider: Arc<dyn harw_extension_api::ToolProvider> = if home_context
-                .memory
-                .write_root()
-                .is_some()
-            {
-                provider
-            } else {
-                Arc::new(harw_registry_defaults::RestrictedToolProvider::new(
-                    provider,
-                    &[harw_tool_plan::ASK_USER_TOOL],
-                ))
-            };
+            let provider: Arc<dyn harw_extension_api::ToolProvider> =
+                if home_context.memory.write_root().is_some() {
+                    provider
+                } else {
+                    Arc::new(harw_registry_defaults::RestrictedToolProvider::new(
+                        provider,
+                        &[harw_tool_plan::ASK_USER_TOOL],
+                    ))
+                };
             registry_builder
                 .tool_provider(provider)
                 .approval_handler(Arc::new(harw_tool_plan::PlanModeGate::new(
@@ -7931,7 +7929,9 @@ fn embedded_transcript_root(home: &Path, profile_dir: &Path) -> PathBuf {
 fn root_session_binding(sessions_root: &Path, session: &SessionId) -> harw_home::SessionBinding {
     if matches!(
         harw_session_store::session_part(sessions_root, session),
-        Err(harw_session_store::SessionStoreError::UnsafeTranscriptPath(_))
+        Err(harw_session_store::SessionStoreError::UnsafeTranscriptPath(
+            _
+        ))
     ) {
         return harw_home::SessionBinding::New;
     }
@@ -8037,13 +8037,10 @@ impl ChildRegistryFactory for PartBoundChildFactory {
     }
 
     fn announce_child_session(&self, role: &str, child: &SessionId) {
-        let refused = crate::project_memory::bind_new_session(
-            &self.home_context,
-            &self.sessions_root,
-            child,
-        )
-        .err()
-        .map(|error| error.to_string());
+        let refused =
+            crate::project_memory::bind_new_session(&self.home_context, &self.sessions_root, child)
+                .err()
+                .map(|error| error.to_string());
         // Eine vergiftete Sperre verweigert in `take_refusal`.
         if let Ok(mut refusal) = self.refusal.lock() {
             *refusal = refused;
@@ -8065,10 +8062,8 @@ impl ChildRegistryFactory for PartBoundChildFactory {
         &self,
         role: &str,
         input: &harw_extension_api::SpawnInput,
-    ) -> Result<
-        Option<harw_catalog::SpawnCapabilitySnapshot>,
-        harw_extension_api::AgentSpawnError,
-    > {
+    ) -> Result<Option<harw_catalog::SpawnCapabilitySnapshot>, harw_extension_api::AgentSpawnError>
+    {
         self.inner.capability_snapshot(role, input)
     }
 
@@ -11191,8 +11186,8 @@ mod tests {
                 ),
             )?;
         }
-        let config = harw_config::discover_config(&[home.path().to_path_buf()])
-            .map_err(ctx("Discovery"))?;
+        let config =
+            harw_config::discover_config(&[home.path().to_path_buf()]).map_err(ctx("Discovery"))?;
         ConfigAgents::from_config(&config).map_err(ctx("Agenten senken"))
     }
 
@@ -15323,9 +15318,8 @@ mod tests {
                 .map_err(ctx("open profile facts"))?,
         );
         let tier = world.profile_dir().join("agents/uia/memory");
-        let tier_store: Arc<dyn Memory> = Arc::new(
-            harw_memory::FileMemoryStore::open(&tier).map_err(ctx("open profile tier"))?,
-        );
+        let tier_store: Arc<dyn Memory> =
+            Arc::new(harw_memory::FileMemoryStore::open(&tier).map_err(ctx("open profile tier"))?);
         let in_tier = files(&tier)?;
         let assembly = world_builder(&world, &folder)
             .stores(job_stores(&foreign))
@@ -15383,9 +15377,8 @@ mod tests {
         let (events, _receiver) = tokio::sync::mpsc::unbounded_channel::<SessionEvent>();
         let assembly = builder.session_events(events).build()?;
 
-        let binding = |root: &Path| {
-            crate::project_memory::session_binding(root, assembly.root_session_id())
-        };
+        let binding =
+            |root: &Path| crate::project_memory::session_binding(root, assembly.root_session_id());
         assert!(matches!(
             binding(&world.profile_dir().join("journal")),
             harw_home::SessionBinding::Part(_)
@@ -15601,7 +15594,10 @@ mod tests {
             };
             assert!(matches!(error, RuntimeError::Config { .. }), "{error}");
             let text = error.to_string();
-            assert!(!text.contains("garden") && !text.contains("other"), "{text}");
+            assert!(
+                !text.contains("garden") && !text.contains("other"),
+                "{text}"
+            );
         }
         assert_eq!((files(&world.home)?, files(&folder)?), before);
         Ok(())
@@ -15727,9 +15723,8 @@ mod tests {
         let child = SessionId::new();
         factory.announce_child_session(role, &child);
         assert!(factory.build_registry(role, &input, None).is_ok());
-        let binding = |child: &SessionId| {
-            crate::project_memory::session_binding(&world.sessions(), child)
-        };
+        let binding =
+            |child: &SessionId| crate::project_memory::session_binding(&world.sessions(), child);
         assert!(matches!(
             binding(&child),
             harw_home::SessionBinding::Part(_)
@@ -15776,7 +15771,12 @@ mod tests {
         assert!(names.iter().any(|name| name == role_names::EXPLORER));
         let undeclared = role_names::MEMORY_STEWARD;
         assert!(!names.iter().any(|name| name == undeclared));
-        assert!(!targets.unsuitable.iter().any(|target| target.name == undeclared));
+        assert!(
+            !targets
+                .unsuitable
+                .iter()
+                .any(|target| target.name == undeclared)
+        );
         Ok(())
     }
 }

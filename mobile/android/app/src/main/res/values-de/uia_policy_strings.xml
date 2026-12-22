@@ -74,7 +74,7 @@
     <string name="uia_policy_notice_days">Hinweise</string>
     <string name="uia_policy_days">%1$s Tage</string>
     <string name="uia_policy_days_none">bis zum Löschen</string>
-    <string name="uia_policy_memory_days">Gespeicherte Altersgrenze für Erinnerungen: %1$s Tage. Sie wirkt noch nicht und ist hier nicht änderbar.</string>
+    <string name="uia_policy_memory_days">Gespeicherte Altersgrenze für Einträge in den eigenen Speichern des Assistenten, in Tagen: %1$s. Sie ist hier nicht änderbar.</string>
     <string name="uia_policy_quiet">Meldungen nach Art</string>
     <string name="uia_policy_silent">nur im Posteingang</string>
     <string name="uia_policy_loud">mit Meldung</string>
@@ -112,5 +112,5 @@
     <string name="uia_policy_note_projects">Projekte und Sitzungen begrenzen Aufträge.</string>
     <string name="uia_policy_note_quiet">Hinweise ohne Meldung bleiben im Posteingang. Sicherheitsmeldungen kommen immer an.</string>
     <string name="uia_policy_note_duration">Diese Regeln gelten, bis du sie änderst.</string>
-    <string name="uia_policy_note_memories">Eine Altersgrenze für Erinnerungen gibt es noch nicht.</string>
+    <string name="uia_policy_note_memories">Eine Altersgrenze für Erinnerungen gilt nur für die eigenen Speicher des Assistenten. Sie wird am Host festgelegt.</string>
 </resources>

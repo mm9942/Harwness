@@ -74,7 +74,7 @@
     <string name="uia_policy_notice_days">Avisos</string>
     <string name="uia_policy_days">%1$s días</string>
     <string name="uia_policy_days_none">hasta que se eliminen</string>
-    <string name="uia_policy_memory_days">Límite de antigüedad guardado para los recuerdos: %1$s días. Aún no se aplica y no se puede cambiar aquí.</string>
+    <string name="uia_policy_memory_days">Límite de antigüedad guardado para las entradas de las memorias propias del asistente, en días: %1$s. No se puede cambiar aquí.</string>
     <string name="uia_policy_quiet">Alertas por tipo</string>
     <string name="uia_policy_silent">solo en la bandeja de entrada</string>
     <string name="uia_policy_loud">con alerta</string>
@@ -112,5 +112,5 @@
     <string name="uia_policy_note_projects">Los proyectos y las sesiones limitan las tareas.</string>
     <string name="uia_policy_note_quiet">Los avisos sin alerta permanecen en la bandeja de entrada. Las alertas de seguridad siempre llegan.</string>
     <string name="uia_policy_note_duration">Estas reglas se aplican hasta que las cambies.</string>
-    <string name="uia_policy_note_memories">Aún no hay un límite de antigüedad para los recuerdos.</string>
+    <string name="uia_policy_note_memories">Un límite de antigüedad para los recuerdos solo afecta a las memorias propias del asistente. Se establece en el host.</string>
 </resources>

@@ -555,7 +555,7 @@ pub(super) fn decide(
     ))
 }
 
-/// Perform a decided change. The caller holds no lock of this file.
+/// Perform a decided change in memory.
 fn advance(
     requests: &mut Requests,
     change: &Change,
@@ -601,7 +601,8 @@ fn advance(
     Ok(())
 }
 
-/// False if something changed meanwhile and nothing was written.
+/// False if something changed meanwhile and nothing was written. The caller
+/// holds no lock of this file.
 pub(super) fn write(
     owner: &Owner<'_>,
     from: &PersonalUiaRecord,
@@ -1813,11 +1814,7 @@ mod tests {
 
         let asked = change(&row, &grant, &ItemId::new(), BRIEF)?;
         let taken = requested_row(&grant, &asked, ContributionStatus::Failed)?;
-        let spent = [view(
-            "travel",
-            vec![grant_row(grant.clone())?],
-            vec![taken],
-        )];
+        let spent = [view("travel", vec![grant_row(grant.clone())?], vec![taken])];
         assert_eq!(open(&row, &book()?, &spent)?, 0);
 
         let mut revoked = grant.clone();
@@ -2036,7 +2033,11 @@ mod tests {
         };
         assert!(command(Mode::OneTask, None).into_step().is_ok());
         assert!(command(Mode::Standing, None).into_step().is_err());
-        assert!(command(Mode::Standing, NonZeroU32::new(3)).into_step().is_ok());
+        assert!(
+            command(Mode::Standing, NonZeroU32::new(3))
+                .into_step()
+                .is_ok()
+        );
         for limit in [1, 101] {
             let limit = NonZeroU32::new(limit);
             assert!(command(Mode::Standing, limit).into_step().is_err());

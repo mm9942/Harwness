@@ -31,6 +31,7 @@ pub mod data;
 mod interaction;
 pub mod persona;
 pub mod recall;
+pub mod tools;
 use data::{PersonalDataSection, PersonalDataSendCheck, PreparedPersonalData};
 use persona::{
     DeclaredPersona, PersonalPersonaDisclosureAuthority, PersonalPersonaSendCheck,
@@ -40,6 +41,7 @@ use recall::{
     BoundPersonalRecall, PersonalRecallCommitGate, PersonalRecallSelection,
     PersonalRecallSendCheck, PreparedPersonalRecall, recall_commit_denied,
 };
+use tools::PersonalToolAuthority;
 
 /// Exact identity metadata from the trusted coordinator's personal catalog.
 /// The definition digest is the digest of the lowered executable snapshot.
@@ -185,6 +187,8 @@ pub struct PersonalUiaComposer {
     next_name: Option<String>,
     /// Consumed like the name, so no receiver reaches a later turn.
     next_reply: Option<OpenReply>,
+    /// Consumed like the name, so no tool reaches a later turn.
+    next_tools: Option<Arc<dyn PersonalToolAuthority>>,
     view: PersonalView,
     meter: std::sync::Mutex<PersonalTurnMeter>,
     /// The most tokens which one reply and its summaries can use together.
@@ -419,6 +423,7 @@ impl RuntimeAssembly {
             installed_name,
             next_name: None,
             next_reply: None,
+            next_tools: None,
             view: PersonalView {
                 policy,
                 history_bytes,
@@ -534,6 +539,12 @@ impl PersonalUiaComposer {
         self.next_reply = open;
     }
 
+    /// Offer tools in the next composed reply only. Every call replaces the
+    /// previous value, also with `None`.
+    pub fn tools_next_turn(&mut self, tools: Option<Arc<dyn PersonalToolAuthority>>) {
+        self.next_tools = tools;
+    }
+
     /// Keep the summary of a long conversation beyond this process. Both calls
     /// may block and run off the async executor. Only the first registration
     /// counts. The stored value is private conversation content.
@@ -542,10 +553,16 @@ impl PersonalUiaComposer {
         let _ = self.view.durable.set((load, save));
     }
 
-    /// The most tokens which one turn can use, summaries included.
+    /// The most tokens which the next turn can use, summaries and the further
+    /// calls for tools included.
     #[must_use]
-    pub const fn turn_token_bound(&self) -> u64 {
+    pub fn turn_token_bound(&self) -> u64 {
+        if self.next_tools.is_none() {
+            return self.token_bound;
+        }
+        let window = self.token_bound / (MAX_SUMMARIES_PER_TURN as u64 + 1);
         self.token_bound
+            .saturating_add(window.saturating_mul(tools::MAX_ROUNDS as u64 - 1))
     }
 
     /// Use since the last call of this method. A caller resets it before a
@@ -767,6 +784,7 @@ impl PersonalUiaComposer {
     ) -> CoreResult<TurnOutcome> {
         let name = self.next_name.take();
         let live = self.next_reply.take();
+        let tools = self.next_tools.take();
         if expected_head.live != 0 || message.text.trim().is_empty() {
             return Err(CoreError::TurnRejected(
                 "personal compose requires a foreground message and durable transcript head"
@@ -851,6 +869,7 @@ impl PersonalUiaComposer {
             persona_provider_check,
             data_provider_check,
             live,
+            tools,
             meter: &self.meter,
         };
         let full = lease.load_history().await.map_err(transcript_unavailable)?;
@@ -1190,6 +1209,7 @@ struct AdmittedModel<'a> {
     persona_provider_check: Option<PersonalPersonaSendCheck>,
     data_provider_check: Option<PersonalDataSendCheck>,
     live: Option<OpenReply>,
+    tools: Option<Arc<dyn PersonalToolAuthority>>,
     meter: &'a std::sync::Mutex<PersonalTurnMeter>,
 }
 
@@ -1222,7 +1242,25 @@ fn text_only(sink: StreamSink) -> StreamSink {
 }
 
 impl ModelProvider for AdmittedModel<'_> {
-    fn respond<'a>(&'a self, mut request: ModelRequest) -> ModelFuture<'a> {
+    fn respond<'a>(&'a self, request: ModelRequest) -> ModelFuture<'a> {
+        let foreground = request
+            .identity
+            .as_ref()
+            .is_some_and(|id| id.agent == id.session);
+        match &self.tools {
+            Some(authority) if foreground => {
+                Box::pin(tools::answer(Arc::clone(authority), request, |request| {
+                    self.send(request)
+                }))
+            }
+            _ => self.send(request),
+        }
+    }
+}
+
+impl AdmittedModel<'_> {
+    /// One admitted model call. A reply with tools consists of several.
+    fn send<'a>(&'a self, mut request: ModelRequest) -> ModelFuture<'a> {
         Box::pin(async move {
             self.lease.revalidate().await.map_err(|_| model_revoked())?;
             request.provider_id = Some(self.provider.clone());

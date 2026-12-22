@@ -1,6 +1,9 @@
-//! Read-only sessions to explicitly pinned file publishers. Each publisher gets its own
-//! authenticated Onion connection; no chat session, direct endpoint or route fallback is used.
-use std::sync::atomic::{AtomicU64, Ordering};
+//! Sessions to explicitly pinned file publishers. Each publisher gets its own
+//! authenticated Onion connections; no chat session, direct endpoint or route fallback is used.
+//!
+//! Reading over Cloud Files v1 is in this file. The [`changes`] and [`transfers`] use the
+//! sealed frames of v2, for which [`FileCarrier`] supplies the connections.
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::{collections::HashSet, future::Future, sync::Arc, time::Duration};
 
 use aws_lc_rs::digest::{Context as Digest, SHA256};
@@ -9,17 +12,47 @@ use harw_protocol::{
     cloud_files::{
         ChunkRequest, EntryKind, FileChunk, FilesCommand, FilesError, FilesReply, MAX_CHUNK_BYTES,
     },
+    cloud_files_v2::{HostRefusal, SealedFileFrame},
+    e2ee::credential::MESSAGE_PUBLIC_KEY_BYTES,
     session_wire::{ClientCaps, features},
 };
+use harw_sealed_files::client::{
+    CarrierError, CarrierFuture, FrameCarrier, FrameLane, HostClient, HostError, Lane,
+};
+use harw_sealed_files::keys::FileEnd;
 use harw_session_remote::{ConnectOptions, RemotePort};
-use tokio::{runtime::Handle, sync::Mutex};
+use tokio::{
+    runtime::Handle,
+    sync::{Mutex, OnceCell},
+};
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 use super::{MobileCore, ValidatedProfile};
 use crate::ServerProfile;
 
+mod changes;
+mod transfers;
+
+pub use changes::{
+    MobileExpectedFile, MobileFileChange, MobileFileChangeResult, MobileFileMatch,
+    MobileFileOperation, MobileFilePath, MobileFileSearch, MobileFileText, MobileFolderFile,
+    MobileFolderFiles, MobileHostExport, MobilePathEntry, MobilePathPage, MobileTextChange,
+    MobileTextPreview, MobileTextRebase, MobileTrashEntry, MobileTrashPage,
+};
+pub use transfers::{
+    MobileCancelEnd, MobileCopy, MobileCopyFile, MobileDownload, MobileDownloadFile,
+    MobileLocalRule, MobileTargetRule, MobileTransfer, MobileTransferError, MobileTransferFailure,
+    MobileTransferFile, MobileTransferHost, MobileTransferKind, MobileTransferRun,
+    MobileTransferState, MobileTransfers, MobileUpload, MobileUploadFile, TransferFileError,
+    TransferFiles, TransferListener, TransferSink, TransferSource,
+};
+
 const MAX_FILE: u64 = 256 * 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(90);
+/// Limit of cold acquisition and one operation together.
+const CALL_DEADLINE: Duration = Duration::from_secs(340);
+/// An additional lane is given up earlier: the transfer goes on without it.
+const EXTRA_LANE_DEADLINE: Duration = Duration::from_secs(90);
 static NEXT_FILE_VISIT: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error, uniffi::Error)]
@@ -48,6 +81,44 @@ pub enum CloudBrowseError {
     Transfer,
     #[error("Cancelled")]
     Cancelled,
+    #[error("Writing is not allowed")]
+    NotWritable,
+    #[error("Name already exists")]
+    Exists,
+    #[error("Folder is not empty")]
+    NotEmpty,
+    #[error("Load the folder again")]
+    Reload,
+    #[error("No space left on the source")]
+    NoSpace,
+    #[error("Patch does not fit at line {line}")]
+    PatchMismatch { line: u64 },
+    #[error("File attributes cannot be kept")]
+    CannotKeepAttributes,
+    #[error("Folder holds a protected path")]
+    HoldsPrivatePath,
+    #[error("Folder holds {count} hidden entries")]
+    HiddenContent { count: u64 },
+    #[error("No trash available")]
+    NoTrash,
+    /// Final: the source cannot say whether the change was made. Only read the
+    /// current state; never send this change again.
+    #[error("Outcome unknown")]
+    OutcomeUnknown,
+    #[error("Another change used this ID")]
+    Conflict,
+    #[error("Not available at the moment")]
+    Unavailable,
+    /// The change may have been made. Only the identical change with the same
+    /// ID may be sent again; the source then looks it up.
+    #[error("No answer; the change may have been made")]
+    Unanswered,
+    #[error("Keys are locked")]
+    Locked,
+    #[error("Sealed visit refused")]
+    VisitRefused,
+    #[error("Invalid request")]
+    Invalid,
 }
 
 type Result<T> = std::result::Result<T, CloudBrowseError>;
@@ -60,6 +131,50 @@ impl From<FilesError> for CloudBrowseError {
             FilesError::TooLarge => Self::TooLarge,
             FilesError::Busy => Self::Busy,
             FilesError::Unavailable => Self::Offline,
+        }
+    }
+}
+
+impl From<HostRefusal> for CloudBrowseError {
+    fn from(refusal: HostRefusal) -> Self {
+        match refusal {
+            HostRefusal::NotShared => Self::NotShared,
+            HostRefusal::Revoked => Self::Revoked,
+            HostRefusal::NotWritable => Self::NotWritable,
+            HostRefusal::Changed => Self::Changed,
+            HostRefusal::Exists => Self::Exists,
+            HostRefusal::NotEmpty => Self::NotEmpty,
+            HostRefusal::Reload => Self::Reload,
+            HostRefusal::Busy => Self::Busy,
+            HostRefusal::TooLarge => Self::TooLarge,
+            HostRefusal::NoSpace => Self::NoSpace,
+            HostRefusal::PatchMismatch { line } => Self::PatchMismatch { line },
+            HostRefusal::CannotKeepAttributes => Self::CannotKeepAttributes,
+            HostRefusal::HoldsPrivatePath => Self::HoldsPrivatePath,
+            HostRefusal::HiddenContent { count } => Self::HiddenContent { count },
+            HostRefusal::NoTrash => Self::NoTrash,
+            HostRefusal::OutcomeUnknown => Self::OutcomeUnknown,
+            HostRefusal::Conflict => Self::Conflict,
+            HostRefusal::Unsupported => Self::Unsupported,
+            HostRefusal::Unavailable => Self::Unavailable,
+        }
+    }
+}
+
+impl From<HostError> for CloudBrowseError {
+    fn from(error: HostError) -> Self {
+        match error {
+            HostError::Busy | HostError::LaneRefused => Self::Busy,
+            HostError::Offline => Self::Offline,
+            HostError::Unanswered => Self::Unanswered,
+            HostError::Unsupported => Self::Unsupported,
+            HostError::Revoked => Self::Revoked,
+            HostError::IdentityChanged => Self::IdentityChanged,
+            HostError::Locked => Self::Locked,
+            HostError::VisitRefused => Self::VisitRefused,
+            HostError::Invalid => Self::Invalid,
+            HostError::Protocol => Self::Transfer,
+            HostError::Refused(refusal) => refusal.into(),
         }
     }
 }
@@ -99,17 +214,37 @@ pub struct MobileFileBlock {
     pub final_sha256: Option<Vec<u8>>,
 }
 
-#[derive(uniffi::Object)]
-pub struct MobileFileSource {
-    runtime: Handle,
+/// The pinned way to one publisher.
+#[derive(Clone)]
+struct SourceRoute {
     dialer: super::Dialer,
     local: harw_node_transport::LocalNode,
     anchor: ValidatedProfile,
     target: ValidatedProfile,
     #[cfg(all(unix, feature = "android-vpn", feature = "onion"))]
     managed: Option<Arc<super::route::managed::ProfileRollover>>,
+}
+
+#[derive(uniffi::Object)]
+pub struct MobileFileSource {
+    runtime: Handle,
+    route: SourceRoute,
     scope: u64,
     stop: CancellationToken,
+    /// Keys for sealed files. Without them this source only reads over v1.
+    home: Option<Arc<transfers::FilesHome>>,
+    /// Shares the connection of `scope` with the v1 calls.
+    client: OnceCell<Arc<HostClient>>,
+}
+
+/// A number that no other visit or lane of this process has. Two lanes with
+/// one number would share a connection.
+fn next_visit() -> Result<u64> {
+    NEXT_FILE_VISIT
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            value.checked_add(1)
+        })
+        .map_err(|_| CloudBrowseError::Offline)
 }
 
 #[uniffi::export]
@@ -121,36 +256,14 @@ impl MobileCore {
         anchor: ServerProfile,
         target: ServerProfile,
     ) -> Result<Arc<MobileFileSource>> {
-        let anchor = ValidatedProfile::new(anchor).map_err(|_| CloudBrowseError::InvalidProfile)?;
-        let target = ValidatedProfile::new(target).map_err(|_| CloudBrowseError::InvalidProfile)?;
-        if target.onion.is_none() {
-            return Err(CloudBrowseError::OnionRequired);
-        }
-        if target.expected_node == *self.local.node_id() {
-            return Err(CloudBrowseError::InvalidProfile);
-        }
+        let route = SourceRoute::checked(&self.shared.dialer, &self.local, anchor, target)?;
         let runtime = self
             .runtime
             .as_ref()
             .ok_or(CloudBrowseError::Offline)?
             .handle()
             .clone();
-        let scope = NEXT_FILE_VISIT
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                value.checked_add(1)
-            })
-            .map_err(|_| CloudBrowseError::Offline)?;
-        Ok(Arc::new(MobileFileSource {
-            runtime,
-            dialer: self.shared.dialer.clone(),
-            local: self.local.clone(),
-            anchor,
-            #[cfg(all(unix, feature = "android-vpn", feature = "onion"))]
-            managed: self.shared.dialer.managed_for(&target, &self.local),
-            target,
-            scope,
-            stop: CancellationToken::new(),
-        }))
+        MobileFileSource::create(runtime, route, None, CancellationToken::new())
     }
 }
 
@@ -165,6 +278,17 @@ fn label(value: &str) -> bool {
         && !value.chars().any(|c| {
             c.is_control() || matches!(c, '/' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
         })
+}
+
+/// Whether an absolute path of the publisher can be shown as it is.
+fn plain_absolute_path(path: &str) -> bool {
+    path.starts_with('/')
+        && selector(path)
+        && !path.contains([
+            '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}',
+            '\u{2068}', '\u{2069}',
+        ])
+        && !path.split('/').any(|part| matches!(part, "." | ".."))
 }
 
 async fn scoped<T: Send + 'static>(
@@ -212,8 +336,76 @@ fn file_options() -> ConnectOptions {
     options
 }
 
-impl MobileFileSource {
-    fn current_role(&self) -> bool {
+impl SourceRoute {
+    fn new(
+        dialer: super::Dialer,
+        local: harw_node_transport::LocalNode,
+        anchor: ValidatedProfile,
+        target: ValidatedProfile,
+    ) -> Self {
+        Self {
+            #[cfg(all(unix, feature = "android-vpn", feature = "onion"))]
+            managed: dialer.managed_for(&target, &local),
+            dialer,
+            local,
+            anchor,
+            target,
+        }
+    }
+
+    /// The way to `target`, if both profiles are valid and name another node
+    /// that is reached through Onion.
+    fn checked(
+        dialer: &super::Dialer,
+        local: &harw_node_transport::LocalNode,
+        anchor: ServerProfile,
+        target: ServerProfile,
+    ) -> Result<Self> {
+        let anchor = ValidatedProfile::new(anchor).map_err(|_| CloudBrowseError::InvalidProfile)?;
+        let target = ValidatedProfile::new(target).map_err(|_| CloudBrowseError::InvalidProfile)?;
+        if target.onion.is_none() {
+            return Err(CloudBrowseError::OnionRequired);
+        }
+        if target.expected_node == *local.node_id() {
+            return Err(CloudBrowseError::InvalidProfile);
+        }
+        Ok(Self::new(dialer.clone(), local.clone(), anchor, target))
+    }
+
+    /// The same way with the managed route that is mounted now.
+    fn renewed(&self) -> Self {
+        Self::new(
+            self.dialer.clone(),
+            self.local.clone(),
+            self.anchor.clone(),
+            self.target.clone(),
+        )
+    }
+
+    fn same_authority(&self, other: &Self) -> bool {
+        self.anchor.same_route_authority(&other.anchor)
+            && self.target.same_route_authority(&other.target)
+    }
+
+    fn host_end(&self) -> Result<FileEnd> {
+        let key = hex::decode(&self.target.profile.server_public_key_hex)
+            .map_err(|_| CloudBrowseError::InvalidProfile)?;
+        Ok(FileEnd {
+            node: self.target.expected_node.clone(),
+            fingerprint: harw_node_transport::node_key_fingerprint(&key)
+                .ok_or(CloudBrowseError::InvalidProfile)?,
+        })
+    }
+
+    fn client_end(&self) -> Result<FileEnd> {
+        Ok(FileEnd {
+            node: self.local.node_id().clone(),
+            fingerprint: harw_node_transport::node_key_fingerprint(&self.local.identity.public_key)
+                .ok_or(CloudBrowseError::InvalidProfile)?,
+        })
+    }
+
+    fn current(&self) -> bool {
         #[cfg(all(unix, feature = "android-vpn", feature = "onion"))]
         if let Some(active) = self.dialer.managed_for(&self.target, &self.local) {
             return self
@@ -228,7 +420,7 @@ impl MobileFileSource {
     }
 
     fn require_current(&self, port: &RemotePort) -> Result<()> {
-        if !self.current_role() {
+        if !self.current() {
             port.connection().abort_transport();
             return Err(CloudBrowseError::Revoked);
         }
@@ -238,19 +430,20 @@ impl MobileFileSource {
         Ok(())
     }
 
-    async fn connected(&self) -> Result<RemotePort> {
-        if !self.current_role() {
+    async fn connect(&self, scope: u64, lane: u8, stop: &CancellationToken) -> Result<RemotePort> {
+        if !self.current() {
             return Err(CloudBrowseError::Revoked);
         }
         let connection = self
             .dialer
-            .connect_file_source(
+            .connect_file_lane(
                 &self.anchor,
                 &self.target,
                 &self.local,
                 file_options(),
-                self.scope,
-                &self.stop,
+                scope,
+                lane,
+                stop,
             )
             .await?;
         let ack = connection.hello_ack();
@@ -262,6 +455,247 @@ impl MobileFileSource {
         let port = RemotePort::from_shared(connection);
         self.require_current(&port)?;
         Ok(port)
+    }
+
+    fn retire(&self, scope: u64) {
+        self.dialer
+            .retire_file_source(&self.target, &self.local, scope, &file_options());
+    }
+}
+
+/// Connections for the sealed frames to one publisher.
+struct FileCarrier {
+    route: SourceRoute,
+    host: FileEnd,
+    /// Visit numbers of [`Lane::Browse`] and the transfer lanes behind it. A
+    /// lane without a number is not offered.
+    scopes: [Option<u64>; 4],
+    /// Take the managed route as it is at each new connection. A browsing visit
+    /// ends with its route instead.
+    follows: bool,
+    stop: CancellationToken,
+    /// The publisher showed another identity. Nothing is dialed any more.
+    changed: AtomicBool,
+    home: Arc<transfers::FilesHome>,
+    runtime: Handle,
+}
+
+impl FileCarrier {
+    /// Only the browsing lane, on the visit number of the v1 calls: both share
+    /// one connection.
+    fn browsing(source: &MobileFileSource, host: FileEnd, home: Arc<transfers::FilesHome>) -> Self {
+        Self {
+            route: source.route.clone(),
+            host,
+            scopes: [Some(source.scope), None, None, None],
+            follows: false,
+            stop: source.stop.clone(),
+            changed: AtomicBool::new(false),
+            home,
+            runtime: source.runtime.clone(),
+        }
+    }
+
+    /// All lanes, on visit numbers of their own. `stop` is only for this carrier.
+    fn transfers(
+        route: SourceRoute,
+        host: FileEnd,
+        stop: CancellationToken,
+        home: Arc<transfers::FilesHome>,
+        runtime: Handle,
+    ) -> Self {
+        Self {
+            route,
+            host,
+            scopes: std::array::from_fn(|_| next_visit().ok()),
+            follows: true,
+            stop,
+            changed: AtomicBool::new(false),
+            home,
+            runtime,
+        }
+    }
+
+    fn retire_scopes(&self) {
+        for scope in self.scopes.into_iter().flatten() {
+            self.route.retire(scope);
+        }
+    }
+
+    /// End everything at once, also what is still dialing.
+    fn end(&self) {
+        self.stop.cancel();
+        self.retire_scopes();
+    }
+
+    fn identity_changed(&self) -> CarrierError {
+        self.changed.store(true, Ordering::Release);
+        self.retire_scopes();
+        CarrierError::IdentityChanged
+    }
+
+    async fn open(&self, lane: Lane) -> std::result::Result<Arc<dyn FrameLane>, CarrierError> {
+        if self.changed.load(Ordering::Acquire) {
+            return Err(CarrierError::IdentityChanged);
+        }
+        if self.stop.is_cancelled() {
+            return Err(CarrierError::Offline);
+        }
+        let (index, number) = match lane {
+            Lane::Browse => (0, 0),
+            Lane::Transfer(number) => (usize::from(number) + 1, number),
+        };
+        let scope = self
+            .scopes
+            .get(index)
+            .copied()
+            .flatten()
+            .ok_or(CarrierError::LaneRefused)?;
+        let extra = number > 0;
+        let route = if self.follows {
+            self.route.renewed()
+        } else {
+            self.route.clone()
+        };
+        let dial = route.connect(scope, number, &self.stop);
+        let dialed = if extra {
+            let Ok(dialed) = tokio::time::timeout(EXTRA_LANE_DEADLINE, dial).await else {
+                route.retire(scope);
+                return Err(CarrierError::LaneRefused);
+            };
+            dialed
+        } else {
+            dial.await
+        };
+        let port = dialed.map_err(|error| match lane_error(error, extra) {
+            CarrierError::IdentityChanged => self.identity_changed(),
+            // Only the managed route moved on while dialing. The next attempt takes the new one.
+            CarrierError::Revoked if self.follows && !route.current() => CarrierError::Offline,
+            error => error,
+        })?;
+        if !port.connection().cloud_files_v2() {
+            // A browsing visit goes on over v1.
+            if self.follows {
+                port.connection().abort_transport();
+            }
+            return Err(CarrierError::Unsupported);
+        }
+        let Some(node) = port.connection().authenticated_node().cloned() else {
+            return Err(self.identity_changed());
+        };
+        // The connector accepts a Files connection only if the peer proved the
+        // pinned key, so the fingerprint of the pin is that of this peer.
+        let peer = FileEnd {
+            node,
+            fingerprint: self.host.fingerprint,
+        };
+        Ok(Arc::new(FileLane { port, route, peer }))
+    }
+}
+
+impl FrameCarrier for FileCarrier {
+    fn lane(&self, lane: Lane) -> CarrierFuture<'_, Arc<dyn FrameLane>> {
+        Box::pin(self.open(lane))
+    }
+
+    fn learned(&self, tenant: &str, issuer: &[u8; MESSAGE_PUBLIC_KEY_BYTES]) {
+        let (home, stop, host) = (self.home.clone(), self.stop.clone(), self.host.clone());
+        let (tenant, issuer) = (tenant.to_owned(), Box::new(*issuer));
+        self.runtime
+            .spawn_blocking(move || home.remember(&stop, &host, &tenant, &issuer));
+    }
+
+    fn retire(&self) {
+        self.end();
+    }
+}
+
+impl Drop for FileCarrier {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
+/// `extra`: an additional lane. The host allows few Files connections, so its
+/// refusal is normal there and the transfer goes on with the other lanes.
+fn lane_error(error: CloudBrowseError, extra: bool) -> CarrierError {
+    match error {
+        CloudBrowseError::Offline | CloudBrowseError::Busy | CloudBrowseError::NotShared
+            if extra =>
+        {
+            CarrierError::LaneRefused
+        }
+        CloudBrowseError::Busy => CarrierError::Busy,
+        CloudBrowseError::OnionRequired | CloudBrowseError::Unsupported => {
+            CarrierError::Unsupported
+        }
+        CloudBrowseError::IdentityChanged | CloudBrowseError::InvalidProfile => {
+            CarrierError::IdentityChanged
+        }
+        CloudBrowseError::Revoked | CloudBrowseError::NotShared => CarrierError::Revoked,
+        // `Cancelled` is a change of the network here.
+        _ => CarrierError::Offline,
+    }
+}
+
+/// Only `Busy` says that the frame was not processed.
+fn frame_error(error: PortError) -> CarrierError {
+    match error {
+        PortError::Busy(_) => CarrierError::Busy,
+        PortError::Denied(_) => CarrierError::Unsupported,
+        PortError::Revoked => CarrierError::Revoked,
+        _ => CarrierError::Offline,
+    }
+}
+
+struct FileLane {
+    port: RemotePort,
+    /// As it was when this connection was opened.
+    route: SourceRoute,
+    peer: FileEnd,
+}
+
+impl FrameLane for FileLane {
+    fn peer(&self) -> Option<FileEnd> {
+        Some(self.peer.clone())
+    }
+
+    fn frame(&self, frame: SealedFileFrame) -> CarrierFuture<'_, SealedFileFrame> {
+        Box::pin(async move {
+            // Never `Revoked`: after sending, the outcome is unknown.
+            let unknown = |_| CarrierError::Offline;
+            self.route.require_current(&self.port).map_err(unknown)?;
+            let answer = self.port.cloud_files_frame(frame).await;
+            self.route.require_current(&self.port).map_err(unknown)?;
+            answer.map_err(frame_error)
+        })
+    }
+
+    /// The host opens one visit per connection, so the connection really ends.
+    fn retire(&self) {
+        self.port.connection().abort_transport();
+    }
+}
+
+impl MobileFileSource {
+    fn create(
+        runtime: Handle,
+        route: SourceRoute,
+        home: Option<Arc<transfers::FilesHome>>,
+        stop: CancellationToken,
+    ) -> Result<Arc<Self>> {
+        Ok(Arc::new(Self {
+            runtime,
+            route,
+            scope: next_visit()?,
+            stop,
+            home,
+            client: OnceCell::new(),
+        }))
+    }
+
+    async fn connected(&self) -> Result<RemotePort> {
+        self.route.connect(self.scope, 0, &self.stop).await
     }
 
     async fn command(self: &Arc<Self>, cmd: FilesCommand) -> Result<FilesReply> {
@@ -277,14 +711,14 @@ impl MobileFileSource {
         scoped(
             &self.runtime,
             self.stop.clone(),
-            Duration::from_secs(340),
+            CALL_DEADLINE,
             async move {
                 let port = source.connected().await?;
                 let reply =
                     tokio::time::timeout(DEADLINE, file_request(&port, port.cloud_files(cmd)))
                         .await
                         .map_err(|_| CloudBrowseError::Offline)??;
-                source.require_current(&port)?;
+                source.route.require_current(&port)?;
                 match reply {
                     FilesReply::Failed { error } => Err(error.into()),
                     reply => Ok((reply, port)),
@@ -305,8 +739,7 @@ impl Drop for MobileFileSource {
 impl MobileFileSource {
     pub fn invalidate(&self) {
         self.stop.cancel();
-        self.dialer
-            .retire_file_source(&self.target, &self.local, self.scope, &file_options());
+        self.route.retire(self.scope);
     }
 
     pub async fn list_exports(self: Arc<Self>) -> Result<Vec<MobileFileExport>> {
@@ -326,15 +759,7 @@ impl MobileFileSource {
             .map(|e| MobileFileExport {
                 id: e.id,
                 label: e.label,
-                absolute_path: e.absolute_path.filter(|path| {
-                    path.starts_with('/')
-                        && selector(path)
-                        && !path.contains([
-                            '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}',
-                            '\u{2067}', '\u{2068}', '\u{2069}',
-                        ])
-                        && !path.split('/').any(|part| matches!(part, "." | ".."))
-                }),
+                absolute_path: e.absolute_path.filter(|path| plain_absolute_path(path)),
             })
             .collect())
     }
@@ -510,7 +935,7 @@ impl MobileFileDownload {
                 if state.digest.is_none() {
                     return Err(CloudBrowseError::Transfer);
                 }
-                this.source.require_current(&this.port)?;
+                this.source.route.require_current(&this.port)?;
                 let block = file_request(
                     &this.port,
                     this.port.cloud_file_chunk(ChunkRequest {
@@ -519,7 +944,7 @@ impl MobileFileDownload {
                     }),
                 )
                 .await?;
-                this.source.require_current(&this.port)?;
+                this.source.route.require_current(&this.port)?;
                 state.accept(block)
             },
         )
@@ -541,6 +966,154 @@ impl Drop for MobileFileDownload {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ONIONS: [&str; 2] = [
+        "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion:443",
+        "aibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibejsqd.onion:443",
+    ];
+
+    /// One of two pinned hosts. Without Tor storage every connection to them
+    /// ends as `Offline`.
+    pub(super) fn host_profile(
+        second: bool,
+    ) -> std::result::Result<ServerProfile, crate::MobileError> {
+        let seed = [1 + u8::from(second); 32];
+        let (owner, _) = crate::identity::restore_identity(&seed, "Host".into())?;
+        Ok(ServerProfile {
+            version: 1,
+            label: "Host".into(),
+            endpoint: String::new(),
+            server_node_id: owner.node_id,
+            server_public_key_hex: owner.public_key_hex,
+            onion: Some(ONIONS[usize::from(second)].into()),
+            admin_url: None,
+            owner_status_hub: None,
+        })
+    }
+
+    #[test]
+    fn lane_errors_keep_their_meaning_and_an_extra_lane_may_be_refused() {
+        use CloudBrowseError as Browse;
+        for (error, first, extra) in [
+            (Browse::Busy, CarrierError::Busy, CarrierError::LaneRefused),
+            (
+                Browse::Offline,
+                CarrierError::Offline,
+                CarrierError::LaneRefused,
+            ),
+            (
+                Browse::NotShared,
+                CarrierError::Revoked,
+                CarrierError::LaneRefused,
+            ),
+            (
+                Browse::Cancelled,
+                CarrierError::Offline,
+                CarrierError::Offline,
+            ),
+            (
+                Browse::Transfer,
+                CarrierError::Offline,
+                CarrierError::Offline,
+            ),
+            (
+                Browse::Revoked,
+                CarrierError::Revoked,
+                CarrierError::Revoked,
+            ),
+            (
+                Browse::OnionRequired,
+                CarrierError::Unsupported,
+                CarrierError::Unsupported,
+            ),
+            (
+                Browse::Unsupported,
+                CarrierError::Unsupported,
+                CarrierError::Unsupported,
+            ),
+            (
+                Browse::IdentityChanged,
+                CarrierError::IdentityChanged,
+                CarrierError::IdentityChanged,
+            ),
+            (
+                Browse::InvalidProfile,
+                CarrierError::IdentityChanged,
+                CarrierError::IdentityChanged,
+            ),
+        ] {
+            assert_eq!(lane_error(error, false), first, "{error}");
+            assert_eq!(lane_error(error, true), extra, "{error}");
+        }
+    }
+
+    #[test]
+    fn only_a_busy_connection_says_that_a_frame_was_not_processed() {
+        for (error, expected) in [
+            (PortError::Busy(String::new()), CarrierError::Busy),
+            (PortError::Denied(String::new()), CarrierError::Unsupported),
+            (PortError::Revoked, CarrierError::Revoked),
+            (PortError::Transport(String::new()), CarrierError::Offline),
+            (PortError::Protocol(String::new()), CarrierError::Offline),
+            (PortError::NotFound, CarrierError::Offline),
+        ] {
+            assert_eq!(frame_error(error), expected);
+        }
+    }
+
+    #[test]
+    fn every_refusal_and_error_of_a_host_has_its_own_value() {
+        use CloudBrowseError as Browse;
+        for (refusal, expected) in [
+            (HostRefusal::NotShared, Browse::NotShared),
+            (HostRefusal::Revoked, Browse::Revoked),
+            (HostRefusal::NotWritable, Browse::NotWritable),
+            (HostRefusal::Changed, Browse::Changed),
+            (HostRefusal::Exists, Browse::Exists),
+            (HostRefusal::NotEmpty, Browse::NotEmpty),
+            (HostRefusal::Reload, Browse::Reload),
+            (HostRefusal::Busy, Browse::Busy),
+            (HostRefusal::TooLarge, Browse::TooLarge),
+            (HostRefusal::NoSpace, Browse::NoSpace),
+            (
+                HostRefusal::PatchMismatch { line: 7 },
+                Browse::PatchMismatch { line: 7 },
+            ),
+            (
+                HostRefusal::CannotKeepAttributes,
+                Browse::CannotKeepAttributes,
+            ),
+            (HostRefusal::HoldsPrivatePath, Browse::HoldsPrivatePath),
+            (
+                HostRefusal::HiddenContent { count: 3 },
+                Browse::HiddenContent { count: 3 },
+            ),
+            (HostRefusal::NoTrash, Browse::NoTrash),
+            (HostRefusal::OutcomeUnknown, Browse::OutcomeUnknown),
+            (HostRefusal::Conflict, Browse::Conflict),
+            (HostRefusal::Unsupported, Browse::Unsupported),
+            (HostRefusal::Unavailable, Browse::Unavailable),
+        ] {
+            assert_eq!(Browse::from(refusal), expected);
+            assert_eq!(Browse::from(HostError::Refused(refusal)), expected);
+        }
+        for (error, expected) in [
+            (HostError::Busy, Browse::Busy),
+            (HostError::LaneRefused, Browse::Busy),
+            (HostError::Offline, Browse::Offline),
+            (HostError::Unanswered, Browse::Unanswered),
+            (HostError::Unsupported, Browse::Unsupported),
+            (HostError::Revoked, Browse::Revoked),
+            (HostError::IdentityChanged, Browse::IdentityChanged),
+            (HostError::Locked, Browse::Locked),
+            (HostError::VisitRefused, Browse::VisitRefused),
+            (HostError::Invalid, Browse::Invalid),
+            (HostError::Protocol, Browse::Transfer),
+        ] {
+            assert_eq!(Browse::from(error), expected);
+        }
+    }
+
     fn block(offset: u64, bytes: &[u8], digest: Option<[u8; 32]>) -> FileChunk {
         FileChunk {
             offset,

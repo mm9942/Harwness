@@ -12,8 +12,9 @@ mod tests;
 
 use harw_protocol::dod::{
     Snapshot,
-    incident::{EvidenceSource, IncidentReceipt, IncidentRecord},
+    incident::{EvidenceSource, IncidentReceipt, IncidentRecord, RecoveryPlanRef},
 };
+use harw_runtime::dod_watch::record_recovery;
 use harw_session_host::HostError;
 use harw_types::ContentDigest;
 use serde::Serialize;
@@ -140,12 +141,14 @@ fn change(
         "incident":record.id, "held_plan":held.map(digest).transpose()?,
         "requested":requested, "executed":false,
     });
-    let state = locked.current.advanced()?;
+    let state = locked.current.revised()?;
     let mut view = if review.confirm.is_some() {
         let writer = Writer::hold(locked, record, held)?;
         let mut view = commit(locked, state, purpose, review, details)?;
         writer.save(next)?;
         view["state"] = json!("recovery_saved");
+        // The plan is stored already, so a failure here is only shown.
+        view["incident_reference"] = json!(refer(locked, record, next).is_ok());
         view
     } else {
         commit(locked, state, purpose, review, details)?
@@ -154,11 +157,23 @@ fn change(
     Ok(view)
 }
 
+/// Lets a reader of the incident see that a plan exists and which one.
+fn refer(locked: &Locked<'_>, record: &IncidentRecord, plan: &RecoveryPlan) -> Result<()> {
+    let reference = RecoveryPlanRef {
+        revision: plan.revision,
+        digest: digest(plan)?,
+    };
+    record_recovery(&assessment::incident_owner(locked)?, record.id, reference)
+        .map_err(assessment::incident_error)
+}
+
+type Named = fn(String, String, String) -> StepKind;
+
 /// Every named reference as a step. A missing one stays missing.
 fn steps(references: &DodRecoveryReferences, at: i64) -> Result<Vec<StepKind>> {
     let incomplete = || denied("Eine Referenz ist unvollständig.");
     let mut kinds = Vec::new();
-    let known: [(&[String], fn(String, String, String) -> StepKind); 3] = [
+    let known: [(&[String], Named); 3] = [
         (&references.package, |name, version, digest| {
             StepKind::Package {
                 name,
@@ -214,14 +229,9 @@ fn steps(references: &DodRecoveryReferences, at: i64) -> Result<Vec<StepKind>> {
             .iter()
             .map(|name| StepKind::RenewCredential { name: name.clone() }),
     );
-    kinds.extend(
-        references
-            .target
-            .iter()
-            .map(|target| StepKind::FreshStart {
-                target: target.clone(),
-            }),
-    );
+    kinds.extend(references.target.iter().map(|target| StepKind::FreshStart {
+        target: target.clone(),
+    }));
     Ok(kinds)
 }
 
@@ -242,7 +252,10 @@ fn accepted(references: &DodRecoveryReferences, at: i64) -> Result<Vec<StepKind>
     }
     let doubled = |index: usize, kind: &StepKind| kinds[..index].contains(kind);
     let omitted = &references.not_needed;
-    if kinds.iter().enumerate().any(|(index, kind)| doubled(index, kind))
+    if kinds
+        .iter()
+        .enumerate()
+        .any(|(index, kind)| doubled(index, kind))
         || omitted
             .iter()
             .enumerate()
@@ -285,7 +298,8 @@ fn plan(
             .occurrences
             .iter()
             .map(|row| row.observed_unix)
-            .fold(record.opened_unix, i64::max);
+            .max()
+            .unwrap_or(record.updated_unix);
         let next = RecoveryPlan::revise(
             found.plan.as_ref(),
             record.id,
@@ -324,12 +338,7 @@ fn baseline(plan: &RecoveryPlan, record: &IncidentRecord, scope: &str) -> Result
     })
 }
 
-fn approve(
-    session: &Session<'_>,
-    incident: &str,
-    step: &str,
-    review: &DodReview,
-) -> Result<Value> {
+fn approve(session: &Session<'_>, incident: &str, step: &str, review: &DodReview) -> Result<Value> {
     let id = exact(step)?;
     session.locked(|locked| {
         let (_, record) = entitled(session, &locked, &locked.current, incident)?;
@@ -565,7 +574,7 @@ fn listed<T: Copy + Serialize>(rows: &[T], text: fn(T) -> &'static str) -> Vec<V
 }
 
 /// The fixed promises of every view, also of an unknown plan.
-fn frame(state: &str) -> Value {
+fn outline(state: &str) -> Value {
     json!({
         "state":state, "recovered":null, "automatic_resume":false, "automatic_retry":false,
         "preserve_holds":true, "executed_by_assistant":false,
@@ -575,10 +584,10 @@ fn frame(state: &str) -> Value {
 /// The plan of an incident for the owner. An unreadable one is unknown.
 pub(super) fn view(locked: &Locked<'_>, record: Option<&IncidentRecord>) -> Value {
     let Some(record) = record else {
-        return frame("unknown");
+        return outline("unknown");
     };
     store::find(locked, record).map_or_else(
-        |_| frame("unknown"),
+        |_| outline("unknown"),
         |found| shown(found.plan.as_ref(), found.joined, record),
     )
 }
@@ -591,7 +600,7 @@ fn shown(plan: Option<&RecoveryPlan>, joined: usize, record: &IncidentRecord) ->
         Some(plan) if plan.verification.is_some() => "reopened",
         Some(_) => "planned",
     };
-    let mut view = frame(state);
+    let mut view = outline(state);
     view["recovered"] = json!(recovered);
     view["reconcile_original_receipt"] =
         json!(record.receipts.iter().any(IncidentReceipt::unresolved));

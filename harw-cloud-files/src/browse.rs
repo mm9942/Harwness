@@ -67,7 +67,6 @@ pub struct Publisher {
     pub(crate) owner_only: bool,
     /// Work of sealed sessions, shared by all connections.
     pub(crate) host: HostState,
-    #[allow(dead_code)] // Parts of uploads are stored here.
     pub(crate) state: Option<File>,
 }
 impl Publisher {

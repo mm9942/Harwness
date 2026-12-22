@@ -304,10 +304,30 @@ impl SetArgs {
                 ResearchChoice::Authorized => Research::Authorized,
             })
         }));
-        edits.extend(rows(List::Topics, self.topic, self.any_topic, self.no_topic));
-        edits.extend(rows(List::Sources, self.source, self.any_source, self.no_source));
-        edits.extend(rows(List::Projects, self.project, self.any_project, self.no_project));
-        edits.extend(rows(List::Sessions, self.session, self.any_session, self.no_session));
+        edits.extend(rows(
+            List::Topics,
+            self.topic,
+            self.any_topic,
+            self.no_topic,
+        ));
+        edits.extend(rows(
+            List::Sources,
+            self.source,
+            self.any_source,
+            self.no_source,
+        ));
+        edits.extend(rows(
+            List::Projects,
+            self.project,
+            self.any_project,
+            self.no_project,
+        ));
+        edits.extend(rows(
+            List::Sessions,
+            self.session,
+            self.any_session,
+            self.no_session,
+        ));
         for (resource, value) in [
             (Resource::ModelCalls, self.model_calls),
             (Resource::Tokens, self.tokens),
@@ -367,7 +387,10 @@ fn flags(edits: &[Edit]) -> String {
         match edit {
             Edit::Background(mode) => words.push(format!("--background {}", choice(mode))),
             Edit::MemoryCapture(on) => {
-                words.push(format!("--memory-capture {}", if *on { "on" } else { "off" }));
+                words.push(format!(
+                    "--memory-capture {}",
+                    if *on { "on" } else { "off" }
+                ));
             }
             Edit::Research(mode) => words.push(format!("--research {}", choice(mode))),
             Edit::Rows(list, rows) => {
@@ -526,7 +549,10 @@ fn confirmation(challenge: &StepUpChallenge, instance: &str) -> Option<StepUpCon
 
 /// A rest of unknown parts would be a guess.
 fn remaining(row: &Usage) -> Option<u64> {
-    Some(row.limit?.saturating_sub(row.used?.saturating_add(row.reserved?)))
+    Some(
+        row.limit?
+            .saturating_sub(row.used?.saturating_add(row.reserved?)),
+    )
 }
 
 /// Null is an unknown value, no restriction or no own limit. It never becomes
@@ -694,7 +720,10 @@ impl Context<'_> {
 
     fn days(&self, days: Option<u16>) -> String {
         days.map_or_else(
-            || self.text("uia_policy.until_deleted", "until deleted").into(),
+            || {
+                self.text("uia_policy.until_deleted", "until deleted")
+                    .into()
+            },
             |days| {
                 self.with(
                     "uia_policy.age",
@@ -708,13 +737,11 @@ impl Context<'_> {
     /// None and an empty list are opposites and never share their words.
     fn listed(&self, rows: Option<&[String]>) -> String {
         match rows {
-            None => self.text("uia_policy.unrestricted", "no restriction").into(),
+            None => self
+                .text("uia_policy.unrestricted", "no restriction")
+                .into(),
             Some([]) => self.text("uia_policy.nothing", "nothing allowed").into(),
-            Some(rows) => self.with(
-                "uia_policy.only",
-                "only {rows}",
-                &[("rows", &names(rows))],
-            ),
+            Some(rows) => self.with("uia_policy.only", "only {rows}", &[("rows", &names(rows))]),
         }
     }
 
@@ -722,7 +749,10 @@ impl Context<'_> {
         if kinds.is_empty() {
             return self.text("uia_policy.quiet_none", "none").into();
         }
-        let kinds: Vec<_> = kinds.iter().map(|item| kind(self.language, *item)).collect();
+        let kinds: Vec<_> = kinds
+            .iter()
+            .map(|item| kind(self.language, *item))
+            .collect();
         kinds.join(", ")
     }
 
@@ -750,9 +780,8 @@ impl Context<'_> {
             let value = self.own_limit(item, limit(rules, item));
             (resource(self.language, item), value)
         }));
-        fields.extend(
-            Keep::ALL.map(|item| (keep(self.language, item), self.days(item.days(rules)))),
-        );
+        fields
+            .extend(Keep::ALL.map(|item| (keep(self.language, item), self.days(item.days(rules)))));
         fields.push((
             self.text("uia_policy.quiet", "Notices without an alert"),
             self.quiet(&rules.quiet_notices),
@@ -774,7 +803,10 @@ impl Context<'_> {
             let (old, new) = (item.rows(base), item.rows(next));
             let (old, new) = (old.unwrap_or_default(), new.unwrap_or_default());
             let only = |rows: &[String], other: &[String]| -> Vec<String> {
-                rows.iter().filter(|row| !other.contains(row)).cloned().collect()
+                rows.iter()
+                    .filter(|row| !other.contains(row))
+                    .cloned()
+                    .collect()
             };
             let name = list(self.language, item);
             let (added, removed) = (only(&new, &old), only(&old, &new));
@@ -839,9 +871,15 @@ impl Context<'_> {
             );
             text.push(self.command("set --reset-unreadable"));
         } else if rules.paused {
-            text.push(self.text("uia_policy.paused", "Everything is paused").into());
+            text.push(
+                self.text("uia_policy.paused", "Everything is paused")
+                    .into(),
+            );
         } else {
-            text.push(self.text("uia_policy.running", "Background work is running").into());
+            text.push(
+                self.text("uia_policy.running", "Background work is running")
+                    .into(),
+            );
         }
         text.push(
             match rules.work_paused {
@@ -874,7 +912,11 @@ impl Context<'_> {
                 "In effect: {mode} (set by: {source})",
                 &[("mode", effective), ("source", source(self.language, from))],
             ),
-            None => self.with("uia_policy.effective", "In effect: {mode}", &[("mode", effective)]),
+            None => self.with(
+                "uia_policy.effective",
+                "In effect: {mode}",
+                &[("mode", effective)],
+            ),
         });
         if let Some(stored) = &rules.settings
             && stored.background != rules.background
@@ -904,7 +946,11 @@ impl Context<'_> {
         let next = rules
             .resets_at
             .map_or_else(|| self.unknown(), |time| time.to_string());
-        text.push(self.with("uia_policy.reset", "The next day starts: {time}", &[("time", &next)]));
+        text.push(self.with(
+            "uia_policy.reset",
+            "The next day starts: {time}",
+            &[("time", &next)],
+        ));
         text
     }
 
@@ -930,7 +976,7 @@ impl Context<'_> {
             self.text("uia_policy.note_lasting", "These rules stay until you change them."),
             self.text(
                 "uia_policy.note_memories",
-                "An age limit for memories is not available yet.",
+                "An age limit for memories covers only the assistant's own memory spaces. Set it on the host.",
             ),
         ]
         .map(str::to_owned)
@@ -1000,7 +1046,7 @@ impl Context<'_> {
             if let Some(days) = settings.retention.memory_days {
                 page.text.push(self.with(
                     "uia_policy.memory_days",
-                    "Stored age limit for memories in days: {count}. It has no effect yet and cannot be changed here.",
+                    "Stored age limit for entries in the assistant's own memory spaces, in days: {count}. It cannot be changed here.",
                     &[("count", &days.to_string())],
                 ));
             }
@@ -1015,10 +1061,12 @@ impl Context<'_> {
                         review: review.to_owned(),
                     },
                 ));
-                page.commands.push(format!("policy resume --review {review}"));
+                page.commands
+                    .push(format!("policy resume --review {review}"));
             } else {
                 page.options.push(self.pause(Some(Box::new(draft.clone()))));
-                page.commands.push(format!("policy pause --review {review}"));
+                page.commands
+                    .push(format!("policy pause --review {review}"));
             }
             self.unsent(draft, &mut page);
             for (place, key, english) in [
@@ -1059,8 +1107,11 @@ impl Context<'_> {
             );
             page.text.push(self.command(RESTRICT));
             page.text.push(
-                self.text("uia_policy.read_only_manage", "To also relax and continue here:")
-                    .into(),
+                self.text(
+                    "uia_policy.read_only_manage",
+                    "To also relax and continue here:",
+                )
+                .into(),
             );
             page.text.push(self.command(MANAGE));
         }
@@ -1089,13 +1140,15 @@ impl Context<'_> {
                 for item in RESOURCES {
                     let value = self.own_limit(item, limit(rules, item));
                     let label = self.row(resource(self.language, item), &value);
-                    page.options.push(self.edit_row(label, draft, Field::Limit(item)));
+                    page.options
+                        .push(self.edit_row(label, draft, Field::Limit(item)));
                 }
             }
             Place::Retention => {
                 for item in Keep::ALL {
                     let label = self.row(keep(self.language, item), &self.days(item.days(rules)));
-                    page.options.push(self.edit_row(label, draft, Field::Days(item)));
+                    page.options
+                        .push(self.edit_row(label, draft, Field::Days(item)));
                 }
             }
             Place::Quiet => {
@@ -1113,8 +1166,11 @@ impl Context<'_> {
                 }
             }
         }
-        page.text
-            .extend(self.fields(rules).iter().map(|(name, value)| self.row(name, value)));
+        page.text.extend(
+            self.fields(rules)
+                .iter()
+                .map(|(name, value)| self.row(name, value)),
+        );
         self.unsent(draft, &mut page);
         if matches!(place, Place::List(_)) {
             let label = self.text("uia_policy.to_all_lists", "Back to the lists");
@@ -1129,7 +1185,10 @@ impl Context<'_> {
     }
 
     fn edit_row(&self, label: String, draft: &Draft, field: Field) -> OptionRow {
-        input(label, Input::edit(field, draft.clone(), self.review.to_owned()))
+        input(
+            label,
+            Input::edit(field, draft.clone(), self.review.to_owned()),
+        )
     }
 
     fn change_row(&self, label: String, draft: &Draft, edit: &Edit, at: Place, page: &mut Page) {
@@ -1185,7 +1244,8 @@ impl Context<'_> {
         }
         if rows.as_ref().map_or(0, Vec::len) < item.max() {
             let label = self.text("uia_policy.add", "Add an entry").to_owned();
-            page.options.push(self.edit_row(label, draft, Field::Row(item)));
+            page.options
+                .push(self.edit_row(label, draft, Field::Row(item)));
         }
         let label = self.text("uia_policy.set_unrestricted", "Lift the restriction");
         self.change_row(label.into(), draft, &Edit::Rows(item, None), place, page);
@@ -1203,7 +1263,10 @@ impl Context<'_> {
     fn deletion(&self, deletes: &Deletion) -> String {
         let count = |rows: Option<u32>| {
             rows.map_or_else(
-                || self.text("uia_policy.not_counted", "not counted").to_owned(),
+                || {
+                    self.text("uia_policy.not_counted", "not counted")
+                        .to_owned()
+                },
                 |rows| rows.to_string(),
             )
         };
@@ -1354,11 +1417,7 @@ impl Chat {
     }
 
     fn policy_grant(&self) -> Result<NonZeroU64, String> {
-        Ok(self
-            .permissions
-            .as_ref()
-            .ok_or(UNAVAILABLE)?
-            .grant_revision)
+        Ok(self.permissions.as_ref().ok_or(UNAVAILABLE)?.grant_revision)
     }
 
     /// A page of another selection, grant or server never continues.
@@ -1583,7 +1642,9 @@ impl Chat {
         let reply = match self.policy_send(Call::Inspect, Some(sharing)).await? {
             Answer::Reply(reply, ..) => reply,
             Answer::Refused(refusal) => {
-                return self.policy_refused(&refusal, None).map(|page| Err(Box::new(page)));
+                return self
+                    .policy_refused(&refusal, None)
+                    .map(|page| Err(Box::new(page)));
             }
             Answer::Lost => return Err(UNAVAILABLE.into()),
         };
@@ -1609,10 +1670,7 @@ impl Chat {
             Ok(base) => base,
             Err(report) => return Ok(*report),
         };
-        let Some(draft) = edits
-            .iter()
-            .try_fold(base, |draft, edit| draft.with(edit))
-        else {
+        let Some(draft) = edits.iter().try_fold(base, |draft, edit| draft.with(edit)) else {
             let text = self.label(
                 "uia_policy.invalid",
                 "A value is not valid. Nothing was changed.",
@@ -1764,7 +1822,8 @@ impl Chat {
                     status: "applied",
                     text: text.into(),
                 };
-                self.policy_read(draft.filter(|_| resumed), Some(said)).await
+                self.policy_read(draft.filter(|_| resumed), Some(said))
+                    .await
             }
             Outcome::Conflict => self.policy_conflict(draft).await,
             Outcome::Protected => self.policy_protected(draft, review, false),
@@ -2102,9 +2161,11 @@ mod tests {
             research: Some(0),
             notices: Some(2),
         };
-        assert!(context().deletion(&deletes).ends_with(
-            "research 0, notices 2, memories not counted"
-        ));
+        assert!(
+            context()
+                .deletion(&deletes)
+                .ends_with("research 0, notices 2, memories not counted")
+        );
         Ok(())
     }
 
@@ -2165,7 +2226,11 @@ mod tests {
         rules.settings = None;
         let page = context().main(&rules, None);
         assert!(page.options.len() == 1 && page.commands.is_empty());
-        assert!(page.text.iter().any(|line| line.ends_with("--reset-unreadable")));
+        assert!(
+            page.text
+                .iter()
+                .any(|line| line.ends_with("--reset-unreadable"))
+        );
         assert_eq!(rules_json(&rules)["work_paused"], Value::Null);
         Ok(())
     }

@@ -635,6 +635,7 @@ impl HostConnection {
             .filter(|record| {
                 !record.state.is_terminal()
                     && tenant_admits(self.identity.tenant.as_ref(), record.tenant.as_ref())
+                    && self.check_session_memory(&record.session_id).is_ok()
             })
             .filter_map(|record| {
                 Some(SelectedAgent {
@@ -965,11 +966,7 @@ mod tests {
             Box::pin(async { Ok(lock(&self.handoffs).clone()) })
         }
 
-        fn watch_handoffs(
-            &self,
-            id: &SessionId,
-            sink: Arc<dyn EventSink>,
-        ) -> DriverFuture<'_, ()> {
+        fn watch_handoffs(&self, id: &SessionId, sink: Arc<dyn EventSink>) -> DriverFuture<'_, ()> {
             lock(&self.watched).push(id.clone());
             Box::pin(async move {
                 if self.results.load(Ordering::SeqCst) {
@@ -1256,11 +1253,7 @@ mod tests {
         /// The search for earlier results has nothing to do any more.
         async fn searched(&self) -> TestResult {
             for _ in 0..400 {
-                let busy = {
-                    let search = lock(&self.host.inner.handoffs);
-                    search.running || search.retry
-                };
-                if !busy {
+                if !lock(&self.host.inner.handoffs).running {
                     return Ok(());
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;

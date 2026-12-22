@@ -90,6 +90,7 @@ harw-onion = { path = "../../harw-onion" }
 harw-vpn = { path = "../../harw-vpn", features = ["embedded-arti"], optional = true }
 harw-protocol = { path = "../../harw-protocol" }
 harw-provider-http = { path = "../../harw-provider-http", optional = true }
+harw-sealed-files = { path = "../../harw-sealed-files" }
 harw-secrets = { path = "../../harw-secrets", optional = true }
 harw-session-remote = { path = "../../harw-session-remote" }
 harw-tailscale = { path = "../../harw-tailscale", optional = true }

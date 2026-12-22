@@ -905,7 +905,14 @@ impl Client {
         let (server, server_detail) =
             comparable(language, listing, server_key, EndpointKind::Server)?;
         let seconds = phone.fitting(wanted).min(server.fitting(wanted));
-        let name = |row: &Row| row.endpoint.target.node.as_str().escape_default().to_string();
+        let name = |row: &Row| {
+            row.endpoint
+                .target
+                .node
+                .as_str()
+                .escape_default()
+                .to_string()
+        };
         confirm(&tr_args_for(
             language,
             "personal.compare_confirm",
@@ -996,6 +1003,7 @@ impl Client {
     /// confirmation. Neither request is ever repeated.
     async fn bundle(
         &self,
+        key: &str,
         row: &Row,
         output: &Path,
         captures: Vec<u64>,
@@ -1024,11 +1032,26 @@ impl Client {
             return Err(INVALID.into());
         }
         discovery::verify(&self.source).await?;
-        let (digest, reviewed) = self
-            .visit
-            .preview_bundle(detail, captures, seconds)
-            .await
-            .map_err(message)?;
+        let chosen = !captures.is_empty();
+        let preview = self.visit.preview_bundle(detail, captures, seconds).await;
+        let (digest, reviewed) = match preview {
+            Ok(preview) => preview,
+            // The source does not say whether the grant or a capture is unknown.
+            Err(SdkError::RemoteCall(Call::NotFound)) if chosen => {
+                let error = self.explain(key, Some(row), CHANGED.into()).await;
+                return Err(if error == CHANGED {
+                    tr_for(
+                        language,
+                        "personal.bundle_capture_unknown",
+                        "The source does not know one of the captures given with --capture, or the grant has changed. Check the IDs, or leave out --capture to include all readable events.",
+                    )
+                    .into()
+                } else {
+                    error
+                });
+            }
+            Err(error) => return Err(message(error)),
+        };
         discovery::verify(&self.source).await?;
         let document = reviewed.document().ok_or(UNSUPPORTED)?;
         println!(
@@ -1695,7 +1718,7 @@ async fn operate(
             ..
         } => {
             return client
-                .bundle(row, &output, capture, seconds, printer)
+                .bundle(key, row, &output, capture, seconds, printer)
                 .await;
         }
         Action::CaptureStatus { capture, .. } => Op::CaptureStatus { id: capture },

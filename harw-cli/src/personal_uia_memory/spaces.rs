@@ -18,8 +18,9 @@ mod remote;
 pub(crate) use remote::MemorySource;
 mod retention;
 mod shared;
-#[allow(unused_imports)] // Interface for shared lessons, which has no caller yet.
-pub(crate) use shared::{SharedAuthor, SharedRecord, shared_write};
+pub(crate) use shared::{SharedAuthor, SharedChange, SharedLessons, SharedRecord, SharedWithdrawal, shared_lesson_receipt, shared_lessons, shared_withdraw, shared_write};
+#[cfg(test)]
+pub(crate) use shared::{LessonCopy, LessonDestination};
 mod store;
 mod temporary;
 

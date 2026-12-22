@@ -409,7 +409,7 @@ impl Context<'_> {
                     Timestamp::now(),
                 )?;
                 if *allow_model {
-                    route = Some(processor(&config, self.record)?);
+                    route = Some(processor(&config, self.directory, self.record)?);
                 }
                 let processor = route
                     .as_ref()
@@ -561,11 +561,37 @@ impl Context<'_> {
     }
 }
 
+/// Rules with a model check which name another processor than this route. They
+/// end with the new route.
+pub(crate) fn policies_elsewhere(
+    config: &harw_config::ResolvedConfig,
+    directory: &File,
+    record: &PersonalUiaRecord,
+    route: &harw_session_host::uia_catalog::PersonalUiaModelRoute,
+) -> Result<u16, HostError> {
+    let current = processor_route_for_config(
+        config,
+        &route.provider,
+        &route.model,
+        record.config_revision,
+    )
+    .map_err(|_| HostError::Revoked)?;
+    let current = Some(ContentDigest::of(current.as_bytes()));
+    let (_, state) = store::peek_learning(directory, record)?;
+    let ended = state
+        .policies
+        .iter()
+        .filter(|policy| policy.allow_model && policy.processor != current)
+        .count();
+    u16::try_from(ended).map_err(|_| HostError::Revoked)
+}
+
 fn processor(
     config: &harw_config::ResolvedConfig,
+    directory: &File,
     record: &PersonalUiaRecord,
 ) -> Result<String, HostError> {
-    let route = record.model_route.as_ref().ok_or(HostError::Revoked)?;
+    let route = crate::personal_uia_chat_settings::reflection_route(config, directory, record)?;
     processor_route_for_config(
         config,
         &route.provider,

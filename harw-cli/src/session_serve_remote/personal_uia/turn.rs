@@ -2,6 +2,7 @@
 //! needs no change in the submission. All files are empty mount points until
 //! their feature exists.
 
+mod assistant_requests;
 mod checkpoint;
 mod contact;
 mod defense;
@@ -53,7 +54,7 @@ type Prepare = fn(
 ) -> Option<Preparation>;
 type Listen = fn(&Submission, &PersonalForegroundMessage) -> Option<FollowUp>;
 
-const BEFORE: [Prepare; 8] = [
+const BEFORE: [Prepare; 9] = [
     checkpoint::prepare,
     topic_recall::prepare,
     working_context::prepare,
@@ -62,6 +63,7 @@ const BEFORE: [Prepare; 8] = [
     setup::prepare,
     defense::prepare,
     contact::prepare,
+    assistant_requests::prepare,
 ];
 const AFTER: [Listen; 4] = [
     intents::listen,

@@ -166,7 +166,14 @@ impl Enrollment {
         action: &Request,
     ) -> bool {
         let expiry = self.expires_at;
-        let listing = matches!(action, Request::Overview | Request::Search { .. });
+        let listing = matches!(
+            action,
+            Request::Overview
+                | Request::Search { .. }
+                | Request::Profile {
+                    action: ProfileRequest::Inspect
+                }
+        );
         let mut partial = listing
             && state.profile(&context.identity).is_ok_and(|profile| {
                 profile
@@ -176,7 +183,7 @@ impl Enrollment {
             });
         self.projects.retain(|project| {
             let selected = match action {
-                Request::Overview | Request::Search { .. } => true,
+                _ if listing => true,
                 Request::Get { space, fact } => {
                     space == &project.selector.space && fact == &project.selector.fact
                 }

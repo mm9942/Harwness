@@ -1,8 +1,8 @@
 //! Rules for the background work of the assistant. Stopping applies at once.
 //! Every other change is one complete set of wishes, needs a host preview and
 //! is sent at most once. The app never supplies a revision, a review token or a
-//! part of a step-up. An age limit for memories, which no host applies yet, is
-//! only shown and travels along unchanged.
+//! part of a step-up. An age limit for memories is only shown and
+//! travels along unchanged.
 
 use super::super::MobilePersonalUiaSettingsStatus as Status;
 use super::{MobilePersonalUiaVisit, notices::MobilePersonalUiaNoticeKind};
@@ -1456,7 +1456,10 @@ mod tests {
             else {
                 return Err("wrong page".into());
             };
-            assert_eq!(settings.is_some(), status != AssistantPolicyStatus::Unreadable);
+            assert_eq!(
+                settings.is_some(),
+                status != AssistantPolicyStatus::Unreadable
+            );
         }
         Ok(())
     }

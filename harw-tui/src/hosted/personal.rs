@@ -6,11 +6,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::i18n::{tr, tr_args};
+use crate::i18n::{current_language, tr, tr_args, tr_args_for, tr_for};
 use crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
 };
-use harw_protocol::uia::{AssistantMemoryRow, MAX_ASSISTANT_SUBMIT_TEXT_BYTES};
+use harw_config::UiLanguage;
+use harw_protocol::uia::{
+    AssistantEffectiveTurn, AssistantMemoryRow, AssistantTurnPurpose, AssistantTurnRestriction,
+    MAX_ASSISTANT_SUBMIT_TEXT_BYTES,
+};
 use ratatui::layout::Rect;
 use tokio::sync::mpsc::{
     Receiver, Sender,
@@ -30,7 +34,7 @@ pub use timing::{ReminderSource, TimingEditor, clock_minutes};
 mod render;
 pub use notebook::{NoteEditor, NotebookCommand};
 use slots::{
-    Domain,
+    Domain, chat_settings,
     live::{Action as LiveAction, LivePhase, LiveUpdate},
 };
 
@@ -69,6 +73,102 @@ impl Drop for FactPick {
     }
 }
 
+/// Purposes the composer offers, in the order of its key.
+const PURPOSES: [Option<AssistantTurnPurpose>; 10] = [
+    None,
+    Some(AssistantTurnPurpose::Converse),
+    Some(AssistantTurnPurpose::Explain),
+    Some(AssistantTurnPurpose::ExploreIdea),
+    Some(AssistantTurnPurpose::Draft),
+    Some(AssistantTurnPurpose::Plan),
+    Some(AssistantTurnPurpose::Research),
+    Some(AssistantTurnPurpose::Recall),
+    Some(AssistantTurnPurpose::Execute),
+    Some(AssistantTurnPurpose::FollowUp),
+];
+/// The strictest one comes first.
+const RESTRICTIONS: [Option<AssistantTurnRestriction>; 4] = [
+    None,
+    Some(AssistantTurnRestriction::DiscussOnly),
+    Some(AssistantTurnRestriction::NoTools),
+    Some(AssistantTurnRestriction::ReadOnly),
+];
+
+/// What the owner chose for the messages of this conversation. The host
+/// decides what it applies.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TurnChoice {
+    pub purpose: Option<AssistantTurnPurpose>,
+    pub restriction: Option<AssistantTurnRestriction>,
+}
+
+impl TurnChoice {
+    fn is_default(self) -> bool {
+        self == Self::default()
+    }
+
+    fn text(self) -> String {
+        let language = current_language();
+        tr_args(
+            "personal.turn_choice",
+            "Purpose: {purpose} · Restriction: {restriction}",
+            &[
+                ("purpose", purpose_text(language, self.purpose)),
+                (
+                    "restriction",
+                    chat_settings::restriction(language, self.restriction),
+                ),
+            ],
+        )
+    }
+}
+
+/// Name of a purpose. `None` lets the local rules of the host choose.
+#[must_use]
+pub fn purpose_text(language: UiLanguage, purpose: Option<AssistantTurnPurpose>) -> &'static str {
+    let (key, english) = match purpose {
+        Some(AssistantTurnPurpose::Research) => ("personal.purpose_research", "Research"),
+        Some(AssistantTurnPurpose::Recall) => ("personal.purpose_recall", "Recall earlier things"),
+        Some(AssistantTurnPurpose::Execute) => ("personal.purpose_execute", "Get something done"),
+        Some(AssistantTurnPurpose::FollowUp) => ("personal.purpose_follow_up", "Continue a topic"),
+        other => return chat_settings::purpose(language, other),
+    };
+    tr_for(language, key, english)
+}
+
+/// What the host reported as applied to one reply. Without a report the
+/// caller shows nothing.
+#[must_use]
+pub fn applied_text(language: UiLanguage, turn: &AssistantEffectiveTurn) -> String {
+    let purposes: Vec<_> = turn
+        .purposes
+        .iter()
+        .map(|purpose| purpose_text(language, Some(*purpose)))
+        .collect();
+    let mut applied = purposes.join(", ");
+    if let Some(restriction) = turn.restriction {
+        applied.push_str(" · ");
+        applied.push_str(chat_settings::restriction(language, Some(restriction)));
+    }
+    tr_args_for(
+        language,
+        "personal.turn_applied",
+        "Applied: {turn}",
+        &[("turn", &applied)],
+    )
+}
+
+/// The option after the current one, or the first one at the end.
+fn following<T: Copy + PartialEq>(options: &[T], current: T) -> T {
+    options
+        .iter()
+        .skip_while(|option| **option != current)
+        .nth(1)
+        .or_else(|| options.first())
+        .copied()
+        .unwrap_or(current)
+}
+
 /// Typed inputs only. The driver validates every request against the live
 /// selection and the exact reviewed snapshot or offer. No transport authority
 /// is carried by a menu item.
@@ -99,6 +199,15 @@ pub enum Command {
     SubmitWithFacts {
         text: Zeroizing<String>,
         facts: Vec<FactPick>,
+        review: String,
+    },
+    /// One message with a chosen purpose or restriction. The driver sends it
+    /// only to a server that applies the choice, and never without it.
+    /// `facts` may be empty.
+    SubmitChosen {
+        text: Zeroizing<String>,
+        facts: Vec<FactPick>,
+        choice: TurnChoice,
         review: String,
     },
     Settings,
@@ -246,6 +355,9 @@ pub struct View {
     pub submit_review: Option<String>,
     /// Nothing was sent because a picked fact changed. Keeps the typed text.
     pub recall_refused: bool,
+    /// Nothing was sent because the server does not apply the choice. Keeps
+    /// the typed text.
+    pub choice_refused: bool,
     /// Allows background refresh of this page while the composer is empty.
     pub latest: bool,
     /// Optional, independent live status for the selected private job.
@@ -321,7 +433,8 @@ fn display_char(ch: char) -> char {
     }
 }
 
-/// Text of a message with facts until the driver has decided about it.
+/// Text of a message with facts or a choice until the driver has decided about
+/// it.
 #[derive(Default)]
 struct Parked {
     text: Zeroizing<String>,
@@ -329,6 +442,8 @@ struct Parked {
     document: bool,
     /// The only assistant whose composer may get the text back.
     assistant: Option<Zeroizing<String>>,
+    /// The choice was refused, not a fact.
+    choice: bool,
 }
 
 #[derive(Default)]
@@ -360,8 +475,13 @@ struct Screen {
     /// Facts for the next message of this assistant.
     facts: Vec<FactPick>,
     parked: Parked,
-    /// The request on its way is a message with facts.
+    /// The request on its way is a message with facts or a choice.
     asked: bool,
+    /// Stays for the whole conversation and is always on display.
+    choice: TurnChoice,
+    /// The only assistant the choice belongs to. It outlives an error view,
+    /// after which unsent text can come back.
+    chosen_for: Option<Zeroizing<String>>,
 }
 
 impl Screen {
@@ -376,19 +496,23 @@ impl Screen {
                 | Command::WithdrawSelection { .. }
         );
         let sent = match &command {
-            Command::SubmitWithFacts { text, .. } => Some(Parked {
-                text: text.clone(),
-                document: self.document,
-                assistant: self.assistant.clone().map(Zeroizing::new),
-            }),
+            Command::SubmitWithFacts { text, .. } | Command::SubmitChosen { text, .. } => {
+                Some(Parked {
+                    text: text.clone(),
+                    document: self.document,
+                    assistant: self.assistant.clone().map(Zeroizing::new),
+                    choice: false,
+                })
+            }
             _ => None,
         };
         match sender.try_send(command) {
             Ok(()) => {}
             // A stop or withdraw is still on its way to the driver.
             Err(TrySendError::Full(command)) => {
-                if let Command::Submit { text, .. } | Command::SubmitWithFacts { text, .. } =
-                    command
+                if let Command::Submit { text, .. }
+                | Command::SubmitWithFacts { text, .. }
+                | Command::SubmitChosen { text, .. } = command
                 {
                     self.cursor = text.len();
                     self.draft = text;
@@ -416,6 +540,11 @@ impl Screen {
             None if leaves => Parked::default(),
             None => std::mem::take(&mut self.parked),
         };
+        let (choice, chosen_for) = if leaves {
+            Default::default()
+        } else {
+            (self.choice, self.chosen_for.take())
+        };
         *self = Self {
             waiting: true,
             reader: self.reader,
@@ -423,6 +552,8 @@ impl Screen {
             facts,
             parked,
             asked,
+            choice,
+            chosen_for,
             ..Self::default()
         };
         Ok(())
@@ -483,10 +614,19 @@ impl Screen {
         let own = !failed
             && assistant.is_some()
             && self.parked.assistant.as_deref() == assistant.as_ref();
-        let mut parked = if own && (!self.asked || view.recall_refused) {
+        let refused = view.recall_refused || view.choice_refused;
+        let mut parked = if own && (!self.asked || refused) {
             std::mem::take(&mut self.parked)
         } else {
             Parked::default()
+        };
+        parked.choice |= view.choice_refused;
+        // A view without a name decides nothing about the choice.
+        let (choice, chosen_for) = match &assistant {
+            Some(name) if self.chosen_for.as_deref() != Some(name) => {
+                (TurnChoice::default(), Some(Zeroizing::new(name.clone())))
+            }
+            _ => (self.choice, self.chosen_for.take()),
         };
         // A draft typed during a send stays with this conversation only.
         let keep = self.sending() && view.submit_review.is_some() && same;
@@ -498,7 +638,12 @@ impl Screen {
             let unsent = std::mem::take(&mut parked);
             document = unsent.document;
             // The facts are gone. Another Enter would send without them.
-            hint = recall_gone().into();
+            hint = if unsent.choice {
+                choice_refused()
+            } else {
+                recall_gone()
+            }
+            .into();
             let cursor = unsent.text.len();
             (unsent.text, cursor)
         } else {
@@ -518,6 +663,8 @@ impl Screen {
             reader: self.reader,
             facts,
             parked,
+            choice,
+            chosen_for,
             ..Self::default()
         };
     }
@@ -736,9 +883,11 @@ impl Screen {
         MAX_ASSISTANT_SUBMIT_TEXT_BYTES.saturating_sub(self.prefix_bytes())
     }
 
-    /// The message together with the attached facts, or a hint why not.
-    fn with_facts(&mut self, text: &str, review: &str) -> Option<Command> {
-        if text.trim_start().starts_with('/') {
+    /// The message together with the attached facts and the choice, or a hint
+    /// why not.
+    fn outgoing(&mut self, text: &str, review: &str) -> Option<Command> {
+        let attached = !self.facts.is_empty();
+        if attached && text.trim_start().starts_with('/') {
             self.hint = tr(
                 "personal.recall_command",
                 "Remove the attached memories before you send a command that starts with /.",
@@ -747,14 +896,27 @@ impl Screen {
             return None;
         }
         let limit = self.text_limit();
-        if text.len() > limit {
+        if attached && text.len() > limit {
             self.hint = limited(limit);
             return None;
         }
-        Some(Command::SubmitWithFacts {
-            text: Zeroizing::new(text.to_owned()),
-            facts: self.facts.clone(),
-            review: review.to_owned(),
+        let text = Zeroizing::new(text.to_owned());
+        let review = review.to_owned();
+        Some(if !self.choice.is_default() {
+            Command::SubmitChosen {
+                text,
+                facts: self.facts.clone(),
+                choice: self.choice,
+                review,
+            }
+        } else if attached {
+            Command::SubmitWithFacts {
+                text,
+                facts: self.facts.clone(),
+                review,
+            }
+        } else {
+            Command::Submit { text, review }
         })
     }
 
@@ -774,13 +936,21 @@ impl Screen {
         std::iter::once(title.to_owned()).chain(rows).collect()
     }
 
-    /// The attached facts above the composer. Empty while nothing is attached.
+    /// The choice for the next message and the attached facts above the
+    /// composer. The choice is on display with every message composer.
     pub(super) fn fact_lines(&self) -> Vec<String> {
-        if self.waiting || self.facts.is_empty() {
-            return Vec::new();
+        let mut lines = Vec::new();
+        if self.waiting {
+            return lines;
         }
-        let mut lines = self.fact_names();
-        lines.push(tr("personal.recall_keys", "Alt+1–8 Remove a memory").into());
+        if self.editor.is_none() && (self.view.submit_review.is_some() || self.sending()) {
+            let keys = tr("personal.turn_keys", "Alt+P Purpose · Alt+R Restriction");
+            lines.push(format!("{} · {keys}", self.choice.text()));
+        }
+        if !self.facts.is_empty() {
+            lines.extend(self.fact_names());
+            lines.push(tr("personal.recall_keys", "Alt+1–8 Remove a memory").into());
+        }
         lines
     }
 
@@ -793,10 +963,12 @@ impl Screen {
             return false;
         }
         self.facts.clear();
-        if matches!(
-            &self.confirmation,
-            Some((_, Command::SubmitWithFacts { .. }))
-        ) {
+        let attached = match &self.confirmation {
+            Some((_, Command::SubmitWithFacts { .. })) => true,
+            Some((_, Command::SubmitChosen { facts, .. })) => !facts.is_empty(),
+            _ => false,
+        };
+        if attached {
             self.confirmation = None;
         }
         self.hint = recall_gone().into();
@@ -805,14 +977,22 @@ impl Screen {
 
     fn confirm(&mut self, prompt: String, command: Command) {
         // Every prepared message passes here. The owner confirms its text
-        // together with the attached facts.
+        // together with the attached facts and the choice.
         let (prompt, command) = match command {
-            Command::Submit { text, review } if !self.facts.is_empty() => {
-                let Some(command) = self.with_facts(&text, &review) else {
+            Command::Submit { text, review } => {
+                let Some(command) = self.outgoing(&text, &review) else {
                     return;
                 };
-                let facts = self.fact_names().join("\n");
-                (format!("{prompt}\n\n{facts}"), command)
+                let mut prompt = prompt;
+                if !self.facts.is_empty() {
+                    prompt.push_str("\n\n");
+                    prompt.push_str(&self.fact_names().join("\n"));
+                }
+                if !self.choice.is_default() {
+                    prompt.push_str("\n\n");
+                    prompt.push_str(&self.choice.text());
+                }
+                (prompt, command)
             }
             command => (prompt, command),
         };
@@ -955,17 +1135,11 @@ impl Screen {
                     return None;
                 }
                 let review = self.view.submit_review.clone()?;
-                if !self.facts.is_empty() {
-                    let text = self.draft.clone();
-                    let command = self.with_facts(&text, &review)?;
-                    self.draft = Zeroizing::default();
-                    self.cursor = 0;
-                    return Some(command);
-                }
-                return Some(Command::Submit {
-                    review,
-                    text: std::mem::take(&mut self.draft),
-                });
+                let text = self.draft.clone();
+                let command = self.outgoing(&text, &review)?;
+                self.draft = Zeroizing::default();
+                self.cursor = 0;
+                return Some(command);
             }
             KeyCode::Enter if count > 0 && key.kind == KeyEventKind::Press => {
                 let option = self.view.options.get(self.selected)?;
@@ -990,6 +1164,19 @@ impl Screen {
                     self.facts.remove(index);
                     self.hint.clear();
                 }
+            }
+            KeyCode::Char(ch @ ('p' | 'r'))
+                if key.modifiers == KeyModifiers::ALT
+                    && key.kind == KeyEventKind::Press
+                    && self.editor.is_none()
+                    && self.view.submit_review.is_some() =>
+            {
+                if ch == 'p' {
+                    self.choice.purpose = following(&PURPOSES, self.choice.purpose);
+                } else {
+                    self.choice.restriction = following(&RESTRICTIONS, self.choice.restriction);
+                }
+                self.hint.clear();
             }
             KeyCode::Char(ch) if plain => self.insert(ch.encode_utf8(&mut [0; 4])),
             code if key.kind == KeyEventKind::Press => {
@@ -1078,6 +1265,13 @@ fn recall_gone() -> &'static str {
     tr(
         "personal.recall_gone",
         "A chosen memory is no longer available. Nothing was sent.",
+    )
+}
+
+fn choice_refused() -> &'static str {
+    tr(
+        "personal.turn_refused",
+        "Nothing was sent. This server does not apply a purpose or restriction. Set both back to send, and choose any memories again.",
     )
 }
 
@@ -1743,8 +1937,8 @@ mod pane_tests {
         assert!(screen.fact_lines().is_empty());
         screen.show(Ok(chat("")));
         let lines = screen.fact_lines();
-        assert_eq!(lines.len(), 3);
-        assert_eq!(lines[1], "[1] house / food · v3");
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[2], "[1] house / food · v3");
         screen.request(Command::Directory, &sender)?;
         assert!(screen.facts.is_empty());
         for next in [
@@ -1997,6 +2191,163 @@ mod pane_tests {
         );
         assert!(screen.confirmation.is_none() && !screen.hint.is_empty());
         Ok(())
+    }
+
+    fn alt(screen: &mut Screen, key: char) {
+        assert!(tap(screen, KeyCode::Char(key), KeyModifiers::ALT).is_none());
+    }
+
+    const DISCUSS: TurnChoice = TurnChoice {
+        purpose: None,
+        restriction: Some(AssistantTurnRestriction::DiscussOnly),
+    };
+
+    /// A page with a chosen restriction and a typed question.
+    fn discussing(picks: Vec<FactPick>) -> Screen {
+        let mut screen = composing(picks);
+        alt(&mut screen, 'r');
+        assert_eq!(screen.choice, DISCUSS);
+        screen.insert("Question");
+        screen
+    }
+
+    #[test]
+    fn the_keys_reach_every_offered_choice_and_return_to_none() {
+        let mut screen = composing(Vec::new());
+        assert!(screen.fact_lines()[0].starts_with("Purpose: Automatic · Restriction: No"));
+        for expected in PURPOSES.into_iter().skip(1).chain([None]) {
+            alt(&mut screen, 'p');
+            assert_eq!(screen.choice.purpose, expected);
+        }
+        for expected in RESTRICTIONS.into_iter().skip(1).chain([None]) {
+            alt(&mut screen, 'r');
+            assert_eq!(screen.choice.restriction, expected);
+        }
+        assert!(screen.draft.is_empty());
+        // Without a composer the keys change nothing.
+        screen.show(Ok(memories(Vec::new())));
+        alt(&mut screen, 'r');
+        assert!(screen.choice.is_default() && screen.fact_lines().is_empty());
+    }
+
+    #[test]
+    fn a_choice_travels_with_every_message_until_it_is_reset() -> Result<(), String> {
+        let (sender, mut commands) = mpsc::channel(1);
+        for picks in [Vec::new(), vec![fact("food")]] {
+            let count = picks.len();
+            let mut screen = discussing(picks);
+            let command = enter(&mut screen).ok_or("no message")?;
+            screen.request(command, &sender)?;
+            assert!(screen.waiting && screen.choice == DISCUSS);
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(Command::SubmitChosen { text, facts, choice: DISCUSS, review })
+                    if text.as_str() == "Question" && facts.len() == count && review == "page"
+            ));
+            // The text of a started send never returns, but the choice stays.
+            screen.show(Err("Access lost".to_owned()));
+            assert_eq!(screen.choice, DISCUSS);
+            screen.show(Ok(chat("")));
+            assert!(screen.draft.is_empty() && screen.choice == DISCUSS);
+            for _ in 1..RESTRICTIONS.len() {
+                alt(&mut screen, 'r');
+            }
+            screen.insert("Question");
+            assert!(matches!(
+                enter(&mut screen),
+                Some(Command::Submit { text, .. }) if text.as_str() == "Question"
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_choice_never_reaches_another_assistant() -> Result<(), String> {
+        let (sender, mut commands) = mpsc::channel(1);
+        let mut screen = discussing(Vec::new());
+        screen.show(Ok(View {
+            assistant: Some("Someone else".into()),
+            ..chat("")
+        }));
+        assert!(screen.choice.is_default());
+        let mut screen = discussing(Vec::new());
+        screen.request(Command::Directory, &sender)?;
+        assert!(matches!(commands.try_recv(), Ok(Command::Directory)));
+        assert!(screen.choice.is_default() && screen.chosen_for.is_none());
+        screen.show(Ok(chat("")));
+        assert!(screen.choice.is_default());
+        Ok(())
+    }
+
+    #[test]
+    fn a_refused_choice_returns_the_draft_with_its_restriction() -> Result<(), String> {
+        let (sender, mut commands) = mpsc::channel(1);
+        let mut screen = discussing(Vec::new());
+        let command = enter(&mut screen).ok_or("no message")?;
+        screen.request(command, &sender)?;
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::SubmitChosen { .. })
+        ));
+        // The refusal can first show a view without a composer.
+        screen.show(Ok(View {
+            choice_refused: true,
+            ..memories(Vec::new())
+        }));
+        screen.request(Command::Latest, &sender)?;
+        assert!(matches!(commands.try_recv(), Ok(Command::Latest)));
+        screen.show(Ok(chat("")));
+        assert_eq!(screen.draft.as_str(), "Question");
+        assert_eq!(screen.choice, DISCUSS);
+        assert_eq!(screen.hint, choice_refused());
+        Ok(())
+    }
+
+    #[test]
+    fn a_full_channel_keeps_the_text_and_the_choice() -> Result<(), String> {
+        let (sender, _commands) = mpsc::channel(1);
+        sender
+            .try_send(Command::Latest)
+            .map_err(|_| "fill channel")?;
+        let mut screen = discussing(Vec::new());
+        let command = enter(&mut screen).ok_or("no message")?;
+        screen.request(command, &sender)?;
+        assert_eq!(screen.draft.as_str(), "Question");
+        assert!(!screen.waiting && screen.choice == DISCUSS);
+        Ok(())
+    }
+
+    #[test]
+    fn a_prepared_message_is_confirmed_together_with_its_choice() {
+        let mut screen = discussing(Vec::new());
+        screen.document = true;
+        assert!(enter(&mut screen).is_none());
+        assert!(matches!(
+            &screen.confirmation,
+            Some((prompt, Command::SubmitChosen { choice: DISCUSS, .. }))
+                if prompt.ends_with(&DISCUSS.text())
+        ));
+        // Without facts no approval of a memory can end.
+        assert!(!screen.expire_facts() && screen.confirmation.is_some());
+        let mut screen = discussing(vec![fact("food")]);
+        screen.document = true;
+        assert!(enter(&mut screen).is_none() && screen.confirmation.is_some());
+        screen.facts[0].until = Instant::now();
+        assert!(screen.expire_facts() && screen.confirmation.is_none());
+    }
+
+    #[test]
+    fn the_applied_turn_names_only_what_the_host_reported() {
+        let turn = |restriction| AssistantEffectiveTurn {
+            purposes: vec![AssistantTurnPurpose::Explain, AssistantTurnPurpose::Recall],
+            restriction,
+        };
+        let text = |restriction| applied_text(UiLanguage::English, &turn(restriction));
+        assert_eq!(text(None), "Applied: Explain, Recall earlier things");
+        assert_eq!(
+            text(Some(AssistantTurnRestriction::DiscussOnly)),
+            "Applied: Explain, Recall earlier things · Discuss only"
+        );
     }
 
     #[test]

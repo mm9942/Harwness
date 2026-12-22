@@ -51,6 +51,7 @@ internal fun DodWakeDestination(
     val registration by connection.dodWake.status.collectAsState()
     val visit = remember(link) { DodWakeVisit.of(connection.state.value) }
     val route = remember(visit) { DodRoute(visit?.scope, inbox = true) }
+    val sections = rememberDodSectionState(route)
     var grant by remember(link) { mutableStateOf<DodWakeGrant?>(null) }
     var checked by remember(link) { mutableStateOf(false) }
     fun unlocked() = lifecycle.currentState == Lifecycle.State.RESUMED && lock?.isDeviceLocked == false
@@ -72,11 +73,14 @@ internal fun DodWakeDestination(
             }
         }
     }
-    Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+    Column(
+        Modifier.fillMaxSize().dodSwipe(route.visit) { sections.swipe(it) }
+            .windowInsetsPadding(WindowInsets.safeDrawing),
+    ) {
         HarwHeader(title = stringResource(R.string.workspace_security_center), onBack = close) {}
         val active = DodWakeVisit.of(state)
         if (phase == Lifecycle.State.RESUMED && registration.grant != null && active == visit && current()) {
-            DodScreen(connection, state, authorization, route, Modifier.weight(1f), ::current)
+            DodScreen(connection, state, authorization, route, sections, Modifier.weight(1f), ::current)
         } else {
             val message = when {
                 visit == null || active == null -> R.string.dod_wake_offline

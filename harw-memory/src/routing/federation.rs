@@ -68,12 +68,17 @@ pub struct AuthorizedEvidence {
 /// Create one complete evidence set. No source is silently dropped to fit
 /// the budget. Equal text from distinct sources retains both attributions.
 /// Device-only and private spaces never enter the hosted transcript path.
+///
+/// `partial` marks a set that a search chose while part of its allowed sources
+/// could not be searched or shown. An exact selection is never partial and
+/// stays a bare array.
 #[must_use]
 pub fn hosted_projection(
     namespace: &str,
     storage_node: &str,
     evidence: &[AuthorizedEvidence],
     max_bytes: usize,
+    partial: bool,
 ) -> Option<String> {
     if namespace.trim().is_empty()
         || storage_node.trim().is_empty()
@@ -110,7 +115,12 @@ pub fn hosted_projection(
             "text": hit.body,
         }));
     }
-    let rendered = serde_json::to_string(&records).ok()?;
+    let rendered = if partial {
+        serde_json::to_string(&serde_json::json!({"coverage": "partial", "entries": records}))
+    } else {
+        serde_json::to_string(&records)
+    }
+    .ok()?;
     (rendered.len() <= max_bytes).then_some(rendered)
 }
 
@@ -158,8 +168,9 @@ mod tests {
     #[test]
     fn hosted_projection_preserves_provenance_and_refuses_partial_or_private_input() {
         let mut hits = [hit("a", "yes"), hit("b", "no")];
-        let render =
-            |hits: &[AuthorizedEvidence], cap| hosted_projection("one-instance", "node", hits, cap);
+        let render = |hits: &[AuthorizedEvidence], cap| {
+            hosted_projection("one-instance", "node", hits, cap, false)
+        };
         assert!(
             render(&hits, 4096).is_some_and(|s| s.contains(r#""space":"a""#)
                 && s.contains(r#""space":"b""#)
@@ -181,5 +192,25 @@ mod tests {
         hits[1] = hit("b", "yes");
         hits[1].body.push('!');
         assert!(render(&hits, 4096).is_none());
+    }
+
+    #[test]
+    fn a_partial_set_is_marked_and_an_exact_one_keeps_its_form() {
+        let hits = [hit("a", "yes"), hit("b", "no")];
+        let render = |hits: &[AuthorizedEvidence], cap, partial| {
+            hosted_projection("one-instance", "node", hits, cap, partial)
+        };
+        let exact = render(&hits, 4096, false).unwrap_or_default();
+        assert!(exact.starts_with("[{") && exact.ends_with("}]"));
+        assert!(!exact.contains("coverage"));
+        let marked = render(&hits, 4096, true).unwrap_or_default();
+        assert!(marked.contains(r#""coverage":"partial""#));
+        assert!(marked.contains(r#""space":"a""#) && marked.contains(r#""space":"b""#));
+        // The limit covers the marker too.
+        assert!(render(&hits, exact.len(), false).is_some());
+        assert!(render(&hits, exact.len(), true).is_none());
+        for partial in [false, true] {
+            assert!(render(&[], 4096, partial).is_none());
+        }
     }
 }

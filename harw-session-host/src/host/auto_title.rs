@@ -24,6 +24,7 @@ impl HostConnection {
             return Err(HostError::Denied("Automatic titles unavailable".into()));
         }
         let share = self.steering_share()?;
+        self.check_session_memory(&scope.session_id)?;
         let slot = self
             .host
             .loaded_slot(&scope.session_id)

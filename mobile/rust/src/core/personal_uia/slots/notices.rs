@@ -529,25 +529,36 @@ async fn observe_notice(
         sharing_revision: None,
         action: AssistantNoticesAction::Page {
             after: None,
-            limit: 1,
+            limit: ASSISTANT_NOTICES_PAGE,
             unread_only: true,
         },
     };
     request.validate().map_err(|_| Status::Unavailable)?;
     let until = Lease::new(started, permissions.checked_at, permissions.expires_at).until;
-    let reply = reader
+    let mut reply = reader
         .exchange_notices(request, (false, Some(until)), PersonalUiaLane::Alert)
         .await
         .map_err(|status| Call::First.failed(status))?;
     let lease = Lease::new(started, reply.checked_at, reply.expires_at);
+    if let AssistantNoticesResult::Page { rows, .. } = &mut reply.result
+        && rows
+            .iter()
+            .any(|row| row.kind != AssistantNoticeKind::Security)
+    {
+        let quiet =
+            super::policy::quiet_kinds(reader, selection, reply.grant_revision, lease.until).await;
+        rows.retain(|row| !quiet.contains(&row.kind));
+    }
     if !lease.live() || !reader.current() {
         return Err(Call::First.late());
     }
+    // The second read has used a part of the time.
+    let left = lease.until.saturating_duration_since(Instant::now());
     alert(
         &reply,
         selection.recovery_device,
         selection.recovery_source,
-        lease.millis,
+        u64::try_from(left.as_millis()).map_or(lease.millis, |left| left.min(lease.millis)),
     )
 }
 

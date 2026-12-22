@@ -1108,11 +1108,10 @@ impl ManagedAgentSpawner {
             .manager
             .lock()
             .map_err(|_| "session manager lock is poisoned".to_owned())?;
-        let root_grants = self
-            .user_interface_grants(&manager, giver)
-            .ok_or_else(|| "only the user interface can give a temporary right".to_owned())?;
-        let root =
-            self.delegation_caller(&manager, giver, AgentRoleId::UserInterface, &root_grants);
+        let (root_role, root_grants) = self
+            .root_assistant_grants(&manager, giver)
+            .ok_or_else(|| "only the root assistant can give a temporary right".to_owned())?;
+        let root = self.delegation_caller(&manager, giver, root_role, &root_grants);
         let caller = self.delegation_caller(&manager, &receiver, role, &[]);
         let own_denials = manager
             .get(&receiver)
@@ -1134,6 +1133,17 @@ impl ManagedAgentSpawner {
         let root_denials = root.root_denials.as_ref().ok_or_else(unknown)?;
 
         let mut rights = call.wanted(recorded.as_ref())?;
+        // The record of an undeclared worker names only the target. The tools
+        // it cannot start without belong to the right, and the question names
+        // them.
+        if let Some(missing) = recorded
+            .as_ref()
+            .filter(|missing| missing.target_not_granted && missing.tools.is_empty())
+        {
+            rights
+                .tools
+                .extend(self.target_requirements(&missing.target).0);
+        }
         let startable = |name: &str| {
             self.roles
                 .get(name)
@@ -1257,22 +1267,33 @@ impl ManagedAgentSpawner {
         })
     }
 
-    /// The child orchestrator grants of `root`, if it is a user interface.
-    fn user_interface_grants(
+    /// The role and the child orchestrator grants of `root`, if it is the
+    /// assistant the user talks to: a user interface, or a hosted root without
+    /// a definition of its own.
+    fn root_assistant_grants(
         &self,
         manager: &SessionManager,
         root: &SessionId,
-    ) -> Option<Vec<String>> {
+    ) -> Option<(AgentRoleId, Vec<String>)> {
+        let external = self
+            .external_root_parent
+            .as_ref()
+            .filter(|external| &external.session_id == root);
         let context = if let Ok(session) = manager.get(root) {
             session.spawn_context().cloned()?
         } else {
-            self.external_root_parent
-                .as_ref()
-                .filter(|external| &external.session_id == root)
-                .map(|external| external.spawn_context.clone())?
+            external.map(|external| external.spawn_context.clone())?
         };
-        (context.organizational_role == AgentRoleId::UserInterface)
-            .then_some(context.allowed_child_orchestrators)
+        let gives = match context.organizational_role {
+            AgentRoleId::UserInterface => true,
+            AgentRoleId::RootOrchestrator => external
+                .is_some_and(|external| external.declared_workers == DeclaredWorkers::SpawnMatrix),
+            _ => false,
+        };
+        gives.then_some((
+            context.organizational_role,
+            context.allowed_child_orchestrators,
+        ))
     }
 
     /// Checks a call and keeps it for the answer of the user.

@@ -9,6 +9,7 @@ use harw_protocol::session_wire::{
 };
 use harw_session_client::hosted_state_word;
 
+use super::views::ProjectMemoryStateV1;
 use super::{RemoteHarwness, RemoteSession, renewal, session_error};
 use crate::remote_error::call_error;
 use crate::{
@@ -102,6 +103,9 @@ impl RemoteHarwness {
             state: hosted_state_word(&row.state).to_owned(),
             updated_at: row.updated_at.to_string(),
             turns: row.turns,
+            memory: row
+                .memory
+                .map(|memory| ProjectMemoryStateV1::from_wire(memory.state)),
         })
     }
 

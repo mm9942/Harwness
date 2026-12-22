@@ -24,7 +24,9 @@ const MAX_GRANT_OFFERS: usize = 48;
 fn target_scope(action: &Fact) -> Scope<'_> {
     match action {
         // Every shared change also names an exact revision or preview proof.
-        Fact::Overview | Fact::Search { .. } | Fact::Shared { .. } => Scope::Memory,
+        Fact::Overview | Fact::Search { .. } | Fact::Shared { .. } | Fact::Profile { .. } => {
+            Scope::Memory
+        }
         Fact::Get { space, fact } => Scope::MemoryGet(space, fact),
         Fact::Save {
             space, expected: 0, ..

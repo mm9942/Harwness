@@ -270,6 +270,15 @@ pub enum EndpointCommand {
         review: String,
     },
     StopCompare {},
+    /// Freeze one bundle at the source and show it completely.
+    PreviewBundle {
+        seconds: u16,
+    },
+    /// `digest` names the bundle under review.
+    ExportBundle {
+        digest: String,
+    },
+    DiscardBundle {},
 }
 
 #[derive(Deserialize)]

@@ -503,6 +503,18 @@
     "vi": "Quy tắc bảo mật",
     "hi": "सुरक्षा नियम"
   },
+  "dialogs.temporary_right": {
+    "en": "Temporary right",
+    "de": "Befristetes Recht",
+    "es": "Permiso temporal",
+    "fr": "Droit temporaire",
+    "pt": "Permissão temporária",
+    "ja": "一時的な権限",
+    "zh-CN": "临时权限",
+    "ko": "임시 권한",
+    "vi": "Quyền tạm thời",
+    "hi": "अस्थायी अधिकार"
+  },
   "dialogs.auto_mode": {
     "en": "Auto mode",
     "de": "Auto-Modus",

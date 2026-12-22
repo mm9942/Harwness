@@ -53,8 +53,8 @@ use harw_protocol::{
         AssistantCooperationReply as Reply, AssistantCooperationRequest as Request,
         AssistantCooperationResult as Outcome, AssistantGroup, AssistantGroupContent,
         AssistantGroupRole, AssistantInstanceId, AssistantInstanceKey, AssistantInstanceRef,
-        AssistantScope, AssistantSharedItem, AssistantStepEvidence, AssistantStepProposal,
-        AssistantTaskOutcome, CoordinatorRef,
+        AssistantRequestGrant, AssistantScope, AssistantSharedItem, AssistantStepEvidence,
+        AssistantStepProposal, AssistantTaskOutcome, CoordinatorRef,
     },
 };
 use harw_session_host::{
@@ -74,7 +74,7 @@ use super::{
     contribution::{Launch, Submission, launch, shared, submit_contribution},
     matches_record, open_plan_at, open_team_directory, owner_root, owner_storage,
     planning::{self, LinkRecord, StoredProposal},
-    read_spec, require_pinned, with_team_epoch,
+    read_spec, requests, require_pinned, with_team_epoch,
 };
 use crate::{
     cli::GlobalArgs,
@@ -462,6 +462,9 @@ pub(super) struct Rows {
     /// Some plan was only in use by others. Its rows then look unknown without
     /// being so, and they must not pass for a state of the plan.
     pub(super) contended: bool,
+    /// What an assistant may ask for by itself, see `requests`. None if the
+    /// permissions cannot be read.
+    requests: Option<Vec<AssistantRequestGrant>>,
 }
 
 impl Rows {
@@ -592,6 +595,7 @@ impl Rows {
             &self.contributions,
             &self.proposals,
             &self.evidence,
+            &self.requests,
         ))
     }
 
@@ -661,6 +665,12 @@ impl Rows {
             Change::ProposeSteps { group, .. } | Change::LinkEvidence { group, .. } => {
                 return self.plan_revisions.get(group).copied();
             }
+            Change::AllowRequests { id, .. } | Change::WithdrawRequests { id, .. } => self
+                .requests
+                .iter()
+                .flatten()
+                .find(|row| row.id == *id)
+                .map(|row| row.revision),
         }
         .map(NonZeroU64::get)
     }
@@ -752,6 +762,13 @@ impl Rows {
                         linked,
                     })
             }
+            Change::AllowRequests { id, .. } | Change::WithdrawRequests { id, .. } => self
+                .requests
+                .iter()
+                .flatten()
+                .find(|row| row.id == *id)
+                .cloned()
+                .map(|grant| Outcome::RequestsSaved { grant, replay }),
         }
         .ok_or(HostError::Revoked)
     }
@@ -771,6 +788,11 @@ impl Rows {
                     .filter(|row| group.is_none() || row.group == *group);
                 let (rows, next_offset) = page(listed, *offset);
                 Outcome::Grants { rows, next_offset }
+            }
+            Action::Requests { offset } => {
+                let listed = self.requests.as_ref().ok_or_else(invalid)?;
+                let (rows, next_offset) = page(listed.iter(), *offset);
+                Outcome::Requests { rows, next_offset }
             }
             Action::Contributions { group, offset } => {
                 let listed = self
@@ -1018,7 +1040,9 @@ fn decide(
         Change::RequestContribution { .. }
         | Change::AssignTask { .. }
         | Change::ProposeSteps { .. }
-        | Change::LinkEvidence { .. } => false,
+        | Change::LinkEvidence { .. }
+        | Change::AllowRequests { .. }
+        | Change::WithdrawRequests { .. } => false,
     };
     Ok(if allowed {
         Decision::Ready
@@ -1360,6 +1384,26 @@ pub(super) struct Owner<'a> {
 }
 
 impl<'a> Owner<'a> {
+    /// The owner behind one mounted instance.
+    pub(super) fn hosted(
+        home: &'a Path,
+        remote_dir: &'a Path,
+        profile: &'a str,
+        identity: (u64, u64),
+        instance: &'a AssistantInstanceRef,
+    ) -> Self {
+        Self {
+            home,
+            remote_dir,
+            profile,
+            identity,
+            scope: &instance.key.scope,
+            node: &instance.coordinator.node,
+            key: &instance.coordinator.key_fingerprint,
+            epoch: instance.coordinator.epoch,
+        }
+    }
+
     pub(super) fn local(
         home: &'a Path,
         target: &'a Target,
@@ -1479,6 +1523,7 @@ impl<'a> Owner<'a> {
                 .or_else(|| waiting_reason(row, now))
         });
         planning::fill(self, book, &views, now, &mut rows)?;
+        rows.requests = requests::listed(self, &views).ok();
         Ok(rows)
     }
 
@@ -1909,12 +1954,13 @@ fn release(home: &Path, target: &Target, args: &ShareArgs) -> Result<Value, Host
                 // The teams belong to the owner, not to the one assistant.
                 "disclosure": [
                     "teams", "members", "goals", "budgets", "grants", "contribution_states",
-                    "contribution_results", "plan_steps", "step_evidence",
+                    "contribution_results", "plan_steps", "step_evidence", "request_permissions",
                 ],
                 "changes": if args.access == Access::Manage {
                     json!([
                         "teams", "revoke_grant", "stop_contribution", "request_contribution",
-                        "propose_steps", "link_evidence",
+                        "propose_steps", "link_evidence", "allow_requests",
+                        "withdraw_requests",
                     ])
                 } else {
                     json!([])
@@ -2200,7 +2246,7 @@ impl Visit<'_> {
             return Err(HostError::Revoked);
         }
         digest(&(
-            "harw.team.cooperation.release/v2",
+            "harw.team.cooperation.release/v3",
             &self.source.profile,
             self.source.identity,
             identity(&self.source.directory)?,
@@ -2241,6 +2287,13 @@ impl Visit<'_> {
         now: Timestamp,
     ) -> Result<(Decision, Requested), HostError> {
         let nothing = Requested::default();
+        if matches!(
+            change,
+            Change::AllowRequests { .. } | Change::WithdrawRequests { .. }
+        ) {
+            let decision = requests::decide(owner, book, self.record, change, now)?;
+            return Ok((decision, nothing));
+        }
         if matches!(
             change,
             Change::ProposeSteps { .. } | Change::LinkEvidence { .. }
@@ -2540,6 +2593,12 @@ impl Visit<'_> {
     ) -> Result<bool, HostError> {
         if let Some(work) = work {
             return self.submit(owner, work, live);
+        }
+        if matches!(
+            change,
+            Change::AllowRequests { .. } | Change::WithdrawRequests { .. }
+        ) {
+            return requests::write(owner, self.record, change, Timestamp::now(), live);
         }
         if matches!(
             change,

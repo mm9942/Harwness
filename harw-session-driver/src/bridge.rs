@@ -26,8 +26,8 @@
 //! When the core attributes the ask to the DoD taint of the turn (PL-100
 //! decision O1), the parked request's `summary` carries that reason; the
 //! wire shape of `ApprovalRequest` is unchanged. Surfaces that render
-//! `summary` show the reason; `harw_session_client::ApprovalSummary` does not
-//! carry `summary` yet, so remote SDK hosts miss it.
+//! `summary` show the reason; `harw_session_client::describe` keeps it, and the
+//! remote SDK passes it on as the reason.
 //!
 //! # Settings
 //! [`HarwCoreRuntime`] records an operator's model, mode or effort selection
@@ -2383,9 +2383,10 @@ fn bump_generation(
     session: &SessionId,
 ) -> Result<(), DriverBridgeError> {
     if let Some(state) = admissions.get_mut(session) {
-        state.generation = state.generation.checked_add(1).ok_or_else(|| {
-            DriverBridgeError::Runtime("admission generation exhausted".into())
-        })?;
+        state.generation = state
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| DriverBridgeError::Runtime("admission generation exhausted".into()))?;
     }
     Ok(())
 }
@@ -2857,9 +2858,9 @@ impl CoreRuntime for HarwCoreRuntime {
             let tool = pending.call.name.as_str().to_owned();
             let turn_id = session.current_turn().cloned().unwrap_or_else(TurnId::new);
             // PL-100 O1: the reason rides in `summary`; the wire struct stays
-            // unchanged because it denies unknown fields. Only consumers that
-            // render `summary` show it: `harw_session_client::describe` drops
-            // the field today, so remote SDK hosts do not see the reason yet.
+            // unchanged because it denies unknown fields.
+            // `harw_session_client::describe` keeps the text, and the remote
+            // SDK passes it on as the reason.
             let reason = pending_ask_reason(session);
             Ok(Some(ParkedApproval {
                 request: ApprovalRequest {
@@ -3783,9 +3784,7 @@ mod child_agents {
         runtime.forget_session(&sid)?;
         assert_eq!(answer.await?, ChildApprovalAnswer::Reject { reason: None });
         assert!(!runtime.resolve_child_approval(&sid, &request, ReviewDecision::Approved, None));
-        let is_close = |event: &DriverEvent| {
-            matches!(event, DriverEvent::ChildApprovalClosed { request: id } if *id == request)
-        };
+        let is_close = |event: &DriverEvent| matches!(event, DriverEvent::ChildApprovalClosed { request: id } if *id == request);
         for _ in 0..200 {
             let closed = sink.0.lock().map_err(|_| "poisoned")?.iter().any(is_close);
             if closed {

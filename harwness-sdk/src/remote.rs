@@ -1353,18 +1353,17 @@ fn status_of(end: TurnEnd) -> TurnStatus {
 /// Die Beschreibung einer Freigabeanfrage des Hosts in der SDK-Form.
 fn to_sdk_request(
     session: RemoteSessionRef,
-    summary: harw_session_client::ApprovalSummary,
+    asked: harw_session_client::ApprovalSummary,
 ) -> ApprovalRequest {
     ApprovalRequest {
         session_id: session.id().clone(),
         remote_session: Some(session),
-        request_id: summary.request_id,
-        call_id: summary.call_id,
-        tool: summary.tool,
-        arguments: summary.arguments,
-        // PL-100 O1: `harw_session_client::ApprovalSummary` trägt den Grund
-        // (bzw. die `summary` der Leitung) nicht; offen.
-        reason: None,
+        request_id: asked.request_id,
+        call_id: asked.call_id,
+        tool: asked.tool,
+        arguments: asked.arguments,
+        // Der volle Fragetext des Hosts; ein leerer Text ist kein Grund.
+        reason: Some(asked.summary).filter(|text| !text.trim().is_empty()),
     }
 }
 
@@ -1389,6 +1388,7 @@ mod tests {
                 call_id: "w1".to_owned(),
                 tool: "shell".to_owned(),
                 arguments: serde_json::json!({"cmd": "ls"}),
+                summary: "tool 'shell' requires approval; first line\nsecond line".to_owned(),
             },
         );
         assert_eq!(asked.session_id, session);
@@ -1398,8 +1398,22 @@ mod tests {
         );
         assert_eq!(asked.tool, "shell");
         assert_eq!(asked.arguments, serde_json::json!({"cmd": "ls"}));
-        // PL-100 O1: über eine Remote-Sitzung kommt (noch) kein Kern-Grund an.
-        assert_eq!(asked.reason, None);
+        assert_eq!(
+            asked.reason.as_deref(),
+            Some("tool 'shell' requires approval; first line\nsecond line")
+        );
+
+        let blank = to_sdk_request(
+            RemoteSessionRef::new(session, RemoteSource::local()),
+            ApprovalSummary {
+                request_id: "a2".to_owned(),
+                call_id: "w2".to_owned(),
+                tool: "shell".to_owned(),
+                arguments: serde_json::Value::Null,
+                summary: " \n".to_owned(),
+            },
+        );
+        assert_eq!(blank.reason, None);
         Ok(())
     }
 

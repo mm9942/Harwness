@@ -4,15 +4,21 @@
 use std::{
     fs::File,
     io::Read as _,
+    num::NonZeroU64,
     os::{fd::AsFd as _, unix::fs::MetadataExt as _},
     path::Path,
 };
 
 use harw_dod_client::{FindingLine, is_uuid_v4};
 use harw_fsutil::{OpenMode, open_beneath, open_dir_at, open_dir_nofollow, same_file_at};
-use harw_protocol::dod::{LiveContainment, MAX_CONTAINMENT_AGE_SECS};
-use harw_types::{ContentDigest, dod_audit::NetworkReadback};
+use harw_ops::dod_assignment::{DodIncidentRef, containment::ObservedTarget};
+use harw_protocol::dod::{
+    LiveContainment, MAX_CONTAINMENT_AGE_SECS, containment_plan::TargetImpact,
+};
+use harw_types::{CgroupId, ContentDigest, dod_audit::NetworkReadback};
 use time::OffsetDateTime;
+
+use super::DodSystemSource;
 
 const MOUNT: &str = "/sys/fs/cgroup";
 const CGROUP2_MAGIC: i128 = 0x6367_7270;
@@ -143,6 +149,55 @@ impl Collector {
             network_egress: network.map(|sample| sample.egress),
         })
     }
+
+    /// The pinned cgroup of a row with its size. A failed count stays unknown.
+    fn target(&self, row: &FindingLine, now: OffsetDateTime) -> Option<ObservedTarget> {
+        let target = self.pin(row, now)?;
+        let path = row.scope.as_deref()?.strip_prefix("/sys/fs/cgroup/")?;
+        let observed = ObservedTarget {
+            path: CgroupId::try_from_str(path).ok()?,
+            kernel_id: NonZeroU64::new(row.cgroup_kid?)?,
+            boot_id: self.boot.clone(),
+            first_seen: row.first_seen?,
+            digest: row.scope_identity()?,
+            impact: TargetImpact {
+                tasks: read(&target, "pids.current", 32)
+                    .and_then(|value| count(value.trim_end_matches('\n'))),
+                child_groups: read(&target, "cgroup.stat", 4096)
+                    .and_then(|value| descendants(&value)),
+            },
+        };
+        self.pin(row, now)?;
+        Some(observed)
+    }
+}
+
+impl DodSystemSource {
+    /// The cgroup of exactly this finding, pinned while it was read. Reads
+    /// only. None means unknown, also for a cgroup which no longer exists.
+    #[must_use]
+    pub fn observed_target(
+        &self,
+        incident: &DodIncidentRef,
+        now: OffsetDateTime,
+    ) -> Option<ObservedTarget> {
+        let capture = self.tail(now).ok()??;
+        if capture.unstable {
+            return None;
+        }
+        let digest = incident.record_digest.to_string();
+        let mut lines = capture.tail.lines.iter().filter(|line| {
+            line.finding_id == incident.finding
+                && line.instance.as_deref() == Some(incident.cursor.instance.as_str())
+                && line.seq == Some(incident.cursor.seq)
+                && line.record_digest.as_deref() == Some(digest.as_str())
+        });
+        let line = lines.next()?;
+        if lines.next().is_some() {
+            return None;
+        }
+        Collector::cgroups()?.target(line, now)
+    }
 }
 
 fn read(directory: &File, name: &str, limit: u64) -> Option<String> {
@@ -168,6 +223,21 @@ fn frozen(events: &str) -> Option<bool> {
         .lines()
         .filter_map(|line| line.strip_prefix("frozen "));
     let state = bit(values.next()?)?;
+    values.next().is_none().then_some(state)
+}
+
+fn count(raw: &str) -> Option<u64> {
+    raw.bytes()
+        .all(|byte| byte.is_ascii_digit())
+        .then(|| raw.parse().ok())
+        .flatten()
+}
+
+fn descendants(stat: &str) -> Option<u64> {
+    let mut values = stat
+        .lines()
+        .filter_map(|line| line.strip_prefix("nr_descendants "));
+    let state = count(values.next()?)?;
     values.next().is_none().then_some(state)
 }
 
@@ -266,6 +336,18 @@ mod tests {
     use std::{fs, os::unix::fs::symlink};
     type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+    const BOOT: &str = "3f2b8c1e-9d4a-4b7e-8a6f-1c2d3e4f5a6b";
+
+    fn row(kid: u64) -> Result<FindingLine> {
+        Ok(serde_json::from_value(serde_json::json!({
+            "schema_version":4, "host":"host", "rule_id":"exec", "severity":"high", "summary":"untrusted",
+            "finding_id":"a1b2c3d4-e5f6-4a7b-9c8d-0e1f2a3b4c5d", "record_digest":"ab".repeat(32),
+            "observed_at":"2026-09-27T11:00:00Z", "first_seen":"2026-09-27T10:00:00Z",
+            "scope":"/sys/fs/cgroup/job", "cgroup_kid":kid, "scope_boot":BOOT,
+            "instance":BOOT,"seq":1,"dispatch":{"sensor":"exec","uid":1000,"loopback":false}
+        }))?)
+    }
+
     #[test]
     fn exact_target_distinguishes_pending_freeze_and_rejects_reuse() -> Result {
         let dir = tempfile::tempdir()?;
@@ -273,19 +355,8 @@ mod tests {
         fs::create_dir(&path)?;
         fs::write(path.join("cgroup.freeze"), "1\n")?;
         fs::write(path.join("cgroup.events"), "populated 1\nfrozen 0\n")?;
-        let boot = "3f2b8c1e-9d4a-4b7e-8a6f-1c2d3e4f5a6b";
-        let collector = Collector {
-            root: File::open(dir.path())?,
-            boot: boot.into(),
-            network: None,
-        };
-        let row: FindingLine = serde_json::from_value(serde_json::json!({
-            "schema_version":4, "host":"host", "rule_id":"exec", "severity":"high", "summary":"untrusted",
-            "finding_id":"a1b2c3d4-e5f6-4a7b-9c8d-0e1f2a3b4c5d", "record_digest":"ab".repeat(32),
-            "observed_at":"2026-09-27T11:00:00Z", "first_seen":"2026-09-27T10:00:00Z",
-            "scope":"/sys/fs/cgroup/job", "cgroup_kid":path.metadata()?.ino(), "scope_boot":boot,
-            "instance":boot,"seq":1,"dispatch":{"sensor":"exec","uid":1000,"loopback":false}
-        }))?;
+        let collector = Collector::fixture(File::open(dir.path())?, BOOT.into());
+        let row = row(path.metadata()?.ino())?;
         let now = row.observed_at;
         let sample = collector.sample(&row, now).ok_or("missing live target")?;
         assert_eq!(sample.freeze_requested, Some(true));
@@ -300,6 +371,41 @@ mod tests {
         fs::remove_dir(&path)?;
         symlink(dir.path().join("old"), &path)?;
         assert!(collector.sample(&row, now).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_target_keeps_its_identity_when_a_count_is_unreadable() -> Result {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("job");
+        fs::create_dir(&path)?;
+        fs::write(path.join("pids.current"), "7\n")?;
+        fs::write(
+            path.join("cgroup.stat"),
+            "nr_descendants 0\nnr_dying_descendants 3\n",
+        )?;
+        let collector = Collector::fixture(File::open(dir.path())?, BOOT.into());
+        let kid = path.metadata()?.ino();
+        let row = row(kid)?;
+        let now = row.observed_at;
+        let target = collector.target(&row, now).ok_or("missing target")?;
+        assert_eq!(target.path.as_str(), "job");
+        assert_eq!(target.kernel_id.get(), kid);
+        assert_eq!(Some(target.digest), row.scope_identity());
+        assert_eq!(Some(target.first_seen), row.first_seen);
+        assert_eq!(target.impact.tasks, Some(7));
+        assert_eq!(target.impact.child_groups, Some(0));
+        fs::write(path.join("pids.current"), "+7\n")?;
+        fs::write(
+            path.join("cgroup.stat"),
+            "nr_descendants 0\nnr_descendants 1\n",
+        )?;
+        let unclear = collector.target(&row, now).ok_or("missing target")?;
+        assert_eq!(unclear.impact, TargetImpact::default());
+        assert!(target.same(&unclear));
+        fs::rename(&path, dir.path().join("old"))?;
+        fs::create_dir(&path)?;
+        assert!(collector.target(&row, now).is_none());
         Ok(())
     }
 

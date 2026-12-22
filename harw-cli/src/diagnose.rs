@@ -507,7 +507,7 @@ mod tests {
         assert!(matches!(
             parse(line),
             Some(Action::Bundle { output, capture, seconds: 120, .. })
-                if output == PathBuf::from("report.json") && capture == [7, 8]
+                if output.as_os_str() == "report.json" && capture == [7, 8]
         ));
         for wrong in [
             "bundle --device x",

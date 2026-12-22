@@ -207,14 +207,23 @@ fn the_first_owner_device_is_added_while_no_gateway_runs() -> Test {
     let done = f.add(&script)??;
     assert_eq!(done, "Phone is now an owner device.");
     assert!(script.done());
-    assert!(script.said.borrow().iter().any(|text| text.contains("first owner device")));
+    assert!(
+        script
+            .said
+            .borrow()
+            .iter()
+            .any(|text| text.contains("first owner device"))
+    );
     let device = f.device()?.ok_or("device")?;
     assert_eq!(
         (device.tier, device.approve_optin, device.revoked),
         (PermissionTier::Owner, true, false)
     );
     // Permanent until revoked.
-    assert_eq!(DeviceRegistry::new(&f.remote).role_end(&device.device)?, None);
+    assert_eq!(
+        DeviceRegistry::new(&f.remote).role_end(&device.device)?,
+        None
+    );
     assert_eq!(f.join()?.0, State::Applied);
     Ok(())
 }
@@ -256,7 +265,10 @@ fn a_stop_between_both_owner_steps_names_the_open_command() -> Test {
     let text = f.add(&Script::new(&[SAME, OWNER], &[]))??;
     let command = format!("harw device set-tier {} owner --yes-owner", node_of(&PHONE));
     assert!(text.contains(&command), "{text}");
-    assert_eq!(f.device()?.ok_or("device")?.tier, PermissionTier::Maintainer);
+    assert_eq!(
+        f.device()?.ok_or("device")?.tier,
+        PermissionTier::Maintainer
+    );
     assert_eq!(f.join()?, before);
     Ok(())
 }
@@ -266,7 +278,10 @@ fn only_the_exact_word_starts_an_owner_device() -> Test {
     for word in ["", "yes", "YES-OWNER", " yes-owner", "yes-owner "] {
         let f = Fixture::bare()?;
         let script = Script::new(&[SAME, OWNER], &[word]);
-        assert_eq!(f.add(&script)?, Err("Cancelled. Nothing was changed.".into()));
+        assert_eq!(
+            f.add(&script)?,
+            Err("Cancelled. Nothing was changed.".into())
+        );
         assert!(!f.remote.exists(), "{word}");
     }
     // Codes that differ stop before every other question.
@@ -309,15 +324,44 @@ fn a_device_gets_its_role_only_after_the_second_question() -> Test {
         .collect();
     assert_eq!(
         first,
-        ["They differ, stop here", "Observer (reads only)", "30 days", "Back"]
+        [
+            "They differ, stop here",
+            "Observer (reads only)",
+            "30 days",
+            "Back"
+        ]
     );
+    Ok(())
+}
+
+#[test]
+fn an_expired_request_does_not_block_a_new_start_without_a_gateway() -> Test {
+    let f = Fixture::new()?;
+    let gateway = f.gateway()?;
+    f.proposed()?;
+    drop(gateway);
+    // Nobody closed it, because no gateway ran since.
+    let path = f.remote.join("device-access-v1.json");
+    let mut book: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+    book["open"][0]["row"]["created_unix"] = serde_json::json!(1);
+    book["open"][0]["row"]["closes_unix"] = serde_json::json!(2);
+    write(&path, &book.to_string())?;
+
+    let done = f.add(&Script::new(&[SAME, OWNER], &[OWNER_WORD]))??;
+    assert_eq!(done, "Phone is now an owner device.");
+    let states: Vec<_> = f.joins()?.into_iter().map(|row| row.state).collect();
+    assert_eq!(states.len(), 2);
+    assert!(states.contains(&State::Applied) && states.contains(&State::Lapsed));
     Ok(())
 }
 
 #[test]
 fn a_revoked_device_is_not_added_again() -> Test {
     let f = Fixture::new()?;
-    f.add(&Script::new(&[SAME, "Observer", "1 day", "Approve now"], &[]))??;
+    f.add(&Script::new(
+        &[SAME, "Observer", "1 day", "Approve now"],
+        &[],
+    ))??;
     let device = f.device()?.ok_or("device")?.device;
     super::revoke(&f.remote, device.as_str())?;
     let again = f.add(&Script::new(&[SAME, OWNER], &[OWNER_WORD]))?;
@@ -383,7 +427,13 @@ fn the_list_decides_only_at_its_second_question() -> Test {
     let f = Fixture::new()?;
     let _gateway = f.gateway()?;
     f.proposed()?;
-    let answers = ["New device: Phone", "Approve: 30 days", "Back", "Later", "Back"];
+    let answers = [
+        "New device: Phone",
+        "Approve: 30 days",
+        "Back",
+        "Later",
+        "Back",
+    ];
     let script = Script::new(&answers, &[]);
     f.with(&script, menu::run)?;
     assert!(script.done());
@@ -421,7 +471,10 @@ fn without_a_terminal_nothing_is_read_or_written() -> Test {
     let error = requests::approve(&global, &f.home, &f.remote, None, None, None)
         .err()
         .ok_or("no terminal")?;
-    assert!(error.contains("harw device approve ID --for 30d"), "{error}");
+    assert!(
+        error.contains("harw device approve ID --for 30d"),
+        "{error}"
+    );
     assert!(!f.remote.exists());
     Ok(())
 }
@@ -461,7 +514,9 @@ fn a_file_gives_the_same_device_and_has_a_limit() -> Test {
     assert_eq!(add::from_file(words, &path)?, phone);
     write(&path, &" ".repeat(64 * 1024 + 1))?;
     for unreadable in [path.as_path(), f.home.as_path(), Path::new("/nonexistent")] {
-        let error = add::from_file(words, unreadable).err().ok_or("unreadable")?;
+        let error = add::from_file(words, unreadable)
+            .err()
+            .ok_or("unreadable")?;
         assert!(error.contains("could not be read"), "{error}");
     }
     Ok(())

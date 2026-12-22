@@ -1,7 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="dod_detail_show">Afficher les détails de %1$s</string>
-    <string name="dod_detail_hide">Masquer les détails de %1$s</string>
     <string name="dod_detail_missing">Détails du capteur inconnus. Cet hôte ne les transmet pas.</string>
     <string name="dod_detail_family">Famille · %1$s</string>
     <string name="dod_detail_capability">Capacité · %1$s</string>

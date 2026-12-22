@@ -37,7 +37,9 @@ pub struct ApprovalRequest {
     /// `harw_core::dod_taint::pending_ask_reason`): „'job.stop' braucht eine
     /// ausdrückliche Freigabe: nach DoD-Abfrage in diesem Turn“. Der
     /// Werkzeugname darin ist bereits escapt. `None`, wenn ein anderer
-    /// Handler gefragt hat; über eine Remote-Sitzung heute immer `None`.
+    /// Handler gefragt hat. Über eine Remote-Sitzung steht hier der volle
+    /// Fragetext des Hosts, auch wenn der Kern keinen eigenen Grund nennt;
+    /// `None` nur, wenn der Host keinen Text schickt.
     pub reason: Option<String>,
     #[cfg(feature = "remote")]
     pub(crate) remote_session: Option<crate::RemoteSessionRef>,

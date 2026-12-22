@@ -335,6 +335,27 @@ invalidate affected derived data. A tombstone prevents reuse of an old
 revision. Previously sent requests, exports and prior canonical replies
 can still reveal old information.
 
+## Choose a memory profile for a conversation
+
+A profile decides which spaces a conversation reads and where it may store. Pinning only narrows
+the selection of this device. It changes no grant, model route or transcript.
+
+```sh
+harw uia memory spaces profile list
+harw uia memory spaces profile show --thread THREAD
+harw uia memory spaces profile default --preset PRESET --expected-revision N
+harw uia memory spaces profile pin --preset PRESET --expected-revision N \
+  --thread THREAD --reads family,garden --write-to family
+```
+
+- `default` exists for local and private memory only and counts for new conversations.
+- `--reads` lists the spaces that stay selected. `--no-memory` selects none and stands alone.
+- Spaces shared between assistants are not affected.
+- The first local question pins its thread. Existing threads keep the built-in preset.
+- A store holds at most 128 pins, and a pin you chose cannot be removed. When only chosen or used
+  pins are left, new local threads and new pins are refused.
+- After the first pin or default, an older Harwness version cannot open that store.
+
 ## Separate local conversations
 
 Use `local_memory` for each step of the initial setup, including the read

@@ -52,6 +52,7 @@ pub struct AssistantCooperationView {
 /// The answers of several assistants to one task. They are unverified
 /// statements of their authors. Differences are named and never settled.
 pub struct ResultComparison {
+    /// The task that all of them were given.
     pub task: AssistantComparedTask,
     /// Every answer with its author, also those that failed or are missing.
     pub rows: Vec<AssistantComparisonRow>,
@@ -70,8 +71,11 @@ pub struct ResultComparison {
     pub sharing_revision: NonZeroU64,
     /// Digest of the state that the answers were taken from.
     pub snapshot: ContentDigest,
+    /// Whether the release of this device allows changes.
     pub writable: bool,
+    /// Time of the oldest answer state.
     pub checked_at: Timestamp,
+    /// Earliest end of these answers.
     pub expires_at: Timestamp,
 }
 

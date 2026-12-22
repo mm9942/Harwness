@@ -71,6 +71,11 @@ impl HostConnection {
         .await
         .map_err(|_| storage())??;
         self.granted()?;
+        if let ManualCloudWorkReplyV1::Created { session } = &result
+            && self.check_session_memory(&session.session_id).is_err()
+        {
+            return Ok(ManualCloudWorkReplyV1::OutcomeUnknown);
+        }
         Ok(result)
     }
 }

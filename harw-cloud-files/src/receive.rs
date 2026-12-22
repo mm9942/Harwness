@@ -22,8 +22,7 @@ use harw_protocol::cloud_files_v2::{
 use harw_sealed_files::part::{ContentKey, PartBinding, PartSeal};
 use rustix::{
     fs::{
-        AtFlags, FallocateFlags, Mode, OFlags, fallocate, fstat, fstatvfs, openat, statat,
-        unlinkat,
+        AtFlags, FallocateFlags, Mode, OFlags, fallocate, fstat, fstatvfs, openat, statat, unlinkat,
     },
     io::{Errno, retry_on_intr},
 };
@@ -192,7 +191,11 @@ fn promised(folder: &File, id: &str) -> Result<u64> {
         if name == id {
             continue;
         }
-        match statat(folder, Path::new(&name).join(DATA), AtFlags::SYMLINK_NOFOLLOW) {
+        match statat(
+            folder,
+            Path::new(&name).join(DATA),
+            AtFlags::SYMLINK_NOFOLLOW,
+        ) {
             Ok(stat) => {
                 let size = u64::try_from(stat.st_size).map_err(unavailable)?;
                 sum = sum.saturating_add(size);
@@ -290,13 +293,13 @@ fn create_files(folder: &File, plan: &Plan) -> Result<Files> {
     let size = plan.stored_size();
     // A length of 0 is an error for the kernel.
     if size > 0 {
-        retry_on_intr(|| fallocate(&data, FallocateFlags::empty(), 0, size)).map_err(
-            |errno| match errno {
+        retry_on_intr(|| fallocate(&data, FallocateFlags::empty(), 0, size)).map_err(|errno| {
+            match errno {
                 // This file system cannot promise space.
                 Errno::OPNOTSUPP | Errno::NOSYS => HostRefusal::Unsupported,
                 errno => state_error(errno.into()),
-            },
-        )?;
+            }
+        })?;
     }
     let map = private_file(&directory, MAP, true).map_err(state_error)?;
     let synced = map
@@ -436,9 +439,9 @@ impl Upload {
         }
     }
     fn is_finishing(&self) -> bool {
-        self.try_finish().is_none_or(|finish| {
-            matches!(&*finish, Finish::Running { thread, .. } if !thread.is_finished())
-        })
+        self.try_finish().is_none_or(
+            |finish| matches!(&*finish, Finish::Running { thread, .. } if !thread.is_finished()),
+        )
     }
     /// The client begins again, so an old failure means nothing any more.
     fn forget_failure(&self) {
@@ -587,6 +590,9 @@ pub(crate) struct Uploads {
     opening: Mutex<()>,
     parts: Workers,
     finishes: Workers,
+    /// Threads that finish an upload. Each one holds the publisher itself. Not
+    /// an atomic: see [`is_abandoned`].
+    running: Mutex<usize>,
 }
 impl Default for Uploads {
     fn default() -> Self {
@@ -595,8 +601,31 @@ impl Default for Uploads {
             opening: Mutex::default(),
             parts: Workers::new(PARTS),
             finishes: Workers::new(FINISHES),
+            running: Mutex::default(),
         }
     }
+}
+/// Counts a finishing thread. It borrows from the publisher of that thread, so
+/// the count goes down before the publisher is let go.
+struct Running<'a>(&'a Mutex<usize>);
+impl<'a> Running<'a> {
+    fn new(publisher: &'a Arc<Publisher>) -> Self {
+        let running = &publisher.host.uploads.running;
+        *lock(running) += 1;
+        Self(running)
+    }
+}
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        *lock(self.0) -= 1;
+    }
+}
+/// Whether only finishing threads still hold the publisher: the host and all
+/// sessions are gone, so nobody can ask for a result. While the lock is held
+/// every counted thread holds its publisher, so this never says so too early.
+fn is_abandoned(publisher: &Arc<Publisher>) -> bool {
+    let running = lock(&publisher.host.uploads.running);
+    Arc::strong_count(publisher) <= *running
 }
 /// The key goes, files and row stay.
 fn drop_idle(open: &mut HashMap<String, Arc<Upload>>, now: Instant) {
@@ -717,8 +746,7 @@ impl Publisher {
         let state = self.state.as_ref().ok_or(HostRefusal::Unsupported)?;
         let folder = uploads_folder(state).map_err(state_error)?;
         let id = &plan.transfer_id;
-        let needed =
-            || -> Result<u64> { Ok(promised(&folder, id)?.saturating_add(plan.size)) };
+        let needed = || -> Result<u64> { Ok(promised(&folder, id)?.saturating_add(plan.size)) };
         if let Some(files) = open_files(&folder, plan).map_err(state_error)? {
             // The parts have their space already.
             return if Room::of(target)?.holds(needed()?) {
@@ -748,11 +776,7 @@ impl Publisher {
 }
 
 /// The right to go on with an open transfer, as it is at this moment.
-fn still_allowed(
-    publisher: &Publisher,
-    upload: &Upload,
-    owner: &dyn Fn() -> bool,
-) -> Result<()> {
+fn still_allowed(publisher: &Publisher, upload: &Upload, owner: &dyn Fn() -> bool) -> Result<()> {
     if !publisher.allows_role(false) && !publisher.allows_role(owner()) {
         return Err(HostRefusal::Revoked);
     }
@@ -765,8 +789,8 @@ fn still_allowed(
         Some(UploadState::Done) | None => Err(HostRefusal::Reload),
     }
 }
-/// Decrypts, checks and publishes the file. `abandoned`: nobody but this thread
-/// uses the publisher any more.
+/// Decrypts, checks and publishes the file. `abandoned`: nobody waits for the
+/// result any more.
 fn store(
     publisher: &Publisher,
     upload: &Upload,
@@ -881,7 +905,8 @@ impl HostSession {
             upload.forget_failure();
             return upload.missing(0);
         }
-        let Files { data, map, marks } = publisher.open_received(&self.recipient, &plan, &target)?;
+        let Files { data, map, marks } =
+            publisher.open_received(&self.recipient, &plan, &target)?;
         let now = Instant::now();
         let upload = uploads.insert(Upload {
             recipient: self.recipient.clone(),
@@ -1118,8 +1143,9 @@ impl HostSession {
             .name("files-upload".into())
             .spawn(move || {
                 let _place = place;
+                let _running = Running::new(&publisher);
                 store(&publisher, &upload, &*owner, digest, || {
-                    Arc::strong_count(&publisher) == 1
+                    is_abandoned(&publisher)
                 })
             })
             .map_err(unavailable)?;
@@ -1357,10 +1383,7 @@ mod tests {
         };
         assert_eq!(missing(second.handle(status(0)))?, [(1, 1)]);
         assert!(missing(second.handle(status(2)))?.is_empty());
-        assert_eq!(
-            second.handle(status(3)),
-            refused(HostRefusal::Unsupported)
-        );
+        assert_eq!(second.handle(status(3)), refused(HostRefusal::Unsupported));
         assert_eq!(sent.put(&second, 1)?, HostReply::PartStored { index: 1 });
         let result = changed(sent.finish(&second))?;
         assert_eq!(result.change_id, "u-1-change");
@@ -1548,6 +1571,24 @@ mod tests {
         changed(finished(&sent, &session)?)?;
         assert_eq!(fs::read(f.path("large.bin"))?, sent.data);
         assert_eq!(f.audits("upload", "allow")?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn finishing_threads_do_not_keep_each_other_running() -> TestResult {
+        let (f, session) = writable()?;
+        let held = [Arc::clone(&f.publisher), Arc::clone(&f.publisher)];
+        let first = Running::new(&held[0]);
+        let second = Running::new(&held[1]);
+        drop(f);
+        // The session can still ask.
+        assert!(!is_abandoned(&held[0]));
+        drop(session);
+        assert!(held.iter().all(is_abandoned));
+        // A thread that has just ended may hold the publisher a moment longer.
+        drop(second);
+        assert!(!is_abandoned(&held[0]));
+        drop(first);
         Ok(())
     }
 
@@ -1745,10 +1786,16 @@ mod tests {
         let (f, session) = writable()?;
         let sent = Sent::new("u-1", "new.bin", content(10));
         sent.send(&f, &session)?;
-        f.sql(&format!("UPDATE uploads SET time=unixepoch()-{}", WEEK - 60))?;
+        f.sql(&format!(
+            "UPDATE uploads SET time=unixepoch()-{}",
+            WEEK - 60
+        ))?;
         f.publisher.clean_up()?;
         assert!(sent.has_files(&f) && sent.has_row(&f)?);
-        f.sql(&format!("UPDATE uploads SET time=unixepoch()-{}", WEEK + 60))?;
+        f.sql(&format!(
+            "UPDATE uploads SET time=unixepoch()-{}",
+            WEEK + 60
+        ))?;
         f.publisher.clean_up()?;
         assert!(!sent.has_files(&f) && !sent.has_row(&f)?);
         assert_eq!(sent.finish(&session), refused(HostRefusal::Reload));
@@ -1760,7 +1807,10 @@ mod tests {
         let (f, session) = writable()?;
         let sent = Sent::new("u-1", "new.bin", content(10));
         sent.begin(&f, &session);
-        f.sql(&format!("UPDATE uploads SET time=unixepoch()-{}", WEEK + 60))?;
+        f.sql(&format!(
+            "UPDATE uploads SET time=unixepoch()-{}",
+            WEEK + 60
+        ))?;
         let upload = lock(&f.publisher.host.uploads.open)
             .get("u-1")
             .cloned()
@@ -1899,7 +1949,12 @@ mod tests {
             total: 100 * GIB,
         };
         // One file system: both together, and the reserve is 1 GiB.
-        assert!(fits(&room(1, 21 * GIB), &room(1, 21 * GIB), 10 * GIB, 10 * GIB));
+        assert!(fits(
+            &room(1, 21 * GIB),
+            &room(1, 21 * GIB),
+            10 * GIB,
+            10 * GIB
+        ));
         assert!(!fits(
             &room(1, 21 * GIB - 1),
             &room(1, 21 * GIB - 1),
@@ -1907,14 +1962,14 @@ mod tests {
             10 * GIB
         ));
         // Two file systems: each for itself.
-        assert!(fits(&room(1, 11 * GIB), &room(2, 11 * GIB), 10 * GIB, 10 * GIB));
+        assert!(fits(
+            &room(1, 11 * GIB),
+            &room(2, 11 * GIB),
+            10 * GIB,
+            10 * GIB
+        ));
         for (state, target) in [(11 * GIB - 1, 50 * GIB), (50 * GIB, 11 * GIB - 1)] {
-            assert!(!fits(
-                &room(1, state),
-                &room(2, target),
-                10 * GIB,
-                10 * GIB
-            ));
+            assert!(!fits(&room(1, state), &room(2, target), 10 * GIB, 10 * GIB));
         }
         // On a small one the reserve is a twentieth.
         let small = Room {
@@ -1924,7 +1979,12 @@ mod tests {
         };
         assert!(small.holds(50) && !small.holds(51));
         assert!(!room(1, u64::MAX - 1).holds(u64::MAX));
-        assert!(!fits(&room(1, 50 * GIB), &room(1, 50 * GIB), u64::MAX, u64::MAX));
+        assert!(!fits(
+            &room(1, 50 * GIB),
+            &room(1, 50 * GIB),
+            u64::MAX,
+            u64::MAX
+        ));
     }
 
     #[test]
@@ -1952,10 +2012,7 @@ mod tests {
         let failing = || Err(io::Error::other("no disk"));
         assert_eq!(sync.wait(first, failing), Err(HostRefusal::Unavailable));
         // It had begun before the failure, and a new sync proves nothing.
-        assert_eq!(
-            sync.wait(second, || Ok(())),
-            Err(HostRefusal::Unavailable)
-        );
+        assert_eq!(sync.wait(second, || Ok(())), Err(HostRefusal::Unavailable));
         let third = sync.begin();
         assert_eq!(sync.wait(third, || Ok(())), Ok(()));
     }

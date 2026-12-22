@@ -6,6 +6,7 @@
 
 mod analysis;
 mod assessment;
+mod containment;
 mod custody;
 pub(crate) mod ending;
 mod preferences;
@@ -435,7 +436,15 @@ impl<'a> Session<'a> {
             a.authorize_duty(&locked.principal, duty, &finding, now())
                 .map(|_| ())
         })?;
-        let evidence = Evidence::project(&frame, observation)?;
+        // Only these show it. Every other command stays without this reading.
+        let reading = matches!(
+            self.args.action,
+            Action::Observe(_) | Action::Orient(_) | Action::Recommend(_) | Action::Recover(_)
+        )
+        .then(|| containment::read(&self.home, &frame, &observation))
+        .flatten();
+        let mut evidence = Evidence::project(&frame, observation)?;
+        evidence.containment = reading;
         Ok((state, frame, evidence))
     }
 }
@@ -740,7 +749,7 @@ fn change(
         }
         Action::Revoke(review) => (current.revoked(&locked.principal)?, "revoke", review),
         Action::Forget(review) => {
-            let mut next = current.advanced()?;
+            let mut next = current.revised()?;
             let decisions = std::mem::take(&mut next.edit(&locked.principal)?.decisions);
             for decision in &decisions {
                 next.preferences.withdraw(decision, true)?;
@@ -753,7 +762,7 @@ fn change(
             usage,
             review,
         } => {
-            let mut next = current.advanced()?;
+            let mut next = current.revised()?;
             let prior = next
                 .edit(&locked.principal)?
                 .decisions

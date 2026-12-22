@@ -122,6 +122,10 @@ enum PersonaAction {
         /// Comma-separated purposes of the standing approval, for example converse,explain,plan.
         #[arg(long, value_delimiter = ',', requires = "until_revoked", conflicts_with = "expires_at", value_parser = personal_uia_persona::learning::parse::<PreferenceScope>)]
         purposes: Vec<PreferenceScope>,
+        /// Also disclose accepted lessons from verified work in plan and draft messages.
+        /// Covers lessons that are accepted later.
+        #[arg(long, requires = "until_revoked")]
+        include_lessons: bool,
         /// The provider may receive the fields and repeat them in canonical replies.
         #[arg(long)]
         allow_canonical_readership: bool,
@@ -421,6 +425,7 @@ pub(crate) fn run_json(global: &GlobalArgs, args: PersonaArgs) -> Result<Value, 
             expires_at,
             until_revoked,
             purposes,
+            include_lessons,
             allow_canonical_readership,
             confirm,
         } => {
@@ -440,7 +445,13 @@ pub(crate) fn run_json(global: &GlobalArgs, args: PersonaArgs) -> Result<Value, 
                     return Err("Wähle einen konkreten Gesprächszweck.".into());
                 }
                 let purposes = purposes.iter().copied().collect();
-                return grant_standing(&home, &target, purposes, confirm.as_deref());
+                return grant_standing(
+                    &home,
+                    &target,
+                    purposes,
+                    *include_lessons,
+                    confirm.as_deref(),
+                );
             }
             let expiry = expires_at
                 .as_deref()
@@ -538,6 +549,7 @@ fn grant_standing(
     home: &Path,
     target: &Target,
     purposes: BTreeSet<PreferenceScope>,
+    include_lessons: bool,
     confirmation: Option<&str>,
 ) -> Result<Value, String> {
     target
@@ -574,6 +586,9 @@ fn grant_standing(
                     projection.digest().map_err(|_| HostError::NotFound)?,
                 ));
                 projections.insert(*scope, projection);
+            }
+            if include_lessons {
+                fields.extend(personal_uia_persona::learning::lessons::approved_fields());
             }
             let processor = installed_processor(&config, catalog)?;
             let send = target.current_send_grant()?;
@@ -1096,6 +1111,7 @@ mod tests {
                 expires_at: Some(expires_at),
                 until_revoked: false,
                 purposes,
+                include_lessons: false,
                 allow_canonical_readership: true,
                 confirm: None,
             }) if expires_at == DEADLINE && purposes.is_empty()

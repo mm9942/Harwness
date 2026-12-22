@@ -824,6 +824,7 @@ fn material(
     agent: &str,
     profile: TransportProfile,
 ) -> Option<(Deployment, Settings, ContentDigest, Credentials, String)> {
+    identity::provision::receive()?;
     let mut deployment = Deployment::load(&bundle, agent, profile).ok()?;
     let (settings, scope) = Settings::load(&mut deployment)?;
     let path = deployment.pins.first()?.path.parent()?.join("task.txt");

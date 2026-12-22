@@ -105,7 +105,11 @@ fn relaxed(old: &PersonalUiaPolicy, next: &PersonalUiaPolicy) -> Vec<String> {
     if old.zone != next.zone {
         // Another zone moves the end of the day, which can free a used budget.
         let zone = |zone: &Option<String>| zone.clone().unwrap_or_else(|| "automatisch".into());
-        lines.push(format!("zeitzone: {} → {}", zone(&old.zone), zone(&next.zone)));
+        lines.push(format!(
+            "zeitzone: {} → {}",
+            zone(&old.zone),
+            zone(&next.zone)
+        ));
     }
     lines
 }
@@ -126,7 +130,10 @@ fn list<T: PartialEq + Serialize>(
     };
     let added: Vec<_> = after.iter().filter(|row| !before.contains(row)).collect();
     if !added.is_empty() {
-        lines.push(format!("{key}: {count} erlaubt → zusätzlich {}", names(&added)));
+        lines.push(format!(
+            "{key}: {count} erlaubt → zusätzlich {}",
+            names(&added)
+        ));
     }
 }
 
@@ -236,8 +243,8 @@ pub(super) fn shortens(old: &AssistantPolicyRetention, next: &AssistantPolicyRet
 }
 
 /// What the next maintenance deletes, if the retention gets shorter. Memories
-/// are not counted, because no retention for them exists yet. This takes the
-/// lock of the notebook, so call it before any lock of the policy.
+/// are those of the assistant's own memory spaces. This takes the locks of the
+/// notebook and of these spaces, so call it before any lock of the policy.
 pub(super) fn deletes(
     dir: &File,
     record: &PersonalUiaRecord,
@@ -251,7 +258,7 @@ pub(super) fn deletes(
     let now = Timestamp::now();
     let expiry = |days: Option<u16>| Expiry::after_days(dir, record, days?, now);
     Some(AssistantPolicyDeletion {
-        memories: None,
+        memories: expiry(retention.memory_days).and_then(|rows| rows.memories(false).ok()),
         research: expiry(retention.research_days).and_then(|rows| rows.research(false).ok()),
         notices: expiry(retention.notice_days).and_then(|rows| rows.notices(false).ok()),
     })
@@ -350,8 +357,14 @@ mod tests {
             assert!(!shortens(&next, &kept));
             assert!(!shortens(&next, &next));
         }
-        assert!(shortens(&days(None, Some(9), None), &days(None, Some(8), None)));
-        assert!(!shortens(&days(None, Some(9), None), &days(None, Some(10), None)));
+        assert!(shortens(
+            &days(None, Some(9), None),
+            &days(None, Some(8), None)
+        ));
+        assert!(!shortens(
+            &days(None, Some(9), None),
+            &days(None, Some(10), None)
+        ));
         let short = settings(|row| row.retention = days(None, Some(9), None));
         let open = policy(|_| {});
         assert!(!relaxes(&open, &short) && !relaxes(&short, &open));

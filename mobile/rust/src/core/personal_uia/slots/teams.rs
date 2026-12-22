@@ -750,6 +750,7 @@ fn listing(
         }
         Action::Receipt { .. }
         | Action::Compare { .. }
+        | Action::Requests { .. }
         | Action::Preview { .. }
         | Action::Apply { .. } => return None,
     })
@@ -1262,6 +1263,10 @@ impl Shown {
                 id: group.clone(),
                 plan_revision: *plan_revision,
             },
+            // The app never creates these changes.
+            Change::AllowRequests { .. } | Change::WithdrawRequests { .. } => {
+                return Err(Status::Unavailable);
+            }
             Change::RevokeGrant { id, expected } => {
                 let Rows::Grants(rows) = &self.rows else {
                     return Err(Status::RefreshRequired);
@@ -1625,6 +1630,9 @@ fn project(
         }
         Outcome::Conflict { current_revision } => {
             return Ok(answer(MobileTeamsResult::Conflict { current_revision }));
+        }
+        Outcome::Requests { .. } | Outcome::RequestsSaved { .. } => {
+            return Err(Status::Unavailable);
         }
     };
     let (offset, team, following) = listing(action, next).ok_or(Status::Unavailable)?;

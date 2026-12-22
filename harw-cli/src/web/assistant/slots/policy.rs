@@ -69,8 +69,8 @@ enum Wish {
 }
 
 /// The settings that a page can change. Every member must be present, because
-/// a forgotten list or limit would lift a restriction. The page only gets to
-/// see the age limit for memories, which no host applies yet.
+/// a forgotten list or limit would lift a restriction. The page only
+/// shows the age limit for memories and sends it back unchanged.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Wishes {
@@ -572,7 +572,10 @@ fn usage(row: &Usage) -> Value {
 
 /// A rest of unknown parts would be a guess.
 fn remaining(row: &Usage) -> Option<u64> {
-    Some(row.limit?.saturating_sub(row.used?.saturating_add(row.reserved?)))
+    Some(
+        row.limit?
+            .saturating_sub(row.used?.saturating_add(row.reserved?)),
+    )
 }
 
 /// The time that remains for one answer.
@@ -892,9 +895,8 @@ mod tests {
 
     #[test]
     fn only_known_operations_and_complete_wishes_are_accepted() {
-        let preview = |change: Value| {
-            json!({"op":"preview","sharing":"7","expected":"0","change":change})
-        };
+        let preview =
+            |change: Value| json!({"op":"preview","sharing":"7","expected":"0","change":change});
         for known in [
             json!({"op":"open"}),
             json!({"op":"pause","sharing":"7"}),

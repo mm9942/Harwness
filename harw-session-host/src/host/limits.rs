@@ -227,8 +227,13 @@ fn finish(host: &Arc<HostInner>, slot: &Arc<Slot>, job: Job, end: &End, forget: 
     let run = {
         let Ok(mut state) = slot.lock() else { return };
         let mut known = !forget;
-        if forget && let Err(error) = host.forget_driver_state(id) {
-            tracing::warn!(%error, session = %id.as_str(), "session host: core not dropped");
+        if forget {
+            match host.forget_driver_state(id) {
+                Ok(()) => state.core_outdated = false,
+                Err(error) => {
+                    tracing::warn!(%error, session = %id.as_str(), "session host: core not dropped");
+                }
+            }
         }
         match host.transcripts.head(id) {
             Ok(head) => state.durable_head = head,

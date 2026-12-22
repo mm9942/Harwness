@@ -8,7 +8,8 @@ import type { Slot, SlotProps } from "./slot";
 // pause it. Every change is previewed first. One that only takes something
 // away is confirmed here, every other one with a code of the enrolled device.
 // A change without an answer is only sent again when the user asks for it, and
-// then unchanged. A permission is never widened here.
+// then unchanged. A permission is never widened here. A lesson is only shared
+// after a review of its exact text and of every assistant that may read it.
 
 type Place = { field: string; scope: string };
 type Evidence = { source: string; observed_at: string | null; message: string | null };
@@ -27,13 +28,25 @@ type Check = {
   id: string; slot: Place; state: string; reason: string | null; evidence: Evidence | null;
   checked_at: string | null; before: string; after: string; receipt: string | null;
 };
+type Note = {
+  id: string; field: string; text: string; reason: string; sources: string[]; assertion: string; scope: string;
+  project: string | null; confidence: string | null; observed_at: string | null; valid_until: string | null;
+  expired: boolean; sensitivity: string; for_model: boolean; state: string; shareable: boolean;
+};
+type Destination = { space: string; until: string | null; readers: string[]; reader_count: number };
+type Reader = { instance: string; state: string; provider: string | null; model: string | null };
+type Copy = {
+  space: string; fact: string; revision: number; updated: string; text: string | null; state: string;
+};
 type Change =
   | { kind: "pause" | "resume" }
   | { kind: "pin" | "unpin"; field: string }
   | { kind: "set_manual" | "forget"; slot: Place }
   | { kind: "correct"; slot: Place; value: string }
   | { kind: "configure"; slot: Place; interval_seconds: number; budget: number; expires_at: string }
-  | { kind: "conversation"; remember: boolean };
+  | { kind: "conversation"; remember: boolean }
+  | { kind: "share"; space: string }
+  | { kind: "unshare"; space: string };
 // The bridge gets this back unchanged. Only the handle is read.
 type Confirm = { raw: Record<string, unknown>; handle: string };
 type View = {
@@ -45,15 +58,28 @@ type Review = {
   status: "review"; valid_ms: number; change: Change; narrows: boolean; discards: number; values_removed: number;
   confirm: Confirm;
 };
+type ShareReview = {
+  status: "share_review"; valid_ms: number; change: Change; narrows: boolean; space: string; text: string | null;
+  readers: Reader[]; until: string | null; sources: string[]; replaces: boolean; duplicate: boolean; confirm: Confirm;
+};
+type Notes = {
+  status: "notes"; valid_ms: number; writable: boolean; generation: string; rows: Note[]; next: number | null;
+};
+type Sharing = {
+  status: "sharing"; valid_ms: number; writable: boolean; generation: string; destinations: Destination[];
+  copies: Copy[]; next: number | null;
+};
 const plain = [
-  "invalid", "unchanged", "protected", "conflict", "expired", "uncertain", "unavailable",
+  "invalid", "unchanged", "protected", "conflict", "expired", "uncertain", "unavailable", "notes_unavailable",
+  "sharing_unavailable",
 ] as const;
 type Plain = (typeof plain)[number];
 type Answer =
-  | View | Review
+  | View | Review | ShareReview | Notes | Sharing
   | { status: "activity"; valid_ms: number; generation: string; rows: Check[]; next: number | null }
   | { status: "renewed"; valid_ms: number; confirm: Confirm }
   | { status: "applied"; receipt: string; replayed: boolean }
+  | { status: "shared"; withdrawn: boolean; receipt: string; replayed: boolean }
   | { status: "refused"; reason: string }
   | { status: Plain };
 
@@ -95,6 +121,25 @@ const states: Record<string, string> = {
   running: "Wartet oder läuft", completed: "Abgeschlossen", no_change: "Keine Änderung", blocked: "Blockiert",
   failed: "Fehlgeschlagen",
 };
+const noteFields: Record<string, string> = {
+  personality_profile: "Persönlichkeit", identity_narrative: "Identität", user_understanding: "Bild von dir",
+  strengths: "Stärken", limitations: "Grenzen", lessons_learned: "Lehre aus der Arbeit",
+  development_goals: "Entwicklungsziele", open_questions: "Offene Fragen", current_focus: "Aktueller Schwerpunkt",
+  shared_history: "Gemeinsame Geschichte", cooperation_preferences: "Zusammenarbeit",
+};
+const noteStates: Record<string, string> = { proposed: "wartet auf deine Entscheidung", active: "angenommen" };
+const assertions: Record<string, string> = {
+  stated: "Direkt gesagt", observed: "Beobachtet", guess: "Eine Vermutung, nicht bestätigt",
+};
+const noteSources: Record<string, string> = {
+  owner_entry: "deine eigene Eingabe", owner_message: "deine Nachricht", verified_work: "geprüfte Arbeit",
+};
+const confidences: Record<string, string> = { low: "niedrig", medium: "mittel", high: "hoch" };
+const readerStates: Record<string, string> = {
+  active: "Aktiv", expired: "Abgelaufen", paused: "Assistent pausiert", unavailable: "Assistent nicht verfügbar",
+  model_changed: "Assistent nutzt ein anderes Modell",
+};
+const NOTE_CHARS = 400;
 const causes: Record<string, string> = {
   rejected: "der Vorschlag wurde abgelehnt", inconclusive: "kein eindeutiges Ergebnis",
   model_declined: "das Modell hat es nicht bestätigt", model_unavailable: "das Modell war nicht verfügbar",
@@ -106,6 +151,12 @@ const refusals: Record<string, string> = {
   pinned: "Das Feld ist angeheftet.", paused: "Das Lernen ist pausiert.",
   outside_time: "Die Freigabe ist abgelaufen, das Ende passt nicht, oder die nächste Prüfung ist noch nicht fällig.",
   not_supported: "Der Server unterstützt diese Änderung nicht.",
+  not_shareable: "Nur eine bestätigte, gültige Lehre ohne Projekt und sensiblen Inhalt lässt sich teilen, und ihr Text "
+    + "darf keine Zugangsdaten und keine Anweisung enthalten.",
+  source_excluded: "Das Gespräch hinter dieser Lehre ist ausgenommen, oder sein Zustand ist unbekannt.",
+  no_destination: "Diese UIA darf im Moment keine Lehren in diesen geteilten Speicher schreiben.",
+  destination_changed: "Der geteilte Speicher, seine Empfänger oder die Kopie können sich geändert haben. Sieh dir den "
+    + "aktuellen Stand an und prüfe erneut.",
 };
 const conflict = "Der Lernstand hat sich inzwischen geändert. Prüfe den aktuellen Stand, bevor du es noch einmal "
   + "versuchst.";
@@ -118,6 +169,10 @@ const outcomes: Record<Plain, string> = {
   uncertain: "Die Änderung ist nicht bestätigt. Sie kann schon gespeichert sein. Prüfe den aktuellen Stand.",
   unavailable: "Der Server bietet diese Ansicht nicht an, oder dieses Gerät ist kein Eigentümergerät mit dauerhaftem "
     + "Zugang. Vorschläge kannst du weiterhin über „Lernvorschläge“ oben in der Verwaltung prüfen.",
+  notes_unavailable: "Die Notizen sind auf diesem Server im Moment nicht verfügbar. Das heißt nicht, dass es keine "
+    + "gibt.",
+  sharing_unavailable: "Die geteilten Speicher sind auf diesem Server im Moment nicht verfügbar. Es ist unbekannt, was "
+    + "dort geteilt ist.",
 };
 
 // An unknown word of a newer host is never shown as a known one.
@@ -227,6 +282,46 @@ function readCheck(value: unknown): Check {
   };
 }
 
+function readNote(value: unknown): Note {
+  const row = fields(value);
+  const found: Note = {
+    id: filled(row.id), field: filled(row.field), text: filled(row.text), reason: filled(row.reason),
+    sources: list(row.sources, filled), assertion: filled(row.assertion), scope: filled(row.scope),
+    project: maybe(row.project, filled), confidence: maybe(row.confidence, filled),
+    observed_at: maybe(row.observed_at, date), valid_until: maybe(row.valid_until, date), expired: flag(row.expired),
+    sensitivity: filled(row.sensitivity), for_model: flag(row.for_model), state: filled(row.state),
+    shareable: flag(row.shareable),
+  };
+  check(found.sources.length > 0 && !(found.expired && (found.valid_until === null || found.shareable)));
+  return found;
+}
+
+function readDestination(value: unknown): Destination {
+  const row = fields(value);
+  const found: Destination = {
+    space: filled(row.space), until: maybe(row.until, date), readers: list(row.readers, filled),
+    reader_count: count(row.reader_count, 65_535),
+  };
+  check(found.reader_count >= found.readers.length);
+  return found;
+}
+
+function readReader(value: unknown): Reader {
+  const row = fields(value);
+  return {
+    instance: filled(row.instance), state: filled(row.state), provider: maybe(row.provider, filled),
+    model: maybe(row.model, filled),
+  };
+}
+
+function readCopy(value: unknown): Copy {
+  const row = fields(value);
+  return {
+    space: filled(row.space), fact: filled(row.fact), revision: count(row.revision, Number.MAX_SAFE_INTEGER),
+    updated: date(row.updated), text: maybe(row.text, filled), state: filled(row.state),
+  };
+}
+
 function readChange(value: unknown): Change {
   const change = fields(value);
   const { kind } = change;
@@ -240,6 +335,12 @@ function readChange(value: unknown): Change {
       budget: count(change.budget, 64), expires_at: date(change.expires_at),
     };
     case "conversation": return { kind: "conversation", remember: flag(change.remember) };
+    case "share": return { kind, space: filled(change.space) };
+    case "unshare": {
+      // The confirmation repeats this number, so it must be exact.
+      count(change.revision, Number.MAX_SAFE_INTEGER);
+      return { kind, space: filled(change.space) };
+    }
     default: throw Error();
   }
 }
@@ -279,10 +380,52 @@ export function readLearning(data: unknown): Answer | undefined {
         status: "activity", valid_ms: count(answer.valid_ms, 90_000), generation: digits(answer.generation),
         rows: list(answer.rows, readCheck), next: maybe(answer.next, value => count(value, 65_535)),
       };
-      case "review": return {
-        status: "review", valid_ms: count(answer.valid_ms, 90_000), change: readChange(answer.change),
-        narrows: flag(answer.narrows), discards: count(answer.discards, 65_535),
-        values_removed: count(answer.values_removed, 65_535), confirm: readConfirm(answer.confirm),
+      case "review": {
+        const found: Review = {
+          status: "review", valid_ms: count(answer.valid_ms, 90_000), change: readChange(answer.change),
+          narrows: flag(answer.narrows), discards: count(answer.discards, 65_535),
+          values_removed: count(answer.values_removed, 65_535), confirm: readConfirm(answer.confirm),
+        };
+        // This review names neither a text nor a recipient.
+        check(!("space" in found.change));
+        return found;
+      }
+      case "share_review": {
+        const found: ShareReview = {
+          status: "share_review", valid_ms: count(answer.valid_ms, 90_000), change: readChange(answer.change),
+          narrows: flag(answer.narrows), space: filled(answer.space), text: maybe(answer.text, filled),
+          readers: list(answer.readers, readReader), until: maybe(answer.until, date),
+          sources: list(answer.sources, filled), replaces: flag(answer.replaces), duplicate: flag(answer.duplicate),
+          confirm: readConfirm(answer.confirm),
+        };
+        const { change, text, space, narrows, sources } = found;
+        // Nobody confirms a text that is not shown.
+        check(change.kind === "unshare" ? narrows
+          : change.kind === "share" && !narrows && text !== null && sources.length > 0);
+        check("space" in change && change.space === space);
+        return found;
+      }
+      case "notes": {
+        const found: Notes = {
+          status: "notes", valid_ms: count(answer.valid_ms, 90_000), writable: flag(answer.writable),
+          generation: digits(answer.generation), rows: list(answer.rows, readNote),
+          next: maybe(answer.next, value => count(value, 65_535)),
+        };
+        check(new Set(found.rows.map(row => row.id)).size === found.rows.length);
+        return found;
+      }
+      case "sharing": {
+        const found: Sharing = {
+          status: "sharing", valid_ms: count(answer.valid_ms, 90_000), writable: flag(answer.writable),
+          generation: digits(answer.generation), destinations: list(answer.destinations, readDestination),
+          copies: list(answer.copies, readCopy), next: maybe(answer.next, value => count(value, 65_535)),
+        };
+        check(new Set(found.destinations.map(row => row.space)).size === found.destinations.length);
+        return found;
+      }
+      case "shared": return {
+        status: "shared", withdrawn: flag(answer.withdrawn), receipt: filled(answer.receipt),
+        replayed: flag(answer.replayed),
       };
       case "renewed": return {
         status: "renewed", valid_ms: count(answer.valid_ms, 90_000), confirm: readConfirm(answer.confirm),
@@ -385,6 +528,8 @@ function subject(change: Change): string {
     case "configure": return `Freigabe einschränken: ${placeName(change.slot)}`;
     case "conversation": return change.remember
       ? "Dieses Gespräch wieder einbeziehen" : "Dieses Gespräch ausnehmen";
+    case "share": return "Genau dieser Text verlässt diesen Assistenten";
+    case "unshare": return "Diese Kopie wird zurückgenommen";
   }
 }
 
@@ -411,6 +556,10 @@ function effect(change: Change, discards: number): string {
         + "Lernnachrichten und die gespeicherte Zusammenfassung dieses Gesprächs, falls es eine gibt. Es bleiben: die "
         + "Nachrichten selbst, bereits gelernte Werte und bereits gespeicherte Fakten. Danach wird aus diesem Gespräch "
         + "nichts Neues gelernt, zusammengefasst oder gespeichert.";
+    case "share": return "Assistenten, die das Leserecht später erhalten, sehen den Text ebenfalls. Die Begründung und "
+      + "das Gespräch werden nicht gesendet. Du kannst die Kopie jederzeit zurücknehmen.";
+    case "unshare": return "Die Kopie wird aus dem geteilten Speicher entfernt, der nächste Abruf findet sie dort nicht "
+      + "mehr. Bereits damit gegebene Antworten werden nicht rückgängig gemacht. Deine Notiz bleibt.";
   }
 }
 
@@ -444,6 +593,58 @@ function ReviewFacts({ review, view }: { review: Review; view?: View }) {
       {review.values_removed > 0
         && <div><dt>Gelernte Werte, die entfernt werden</dt><dd>{review.values_removed}</dd></div>}
     </dl>
+  </>;
+}
+
+/** Exactly what leaves and who receives it, or which copy is taken back. */
+function ShareFacts({ review }: { review: ShareReview }) {
+  const { change, text, readers, until } = review;
+  return <>
+    <h5>{subject(change)}</h5>
+    {text === null ? <p>Der Text ist im Moment nicht lesbar.</p> : <blockquote><bdi>{text}</bdi></blockquote>}
+    <dl className="assistant-facts">
+      <div><dt>Geteilter Speicher</dt><dd><bdi>{review.space}</bdi></dd></div>
+      <div><dt>Assistenten mit eingetragenem Leserecht</dt>
+        {!readers.length && <dd>Noch hat kein Assistent das Leserecht für diesen Speicher.</dd>}
+        {readers.map(reader => <dd key={reader.instance}><bdi>{reader.instance}</bdi>
+          {" · "}{word(readerStates, reader.state)}
+          {" · "}{reader.provider === null || reader.model === null ? "Verarbeitendes Modell unbekannt"
+            : <bdi>{reader.provider} / {reader.model}</bdi>}</dd>)}</div>
+      {change.kind === "share" && <>
+        <div><dt>Beleg</dt><dd>{review.sources.map(source => word(noteSources, source)).join(", ")}</dd></div>
+        <div><dt>Schreibrecht dieser UIA</dt><dd><WriteEnd until={until} /></dd></div>
+      </>}
+    </dl>
+    {change.kind === "share" && review.replaces && <p>Eine frühere Kopie dieser Lehre wird ersetzt.</p>}
+    {change.kind === "share" && review.duplicate
+      && <p>Der geteilte Speicher enthält genau diesen Text bereits.</p>}
+    <p>{effect(change, 0)}</p>
+  </>;
+}
+
+function WriteEnd({ until }: { until: string | null }) {
+  return until === null ? "Diese UIA darf dort schreiben, bis du das Recht zurücknimmst."
+    : <>Diese UIA darf dort schreiben bis: <Time value={until} /></>;
+}
+
+/** Nothing unknown gets a friendlier name, and a guess is shown as one. */
+function NoteFacts({ note }: { note: Note }) {
+  return <>
+    {/* A field that the owner added keeps its own name. */}
+    <h5>{Object.hasOwn(noteFields, note.field) ? noteFields[note.field] : <bdi>{note.field}</bdi>}
+      {" · "}{word(scopes, note.scope)}</h5>
+    <blockquote><bdi>{note.text}</bdi></blockquote>
+    <p>{word(assertions, note.assertion)} · {word(noteStates, note.state)}</p>
+    <p>Begründung: <bdi>{note.reason}</bdi></p>
+    <p>Beleg: {note.sources.map(source => word(noteSources, source)).join(", ")}</p>
+    {note.project !== null && <p>Projekt: <bdi>{note.project}</bdi></p>}
+    <p>Sicherheit: {note.confidence === null ? "unbekannt" : word(confidences, note.confidence)}</p>
+    <p>Sensibilität: {word(sensitivities, note.sensitivity)}</p>
+    <p>Festgehalten: {note.observed_at === null ? untimed : <Time value={note.observed_at} />}</p>
+    <p>{note.valid_until === null ? "Kein bekanntes Ende"
+      : <>{note.expired ? "Abgelaufen" : "Gilt bis"}: <Time value={note.valid_until} /></>}</p>
+    <p>{note.for_model ? "Das Modell darf diese Notiz lesen, wenn auch ihr Feld freigegeben ist."
+      : "Das Modell erhält diese Notiz nicht."}</p>
   </>;
 }
 
@@ -569,8 +770,10 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
   const [kept, setKept] = useState<{ data: unknown; view: View }>();
   if (answer?.status === "view" && kept?.data !== data) setKept({ data, view: answer });
   const view = answer?.status === "view" ? answer : kept?.view;
-  const [reviewed, setReviewed] = useState<{ data: unknown; review: Review }>();
-  if (answer?.status === "review" && reviewed?.data !== data) setReviewed({ data, review: answer });
+  const [reviewed, setReviewed] = useState<{ data: unknown; review: Review | ShareReview }>();
+  if ((answer?.status === "review" || answer?.status === "share_review") && reviewed?.data !== data) {
+    setReviewed({ data, review: answer });
+  }
   const inTime = useFresh(reviewed?.data, reviewed?.review.valid_ms);
   // These belong to exactly one answer and end with it.
   const [closed, setClosed] = useState<unknown>();
@@ -583,6 +786,8 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
   }
   // The last question was about the exclusion of this conversation.
   const [excluding, setExcluding] = useState(false);
+  // The lesson for which a shared space is chosen, as the owner has seen it.
+  const [picked, setPicked] = useState<{ generation: string; note: Note; text: string }>();
   const disabled = busy || session.pending;
   const messages = state.history?.messages;
 
@@ -600,6 +805,11 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
     send({ op: "preview", expected, change });
   }
   const show = () => send({ op: "show" });
+  const showNotes = () => send({ op: "notes" });
+  function showCopies() {
+    setPicked(undefined);
+    send({ op: "sharing" });
+  }
   const reload = <button disabled={disabled} onClick={show}>Neu laden</button>;
 
   if (data === undefined) return <>
@@ -667,6 +877,8 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
         &lt;Feld&gt; --scope &lt;Bereich&gt; --learning-mode propose --allow-remote-review</code>
       <div className="assistant-bar">
         <button disabled={disabled} onClick={() => send({ op: "activity" })}>Lernaktivität</button>
+        <button disabled={disabled} onClick={showNotes}>Kurze Notizen</button>
+        <button disabled={disabled} onClick={showCopies}>Geteilte Lehren</button>
         {reload}
       </div>
     </>;
@@ -675,17 +887,110 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
   const behind = () => view ? current(view) : <div className="assistant-bar">{reload}</div>;
 
   /** The button or code form belongs to the facts of the preview above it. */
-  function confirmation(review: Review, confirm: Confirm) {
+  function confirmation(review: Review | ShareReview, confirm: Confirm) {
+    const shares = review.status === "share_review";
     return <div role="group" aria-label="Änderung bestätigen">
       <h4>Vorschau</h4>
-      <ReviewFacts review={review} view={view} />
-      {review.narrows ? <button className="primary" disabled={disabled} onClick={() => apply(confirm)}>Anwenden</button>
+      {shares ? <ShareFacts review={review} /> : <ReviewFacts review={review} view={view} />}
+      {review.narrows ? <button className="primary" disabled={disabled} onClick={() => apply(confirm)}>
+        {shares ? "Zurücknehmen" : "Anwenden"}</button>
         : <>
           <p>Prüfsumme <code>{confirm.handle}</code></p>
-          <CodeForm review={confirm.handle} host={session.host} label="Genau diese Änderung anwenden"
+          <CodeForm review={confirm.handle} host={session.host}
+            label={shares ? "Genau diesen Text teilen" : "Genau diese Änderung anwenden"}
             disabled={disabled} onCode={code => apply(confirm, code)} />
         </>}
     </div>;
+  }
+
+  function notes(shown: Notes) {
+    const { generation, next } = shown;
+    return <>
+      <h4>Kurze Notizen</h4>
+      <p>Notizen sind Informationen und geben nie eine Berechtigung. Nur eine bestätigte, gültige Lehre ohne Projekt und
+        ohne sensiblen Inhalt lässt sich teilen.</p>
+      {!shown.rows.length && <p>Es gibt keine Notizen.</p>}
+      {shown.rows.map(note => <article key={note.id}>
+        <NoteFacts note={note} />
+        {shown.writable && note.shareable && <div className="assistant-bar">
+          <button disabled={disabled} onClick={() => {
+            setPicked({ generation, note, text: note.text });
+            send({ op: "sharing" });
+          }}>Diese Lehre teilen</button>
+        </div>}
+      </article>)}
+      <div className="assistant-bar">
+        {next !== null && <button disabled={disabled}
+          onClick={() => send({ op: "notes", from: { offset: next, expected: generation } })}>Weitere Notizen</button>}
+        <button disabled={disabled} onClick={showCopies}>Geteilte Lehren</button>
+        <button disabled={disabled} onClick={show}>Aktueller Stand</button>
+      </div>
+    </>;
+  }
+
+  /** Choosing a space only asks for the review. The server decides again. */
+  function destinations(shown: Sharing, { generation, note, text }: NonNullable<typeof picked>) {
+    const length = [...text].length;
+    const usable = text.trim() !== "" && length <= NOTE_CHARS;
+    return <>
+      <h4>Diese Lehre teilen</h4>
+      {shown.destinations.length > 0 && shown.writable ? <>
+        <label>Text, der geteilt wird{" "}
+          <input value={text} disabled={disabled} autoComplete="off"
+            onChange={event => setPicked({ generation, note, text: event.target.value })} /></label>
+        <p>Gib 1 bis {NOTE_CHARS} Zeichen in einer Zeile ein.</p>
+        <p>Wähle den geteilten Speicher. Jeder Assistent mit Leserecht dort erhält den Text. Vor deiner Bestätigung der
+          Prüfansicht wird nichts gesendet.</p>
+      </> : <blockquote><bdi>{note.text}</bdi></blockquote>}
+      {!shown.destinations.length && <p>Diese UIA darf in keinen geteilten Speicher Lehren schreiben. Lege zuerst in den
+        Gedächtniseinstellungen einen geteilten Speicher an. Gib dann dieser UIA dort das Recht, Lehren zu schreiben, und
+        den anderen Assistenten das Leserecht.</p>}
+      {!shown.writable && <p>Dieses Gerät darf hier nur lesen.</p>}
+      {shown.destinations.map(row => <article key={row.space}>
+        <h5><bdi>{row.space}</bdi></h5>
+        <p>{row.reader_count === 0 ? "Noch hat kein Assistent das Leserecht für diesen Speicher."
+          : <>Empfänger: <bdi>{row.readers.join(", ")}</bdi>{row.reader_count > row.readers.length
+            && ` und ${row.reader_count - row.readers.length} weitere`}</>}</p>
+        <p><WriteEnd until={row.until} /></p>
+        {shown.writable && <div className="assistant-bar">
+          <button disabled={disabled || !usable} onClick={() => preview(generation, {
+            kind: "share", note: note.id, space: row.space, ...(text === note.text ? {} : { text }),
+          })}>Prüfen, was gesendet wird</button>
+        </div>}
+      </article>)}
+      <div className="assistant-bar">
+        <button disabled={disabled} onClick={showNotes}>Zurück zu den Notizen</button>
+        <button disabled={disabled} onClick={show}>Aktueller Stand</button>
+      </div>
+    </>;
+  }
+
+  function copies(shown: Sharing) {
+    const { generation, next } = shown;
+    return <>
+      <h4>Geteilte Lehren</h4>
+      {!shown.copies.length && <p>Diese UIA hat keine Lehre geteilt.</p>}
+      {!shown.writable && <p>Dieses Gerät darf hier nur lesen.</p>}
+      {shown.copies.map(copy => <article key={`${copy.space}/${copy.fact}`}>
+        <h5><bdi>{copy.space}</bdi></h5>
+        {copy.text === null ? <p>Der Text ist im Moment nicht lesbar.</p>
+          : <blockquote><bdi>{copy.text}</bdi></blockquote>}
+        <p>Festgehalten: <Time value={copy.updated} /></p>
+        {copy.state !== "current" && <p role="status">{copy.state === "source_changed"
+          ? "Die Quelle hat sich geändert. Prüfe diese Kopie." : unsupported}</p>}
+        {shown.writable && <div className="assistant-bar">
+          <button disabled={disabled} onClick={() => preview(generation, {
+            kind: "unshare", space: copy.space, fact: copy.fact, revision: copy.revision,
+          })}>Zurücknehmen</button>
+        </div>}
+      </article>)}
+      <div className="assistant-bar">
+        {next !== null && <button disabled={disabled} onClick={() => send({ op: "sharing", from: next })}>
+          Weitere geteilte Lehren</button>}
+        <button disabled={disabled} onClick={showNotes}>Kurze Notizen</button>
+        <button disabled={disabled} onClick={show}>Aktueller Stand</button>
+      </div>
+    </>;
   }
 
   function body(shown: Answer): ReactNode {
@@ -716,7 +1021,9 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
           </div>
         </>;
       }
-      case "review": return !fresh ? <>
+      case "notes": return notes(shown);
+      case "sharing": return picked ? destinations(shown, picked) : copies(shown);
+      case "review": case "share_review": return !fresh ? <>
         <p role="status">Die Vorschau ist abgelaufen. Prüfe den aktuellen Stand und beginne von vorn.</p>
         {behind()}
       </> : <>
@@ -737,6 +1044,15 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
         <p role="status">{shown.replayed ? "Diese Änderung war bereits angewendet." : "Die Änderung ist angewendet."}</p>
         <p>Beleg <code>{shown.receipt}</code></p>
         <div className="assistant-bar">{reload}</div>
+      </>;
+      case "shared": return <>
+        <p role="status">{shown.replayed ? "Diese Änderung war bereits angewendet."
+          : shown.withdrawn ? "Die geteilte Kopie ist zurückgenommen." : "Die Lehre ist geteilt."}</p>
+        <p>Beleg <code>{shown.receipt}</code></p>
+        <div className="assistant-bar">
+          <button disabled={disabled} onClick={showCopies}>Geteilte Lehren</button>
+          {reload}
+        </div>
       </>;
       case "refused": return <>
         <p role="alert">Der Server hat das abgelehnt. {word(refusals, shown.reason)}</p>

@@ -116,7 +116,7 @@ harw dod assistant "${scope[@]}" recommend "${event[@]}"
 - **Observe** returns normalized incident metadata and the available control observations. The local verified record, dispatcher view, rule and current enrollment must match. Sensor text, process arguments and verdict rationale stay out of the assistant projection.
 - **Orient** adds available terminal triage, original operator question and historical defense receipt. Treat a gap, stale receipt or unavailable reading as unknown. Compare the requested freeze, kernel readback, Warden marker, checked hold deadline and the two network directions separately. A time-stamped Warden network observation can age out. It gives no evidence about files, device access, inherited handles or earlier effects.
 - **Recommend** returns a short-lived proposal for an independent human review. Review the original evidence with `harw dod inbox`. The proposal expires within 30 seconds or at grant expiry, whichever comes first.
-- **Recover** presents verification steps. Preserve holds, reconcile the original receipt and use a separately trusted operator path to decide on restoration, release or restart. The assistant does not perform those actions.
+- **Recover** shows the recovery plan of the incident, what is still missing and which step you can approve next. Preserve holds and reconcile the original receipt first. The assistant performs none of the steps.
 
 To see the stored record of one incident with its proposals, take the ID from the `incident` field of `observe`, `orient`, `recommend` or `recover`. This command changes nothing.
 
@@ -139,6 +139,27 @@ The fixed parser sees a read-only normalized document up to 2 KiB. It receives n
 One analysis consumes its approval before submission. Each grant allows one analysis, also if the grant lasts until revoked. Another analysis needs a new `grant`, which also clears the decision hints. The owner record must identify the exact job and attempt before the runtime can start the parser. At launch it rechecks the grant, original export and occurrence, input bytes, private directory identities, tools and delegated cgroup. A changed grant, expired authorization or uncertain submission prevents automatic replay. The successful result includes the plan, grant revision and input digest from the reviewed preview.
 
 Use `show` to inspect the original job identity and completion metadata. It compares the stored attempt with the scoped job, runner, lease epoch, terminal state and recorded outcome. Missing or conflicting evidence leaves the result unknown. A completed job alone cannot recover lost parser output. Independent reconciliation is required before deciding what to do next. The original source and DoD controls stay in place.
+
+## Recover step by step
+
+A recovery plan records what you decided and what really happened. Harw starts, stops and releases nothing. The assignment needs the grant `--recover`, and approving needs an owner device. Every command shows a preview first and repeats with `--confirm`.
+
+```sh
+harw dod assistant "${scope[@]}" recovery plan --incident ID --package NAME VERSION DIGEST \
+  --backup NAME SCOPE TIME DIGEST --credential NAME --target CGROUP
+harw dod assistant "${scope[@]}" recovery approve-step --incident ID --step STEP
+harw dod assistant "${scope[@]}" recovery record-step --incident ID --step STEP --outcome done --executor owner
+harw dod assistant "${scope[@]}" recovery verify --incident ID
+```
+
+- Packages, images and configuration need an exact version and digest. A backup must be from before the first observation.
+- Name credentials that you renew. Never enter their values.
+- `--not-needed` states that a part is not necessary for this incident.
+- `--target` is the cgroup path of the freshly started service.
+- Record an unclear result as `uncertain`. Settle it as done or failed before you continue. It is never repeated by itself.
+- The fresh start needs all other steps done and a new target.
+- `verify` needs at least 60 seconds after the recorded start, healthy sensors and no finding on the new target. It does not check whether the service answers requests.
+- A new version of the plan ends earlier approvals. An assignment that covers only named sensors cannot use these commands.
 
 ## Keep evidence
 

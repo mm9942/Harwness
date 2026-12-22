@@ -2925,6 +2925,27 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_right_request_wakes_the_watcher_of_an_idle_root() -> TestResult {
+        let comms = ChildComms::default();
+        let (child, root) = ids();
+        comms.open_journal(&child, &root, "root-orchestrator", None);
+        let woken = comms.parent_messages_notified();
+        tokio::pin!(woken);
+        let waits = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::future::Future::poll(woken.as_mut(), cx).is_pending())
+        });
+        assert!(waits.await);
+        comms
+            .post_right_request(&child, &root, "root-orchestrator", "r-1", "Bitte shell")
+            .map_err(TestError::Unexpected)?;
+        tokio::time::timeout(std::time::Duration::from_secs(1), woken)
+            .await
+            .map_err(|_| TestError::Missing("the wake-up signal"))?;
+        assert_eq!(comms.pending_results(&root).len(), 1);
+        Ok(())
+    }
+
     #[test]
     fn end_report_header_round_trips_and_labels_the_real_reason() -> TestResult {
         let comms = ChildComms::default();

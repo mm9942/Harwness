@@ -260,6 +260,18 @@ internal class PersonalUiaAccess(
     }
 
     /** Null after the call leaves the outcome of a change unknown. */
+    suspend fun policy(
+        entry: PersonalUiaEntry, command: uniffi.harw_mobile_ffi.MobilePolicyCommand,
+        review: uniffi.harw_mobile_ffi.MobilePolicyReview?,
+    ): uniffi.harw_mobile_ffi.MobilePolicyPage? {
+        if (!matchesSelection(entry)) return null
+        val reply = visit.policy(command, review)
+        if (matchesSelection(entry)) return reply
+        reply.review?.close()
+        return null
+    }
+
+    /** Null after the call leaves the outcome of a change unknown. */
     suspend fun teams(
         entry: PersonalUiaEntry, command: uniffi.harw_mobile_ffi.MobileTeamsCommand,
         review: uniffi.harw_mobile_ffi.MobileTeamsReview?,

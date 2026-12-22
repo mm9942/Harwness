@@ -71,8 +71,10 @@
 //! Transkript/der Werkzeugaufruf-Historie nachgeschlagen werden — dieses
 //! Modul erfindet dafür keine eigene Ablage, sondern nimmt den bereits
 //! aufgelösten Anzeigeinhalt als Parameter entgegen (siehe
-//! [`PendingApprovalView`]). Welche Operation `call_id` in einen
-//! Anzeigeinhalt auflöst, ist noch offen.
+//! [`PendingApprovalView`]). Den vollen Fragetext liefert
+//! `approval.pending` als `summary` aus der gespeicherten Nutzlast
+//! (`harw-ops/src/approval.rs`); Aktion und Umkehrbarkeit bleiben dort
+//! unbekannt.
 //!
 //! # DoD-Verlauf: nur lesend
 //! [`SecurityHistory`] reicht den Seiten der Sicherheitszentrale zwei schon

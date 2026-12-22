@@ -51,6 +51,7 @@ use super::{
     storage::{self, Mark, Settings, Writer, supported},
 };
 use crate::{
+    personal_uia_context::StandingContext,
     personal_uia_grant::{require_delegate_owner, require_permanent_owner},
     personal_uia_memory::{StandingPersona, standing, withdraw_standing},
     personal_uia_model::approved_choice,
@@ -248,8 +249,8 @@ impl Visit {
             attached() && self.current().is_ok() && self.writable() && fresh(started, now, until)
         };
         let (result, settings) = desk.run(&request.action, &live)?;
-        let shown = matches!(result, Outcome::View { .. })
-            .then(|| desk.persona().map(|(_, reference)| reference));
+        let shown =
+            matches!(result, Outcome::View { .. }).then(|| references(desk.directory, desk.member));
         let reply = Reply {
             instance: request.instance.clone(),
             definition: request.definition.clone(),
@@ -316,8 +317,8 @@ struct Witness {
     visit: Visit,
     /// The state after a commit, never the one before it.
     settings: Settings,
-    /// The disclosure which a view named, if it was a view.
-    shown: Option<Option<ContentDigest>>,
+    /// The disclosures which a view named, if it was a view.
+    shown: Option<Vec<ContentDigest>>,
     writable: bool,
     started: Instant,
     checked: Timestamp,
@@ -331,9 +332,10 @@ impl Witness {
         let directory = &visit.served.source.directory;
         Ok(visit.writable() == self.writable
             && storage::read(directory, &visit.record.instance)? == self.settings
-            && self.shown.is_none_or(|shown| {
-                shown == persona(directory, &visit.member).map(|(_, reference)| reference)
-            })
+            && self
+                .shown
+                .as_ref()
+                .is_none_or(|shown| *shown == references(directory, &visit.member))
             && fresh(self.started, self.checked, self.until))
     }
 }
@@ -374,6 +376,38 @@ fn reference(
         row.revision,
         row,
     ))
+}
+
+/// The working-context approval of this device, also a paused one. An
+/// unreadable one authorizes nothing and is not shown.
+fn context(
+    directory: &File,
+    member: &VerifiedUserMembership,
+) -> Option<(StandingContext, ContentDigest)> {
+    let row = StandingContext::load(directory, &member.device).ok()??;
+    let reference = context_reference(&row, member).ok()?;
+    (!row.revoked).then_some((row, reference))
+}
+
+fn context_reference(
+    row: &StandingContext,
+    member: &VerifiedUserMembership,
+) -> Result<ContentDigest, HostError> {
+    digest(&(
+        "harw.personal-uia.chat-settings.context-disclosure/v1",
+        &member.device,
+        row.revision,
+        row,
+    ))
+}
+
+/// Exactly the approvals which a view shows.
+fn references(directory: &File, member: &VerifiedUserMembership) -> Vec<ContentDigest> {
+    persona(directory, member)
+        .map(|(_, reference)| reference)
+        .into_iter()
+        .chain(context(directory, member).map(|(_, reference)| reference))
+        .collect()
 }
 
 /// Only the purposes of a conversation. A disclosure never names the instance.
@@ -437,7 +471,15 @@ struct Desk<'a> {
 struct Candidate {
     next: Settings,
     invalidates: u16,
-    withdraw: Option<StandingPersona>,
+    withdraw: Option<Withdrawal>,
+    /// The exact approval and its paused or resumed successor.
+    switch: Option<(StandingContext, StandingContext)>,
+}
+
+/// The one approval which a revocation ends.
+enum Withdrawal {
+    Persona(StandingPersona),
+    Context(StandingContext),
 }
 
 struct Apply<'a> {
@@ -493,12 +535,45 @@ impl Desk<'_> {
         persona(self.directory, self.member)
     }
 
+    fn context(&self) -> Option<(StandingContext, ContentDigest)> {
+        context(self.directory, self.member)
+    }
+
+    /// Whether the approval still names this assistant, device and processor.
+    fn binds(&self, row: &StandingContext) -> bool {
+        let route = row.model();
+        self.config
+            .and_then(|config| {
+                processor_route_for_config(
+                    config,
+                    &route.provider,
+                    &route.model,
+                    self.record.config_revision,
+                )
+                .ok()
+            })
+            .is_some_and(|processor| row.binds(self.record, self.member, &processor))
+    }
+
+    /// An outdated approval is not used, so it is no switch either.
+    fn working_context(&self) -> AssistantWorkingContext {
+        match self.context() {
+            Some((row, _)) if self.binds(&row) => {
+                if row.is_off() {
+                    AssistantWorkingContext::Off
+                } else {
+                    AssistantWorkingContext::On
+                }
+            }
+            _ => AssistantWorkingContext::NotGranted,
+        }
+    }
+
     fn view(&self, settings: &Settings) -> Outcome {
         Outcome::View {
             default_purpose: settings.default_purpose,
             restriction: settings.restriction,
-            // The host has no release of a working context yet.
-            working_context: AssistantWorkingContext::NotGranted,
+            working_context: self.working_context(),
             worker: settings.worker.clone(),
             reflection: settings.reflection.clone(),
             choices: self.choices(),
@@ -506,6 +581,10 @@ impl Desk<'_> {
                 .persona()
                 .map(|(row, reference)| self.disclosure(&row, reference))
                 .into_iter()
+                .chain(
+                    self.context()
+                        .map(|(row, reference)| self.context_disclosure(&row, reference)),
+                )
                 .collect(),
             budget: self.budget().map(Box::new),
         }
@@ -567,6 +646,34 @@ impl Desk<'_> {
         }
     }
 
+    /// It covers every ordinary message, whatever its purpose.
+    fn context_disclosure(
+        &self,
+        row: &StandingContext,
+        reference: ContentDigest,
+    ) -> AssistantChatDisclosure {
+        let route = row.model();
+        AssistantChatDisclosure {
+            kind: AssistantChatDisclosureKind::WorkingContext,
+            reference,
+            purposes: vec![
+                AssistantTurnPurpose::Converse,
+                AssistantTurnPurpose::Explain,
+                AssistantTurnPurpose::ExploreIdea,
+                AssistantTurnPurpose::Draft,
+                AssistantTurnPurpose::Plan,
+            ],
+            route: Some(AssistantModelChoice {
+                provider: route.provider.as_str().to_owned(),
+                model: route.model.as_str().to_owned(),
+                effort: None,
+            }),
+            granted_at: None,
+            expires_at: None,
+            current: self.binds(row),
+        }
+    }
+
     /// Absent without a readable policy. Nothing here may look like zero use
     /// or like a missing limit when it is only unknown.
     fn budget(&self) -> Option<AssistantChatBudget> {
@@ -595,7 +702,7 @@ impl Desk<'_> {
             return Ok(Err(Outcome::Conflict {}));
         }
         let mut next = old.clone();
-        let (mut invalidates, mut withdraw) = (0, None);
+        let (mut invalidates, mut withdraw, mut switch) = (0, None, None);
         match change {
             Change::DefaultPurpose { purpose } => {
                 if !purpose.is_none_or(supported) {
@@ -604,7 +711,18 @@ impl Desk<'_> {
                 next.default_purpose = *purpose;
             }
             Change::Restriction { restriction } => next.restriction = *restriction,
-            Change::WorkingContext { .. } => return Ok(Err(refused(Refusal::NotGranted))),
+            Change::WorkingContext { enabled } => {
+                // A pause needs no current binding. A resume does, and neither
+                // creates an approval.
+                let row = match self.context() {
+                    Some((row, _)) if !*enabled || self.binds(&row) => row,
+                    _ => return Ok(Err(refused(Refusal::NotGranted))),
+                };
+                if row.is_off() == *enabled {
+                    let switched = row.switched(successor(&row)?, !*enabled);
+                    switch = Some((row, switched));
+                }
+            }
             Change::WorkerRoute { route } if *route != old.worker => {
                 if !self.offered(route) {
                     return Ok(Err(refused(Refusal::ChoiceNotOffered)));
@@ -619,20 +737,27 @@ impl Desk<'_> {
                 next.reflection = route.clone();
             }
             Change::WorkerRoute { .. } | Change::ReflectionRoute { .. } => {}
-            Change::RevokeDisclosure { reference } => match self.persona() {
-                Some((row, shown)) if shown == *reference => {
-                    (invalidates, withdraw) = (1, Some(row));
-                }
-                _ => return Ok(Err(refused(Refusal::NotGranted))),
-            },
+            Change::RevokeDisclosure { reference } => {
+                withdraw = match (self.persona(), self.context()) {
+                    (Some((row, shown)), _) if shown == *reference => {
+                        Some(Withdrawal::Persona(row))
+                    }
+                    (_, Some((row, shown))) if shown == *reference => {
+                        Some(Withdrawal::Context(row))
+                    }
+                    _ => return Ok(Err(refused(Refusal::NotGranted))),
+                };
+                invalidates = 1;
+            }
         }
-        if withdraw.is_none() && next == *old {
+        if withdraw.is_none() && switch.is_none() && next == *old {
             return Ok(Err(Outcome::Unchanged {}));
         }
         Ok(Ok(Candidate {
             next,
             invalidates,
             withdraw,
+            switch,
         }))
     }
 
@@ -770,6 +895,11 @@ impl Desk<'_> {
         } else if !authorized() {
             return Err(HostError::Revoked);
         }
+        if let Some((row, next)) = &candidate.switch {
+            // An interrupted switch is never repeated. The next view shows the
+            // state of the approval itself.
+            self.replace_context(row, next)?;
+        }
         let outcome = applied(&mark, false);
         let stored = candidate.next.commit(mark);
         writer.save(&stored, authorized)?;
@@ -796,7 +926,12 @@ impl Desk<'_> {
             && !row.revoked
             && reference(&row, self.member)? == *named
         {
-            self.withdraw(&row)?;
+            self.withdraw(&Withdrawal::Persona(row))?;
+        } else if let Some(row) = StandingContext::load(self.directory, &self.member.device)?
+            && !row.revoked
+            && context_reference(&row, self.member)? == *named
+        {
+            self.withdraw(&Withdrawal::Context(row))?;
         }
         let outcome = applied(&mark, true);
         let stored = old.commit(mark);
@@ -804,16 +939,37 @@ impl Desk<'_> {
         Ok((outcome, stored))
     }
 
-    /// Nothing waits for a disclosure in use beyond a few short polls.
-    fn withdraw(&self, row: &StandingPersona) -> Result<(), HostError> {
-        for _ in 1..WITHDRAW_TRIES {
-            match withdraw_standing(self.directory, self.path, row) {
-                Err(HostError::Busy(_)) => std::thread::sleep(WITHDRAW_POLL),
-                result => return result,
+    fn withdraw(&self, approval: &Withdrawal) -> Result<(), HostError> {
+        match approval {
+            Withdrawal::Persona(row) => {
+                patiently(|| withdraw_standing(self.directory, self.path, row))
             }
+            Withdrawal::Context(row) => self.replace_context(row, &row.revoke(successor(row)?)),
         }
-        withdraw_standing(self.directory, self.path, row)
     }
+
+    fn replace_context(
+        &self,
+        row: &StandingContext,
+        next: &StandingContext,
+    ) -> Result<(), HostError> {
+        patiently(|| StandingContext::publish(self.directory, self.path, Some(row), next))
+    }
+}
+
+/// Nothing waits for a disclosure in use beyond a few short polls.
+fn patiently(step: impl Fn() -> Result<(), HostError>) -> Result<(), HostError> {
+    for _ in 1..WITHDRAW_TRIES {
+        match step() {
+            Err(HostError::Busy(_)) => std::thread::sleep(WITHDRAW_POLL),
+            result => return result,
+        }
+    }
+    step()
+}
+
+fn successor(row: &StandingContext) -> Result<NonZeroU64, HostError> {
+    row.revision.checked_add(1).ok_or(HostError::Revoked)
 }
 
 fn applied(mark: &Mark, replayed: bool) -> Outcome {

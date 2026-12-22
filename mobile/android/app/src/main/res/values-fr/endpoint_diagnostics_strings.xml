@@ -174,4 +174,16 @@
     <string name="endpoint_access_events">pages d’événements</string>
     <string name="endpoint_access_live">vue en direct</string>
     <string name="endpoint_access_recording">enregistrement</string>
+    <string name="endpoint_file_consent">Autoriser l’autre appareil à enregistrer un fichier de diagnostic. Il contient les types d’événements, les horaires et les compteurs de cette catégorie, sans message, nom, adresse ni clé.</string>
+    <string name="endpoint_file_prepare">Préparer un fichier de diagnostic</string>
+    <string name="endpoint_file_title">Fichier de diagnostic</string>
+    <string name="endpoint_file_review">Voici le fichier complet, tel qu’il sera enregistré. Il ne contient ni texte de discussion, ni nom de fichier, ni adresse, ni clé. Rien n’est enregistré avant que vous choisissiez un emplacement.</string>
+    <string name="endpoint_file_facts">%1$s événements · %2$s octets</string>
+    <string name="endpoint_file_missing">Événements antérieurs absents du fichier : %1$s</string>
+    <string name="endpoint_file_save">Enregistrer le fichier</string>
+    <string name="endpoint_file_discard">Abandonner</string>
+    <string name="endpoint_file_saved">Le fichier de diagnostic a été enregistré. La copie dans cette application a été supprimée.</string>
+    <string name="endpoint_file_failed">Le fichier n’a pas été enregistré entièrement. Supprimez le fichier vide ou incomplet à l’emplacement choisi.</string>
+    <string name="endpoint_file_expired">Le délai d’enregistrement est écoulé et le fichier a été retiré de cette application. Préparez-en un nouveau.</string>
+    <string name="endpoint_access_file">fichier de diagnostic</string>
 </resources>

@@ -4608,7 +4608,7 @@ fn classify_armed_approval_key(
 /// # Argumente
 /// - `key` ([`KeyEvent`]): der bereits auf Press/Repeat gefilterte Tastendruck.
 /// - `since_shown` (`Duration`): Zeit seit dem Anzeigen der Frage.
-fn approval_dialog_key_is_armed(key: KeyEvent, since_shown: Duration) -> bool {
+pub(crate) fn approval_dialog_key_is_armed(key: KeyEvent, since_shown: Duration) -> bool {
     since_shown >= APPROVAL_ARMING_DELAY && key.kind != crossterm::event::KeyEventKind::Repeat
 }
 

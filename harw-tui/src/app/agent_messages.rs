@@ -16,28 +16,37 @@
 //!   ist maßgeblich. Sie wird mit „(veraltet – Lauf bereits beendet)“
 //!   gekennzeichnet, löst keinen Auto-Turn aus, und eine Frage verlangt
 //!   keine Antwort mehr.
+//! - Eine Bitte um ein befristetes Recht erscheint ungekürzt in der Sprache
+//!   der Oberfläche. [`refresh_grants`] führt die geltenden Rechte und
+//!   offenen Bitten im Agenten-Monitor nach (reine Anzeige).
 //!
 //! # Nebenläufigkeit
 //! Läuft auf dem Thread der Ereignisschleife; liest nur kurz den Eingang des
 //! Spawners.
 
-use harw_core::ParentMessageKind;
+use std::time::Instant;
+
+use harw_config::UiLanguage;
+use harw_core::{ParentMessage, ParentMessageKind};
+use harw_extension_api::{GrantSummary, RightRequestState};
 
 use super::background_agents::observe_background_notice;
 use super::{ChatApp, Role};
+use crate::sanitize::sanitize_inline;
 
 /// Holt die Kind-Meldungen an die Wurzel ab, zeigt je Meldung eine Zeile
 /// und reiht sie für den nächsten UIA-Turn ein (mit Auto-Turn im Leerlauf).
 ///
 /// # Returns
-/// `true`, wenn neue Meldungen abgeholt wurden (neu zeichnen).
+/// `true`, wenn neue Meldungen abgeholt wurden oder sich die angezeigten
+/// befristeten Rechte und Bitten änderten (neu zeichnen).
 pub(crate) fn collect_parent_messages(app: &mut ChatApp) -> bool {
     let Some(spawner) = app.managed_spawner().cloned() else {
         return false;
     };
+    let mut any = refresh_grants(app);
     let comms = spawner.child_comms();
     let messages = comms.peek_parent_messages(app.session_id());
-    let mut any = false;
     for message in messages {
         // Runde 7, Teil B6: Lauf schon beendet → veraltet. Ein bereits
         // verdrängtes Journal (unbekannt) gilt nicht als veraltet.
@@ -55,13 +64,11 @@ pub(crate) fn collect_parent_messages(app: &mut ChatApp) -> bool {
             stale,
             "tui.parent_message.received"
         );
+        let line = shown_line(app.language, &message);
         if stale {
-            app.push_line(
-                Role::System,
-                format!("{STALE_MARK} {}", message.display_line()),
-            );
+            app.push_line(Role::System, format!("{STALE_MARK} {line}"));
         } else {
-            app.push_line(Role::System, message.display_line());
+            app.push_line(Role::System, line);
         }
         // Runde 6, Teil C: die volle Meldung (nicht nur der Anzeigeauszug)
         // als Agenten-Eintrag in den Export.
@@ -89,6 +96,77 @@ pub(crate) fn collect_parent_messages(app: &mut ChatApp) -> bool {
     any
 }
 
+/// Führt die geltenden befristeten Rechte und die offenen Bitten unter der
+/// Wurzel im Agenten-Monitor nach. Für den Leerlauf-Takt
+/// ([`collect_parent_messages`]) und den Takt während eines Turns
+/// (`ChatApp::drain_agent_events`), denn `agent.grant` läuft selbst in einem.
+///
+/// # Returns
+/// `true`, wenn sich Sichtbares änderte; ohne Spawner oder ohne Rechte und
+/// Bitten `false`.
+pub(crate) fn refresh_grants(app: &mut ChatApp) -> bool {
+    use harw_extension_api::AgentSpawner as _;
+
+    let Some(spawner) = app.managed_spawner().cloned() else {
+        return false;
+    };
+    let view = spawner.grant_view(app.session_id());
+    // Schlüssel: der Agent, dessen Detailansicht den Eintrag zeigt.
+    let mut rights: Vec<(String, GrantSummary)> = view
+        .rights
+        .into_iter()
+        .map(|right| (right.receiver.as_str().to_owned(), right))
+        .collect();
+    if !rights.is_empty() {
+        // Die Sicht der Wurzel kennzeichnet die Orchestratoren auf dem Weg
+        // zum Empfänger nie; das weiß nur deren eigene Sicht.
+        for agent in app.monitoring.agent_monitor.active_sessions() {
+            rights.extend(
+                spawner
+                    .grant_view(&agent)
+                    .rights
+                    .into_iter()
+                    .filter(|right| right.in_transit)
+                    .map(|right| (agent.as_str().to_owned(), right)),
+            );
+        }
+    }
+    let mut requests = view.requests;
+    requests.retain(|request| request.state == RightRequestState::Open);
+    app.monitoring
+        .agent_monitor
+        .set_grants(rights, requests, Instant::now())
+}
+
+/// Die Verlaufszeile einer Meldung: eine Bitte um ein befristetes Recht
+/// übersetzt und ungekürzt, jede andere wie im Kern.
+fn shown_line(language: UiLanguage, message: &ParentMessage) -> String {
+    match message.kind {
+        ParentMessageKind::RightRequest => right_request_line(
+            language,
+            &message.role,
+            message.request_id.as_deref(),
+            &message.text,
+        ),
+        ParentMessageKind::Info | ParentMessageKind::Question => message.display_line(),
+    }
+}
+
+/// Zeile einer Bitte um ein befristetes Recht. Eine fehlende Kennung steht
+/// als „?“; die Länge begrenzt bereits der Kern.
+fn right_request_line(language: UiLanguage, role: &str, id: Option<&str>, text: &str) -> String {
+    crate::i18n::tr_args_for(
+        language,
+        "agents.right_request_message",
+        "{role} › Asks for a temporary right ({id}): {text}",
+        &[
+            ("role", &sanitize_inline(role)),
+            ("id", &sanitize_inline(id.unwrap_or("?"))),
+            ("text", &sanitize_inline(text)),
+        ],
+    )
+}
+
 /// Kennzeichnung veralteter Kind-Meldungen (Runde 7, Teil B6).
 const STALE_MARK: &str = "(veraltet – Lauf bereits beendet)";
 
@@ -104,7 +182,7 @@ mod tests {
     use harw_core::{ChildLimits, ManagedAgentSpawner, SessionManager};
     use harw_types::{SessionId, TenantId, WorkspaceId};
 
-    use super::collect_parent_messages;
+    use super::{collect_parent_messages, refresh_grants, right_request_line};
     use crate::app::ChatApp;
     use crate::app::background_agents::take_auto_turn;
     use crate::test_support::{TestError, TestResult, ctx};
@@ -143,6 +221,37 @@ mod tests {
         let app = ChatApp::new(Vec::new(), sandbox, root.clone())
             .with_managed_spawner(Some(Arc::clone(&spawner)));
         Ok((app, spawner))
+    }
+
+    /// Die Bitte um ein Recht nennt Rolle und Kennung, wird nicht gekürzt und
+    /// bleibt eine Zeile.
+    #[test]
+    fn a_right_request_line_is_whole_and_stays_on_one_line() {
+        use harw_config::UiLanguage;
+
+        let text = format!("{}\nfinal-word", "needs shell.exec ".repeat(30));
+        assert!(text.chars().count() > 300);
+        let line = right_request_line(
+            UiLanguage::English,
+            "research-orchestrator",
+            Some("request-7"),
+            &text,
+        );
+        assert!(line.contains("research-orchestrator"), "{line}");
+        assert!(line.contains("request-7"), "{line}");
+        assert!(line.ends_with("final-word"), "{line}");
+        assert!(!line.contains('\n'), "{line}");
+        let unknown = right_request_line(UiLanguage::English, "role", None, "text");
+        assert!(unknown.contains("(?)"), "{unknown}");
+    }
+
+    #[test]
+    fn refresh_grants_without_rights_changes_nothing() -> TestResult {
+        let root = SessionId::new();
+        let (mut app, _spawner) = app_with_spawner(&root)?;
+        assert!(!refresh_grants(&mut app));
+        assert!(!refresh_grants(&mut app));
+        Ok(())
     }
 
     /// `parent.message {kind: "info"}` erscheint beim Elternteil (UIA) als

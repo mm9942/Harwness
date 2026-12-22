@@ -568,14 +568,23 @@ fn open_share(config: &RemoteServeConfig) -> Result<Option<SharedProfile>, Strin
         "[session_listener] share_tenant fehlt für share_profile_sessions".to_owned()
     })?;
     let sessions_root = crate::runtime_entry::profile_sessions_root(&config.home)?;
-    let index = Arc::new(FsProfileIndex::open(
-        sessions_root.clone(),
-        IndexOptions {
-            since: share.since,
-            share_roots: share.roots.clone(),
-            new_project_root: share.new_project_root.clone(),
-        },
-    ));
+    let index = Arc::new(
+        FsProfileIndex::open(
+            sessions_root.clone(),
+            IndexOptions {
+                since: share.since,
+                share_roots: share.roots.clone(),
+                new_project_root: share.new_project_root.clone(),
+            },
+        )
+        .with_project_memory(
+            &config.home,
+            vec![
+                config.state_dir.join(SESSIONS_DIR_NAME),
+                config.remote_dir().join(SESSIONS_DIR_NAME),
+            ],
+        ),
+    );
     Ok(Some(SharedProfile {
         sessions_root,
         index,
@@ -1972,6 +1981,16 @@ async fn start_remote_composed(
     #[cfg(all(unix, feature = "direct-owner-placement"))]
     if let Some((authority, _)) = &placement_authority {
         authority.check_before_host_open(&host_dir)?;
+    }
+    if let Some(shared) = &share {
+        // Before a client can reach a project whose change was interrupted.
+        let index = Arc::clone(&shared.index);
+        if tokio::task::spawn_blocking(move || index.resume_project_memory())
+            .await
+            .is_err()
+        {
+            tracing::warn!("profile index: interrupted project changes were not resumed");
+        }
     }
     let host = SessionHost::open_with_journals(
         HostConfig::new(host_dir),
@@ -5204,6 +5223,17 @@ mod tests {
             "share off must not create or use the profile store"
         );
         ingress.shutdown().await;
+        Ok(())
+    }
+
+    /// Projects with their own memory exist only in the shared profile store.
+    #[test]
+    fn shared_profile_offers_project_memory() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let tenant = TenantId::try_from_str("tenant-test")?;
+        let config = share_config(temp.path(), &tenant);
+        let shared = open_share(&config)?.ok_or("sharing is on")?;
+        assert!(ProfileIndex::project_memory(&*shared.index).is_some());
         Ok(())
     }
 

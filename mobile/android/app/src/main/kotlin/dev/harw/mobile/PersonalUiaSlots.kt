@@ -46,7 +46,7 @@ private fun panel(function: Function): PersonalUiaSlot? = when (function) {
     Function.APPROVALS -> personalUiaApprovalsSlot
     Function.WORK_LIST -> personalUiaWorkListSlot
     Function.WORK_CONTROL -> personalUiaWorkControlSlot
-    Function.POLICY -> null
+    Function.POLICY -> personalUiaPolicySlot
     Function.CHAT_SETTINGS -> personalUiaChatSettingsSlot
     Function.PERSONA_EDITOR -> personalUiaPersonaEditorSlot
     Function.LEARNING_CONTROL -> personalUiaLearningSlot

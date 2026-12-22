@@ -326,7 +326,7 @@ impl Context<'_> {
             let (base, config) = installed_persona_base(self.home, self.target, self.record)?;
             let verdict = if reject { Verdict::Rejected } else { Self::gate(&self.snapshot, event, &base, policy)? };
             let route = if use_model {
-                let route = processor(&config, self.record)?;
+                let route = processor(&config, self.directory, self.record)?;
                 if !policy.allow_model || policy.processor != Some(ContentDigest::of(route.as_bytes()))
                     || verdict != Verdict::Applied
                 {

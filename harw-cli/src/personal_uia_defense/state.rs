@@ -14,16 +14,20 @@ mod usage;
 
 use std::{
     fs::File,
-    num::NonZeroU64,
+    num::{NonZeroU32, NonZeroU64},
     os::{fd::AsFd as _, unix::fs::MetadataExt as _},
     path::Path,
 };
 
 use harw_fsutil::same_file_at;
 use harw_ops::dod_assignment::DodFinding;
-use harw_protocol::uia::{
-    AssistantDefenseDuty, AssistantDefenseProcessor, AssistantInstanceKey, AssistantInstanceRef,
-    AssistantScope, CoordinatorRef,
+use harw_plan_bridge::team_contribution::{MAX_WORK_TOKENS, MAX_WORK_WALL_SECS};
+use harw_protocol::{
+    dod::incident::{FactRevisions, ReviewField},
+    uia::{
+        AssistantDefenseDuty, AssistantDefenseProcessor, AssistantInstanceId, AssistantInstanceKey,
+        AssistantInstanceRef, AssistantScope, CoordinatorRef,
+    },
 };
 use harw_session_host::{
     HostError, membership::VerifiedUserMembership, uia_catalog::PersonalUiaRecord,
@@ -52,6 +56,7 @@ const ADDED_DUTIES: [Duty; 5] = [
 
 const MAX_BYTES: usize = 64 * 1024;
 pub(super) const MAX_DECISIONS: usize = 32;
+pub(super) const MAX_REVIEWERS: usize = 8;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -262,7 +267,7 @@ impl Grant {
 /// The duty an owner command needs. Every other command stays refused.
 pub(super) fn required(action: &Action) -> Result<Option<Duty>> {
     match action {
-        Action::Observe(_) => Ok(None),
+        Action::Observe(_) | Action::Review { .. } => Ok(None),
         Action::Orient(_) => Ok(Some(Duty::Orient)),
         Action::Recommend(_) => Ok(Some(Duty::Recommend)),
         Action::Recover(_) | Action::Recovery { .. } => Ok(Some(Duty::Recover)),
@@ -421,6 +426,52 @@ pub(super) struct Applied {
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(super) struct ReviewBudget {
+    pub max_tokens: NonZeroU64,
+    pub wall_secs: NonZeroU32,
+}
+
+/// The owner's approval for one second opinion of another assistant. It is no
+/// assignment: the reviewer gets no rule, duty or notice from it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ReviewerGrant {
+    pub incident: ContentDigest,
+    /// The incident revision which the evidence was taken from.
+    pub revision: u64,
+    pub bound: FactRevisions,
+    pub instance: AssistantInstanceId,
+    pub fields: Vec<ReviewField>,
+    /// Commits to the exact bytes which the reviewer may see.
+    pub evidence: ContentDigest,
+    pub budget: ReviewBudget,
+    pub expires_unix: i64,
+    pub occurrence: NonZeroU64,
+    /// Grant revision of the assignment it was given under.
+    pub under: NonZeroU64,
+}
+
+impl ReviewerGrant {
+    pub fn live(&self, at: i64) -> bool {
+        at < self.expires_unix
+    }
+
+    fn valid(&self) -> bool {
+        self.revision > 0
+            && !self.fields.is_empty()
+            && self
+                .fields
+                .iter()
+                .enumerate()
+                .all(|(index, field)| !self.fields[..index].contains(field))
+            && (1..unlimited()).contains(&self.expires_unix)
+            && self.budget.max_tokens.get() <= MAX_WORK_TOKENS
+            && self.budget.wall_secs.get() <= MAX_WORK_WALL_SECS
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct State {
     version: u8,
     pub revision: u64,
@@ -432,6 +483,10 @@ pub(super) struct State {
     pub preferences: super::preferences::Preferences,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applied: Option<Applied>,
+    /// Open approvals for a second opinion. An entry without effect may stay
+    /// until the next change, see [`State::reviewing`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reviewers: Vec<ReviewerGrant>,
 }
 
 impl State {
@@ -442,6 +497,7 @@ impl State {
             assignment: None,
             preferences: Default::default(),
             applied: None,
+            reviewers: Vec::new(),
         }
     }
 
@@ -454,10 +510,24 @@ impl State {
 
     /// The same state one revision later. The new revision uses up the
     /// confirmation of a command which changes nothing else here.
-    pub fn advanced(&self) -> Result<Self> {
+    pub fn revised(&self) -> Result<Self> {
         let mut next = self.clone();
         next.revision = self.next_revision()?.get();
         Ok(next)
+    }
+
+    /// The approval of this occurrence, while the assignment still has the
+    /// exact grant it was given under. A new grant, a withdrawal and the end of
+    /// the assignment therefore end it. Its own end is checked by
+    /// [`ReviewerGrant::live`].
+    pub fn reviewing(&self, occurrence: NonZeroU64) -> Option<&ReviewerGrant> {
+        let assignment = self.assignment.as_ref()?;
+        let grant = assignment.grant.as_ref()?;
+        self.reviewers.iter().find(|entry| {
+            entry.occurrence == occurrence
+                && entry.under == grant.revision
+                && entry.instance != assignment.principal.assistant.key.instance_id
+        })
     }
 
     pub fn current(&self, principal: &Principal) -> Result<&Assignment> {
@@ -481,6 +551,16 @@ impl State {
                 .applied
                 .as_ref()
                 .is_some_and(|row| row.revision > self.revision)
+            // An entry which names the assistant itself is only ineffective. A
+            // former reviewer can still become the assigned assistant.
+            || self.reviewers.len() > MAX_REVIEWERS
+            || self.reviewers.iter().enumerate().any(|(index, entry)| {
+                !entry.valid()
+                    || entry.under.get() > self.revision
+                    || self.reviewers[..index]
+                        .iter()
+                        .any(|other| other.occurrence == entry.occurrence)
+            })
         {
             return Err(storage());
         }
@@ -594,6 +674,15 @@ impl<'a> Locked<'a> {
             return Ok(Some(old.principal.clone()));
         }
         roster::conflict(self.remote, new, &self.name, at)
+    }
+
+    /// Whether other readers find this assignment by its owner. One from
+    /// before the roster is listed again once the owner renews it.
+    pub fn listed(&self) -> Result<bool> {
+        let scope = &self.principal.assistant.key.scope;
+        Ok(roster::states(self.remote, scope)?
+            .iter()
+            .any(|(name, _)| *name == self.name))
     }
 
     pub fn store(&self, next: &State) -> Result<()> {
@@ -776,4 +865,182 @@ pub(super) fn read(directory: &File, name: &str) -> Result<State> {
     };
     state.validate(name)?;
     Ok(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::*;
+
+    type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+    fn entry(occurrence: u64, under: NonZeroU64, expires_unix: i64) -> TestResult<ReviewerGrant> {
+        Ok(ReviewerGrant {
+            incident: ContentDigest::of(b"incident"),
+            revision: 1,
+            bound: FactRevisions::FIRST,
+            instance: AssistantInstanceId::parse("assistant-b")?,
+            fields: vec![ReviewField::Findings, ReviewField::Impact],
+            evidence: ContentDigest::of(b"evidence"),
+            budget: ReviewBudget {
+                max_tokens: fixture::revision(16_000)?,
+                wall_secs: NonZeroU32::MIN,
+            },
+            expires_unix,
+            occurrence: fixture::revision(occurrence)?,
+            under,
+        })
+    }
+
+    /// A granted assignment with one open approval.
+    fn reviewed(principal: &Principal, end: i64) -> TestResult<State> {
+        let state = fixture::assigned(principal, None, end)?;
+        let mut state = state.granted(principal, &[Duty::Orient], end, now())?;
+        let under = state.current(principal)?.grant.as_ref().ok_or("grant")?;
+        let entry = entry(1, under.revision, end)?;
+        state.reviewers.push(entry);
+        Ok(state)
+    }
+
+    #[test]
+    fn a_state_without_reviewers_keeps_its_bytes() -> TestResult {
+        let principal = fixture::principal("assistant-a", "exec")?;
+        let mut state = fixture::assigned(&principal, None, now() + 600)?;
+        let old = serde_json::to_string(&state)?;
+        assert!(!old.contains("reviewers"));
+        let read: State = serde_json::from_str(&old)?;
+        assert!(read == state);
+        assert_eq!(serde_json::to_string(&read)?, old);
+
+        state.reviewers = vec![entry(1, NonZeroU64::MIN, now() + 60)?];
+        let stored = serde_json::to_string(&state)?;
+        assert!(serde_json::from_str::<State>(&stored)? == state);
+        Ok(())
+    }
+
+    #[test]
+    fn every_change_of_the_grant_ends_an_open_approval() -> TestResult {
+        let principal = fixture::principal("assistant-a", "exec")?;
+        let at = now();
+        let end = at + 600;
+        let state = reviewed(&principal, end)?;
+        let one = NonZeroU64::MIN;
+        state.validate(&principal.slot()?)?;
+        let open = state.reviewing(one).ok_or("open")?;
+        assert!(open.live(end - 1) && !open.live(end));
+        assert!(state.reviewing(fixture::revision(2)?).is_none());
+        // A command which changes no right keeps it.
+        assert!(state.revised()?.reviewing(one).is_some());
+
+        for ended in [
+            state.revoked(&principal)?,
+            state.granted(&principal, &[Duty::Orient], end, at)?,
+            state.unassigned(&principal)?,
+            state.assigned(&principal, fixture::source()?, None, end)?,
+        ] {
+            assert!(ended.reviewing(one).is_none());
+            ended.validate(&principal.slot()?)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_approval_is_bounded_and_unique() -> TestResult {
+        let principal = fixture::principal("assistant-a", "exec")?;
+        let slot = principal.slot()?;
+        let state = reviewed(&principal, now() + 600)?;
+        let changes: [fn(&mut ReviewerGrant); 8] = [
+            |entry| entry.revision = 0,
+            |entry| entry.fields.clear(),
+            |entry| entry.fields = vec![ReviewField::Impact; 2],
+            |entry| entry.expires_unix = 0,
+            |entry| entry.expires_unix = unlimited(),
+            |entry| entry.budget.max_tokens = NonZeroU64::MAX,
+            |entry| entry.budget.wall_secs = NonZeroU32::MAX,
+            |entry| entry.under = NonZeroU64::MAX,
+        ];
+        for (index, change) in changes.into_iter().enumerate() {
+            let mut changed = state.clone();
+            change(&mut changed.reviewers[0]);
+            assert!(changed.validate(&slot).is_err(), "{index}");
+            // Also without an assignment.
+            changed.assignment = None;
+            assert!(changed.validate(&slot).is_err(), "{index}");
+        }
+        let mut many = state;
+        for occurrence in 2..=MAX_REVIEWERS as u64 {
+            let mut next = many.reviewers[0].clone();
+            next.occurrence = fixture::revision(occurrence)?;
+            many.reviewers.push(next);
+        }
+        many.validate(&slot)?;
+        let mut again = many.clone();
+        again.reviewers[1].occurrence = NonZeroU64::MIN;
+        assert!(again.validate(&slot).is_err());
+        let mut next = many.reviewers[0].clone();
+        next.occurrence = fixture::revision(MAX_REVIEWERS as u64 + 1)?;
+        many.reviewers.push(next);
+        assert!(many.validate(&slot).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_reviewer_holds_no_assignment_and_can_still_get_one() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700))?;
+        let directory = open_private(temp.path())?;
+        let primary = fixture::principal("assistant-a", "exec")?;
+        let reviewer = fixture::principal("assistant-b", "exec")?;
+        let at = now();
+        let end = at + 600;
+        let slot = primary.slot()?;
+        let scope = &primary.assistant.key.scope;
+        fixture::put(&directory, &primary, None, end)?;
+
+        let locked = |current: State| {
+            Locked::at(
+                &directory,
+                primary.clone(),
+                current,
+                slot.clone(),
+                "exec".into(),
+            )
+        };
+        let current = read(&directory, &slot)?;
+        let granted = current.granted(&primary, &[Duty::Orient], end, at)?;
+        locked(current).store(&granted)?;
+        let mut open = granted.revised()?;
+        let under = granted.current(&primary)?.grant.as_ref().ok_or("grant")?;
+        open.reviewers = vec![entry(1, under.revision, end)?];
+        let writer = locked(granted);
+        assert!(writer.listed()?);
+        writer.store(&open)?;
+
+        let (name, found) = covering(&directory, scope, "exec", at)?.ok_or("covering")?;
+        assert!(name == slot && found == open);
+        let assignment = found.assignment.as_ref().ok_or("assignment")?;
+        assert!(assignment.serves(&primary.assistant));
+        assert!(!assignment.serves(&reviewer.assistant));
+        let finding = DodFinding {
+            rule: "exec",
+            sensor: None,
+        };
+        assert!(
+            assignment
+                .authorize_duty(&reviewer, None, &finding, at)
+                .is_err()
+        );
+        assert!(found.current(&reviewer).is_err());
+
+        // A single rule can move to the former reviewer. The entry then names
+        // the assistant itself and has no effect.
+        let mut moved = open.assigned(&reviewer, fixture::source()?, None, end)?;
+        moved = moved.granted(&reviewer, &[], end, at)?;
+        let under = moved.current(&reviewer)?.grant.as_ref().ok_or("grant")?;
+        moved.reviewers[0].under = under.revision;
+        assert!(moved.reviewing(NonZeroU64::MIN).is_none());
+        moved.validate(&slot)?;
+        Ok(())
+    }
 }

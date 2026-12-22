@@ -14,8 +14,8 @@ use harw_onion::OnionPublication;
 use harw_protocol::{
     PortError, PortFuture,
     endpoint::{
-        DiagnosticDomain, DiagnosticOperation, DiagnosticResult, DiagnosticRights,
-        DiagnosticViewer, EndpointDelivery, EndpointDescriptor, EndpointDescriptorV2,
+        DiagnosticDomain, DiagnosticOperation, DiagnosticRequester, DiagnosticResult,
+        DiagnosticRights, DiagnosticViewer, EndpointDelivery, EndpointDescriptor, EndpointDescriptorV2,
         EndpointFeature, EndpointKind, EndpointPresence, EndpointRef, EndpointRequest,
         EndpointResponse, GrantTerms, INVITATION_SECS, MAX_ENDPOINTS, StandingEnd, context,
     },
@@ -280,6 +280,9 @@ pub(super) struct Binding {
     tracked: AtomicBool,
     /// This visit can read Ui rows and correlated captures.
     extended: AtomicBool,
+    /// The assistant for which this visit reads, until it ends. The
+    /// authenticated owner device declares it, and it grants nothing.
+    requester: OnceLock<DiagnosticRequester>,
     published: tokio::sync::Mutex<Option<Published>>,
 }
 
@@ -856,6 +859,25 @@ fn readable(domain: DiagnosticDomain, extended: bool) -> bool {
     domain != DiagnosticDomain::Ui || extended
 }
 
+/// The role of an assistant only takes requests away from a visit. Every
+/// check of the member, grant, lease and route follows unchanged.
+fn admits(role: &OnceLock<DiagnosticRequester>, request: &EndpointRequest) -> bool {
+    role.get().is_none() || request.fits_requester()
+}
+
+/// Narrow a visit which has shared nothing itself. The same role again
+/// changes nothing, and another one is refused.
+fn act_for(
+    role: &OnceLock<DiagnosticRequester>,
+    requester: DiagnosticRequester,
+    shares: bool,
+) -> Result<(), PortError> {
+    if shares || role.get_or_init(|| requester.clone()) != &requester {
+        return Err(PortError::NotFound);
+    }
+    Ok(())
+}
+
 impl Binding {
     fn readable(&self, domain: DiagnosticDomain) -> bool {
         readable(domain, self.extended.load(Ordering::Acquire))
@@ -890,6 +912,7 @@ impl Binding {
             relay,
             tracked: AtomicBool::new(false),
             extended: AtomicBool::new(false),
+            requester: OnceLock::new(),
             published: tokio::sync::Mutex::new(None),
         })
     }
@@ -1131,6 +1154,9 @@ impl Binding {
             return Err(PortError::NotFound);
         }
         let member = self.carrier.member()?;
+        if !admits(&self.requester, &request) {
+            return Err(PortError::NotFound);
+        }
         let mut proof = DeliveryProof::default();
         let now = Instant::now();
         let value = match request {
@@ -1253,6 +1279,11 @@ impl Binding {
             EndpointRequest::Extend => {
                 self.extended.store(true, Ordering::Release);
                 EndpointResponse::Extended
+            }
+            EndpointRequest::ActFor { requester } => {
+                let published = self.published.try_lock().map_err(|_| PortError::NotFound)?;
+                act_for(&self.requester, requester, published.is_some())?;
+                EndpointResponse::ActingFor
             }
             EndpointRequest::StandingPeers => self.standing_peers(&member, &mut proof)?,
             EndpointRequest::OfferStanding {
@@ -1497,9 +1528,12 @@ impl Binding {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harw_protocol::endpoint::{
-        BUNDLE_FORMAT, BundleManifest, CapturePurpose, CaptureState, CorrelationId,
-        DiagnosticBundle, DiagnosticDestination, MAX_EVENT_V2_BYTES,
+    use harw_protocol::{
+        endpoint::{
+            BUNDLE_FORMAT, BundleManifest, CapturePurpose, CaptureState, CorrelationId,
+            DiagnosticBundle, DiagnosticDestination, MAX_EVENT_V2_BYTES,
+        },
+        uia::AssistantInstanceId,
     };
     use harw_types::{DeviceId, TenantId};
 
@@ -1843,6 +1877,73 @@ mod tests {
             assert_eq!(readable(domain, false), older);
             assert!(readable(domain, true));
         }
+    }
+
+    #[test]
+    fn the_role_of_an_assistant_only_narrows_its_visit() -> Result<(), Box<dyn std::error::Error>> {
+        let requester = |instance: &str, grant_revision| {
+            Ok::<_, Box<dyn std::error::Error>>(DiagnosticRequester {
+                instance: AssistantInstanceId::parse(instance)?,
+                grant_revision,
+            })
+        };
+        let target = EndpointRef {
+            node: NodeId::try_from_str("phone")?,
+            runtime_epoch: 1,
+            grant_revision: 2,
+            route_epoch: 3,
+        };
+        let query = |operation| EndpointRequest::Query {
+            target: target.clone(),
+            operation,
+        };
+        let reads = [
+            EndpointRequest::Discover,
+            EndpointRequest::DiscoverV2,
+            EndpointRequest::StandingGrants,
+            query(DiagnosticOperation::Status),
+            query(DiagnosticOperation::StopCapture { id: 1 }),
+        ];
+        let others = [
+            EndpointRequest::Invite {
+                code: 1_000_000_000_000_000,
+            },
+            EndpointRequest::OfferV2 {
+                code: 1_000_000_000_000_000,
+                viewer: viewer(&member("laptop", 1)?),
+                runtime_epoch: 1,
+                grant_revision: 2,
+                domain: DiagnosticDomain::Stream,
+                terms: GrantTerms::legacy(false),
+                duration_secs: 60,
+            },
+            EndpointRequest::Withdraw {
+                target: target.clone(),
+            },
+            EndpointRequest::WithdrawStanding { id: 1 },
+            query(DiagnosticOperation::BundlePreview {
+                captures: Vec::new(),
+                destination: DiagnosticDestination::File,
+                retention_secs: 30,
+            }),
+        ];
+        let role = OnceLock::new();
+        assert!(reads.iter().chain(&others).all(|row| admits(&role, row)));
+
+        // A visit with a share of its own keeps all its requests.
+        assert!(act_for(&role, requester("helper", 1)?, true).is_err());
+        assert!(role.get().is_none());
+
+        for _ in 0..2 {
+            act_for(&role, requester("helper", 1)?, false)?;
+        }
+        assert!(reads.iter().all(|row| admits(&role, row)));
+        assert!(others.iter().all(|row| !admits(&role, row)));
+        for other in [requester("helper", 2)?, requester("other", 1)?] {
+            assert!(act_for(&role, other, false).is_err());
+        }
+        assert_eq!(role.get(), Some(&requester("helper", 1)?));
+        Ok(())
     }
 
     #[test]

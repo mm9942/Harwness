@@ -887,6 +887,30 @@
     "hi": "बजट और लीज़ दिखाएँ",
     "de": "Budget und Lease anzeigen"
   },
+  "commands.subcommand.agent.grants": {
+    "en": "Show temporary rights and open requests",
+    "es": "Mostrar permisos temporales y solicitudes abiertas",
+    "fr": "Afficher les droits temporaires et les demandes ouvertes",
+    "pt": "Mostrar permissões temporárias e pedidos abertos",
+    "ja": "一時的な権限と未処理の依頼を表示",
+    "zh-CN": "显示临时权限和待处理的请求",
+    "ko": "임시 권한과 열린 요청 표시",
+    "vi": "Hiển thị quyền tạm thời và yêu cầu đang mở",
+    "hi": "अस्थायी अधिकार और खुले अनुरोध दिखाएँ",
+    "de": "Befristete Rechte und offene Bitten anzeigen"
+  },
+  "commands.subcommand.agent.revoke": {
+    "en": "Take back a temporary right or refuse a request",
+    "es": "Retirar un permiso temporal o rechazar una solicitud",
+    "fr": "Retirer un droit temporaire ou refuser une demande",
+    "pt": "Retirar uma permissão temporária ou recusar um pedido",
+    "ja": "一時的な権限を取り消す、または依頼を拒否",
+    "zh-CN": "收回临时权限或拒绝请求",
+    "ko": "임시 권한을 회수하거나 요청 거절",
+    "vi": "Thu hồi quyền tạm thời hoặc từ chối yêu cầu",
+    "hi": "अस्थायी अधिकार वापस लें या अनुरोध अस्वीकार करें",
+    "de": "Befristetes Recht zurücknehmen oder Bitte ablehnen"
+  },
   "commands.subcommand.agent.stream": {
     "en": "Stream child agents live in history (session)",
     "es": "Transmitir agentes hijos en vivo en el historial (sesión)",

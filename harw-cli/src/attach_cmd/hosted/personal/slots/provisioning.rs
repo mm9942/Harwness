@@ -29,9 +29,8 @@ use harwness_sdk::{
     AssistantProvisioningChange as Change, AssistantProvisioningPreview as Preview,
     AssistantProvisioningReply as Reply, AssistantProvisioningResult as Outcome,
     AssistantProvisioningStorage as Storage, AssistantProvisioningSubject as Subject,
-    AssistantRetirementArea as Area,
-    AssistantRetirementInventory as Inventory, RemoteCallErrorKind, RemoteConnectErrorKind,
-    RemoteConnectStage, RolloverFailure, SdkError,
+    AssistantRetirementArea as Area, AssistantRetirementInventory as Inventory,
+    RemoteCallErrorKind, RemoteConnectErrorKind, RemoteConnectStage, RolloverFailure, SdkError,
 };
 use serde_json::json;
 
@@ -646,9 +645,10 @@ fn update_row(
     name: Option<&str>,
     right: NonZeroU64,
 ) -> Option<OptionRow> {
-    let target = definitions.iter().map(|row| &row.definition).find(|row| {
-        row.id == subject.definition.id && row.digest != subject.definition.digest
-    })?;
+    let target = definitions
+        .iter()
+        .map(|row| &row.definition)
+        .find(|row| row.id == subject.definition.id && row.digest != subject.definition.digest)?;
     Some(offer(
         tr_args_for(
             language,
@@ -1320,9 +1320,8 @@ mod tests {
             (Outcome::Conflict {}, false, false),
         ] {
             let kind = Some(Kind::Update);
-            let (_, options) =
-                outcome_page(LANGUAGE, &result, "request-1", kind, NonZeroU64::MIN)
-                    .ok_or("outcome")?;
+            let (_, options) = outcome_page(LANGUAGE, &result, "request-1", kind, NonZeroU64::MIN)
+                .ok_or("outcome")?;
             let offers =
                 |wanted: fn(&Action) -> bool| options.iter().filter_map(action).any(wanted);
             assert_eq!(
@@ -1385,7 +1384,10 @@ mod tests {
     #[test]
     fn a_new_assistant_can_take_another_name_and_appears_later() -> TestResult {
         let (rows, options) = definition_rows(LANGUAGE, &definitions("ab")?, NonZeroU64::MIN);
-        assert!(rows.iter().any(|row| row.contains("next start of the gateway")));
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("next start of the gateway"))
+        );
         assert_eq!(options.len(), 4);
         assert!(matches!(action(&options[2]), Some(Action::Create { .. })));
         assert!(matches!(
@@ -1475,7 +1477,11 @@ mod tests {
         assert!(needs_new_right(&Outcome::Protected {}, Some(Kind::Update)));
         for other in [None, Some(Kind::Create), Some(Kind::Retire)] {
             assert!(!needs_new_right(&Outcome::Protected {}, other));
-            assert!(page(other).ok_or("outcome")?.contains("Nothing was changed"));
+            assert!(
+                page(other)
+                    .ok_or("outcome")?
+                    .contains("Nothing was changed")
+            );
         }
         Ok(())
     }

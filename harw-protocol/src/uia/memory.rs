@@ -204,7 +204,8 @@ pub enum AssistantConversationClass {
 #[serde(deny_unknown_fields)]
 pub struct AssistantMemoryNarrowing {
     pub read: Vec<String>,
-    /// None allows no writing.
+    /// None gives the conversation no target. The owner's own edits still
+    /// follow the device's selection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write: Option<String>,
 }
@@ -681,7 +682,8 @@ pub enum AssistantMemoryRetention {
 }
 
 /// Everything about the memory of one conversation in a single visit. Hidden
-/// spaces are neither named nor counted, only the reply is partial.
+/// spaces are neither named nor counted, only the reply is partial. Spaces
+/// shared between assistants are not part of it and no pin limits them.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AssistantMemoryProfileView {
@@ -1753,8 +1755,9 @@ mod tests {
             assert_eq!(valid(&|view| view.preset = preset), cloud);
             assert_eq!(valid(&|view| view.allowed_presets = vec![preset]), cloud);
         }
-        assert!(!valid(&|view| view.allowed_presets =
-            vec![AssistantMemoryPreset::CloudPersonal; 2]));
+        assert!(!valid(
+            &|view| view.allowed_presets = vec![AssistantMemoryPreset::CloudPersonal; 2]
+        ));
         assert!(!valid(&|view| view.read.push("hidden".into())));
         assert!(!valid(&|view| view.write = Some("hidden".into())));
         assert!(!valid(&|view| view.selection_revision = 0));
@@ -1788,7 +1791,10 @@ mod tests {
         assert!(changed(4).validate(&pin(None), now).is_err());
         assert!(conflict.validate(&pin(None), now).is_ok());
         assert!(view.validate(&pin(None), now).is_err());
-        assert!(view.validate(&AssistantMemoryAction::Overview, now).is_err());
+        assert!(
+            view.validate(&AssistantMemoryAction::Overview, now)
+                .is_err()
+        );
         assert!(changed(3).validate(&INSPECT, now).is_err());
         assert!(conflict.validate(&INSPECT, now).is_err());
     }

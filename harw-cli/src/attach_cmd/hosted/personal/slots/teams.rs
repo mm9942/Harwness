@@ -1348,6 +1348,29 @@ impl Context<'_> {
                 )
                 .into(),
             ],
+            Change::AllowRequests {
+                id,
+                group,
+                to,
+                max_requests,
+                max_tokens,
+                ..
+            } => vec![self.with(
+                "uia_teams.do_allow_requests",
+                "Allow requests {id} to {member} in team {group}: at most {count}, tokens each {tokens}",
+                &[
+                    ("id", id),
+                    ("member", &self.assistant(to)),
+                    ("group", group),
+                    ("count", &max_requests.to_string()),
+                    ("tokens", &max_tokens.to_string()),
+                ],
+            )],
+            Change::WithdrawRequests { id, expected } => vec![self.with(
+                "uia_teams.do_withdraw_requests",
+                "Withdraw the permission for requests {id}, revision {revision}",
+                &[("id", id), ("revision", &expected.to_string())],
+            )],
         }
     }
 
@@ -1452,6 +1475,7 @@ impl Context<'_> {
                 rows
             }
             Outcome::TaskAssigned { rows, replay } => self.assigned(rows, saved(replay)),
+            Outcome::RequestsSaved { replay, .. } => vec![saved(replay)],
             Outcome::StepsProposed { proposals, .. } => vec![self.with(
                 "uia_teams.steps_proposed",
                 "Open suggestions for this plan revision: {count}",
@@ -1496,6 +1520,7 @@ impl Context<'_> {
             | Outcome::Comparison { .. }
             | Outcome::Proposals { .. }
             | Outcome::Evidence { .. }
+            | Outcome::Requests { .. }
             | Outcome::Review { .. } => return None,
         })
     }
@@ -2595,7 +2620,10 @@ mod tests {
         assert!(text.contains(&"Times fit · disagreement".to_owned()));
         assert!(text.contains(&"Costs fit · unresolved".to_owned()));
         assert!(text.iter().any(|row| row == "  two: without a result"));
-        assert!(text.iter().any(|row| row.contains("tokens 0, seconds unknown")));
+        assert!(
+            text.iter()
+                .any(|row| row.contains("tokens 0, seconds unknown"))
+        );
         assert!(text.iter().any(|row| row.contains("compare critique")));
         assert_eq!(drafts(&options), 0);
 

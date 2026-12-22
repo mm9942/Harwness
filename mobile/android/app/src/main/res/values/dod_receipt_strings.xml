@@ -1,4 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="dod_receipt_unavailable">The original receipt could not be checked. The answer remains unconfirmed and will not be sent again.</string>
+    <string name="dod_receipt_unavailable">It could not be checked what happened to your answer. It is still unconfirmed and will not be sent again.</string>
 </resources>

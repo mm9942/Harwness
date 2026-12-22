@@ -57,9 +57,12 @@ pub use devices::{
 pub use learning_control::{
     MobileLearnedField, MobileLearnedPreference, MobileLearningActivityReason,
     MobileLearningActivityRow, MobileLearningActivityState, MobileLearningChange,
-    MobileLearningCommand, MobileLearningEvidence, MobileLearningFieldRow, MobileLearningMode,
-    MobileLearningPage, MobileLearningPolicy, MobileLearningRefusal, MobileLearningResult,
-    MobileLearningReview, MobileLearningRow, MobileLearningSource, MobileSensitivity,
+    MobileLearningCommand, MobileLearningConfidence, MobileLearningCopy, MobileLearningCopyState,
+    MobileLearningDestination, MobileLearningEvidence, MobileLearningFieldRow, MobileLearningMode,
+    MobileLearningNote, MobileLearningNoteAssertion, MobileLearningNoteSource,
+    MobileLearningNoteState, MobileLearningPage, MobileLearningPolicy, MobileLearningReader,
+    MobileLearningRefusal, MobileLearningResult, MobileLearningReview, MobileLearningRow,
+    MobileLearningSource, MobileSensitivity,
 };
 #[cfg(feature = "onion")]
 pub(super) use live::make_room;
@@ -80,11 +83,18 @@ pub use persona_editor::{
     MobilePersonaResult, MobilePersonaReview, MobilePersonaRevision, MobilePersonaRow,
     MobilePersonaSource, MobilePersonaUnmapped, MobilePersonaValue,
 };
+pub use policy::{
+    MobilePolicyBudget, MobilePolicyCommand, MobilePolicyDeletion, MobilePolicyDifference,
+    MobilePolicyMode, MobilePolicyPage, MobilePolicyResearch, MobilePolicyResource,
+    MobilePolicyResult, MobilePolicyReview, MobilePolicySettings, MobilePolicySource,
+    MobilePolicyState, MobilePolicyStepUp, MobilePolicyUsage,
+};
 pub use provisioning::{
     MobileOpenWork, MobileOpenWorkState, MobileProvisioningAssistant, MobileProvisioningCommand,
-    MobileProvisioningDefinition, MobileProvisioningPage, MobileProvisioningRefusal,
-    MobileProvisioningResult, MobileProvisioningReview, MobileRetirementArea,
-    MobileRetirementCount, MobileRetirementInventory,
+    MobileProvisioningDefinition, MobileProvisioningPage, MobileProvisioningPolicyDifference,
+    MobileProvisioningRefusal, MobileProvisioningResult, MobileProvisioningReview,
+    MobileProvisioningUpdate, MobileRetirementArea, MobileRetirementCount,
+    MobileRetirementInventory,
 };
 pub use result_decision::{
     MobileResultDecisionCheck, MobileResultDecisionCommand, MobileResultDecisionContent,

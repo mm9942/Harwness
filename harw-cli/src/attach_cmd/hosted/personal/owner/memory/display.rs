@@ -113,8 +113,8 @@ impl Chat {
                 )
                 .into(),
             ),
-            // The shared view has its own report.
-            Outcome::Shared { .. } => return Err(CHANGED.into()),
+            // Neither of them answers a request of this report.
+            Outcome::Shared { .. } | Outcome::Profile { .. } => return Err(CHANGED.into()),
         }
         report.json["data"]["targets"] = json!(menu.targets);
         if !matches!(&reply.result, Outcome::Overview { .. }) {

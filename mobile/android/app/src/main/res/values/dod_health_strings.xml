@@ -17,8 +17,7 @@
     <string name="dod_health_severity_rest">Medium %1$s · Low %2$s · Info %3$s</string>
     <string name="dod_health_severity_other">Other severity · %1$s</string>
     <string name="dod_health_retained_severity_unknown">Severity breakdown for retained findings unavailable.</string>
-    <string name="dod_health_open_incidents">Open grouped incidents in triage · %1$s</string>
-    <string name="dod_health_open_incidents_unknown">Open incident count unavailable.</string>
+    <string name="dod_health_open_incidents">Open incidents being assessed · %1$s</string>
     <string name="dod_health_journal_unavailable">Incident history unavailable.</string>
     <string name="dod_health_journal_incidents">Distinct incident IDs on this journal page · %1$d</string>
     <string name="dod_health_journal_gap">The journal changed. This page was reset.</string>

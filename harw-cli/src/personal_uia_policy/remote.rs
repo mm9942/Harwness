@@ -332,10 +332,6 @@ impl Desk<'_> {
         change: &Change,
     ) -> Option<(PersonalUiaPolicy, bool)> {
         let next = change::successor(old, change)?;
-        // Nothing deletes memories by age yet, so no setting may promise it.
-        if next.settings.retention.memory_days != old.settings.retention.memory_days {
-            return None;
-        }
         let relaxes = change::relaxes(old, &next);
         let needed = if relaxes {
             Access::Manage
@@ -508,10 +504,7 @@ pub(super) fn view(
     AssistantPolicyView {
         status,
         paused,
-        work_paused: catalog
-            .work_intake(record)
-            .ok()
-            .map(|intake| intake.paused),
+        work_paused: catalog.work_intake(record).ok().map(|intake| intake.paused),
         background: settings
             .as_ref()
             .map_or(AssistantBackgroundMode::Off, |settings| settings.background),
@@ -579,9 +572,8 @@ impl Witness {
             expires_at: self.grant_expires_at,
         };
         visit.current()?;
-        let shares =
-            storage::read::<Shares>(&self.source.directory, &self.record.instance)?
-                .ok_or(HostError::Revoked)?;
+        let shares = storage::read::<Shares>(&self.source.directory, &self.record.instance)?
+            .ok_or(HostError::Revoked)?;
         visit.share(&shares, Some(self.sharing))?;
         Ok(read_state(&self.catalog, &self.record) == self.state
             && fresh(self.started, self.checked, self.until))
@@ -764,10 +756,7 @@ mod tests {
         let review = fixture.ask(preview(0, &change), now)?;
         let applied = apply(0, &change, &review)?;
         let late = now.checked_add(SignedDuration::from_secs(CONFIRM_SECS))?;
-        assert!(matches!(
-            fixture.ask(applied, late)?,
-            Outcome::Protected
-        ));
+        assert!(matches!(fixture.ask(applied, late)?, Outcome::Protected));
         let other = fixture.mode(AssistantBackgroundMode::Off)?;
         assert!(matches!(
             fixture.ask(apply(0, &other, &review)?, now)?,
@@ -887,14 +876,14 @@ mod tests {
     }
 
     #[test]
-    fn no_device_can_promise_to_delete_memories() -> TestResult {
+    fn a_managing_device_can_limit_the_age_of_memories() -> TestResult {
         let fixture = fixture(Access::Manage)?;
         let mut settings = fixture.catalog.policy(&fixture.record)?.settings;
         settings.retention.memory_days = Some(30);
         let change = Change::Replace {
             settings: Box::new(settings),
         };
-        assert!(matches!(
+        assert!(!matches!(
             fixture.ask(preview(0, &change), Timestamp::now())?,
             Outcome::Protected
         ));

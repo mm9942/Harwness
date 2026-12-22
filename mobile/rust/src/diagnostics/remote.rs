@@ -4,18 +4,21 @@
 //! A window for the display keeps the chat and turn of its events in memory.
 //! Only a correlated capture gets an alias of them, computed on the answer. The
 //! ids themselves never leave.
+//! A person can ask for one frozen bundle of these events. It lives only in
+//! memory, until its deadline or the end of the grant.
 use std::{
     collections::{BTreeSet, VecDeque},
     time::Duration,
 };
 
 use harw_protocol::endpoint::{
-    CaptureBudget, CapturePurpose, CaptureState, CorrelatedPage, CorrelationId, DiagnosticDomain,
+    BUNDLE_FORMAT, BundleCapture, BundleManifest, CaptureBudget, CapturePurpose, CaptureState,
+    CorrelatedPage, CorrelationId, DiagnosticBundle, DiagnosticDestination, DiagnosticDomain,
     DiagnosticEvent as Event, DiagnosticEventV2 as EventV2, DiagnosticOperation as Op,
     DiagnosticResult as Reply, DiagnosticStage as Stage, EndpointDescriptor, EndpointKind,
-    GrantTerms, LastProgress, MAX_LEASE_SECS, MAX_PAGE_EVENTS, Observed,
+    GrantTerms, LastProgress, MAX_BUNDLE_CAPTURES, MAX_LEASE_SECS, MAX_PAGE_EVENTS, Observed,
 };
-use harw_types::{SessionId, TurnId};
+use harw_types::{ContentDigest, SessionId, TurnId};
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -158,6 +161,9 @@ struct Lease {
     left: CaptureBudget,
     /// Only for a correlated capture: the last event before it started.
     correlated: Option<u64>,
+    /// Events recorded under this capture are `from < sequence <= until`.
+    from: u64,
+    until: u64,
 }
 
 impl Lease {
@@ -172,6 +178,8 @@ impl Lease {
             limits: CaptureBudget::default(),
             left: CaptureBudget::default(),
             correlated: None,
+            from: 0,
+            until: 0,
         }
     }
 
@@ -242,6 +250,22 @@ fn begin(rows: &mut Vec<Lease>, now: Duration, keys: usize, lease: Lease) -> Res
     Ok(())
 }
 
+/// The one bundle under review. It is no capture and records nothing.
+struct Frozen {
+    digest: ContentDigest,
+    bundle: Box<DiagnosticBundle>,
+    until: Duration,
+}
+
+impl Frozen {
+    fn reply(&self) -> Reply {
+        Reply::Bundle {
+            digest: self.digest,
+            bundle: self.bundle.clone(),
+        }
+    }
+}
+
 pub(super) struct Window {
     source: EndpointDescriptor,
     terms: GrantTerms,
@@ -267,6 +291,9 @@ pub(super) struct Window {
     shown: Option<SessionId>,
     last_ui: Latest,
     last_stream: Latest,
+    frozen: Option<Frozen>,
+    /// The wall clock at the current query, if it is readable.
+    wall_ms: Option<u64>,
 }
 
 impl Window {
@@ -296,6 +323,8 @@ impl Window {
             shown: None,
             last_ui: None,
             last_stream: None,
+            frozen: None,
+            wall_ms: None,
         }
     }
 
@@ -310,6 +339,7 @@ impl Window {
     /// Extend the lease under a standing grant by one served poll. The limits
     /// of a grant then hold for each lease length instead of forever.
     fn renew(&mut self, now: Duration) -> bool {
+        self.purge(now);
         if !self.standing || !self.live(now) {
             return false;
         }
@@ -328,6 +358,18 @@ impl Window {
 
     fn live(&self, now: Duration) -> bool {
         now < self.deadline && !self.stop.is_cancelled()
+    }
+
+    /// Drop the frozen bundle at its deadline or with the grant.
+    fn purge(&mut self, now: Duration) {
+        if !self.live(now)
+            || self
+                .frozen
+                .as_ref()
+                .is_some_and(|frozen| now >= frozen.until)
+        {
+            self.frozen = None;
+        }
     }
 
     pub(super) fn tracing(&self, domain: Domain, now: Duration) -> bool {
@@ -373,6 +415,8 @@ impl Window {
         }
         for lease in &mut self.captures {
             if lease.remaining(now) > 0 {
+                // Also the event which exhausts this capture belongs to it.
+                lease.until = recorded.event.sequence;
                 match lease.correlated.and(CorrelationId::new(lease.id)) {
                     Some(id) => lease.left.charge(&longer(id)),
                     None => lease.left.charge(&recorded.event),
@@ -476,6 +520,7 @@ impl Window {
         self.events.clear();
         self.last_ui = None;
         self.last_stream = None;
+        self.frozen = None;
     }
 
     /// The first retained event, or the next one if none is retained.
@@ -593,6 +638,8 @@ impl Window {
         if lease.exceeds(&self.budget) || lease.exceeds(&lease.left) {
             lease.end(now, CaptureState::Exhausted);
         }
+        lease.from = self.sequence;
+        lease.until = self.sequence;
         let keys = self.keys();
         if let Err(failure) = begin(&mut self.captures, now, keys, lease) {
             return failure;
@@ -614,7 +661,72 @@ impl Window {
         }
     }
 
+    /// Without ids, everything readable now and the latest captures. An
+    /// unknown id freezes nothing.
+    fn freeze(
+        &self,
+        now: Duration,
+        ids: &[u64],
+        destination: DiagnosticDestination,
+        retention_secs: u16,
+    ) -> Option<Frozen> {
+        if retention_secs > remaining(self.deadline, now) {
+            return None;
+        }
+        let leases: Vec<&Lease> = if ids.is_empty() {
+            let older = self.captures.len().saturating_sub(MAX_BUNDLE_CAPTURES);
+            self.captures.iter().skip(older).collect()
+        } else {
+            ids.iter()
+                .map(|id| self.captures.iter().find(|lease| lease.id == *id))
+                .collect::<Option<_>>()?
+        };
+        let events = self
+            .events
+            .iter()
+            .map(|recorded| recorded.event)
+            .filter(|event| {
+                ids.is_empty()
+                    || leases
+                        .iter()
+                        .any(|lease| event.sequence > lease.from && event.sequence <= lease.until)
+            })
+            .collect();
+        let manifest = BundleManifest {
+            format: BUNDLE_FORMAT,
+            kind: EndpointKind::Android,
+            domain: self.source.domain,
+            runtime_epoch: self.source.target.runtime_epoch,
+            grant_revision: self.source.target.grant_revision,
+            created_at: self.wall_ms.filter(|at| *at != 0),
+            elapsed_ms: milliseconds(now.saturating_sub(self.origin)),
+            destination,
+            retention_secs,
+            captures: leases
+                .iter()
+                .map(|lease| BundleCapture {
+                    purpose: lease.purpose,
+                    state: lease.state(now),
+                    after: lease.from,
+                    until: lease.until,
+                    complete: false,
+                })
+                .collect(),
+            dropped: self.dropped,
+            omitted: 0,
+            gap: false,
+        };
+        // A phone never observes a session of the server.
+        let bundle = DiagnosticBundle::fit(manifest, None, events)?;
+        Some(Frozen {
+            digest: bundle.digest()?,
+            bundle: Box::new(bundle),
+            until: now.saturating_add(Duration::from_secs(u64::from(retention_secs))),
+        })
+    }
+
     fn query(&mut self, now: Duration, operation: Op) -> Reply {
+        self.purge(now);
         if !self.live(now) || !self.source.allows_under(&self.terms, &operation) {
             return Reply::Unavailable;
         }
@@ -699,6 +811,24 @@ impl Window {
             Op::ReadCorrelated { id, after } => self.correlated(now, id, after),
             Op::StopCapture { id } => self.capture(now, id, true),
             Op::CaptureStatus { id } => self.capture(now, id, false),
+            Op::BundlePreview {
+                captures,
+                destination,
+                retention_secs,
+            } => {
+                // A failed preview leaves no older bundle behind.
+                self.frozen = None;
+                self.frozen = self.freeze(now, &captures, destination, retention_secs);
+                self.frozen
+                    .as_ref()
+                    .map_or(Reply::Unavailable, Frozen::reply)
+            }
+            // Exactly the bundle which was reviewed, as often as it is asked for.
+            Op::BundleExport { digest } => self
+                .frozen
+                .as_ref()
+                .filter(|frozen| frozen.digest == digest)
+                .map_or(Reply::Unavailable, Frozen::reply),
             Op::Inspect { .. } | Op::InspectV2 { .. } | Op::Capabilities => Reply::Unavailable,
         }
     }
@@ -796,8 +926,8 @@ impl DiagnosticLog {
         }
     }
 
-    /// `at_ms` is the wall clock for the access journal and for a compared
-    /// page, if it is readable.
+    /// `at_ms` is the wall clock for the access journal, for a compared page
+    /// and for a bundle, if it is readable.
     pub(crate) fn remote_query(&self, revision: u64, operation: Op, at_ms: Option<u64>) -> Reply {
         let mut state = self.state();
         let now = self.origin.elapsed();
@@ -812,6 +942,7 @@ impl DiagnosticLog {
             return Reply::Unavailable;
         };
         let access = AccessKind::of(&operation).zip(window.viewer.clone());
+        window.wall_ms = at_ms;
         let mut reply = window.query(now, operation);
         if let Reply::Correlated { page } = &mut reply {
             date(page, at_ms);
@@ -825,16 +956,23 @@ impl DiagnosticLog {
     }
 
     /// Remaining seconds, captures, subscriptions and the capture purposes.
+    /// The app asks every second while it shares, so an expired bundle does
+    /// not stay in memory until the next query.
     pub(crate) fn remote_activity(
         &self,
         revision: u64,
     ) -> Option<(u16, u8, u8, Vec<Option<CapturePurpose>>)> {
-        let state = self.state();
+        let mut state = self.state();
         let now = self.origin.elapsed();
-        let window =
-            state.ring.remote.as_ref().filter(|window| {
-                window.source.target.grant_revision == revision && window.live(now)
-            })?;
+        let window = state
+            .ring
+            .remote
+            .as_mut()
+            .filter(|window| window.source.target.grant_revision == revision)?;
+        window.purge(now);
+        if !window.live(now) {
+            return None;
+        }
         let (captures, subscriptions) = window.active(now);
         Some((
             remaining(window.deadline, now),
@@ -1688,6 +1826,271 @@ mod tests {
         assert_eq!(events[0].stage, Stage::UiStalled);
         // The local level is still off.
         assert_eq!(log.snapshot().retained, 0);
+        Ok(())
+    }
+
+    fn exporting(allow_capture: bool) -> Result<Window, Box<dyn std::error::Error>> {
+        let mut window = fixture(allow_capture)?;
+        window.terms.rights.export = true;
+        window.terms.destinations.push(DiagnosticDestination::File);
+        assert!(window.terms.valid());
+        Ok(window)
+    }
+
+    fn preview(captures: &[u64], retention_secs: u16) -> Op {
+        Op::BundlePreview {
+            captures: captures.to_vec(),
+            destination: DiagnosticDestination::File,
+            retention_secs,
+        }
+    }
+
+    /// Checked like the relay and the viewer do.
+    fn bundle(
+        window: &mut Window,
+        now: Duration,
+        operation: Op,
+    ) -> Result<(ContentDigest, DiagnosticBundle), &'static str> {
+        let reply = window.query(now, operation.clone());
+        assert!(reply.valid_for(&operation), "{reply:?}");
+        match reply {
+            Reply::Bundle { digest, bundle } => Ok((digest, *bundle)),
+            _ => Err("no bundle"),
+        }
+    }
+
+    #[test]
+    fn a_bundle_needs_the_export_right() -> Result<(), Box<dyn std::error::Error>> {
+        let mut window = fixture(true)?;
+        let now = Duration::from_secs(1);
+        window.record(now, signal(StreamSignal::Refresh));
+        for operation in [
+            preview(&[], 30),
+            Op::BundleExport {
+                digest: ContentDigest::of(b"bundle"),
+            },
+        ] {
+            assert_eq!(window.query(now, operation), Reply::Unavailable);
+        }
+        assert!(window.frozen.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn an_export_is_the_reviewed_bundle_and_nothing_newer() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut window = exporting(false)?;
+        let now = Duration::from_secs(1);
+        window.record(now, signal(StreamSignal::Refresh));
+        let (digest, reviewed) = bundle(&mut window, now, preview(&[], 30))?;
+        assert_eq!(reviewed.events.len(), 1);
+        assert!(!reviewed.manifest.gap && reviewed.inspection.is_none());
+        let later = Duration::from_secs(2);
+        window.record(later, signal(StreamSignal::Reattach));
+        let export = Op::BundleExport { digest };
+        // It can be read again, for example after a lost answer.
+        for _ in 0..2 {
+            assert_eq!(
+                bundle(&mut window, later, export.clone())?,
+                (digest, reviewed.clone())
+            );
+        }
+        let foreign = Op::BundleExport {
+            digest: ContentDigest::of(b"other"),
+        };
+        assert_eq!(window.query(later, foreign), Reply::Unavailable);
+        let (newer, replaced) = bundle(&mut window, later, preview(&[], 30))?;
+        assert!(newer != digest && replaced.events.len() == 2);
+        assert_eq!(window.query(later, export), Reply::Unavailable);
+        Ok(())
+    }
+
+    #[test]
+    fn a_frozen_bundle_ends_with_its_deadline_a_clear_or_the_grant()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = Duration::from_secs(1);
+        let mut window = exporting(false)?;
+        window.record(now, signal(StreamSignal::Refresh));
+        let (digest, _) = bundle(&mut window, now, preview(&[], 30))?;
+        let export = Op::BundleExport { digest };
+        let end = now + Duration::from_secs(30);
+        bundle(&mut window, end - at(1), export.clone())?;
+        // Without any query, too.
+        window.purge(end);
+        assert!(window.frozen.is_none());
+        assert_eq!(window.query(end, export), Reply::Unavailable);
+
+        bundle(&mut window, end, preview(&[], 30))?;
+        window.clear();
+        assert!(window.frozen.is_none());
+
+        // The whole lease was 600 seconds, but only 10 of them are left.
+        let late = Duration::from_secs(590);
+        bundle(&mut window, late, preview(&[], 10))?;
+        assert_eq!(window.query(late, preview(&[], 11)), Reply::Unavailable);
+        assert!(window.frozen.is_none());
+
+        let (digest, _) = bundle(&mut window, late, preview(&[], 10))?;
+        window.stop.cancel();
+        assert_eq!(
+            window.query(late, Op::BundleExport { digest }),
+            Reply::Unavailable
+        );
+        assert!(window.frozen.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn chosen_captures_hold_exactly_their_own_events() -> Result<(), Box<dyn std::error::Error>> {
+        use CapturePurpose::{Slow, Stalled};
+        let mut window = exporting(true)?;
+        let now = Duration::from_secs(1);
+        window.record(now, signal(StreamSignal::Refresh));
+        window.query(now, limited(1, Slow, 2));
+        for _ in 0..2 {
+            window.record(now, signal(StreamSignal::AnswerDelta));
+        }
+        assert_eq!(
+            state(window.query(now, Op::CaptureStatus { id: 1 })),
+            Some(CaptureState::Exhausted)
+        );
+        window.record(now, signal(StreamSignal::Refresh));
+        window.query(now, limited(2, Stalled, 9));
+        window.record(now, signal(StreamSignal::Reattach));
+        // A repeated start moves nothing.
+        window.query(now, limited(2, Stalled, 9));
+
+        let (_, first) = bundle(&mut window, now, preview(&[1], 30))?;
+        let sequences = |bundle: &DiagnosticBundle| -> Vec<u64> {
+            bundle.events.iter().map(|event| event.sequence).collect()
+        };
+        assert_eq!(sequences(&first), [2, 3]);
+        assert_eq!(
+            first.manifest.captures,
+            [BundleCapture {
+                purpose: Some(Slow),
+                state: CaptureState::Exhausted,
+                after: 1,
+                until: 3,
+                complete: true,
+            }]
+        );
+        assert!(!first.manifest.gap);
+        let (_, both) = bundle(&mut window, now, preview(&[2, 1], 30))?;
+        assert_eq!(sequences(&both), [2, 3, 5]);
+        let ranges: Vec<_> = both
+            .manifest
+            .captures
+            .iter()
+            .map(|row| (row.purpose, row.after, row.until))
+            .collect();
+        assert_eq!(ranges, [(Some(Stalled), 4, 5), (Some(Slow), 1, 3)]);
+        // Without a choice also the events between them.
+        let (digest, all) = bundle(&mut window, now, preview(&[], 30))?;
+        assert_eq!(sequences(&all), [1, 2, 3, 4, 5]);
+        assert_eq!(all.manifest.captures.len(), 2);
+
+        assert_eq!(window.query(now, preview(&[1, 7], 30)), Reply::Unavailable);
+        assert_eq!(
+            window.query(now, Op::BundleExport { digest }),
+            Reply::Unavailable
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_full_window_states_what_is_missing() -> Result<(), Box<dyn std::error::Error>> {
+        let mut window = exporting(false)?;
+        let now = Duration::from_secs(1);
+        for _ in 0..MAX_EVENTS + 1 {
+            window.record(now, signal(StreamSignal::Refresh));
+        }
+        let (_, bundle) = bundle(&mut window, now, preview(&[], 30))?;
+        assert!(bundle.manifest.gap);
+        assert_eq!(bundle.manifest.dropped, 1);
+        let kept = u64::try_from(bundle.events.len())?;
+        assert!(kept > 0);
+        assert_eq!(bundle.manifest.omitted + kept, MAX_EVENTS as u64);
+        assert_eq!(
+            bundle.events.last().map(|event| event.sequence),
+            Some(MAX_EVENTS as u64 + 1)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_holds_no_id_alias_or_counter() -> Result<(), Box<dyn std::error::Error>> {
+        let chat = SessionId::try_from_str("secret-chat")?;
+        let turn = TurnId::try_from_str("secret-turn")?;
+        let mut ring = screen(&chat)?;
+        if let Some(window) = ring.remote.as_mut() {
+            window.terms = exporting(true)?.terms;
+        }
+        let id = CorrelationId::new(9).ok_or("zero")?;
+        ask(&mut ring, 0, compare(id, 100, MAX_CAPTURE_BYTES));
+        ring.attribute(
+            at(20),
+            stream(StreamSignal::TurnStarted),
+            &chat,
+            Some(&turn),
+        );
+        let page = read(&mut ring, 30, id, 0)?;
+        let window = ring.remote.as_mut().ok_or("no window")?;
+        let (_, file) = bundle(window, at(30), preview(&[], 30))?;
+        assert_eq!(file.events.len(), 1);
+        let text = file.document().ok_or("no document")?;
+        assert!(!text.contains("secret") && !text.contains("alias"));
+        for alias in [page.session, page.events[0].alias] {
+            let alias = serde_json::to_string(&alias.ok_or("no alias")?)?;
+            assert!(!text.contains(alias.trim_matches('"')));
+        }
+
+        let mut window = exporting(true)?;
+        let now = Duration::from_secs(1);
+        window.query(now, limited(1, CapturePurpose::Slow, 5));
+        window.record(now, finished(ProviderOutcome::Failed));
+        let (digest, file) = bundle(&mut window, now, preview(&[1], 30))?;
+        assert_eq!(file.events[0].stage, Stage::ProviderStreamFinished);
+        let text = file.document().ok_or("no document")?;
+        // The random digest could contain these figures by chance.
+        assert!(!text.replace(&digest.to_string(), "").contains("98765"));
+        assert!(!text.contains("failed") && !text.contains("phone"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_keeps_an_unknown_time_and_its_reads_are_noted()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let log = DiagnosticLog::default();
+        let window = exporting(false)?;
+        assert!(log.remote_start(
+            window.source,
+            window.terms,
+            true,
+            CancellationToken::new(),
+            "laptop".into(),
+            false,
+        ));
+        for time in [Some(1_000), None] {
+            let Reply::Bundle { digest, bundle } = log.remote_query(2, preview(&[], 30), time)
+            else {
+                return Err("no bundle".into());
+            };
+            assert_eq!(bundle.manifest.created_at, time);
+            assert!(matches!(
+                log.remote_query(2, Op::BundleExport { digest }, time),
+                Reply::Bundle { .. }
+            ));
+        }
+        // A refused read is none.
+        let foreign = Op::BundleExport {
+            digest: ContentDigest::of(b"other"),
+        };
+        assert_eq!(log.remote_query(2, foreign, None), Reply::Unavailable);
+        assert!(log.remote_activity(2).is_some());
+        let (rows, ..) = log.accesses();
+        let kinds: Vec<_> = rows.iter().map(|row| (row.kind, row.count)).collect();
+        assert_eq!(kinds, [(AccessKind::File, 2), (AccessKind::File, 2)]);
         Ok(())
     }
 }

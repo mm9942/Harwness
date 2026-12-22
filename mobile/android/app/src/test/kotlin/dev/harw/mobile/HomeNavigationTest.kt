@@ -13,6 +13,16 @@ import uniffi.harw_mobile_ffi.UiaProfile
 
 class HomeNavigationTest {
     @Test
+    fun swipingMovesBetweenLocalAndCloudAndLeavesTheSecurityAreaToItsTabs() {
+        assertNull(homeSwipeDestination(HomeDestination.Local, -1))
+        assertEquals(HomeDestination.Cloud, homeSwipeDestination(HomeDestination.Local, 1))
+        assertEquals(HomeDestination.Local, homeSwipeDestination(HomeDestination.Cloud, -1))
+        assertEquals(HomeDestination.Dod, homeSwipeDestination(HomeDestination.Cloud, 1))
+        assertNull(homeSwipeDestination(HomeDestination.Dod, -1))
+        assertNull(homeSwipeDestination(HomeDestination.Dod, 1))
+    }
+
+    @Test
     fun remoteTerminalUsesTheOnionShortcutIndependentlyOfChatCreation() {
         assertTrue(homeShortcuts(true, false, false, viewingLocal = false, remoteTerminal = true)
             .single { it.action == HomeAction.RemoteTerminal }.enabled)

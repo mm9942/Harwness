@@ -1211,10 +1211,7 @@ mod tests {
         assert!(names.iter().any(|name| name == "explorer"), "{names:?}");
         assert!(!names.iter().any(|name| name == "memory-steward"));
         // Its own tools, but the rights of the connection.
-        assert_eq!(
-            chosen.session.activation(),
-            unnarrowed.session.activation()
-        );
+        assert_eq!(chosen.session.activation(), unnarrowed.session.activation());
         assert_eq!(permissions_of(&chosen)?, permissions_of(&plain)?);
         Ok(())
     }
@@ -1275,6 +1272,10 @@ mod tests {
     }
 
     impl CoreSessionFactory for Observed {
+        fn archive_state_store(&self) -> Option<&dyn StateStore> {
+            self.inner.archive_state_store()
+        }
+
         fn build(
             &self,
             session_id: &SessionId,
@@ -1365,6 +1366,64 @@ mod tests {
         // The user's stop is no replacement.
         runtime.forget_session(&root)?;
         assert!(!store.core_replaced(&stopped));
+        Ok(())
+    }
+
+    /// What is recorded about a running agent keeps the core and the agent; a
+    /// record of the same kind from another process does not count as own.
+    #[tokio::test]
+    async fn records_about_a_running_agent_are_the_chats_own_ones() -> TestResult {
+        use harw_core::turn_loop::TurnInput;
+        use harw_session_driver::CoreRuntime;
+        use harw_session_host::driver::TurnDriver;
+        let temp = tempfile::tempdir()?;
+        let config = config_in(temp.path())?;
+        let factory = Arc::new(Observed {
+            inner: config
+                .core_factory(echo_model())
+                .with_agent_job_store(Arc::new(JobStore::new(&config.state_dir))),
+            built: std::sync::Mutex::default(),
+        });
+        let sessions_root = config.sessions_root();
+        let runtime = Arc::new(HarwCoreRuntime::new(
+            Arc::clone(&factory) as _,
+            &sessions_root,
+        ));
+        let driver = CoreTurnDriver::with_runtime(
+            CoreDriverConfig::new(sessions_root),
+            Arc::clone(&runtime) as Arc<dyn CoreRuntime>,
+        )?;
+        let root = SessionId::new();
+        let (events, _received) = tokio::sync::mpsc::unbounded_channel();
+        runtime
+            .run_turn(&root, TurnInput::user("hello"), events)
+            .await?;
+        let store = &factory.inner.store;
+        let settled = store
+            .committed_fork_head(&root)?
+            .ok_or("the turn wrote nothing")?;
+        let own = || TurnDriver::own_head_since(&driver, &root, settled);
+
+        let worker = factory.last()?.admit("explorer", &root).await?;
+        // The admission is recorded by a task of its own.
+        for _ in 0..500 {
+            if own()?.is_some_and(|head| head > settled) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(own()?.is_some_and(|head| head > settled));
+        assert!(TurnDriver::has_running_agents(&driver, &root));
+        assert_eq!(runtime.root_of_agent(&worker), Some(root.clone()));
+
+        let recorded = store.load_agent_orchestration(&root).await?;
+        let event = recorded.last().ok_or("the admission was not recorded")?;
+        let elsewhere = config.core_factory(echo_model());
+        elsewhere
+            .store
+            .record_agent_orchestration(&root, event)
+            .await?;
+        assert_eq!(own()?, None);
         Ok(())
     }
 
@@ -1483,7 +1542,9 @@ mod tests {
 
         let (_factory, runtime) = started();
         let sink = Arc::new(Ready::default());
-        runtime.watch_handoffs(&root, Arc::clone(&sink) as _).await?;
+        runtime
+            .watch_handoffs(&root, Arc::clone(&sink) as _)
+            .await?;
         for _ in 0..500 {
             if sink.count() > 0 {
                 break;
@@ -1507,7 +1568,9 @@ mod tests {
         assert!(search.sessions_with_handoffs().await?.is_empty());
         let (_factory, runtime) = started();
         let sink = Arc::new(Ready::default());
-        runtime.watch_handoffs(&root, Arc::clone(&sink) as _).await?;
+        runtime
+            .watch_handoffs(&root, Arc::clone(&sink) as _)
+            .await?;
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert_eq!(sink.count(), 0);
         assert!(!runtime.has_background_results(&root));
