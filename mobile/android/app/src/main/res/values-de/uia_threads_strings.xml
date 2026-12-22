@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_threads_title">Unterhaltungen</string>
+    <string name="uia_threads_main">Hauptunterhaltung</string>
+    <string name="uia_threads_unnamed">Benannte Unterhaltung</string>
+    <string name="uia_threads_header">%1$s · %2$s</string>
+    <string name="uia_threads_current">Wird gerade angezeigt</string>
+    <string name="uia_threads_created">Erstellt: %1$s</string>
+    <string name="uia_threads_archived">Archiviert</string>
+    <string name="uia_threads_show_archived">Archivierte Unterhaltungen anzeigen</string>
+    <string name="uia_threads_more">Mehr anzeigen</string>
+    <string name="uia_threads_open">Öffnen</string>
+    <string name="uia_threads_new">Neue Unterhaltung</string>
+    <string name="uia_threads_name">Name</string>
+    <string name="uia_threads_create">Erstellen</string>
+    <string name="uia_threads_rename">Umbenennen</string>
+    <string name="uia_threads_archive">Archivieren</string>
+    <string name="uia_threads_restore">Zurückholen</string>
+    <string name="uia_threads_archive_confirm">„%1$s“ archivieren? Es wird nichts gelöscht. Du kannst sie jederzeit zurückholen.</string>
+    <string name="uia_threads_note">Diese Unterhaltung nimmt noch keine Dateien an und nutzt keine Werkzeuge.</string>
+    <string name="uia_threads_read_only">Dieses Gerät kann die Unterhaltungen sehen, aber nicht ändern oder öffnen.</string>
+    <string name="uia_threads_busy">Du kannst wechseln, wenn die aktuelle Nachricht oder Seite fertig ist.</string>
+    <string name="uia_threads_too_many">Es gibt schon 64 benannte Unterhaltungen. Archivierte zählen mit.</string>
+    <string name="uia_threads_missing">Diese Unterhaltung gibt es nicht mehr. Lade die Liste neu.</string>
+    <string name="uia_threads_is_archived">Diese Unterhaltung ist archiviert. Hole sie zurück, um darin zu schreiben.</string>
+    <string name="uia_threads_bad_name">Dieser Name geht nicht. Wähle einen kürzeren Namen ohne Sonderzeichen.</string>
+    <string name="uia_threads_changed">Die Liste wurde anderswo geändert. Hier wurde nichts geändert. Lade sie neu.</string>
+    <string name="uia_threads_unconfirmed">Es ist nicht klar, ob die Änderung gespeichert wurde.</string>
+    <string name="uia_threads_retry">Noch einmal prüfen</string>
+    <string name="uia_threads_expired">Die Liste ist nicht mehr aktuell. Lade sie neu.</string>
+    <string name="uia_threads_reload">Neu laden</string>
+    <string name="uia_threads_not_remembered">Die Unterhaltung ist offen. Dieses Gerät konnte sie nicht als letzte speichern.</string>
+    <string name="uia_threads_last_unknown">Die letzte Unterhaltung wurde nicht gefunden. Das hier ist die Hauptunterhaltung.</string>
+    <string name="uia_threads_open_failed">Diese Unterhaltung ließ sich nicht öffnen. Als Nächstes öffnet sich die Hauptunterhaltung.</string>
+    <string name="uia_threads_receipt_unknown">Der Server kann nicht sagen, ob diese Nachricht angekommen ist. Sieh in der Unterhaltung nach und entferne dann den Hinweis.</string>
+    <string name="uia_threads_sent_unclear">Es ist nicht klar, ob diese Nachricht angekommen ist. Sieh in der Unterhaltung nach, bevor du sie noch einmal sendest.</string>
+    <string name="uia_threads_receipt_elsewhere">Eine Nachricht in einer anderen Unterhaltung ist noch unbestätigt.</string>
+    <string name="uia_threads_receipt_open">Diese Unterhaltung öffnen</string>
+</resources>

@@ -27,6 +27,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -51,6 +52,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.filterNotNull
@@ -58,6 +60,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import java.util.IdentityHashMap
 import uniffi.harw_mobile_ffi.ConnectionRoute
+import uniffi.harw_mobile_ffi.MobileException
 import uniffi.harw_mobile_ffi.MobilePersonalUiaAvailability
 import uniffi.harw_mobile_ffi.MobilePersonalUiaMessage
 import uniffi.harw_mobile_ffi.MobilePersonalUiaMessageRole
@@ -113,6 +116,10 @@ private class PersonalUiaSend(
 ) {
     val stop = AssistantStop(followUp.orEmpty())
     val stopSupported = attempt.stopSupported()
+    // Read before the submit. A finished message no longer names its conversation.
+    val thread: String? = receipt.handle.thread()
+    // Until then the saved draft still holds a direct message.
+    var left = false
 }
 
 /** An open outcome and the next message it belongs to. Outlives a visit, but not this screen. */
@@ -121,6 +128,7 @@ private class PersonalUiaFollowUpCheck(val receipt: PersonalUiaReceiptEntry, val
     // The app was left since, so its return may check once more.
     var due by mutableStateOf(due)
     var repeated = false
+    val thread: String? = receipt.handle.thread()
 }
 
 private class PersonalUiaStatusRead(val source: PersonalUiaSource, val receipt: PersonalUiaReceiptEntry) {
@@ -154,7 +162,11 @@ private class PersonalUiaScreenRequests {
     // Instance IDs by entry slot. Reopening an entry does not name its instance.
     val instances = IdentityHashMap<Any, String>()
     // Outlives a visit, so a pause never resets the choice unseen. Another assistant does.
-    val turnChoice = PersonalUiaTurnChoice()
+    private val turnChoices = HashMap<String?, PersonalUiaTurnChoice>()
+    val threads = PersonalUiaThreadMemory()
+
+    /** Each conversation has its own choice. */
+    fun turnChoice(thread: String?): PersonalUiaTurnChoice = turnChoices.getOrPut(thread) { PersonalUiaTurnChoice() }
 }
 
 private class PersonalUiaScreenSelection {
@@ -171,7 +183,12 @@ private class PersonalUiaScreenSelection {
     var writingRefused by mutableStateOf(false)
 }
 
-private class PersonalUiaScreenConversation(val followUps: AssistantFollowUps) {
+private class PersonalUiaScreenConversation(
+    val followUps: AssistantFollowUps,
+    val savedDraft: PersonalUiaSavedDraft,
+    /** The named conversation, or null for the main one. */
+    val thread: String?,
+) {
     var followUpDraft by mutableStateOf("")
     var edit by mutableStateOf<AssistantFollowUpEdit?>(null)
     var retainedDraft: PersonalUiaRetainedDraft? = null
@@ -184,6 +201,17 @@ private class PersonalUiaScreenConversation(val followUps: AssistantFollowUps) {
     var opened by mutableStateOf(false)
     // The shown page is an older one.
     var older by mutableStateOf(false)
+
+    fun draftText(): String? = personalUiaDraftText(
+        settled = savedDraft.settled,
+        held = retainedDraft != null || send?.let { it.followUp == null && !it.left } == true,
+        field = history?.permit?.takeIf { !it.used }?.draft,
+        followUp = followUpDraft,
+        replying = send != null || historyRead?.afterReply == true,
+    )
+
+    /** A text that returns to the field joins what was written meanwhile. */
+    suspend fun saveReturned(text: String) = savedDraft.save(joinPersonalUiaDrafts(text, followUpDraft) ?: text)
 }
 
 /** References to the existing state at each lifetime, without a second copy of any field. */
@@ -191,9 +219,10 @@ private class PersonalUiaScreenState(
     val requests: PersonalUiaScreenRequests,
     val selection: PersonalUiaScreenSelection,
     val conversation: PersonalUiaScreenConversation,
+    val threads: PersonalUiaThreads,
     val scope: CoroutineScope,
 ) {
-    fun selectionIdle(): Boolean = !requests.deleting && requests.read == null &&
+    fun selectionIdle(): Boolean = !requests.deleting && requests.read == null && !threads.resolving &&
         conversation.send == null && selection.receiptRead == null && conversation.history?.opened == null &&
         conversation.cycle?.busy != true
 
@@ -267,14 +296,22 @@ internal fun PersonalUiaScreen(
         }
     }
     val context = LocalContext.current
-    val conversation = remember(selected) {
-        val instance = selected?.let { connection.personalUiaSelections.value.selectedSlot }?.let { requests.instances[it] }
-        PersonalUiaScreenConversation(AssistantFollowUps(
-            instance?.let { assistantFollowUpStorage(context, connection, personalFollowUps(it)) },
-            ::validPersonalUiaMessage,
-        ))
+    val threads = remember(selected) { PersonalUiaThreads() }
+    val conversation = remember(selected, threads.current?.id) {
+        val thread = threads.current?.id
+        val instance = selected?.let { access ->
+            connection.personalUiaSelections.value.selectedSlot?.let { requests.instances[it] } ?: access.conversationOwner()
+        }
+        fun storage(key: (String, String?) -> String) =
+            instance?.let { assistantFollowUpStorage(context, connection, key(it, thread)) }
+        PersonalUiaScreenConversation(
+            AssistantFollowUps(storage(::personalUiaThreadFollowUps), ::validPersonalUiaMessage),
+            PersonalUiaSavedDraft(storage(::personalUiaThreadDraft)),
+            thread,
+        )
     }
-    val state = PersonalUiaScreenState(requests, selection, conversation, rememberCoroutineScope())
+    val state = PersonalUiaScreenState(requests, selection, conversation, threads, rememberCoroutineScope())
+    PersonalUiaSavedDraftEffect(conversation.savedDraft, conversation::draftText)
     val filePickers = rememberPersonalUiaFilePickers()
     val receipts by connection.personalUiaReceipts.collectAsState()
     val outstanding = selections.selectedSlot?.let(receipts::get)
@@ -316,14 +353,24 @@ internal fun PersonalUiaScreen(
             }
         }
     }
-    LaunchedEffect(selected) {
+    LaunchedEffect(selected, conversation) {
         val destination = selection.alert
         selection.alert = null
         if (selected == null) return@LaunchedEffect
-        // One read per verified visit. A stale alert reads nothing.
-        if (destination?.current(connection) != false && workUnlocked() &&
+        fun ready() = destination?.current(connection) != false && workUnlocked() &&
             lifecycle.currentState == Lifecycle.State.RESUMED && state.conversationIdle()
+        // An alert always belongs to the main conversation and leaves the last choice as it is.
+        if (destination != null) {
+            threads.resolved = true
+        } else if (!threads.resolved && ready() &&
+            openLastPersonalUiaThread(connection, state, selected)
         ) {
+            // The named conversation starts this effect again.
+            return@LaunchedEffect
+        }
+        conversation.savedDraft.load()
+        // One read per verified visit and conversation. A stale alert reads nothing.
+        if (ready()) {
             if (destination?.notices == true) personalUiaNoticeOpening.request(destination.watch.slot)
             if (destination != null && !destination.notices) {
                 onProtectHistory()
@@ -376,7 +423,7 @@ internal fun PersonalUiaScreen(
         )
     } else null
     val scroll = rememberScrollState()
-    LaunchedEffect(selected) { scroll.scrollTo(0) }
+    LaunchedEffect(selected, conversation) { scroll.scrollTo(0) }
     // Stay at the newest message until the owner scrolls away.
     LaunchedEffect(conversation.history, conversation.send != null) {
         if (conversation.history == null && conversation.send == null) return@LaunchedEffect
@@ -388,15 +435,22 @@ internal fun PersonalUiaScreen(
             }
         }
     }
+    fun openThread(thread: PersonalUiaThread?) =
+        openPersonalUiaThread(connection, lifecycle, state, selected, thread, onProtectHistory)
     @Composable
     fun VisitControls() {
         PersonalUiaSelectionControls(connection, source, lifecycle, state, selections, recovery.saved, outstanding)
         PersonalUiaReceiptControls(
             connection, source, lifecycle, state, outstanding, selections.selected?.cycleDocument != null, onProtectHistory,
+            onOpenThread = { id -> openThread(id?.let { PersonalUiaThread(it, null) }) },
         )
     }
     Column(Modifier.fillMaxSize().imePadding()) {
-        HarwHeader(presentation?.displayName ?: stringResource(R.string.personal_uia_title), onBack) {
+        HarwHeader(
+            presentation?.let { personalUiaThreadTitle(it.displayName, threads.current) }
+                ?: stringResource(R.string.personal_uia_title),
+            onBack,
+        ) {
             MonitorAction(onOpenMonitor)
             if (presentation != null && workOwner != null && workOwner.nameFor(source) == presentation.displayName) {
                 visiblePersonalUiaBadge(workOwner.inbox)?.let { badge ->
@@ -456,7 +510,8 @@ internal fun PersonalUiaScreen(
             if (source != null && selected != null && presentation != null && workOwner != null) {
                 PersonalUiaInbox(
                     connection, source, workOwner, selected, presentation.displayName,
-                    page = conversation.history,
+                    // The inbox belongs to the main conversation.
+                    page = conversation.history.takeIf { threads.current == null },
                     loadingPage = selection.alert != null || !conversation.opened ||
                         conversation.historyRead != null || conversation.send != null,
                     idle = state::conversationIdle,
@@ -531,6 +586,22 @@ internal fun PersonalUiaScreen(
                 PersonalUiaPrivateChatButton(viewingLocal, enabled = state.conversationIdle(), onOpenPrivate)
             }
             if (presentation != null) {
+                if (selected != null && workOwner != null) {
+                    PersonalUiaThreadsPanel(
+                        selected, workOwner, threads, requests.threads,
+                        idle = state::conversationIdle,
+                        current = {
+                            selection.access === selected && workUnlocked() &&
+                                lifecycle.currentState == Lifecycle.State.RESUMED && selected.presentation() != null
+                        },
+                        canSwitch = state::conversationIdle,
+                        onProtect = onProtectHistory,
+                        onRetire = { notice -> retirePersonalUiaVisit(connection, state, selected, workOwner, notice) },
+                        onOpen = ::openThread,
+                    )
+                }
+                threads.notice?.let { Text(stringResource(it)) }
+                if (threads.current != null) PersonalUiaThreadNote()
                 PersonalUiaConversationControls(
                     connection, source, lifecycle, state, presentation.displayName, outstanding, onProtectHistory,
                     documentPicker, chooseDocument, workUnlocked, slots,
@@ -673,6 +744,69 @@ private fun discardUnstarted(connection: HarwConnection, pending: PersonalUiaSen
     if (pending.attempt.discardBeforeDispatch()) connection.forgetPersonalUiaReceipt(pending.receipt)
 }
 
+/** True once a named conversation was chosen for this visit. Its own object then makes the first read. */
+private suspend fun openLastPersonalUiaThread(
+    connection: HarwConnection,
+    state: PersonalUiaScreenState,
+    selected: PersonalUiaAccess,
+): Boolean {
+    val entry = connection.personalUiaSelections.value.selected ?: return false
+    val threads = state.threads
+    threads.resolving = true
+    val choice = try {
+        resolvePersonalUiaThread(
+            selected, entry, connection.personalUiaReceipts.value[entry.slot]?.handle?.thread(), state.requests.threads,
+        )
+    } finally {
+        threads.resolving = false
+        threads.resolved = true
+    }
+    if (state.selection.access !== selected) return false
+    threads.supported = choice.supported
+    threads.notice = if (state.requests.threads.takeInterrupted(entry.slot)) R.string.uia_threads_unconfirmed
+        else choice.notice
+    val thread = choice.thread ?: return false
+    selected.thread = thread.id
+    threads.current = thread
+    return true
+}
+
+/** The only way to another conversation. Text, waiting messages and an open outcome stay with their own one. */
+private fun openPersonalUiaThread(
+    connection: HarwConnection,
+    lifecycle: Lifecycle,
+    state: PersonalUiaScreenState,
+    selected: PersonalUiaAccess?,
+    thread: PersonalUiaThread?,
+    onProtectHistory: () -> Unit,
+) {
+    val entry = connection.personalUiaSelections.value.selected ?: return
+    if (selected == null || !state.conversationIdle() || state.selection.access !== selected ||
+        selected.presentation() == null || lifecycle.currentState != Lifecycle.State.RESUMED ||
+        selected.thread == thread?.id
+    ) return
+    onProtectHistory()
+    val threads = state.threads
+    val left = state.conversation
+    left.savedDraft.flush(state.scope, left.draftText())
+    left.cycle?.close()
+    left.cycle = null
+    state.selection.receiptNotice = null
+    state.selection.settingsNotice = null
+    threads.notice = null
+    threads.resolved = true
+    selected.thread = thread?.id
+    threads.current = thread
+    state.requests.threads.store(entry.slot, thread)
+    state.scope.launch {
+        fun wanted() = state.selection.access === selected && selected.thread == thread?.id
+        // A failure never undoes the switch.
+        if (!rememberPersonalUiaThread(selected, entry, thread?.id, ::wanted) && wanted()) {
+            threads.notice = R.string.uia_threads_not_remembered
+        }
+    }
+}
+
 @Composable
 private fun PersonalUiaVisitLifecycle(
     connection: HarwConnection,
@@ -681,6 +815,16 @@ private fun PersonalUiaVisitLifecycle(
     state: PersonalUiaScreenState,
     selected: PersonalUiaAccess?,
 ) {
+    // A pause can come long after the observer was installed for another conversation.
+    val latest by rememberUpdatedState(state)
+    DisposableEffect(state.conversation) {
+        val shown = state.conversation
+        val scope = state.scope
+        onDispose {
+            shown.savedDraft.flush(scope, shown.draftText())
+            shown.cycle?.close()
+        }
+    }
     DisposableEffect(state.conversation.send) {
         val pending = state.conversation.send
         onDispose { pending?.let { discardUnstarted(connection, it) } }
@@ -690,31 +834,32 @@ private fun PersonalUiaVisitLifecycle(
             if (event == Lifecycle.Event.ON_PAUSE) {
                 // Receipt lookup owns a separate reader. Cancel it before
                 // releasing a history slot, even if composition is suspended.
-                state.requests.read = null
-                state.selection.alert = null
-                state.selection.receiptRead?.check?.cancel()
-                state.selection.receiptRead = null
+                latest.requests.read = null
+                latest.selection.alert = null
+                latest.selection.receiptRead?.check?.cancel()
+                latest.selection.receiptRead = null
+                latest.conversation.savedDraft.flush(latest.scope, latest.conversation.draftText())
                 // A verified visit can arrive before Compose installs its next observer.
-                state.conversation.cycle?.close()
-                state.conversation.cycle = null
-                state.selection.access?.retire()
-                state.selection.access = null
-                state.conversation.historyRead = null
-                state.conversation.history = null
-                state.conversation.retainedDraft = null
-                state.conversation.followUps.hide()
-                state.conversation.followUpDraft = ""
-                state.conversation.edit = null
-                state.requests.check?.due = true
-                state.conversation.send?.let { discardUnstarted(connection, it) }
-                state.conversation.send = null
-                state.selection.receiptNotice = null
-                state.conversation.submitStatus = null
-                state.selection.unavailable = false
-                state.selection.settingsNotice = null
-                state.selection.unavailableHistory = null
+                latest.conversation.cycle?.close()
+                latest.conversation.cycle = null
+                latest.selection.access?.retire()
+                latest.selection.access = null
+                latest.conversation.historyRead = null
+                latest.conversation.history = null
+                latest.conversation.retainedDraft = null
+                latest.conversation.followUps.hide()
+                latest.conversation.followUpDraft = ""
+                latest.conversation.edit = null
+                latest.requests.check?.due = true
+                latest.conversation.send?.let { discardUnstarted(connection, it) }
+                latest.conversation.send = null
+                latest.selection.receiptNotice = null
+                latest.conversation.submitStatus = null
+                latest.selection.unavailable = false
+                latest.selection.settingsNotice = null
+                latest.selection.unavailableHistory = null
                 // The pause ended this visit. Coming back may open the configured UIA once.
-                state.selection.autoOpened = false
+                latest.selection.autoOpened = false
             }
         }
         lifecycle.addObserver(observer)
@@ -809,7 +954,13 @@ private fun PersonalUiaHistoryEffect(
                 connection.personalUiaSourceCurrent(source)
             ) {
                 state.selection.unavailableHistory = personalUiaHistoryUnavailable(pending.interactive)
-                if (pending.interactive && !pending.older) state.selection.writingRefused = true
+                if (state.conversation.thread != null) {
+                    // Says nothing about the main conversation, which opens next.
+                    if (!pending.older) {
+                        state.requests.threads.store(pending.slot, null)
+                        state.selection.settingsNotice = R.string.uia_threads_open_failed
+                    }
+                } else if (pending.interactive && !pending.older) state.selection.writingRefused = true
                 connection.clearPersonalUiaNames()
             }
         }
@@ -828,18 +979,21 @@ private fun PersonalUiaHistoryEffect(
                 result.permit?.let { fresh ->
                     state.conversation.retainedDraft?.restore(pending.slot, fresh)
                     state.conversation.retainedDraft = null
+                    state.conversation.savedDraft.take()?.let { saved ->
+                        PersonalUiaRetainedDraft(pending.slot, saved).restore(pending.slot, fresh)
+                    }
                     joinPersonalUiaDrafts(fresh.draft, state.conversation.followUpDraft)?.let { joined ->
                         fresh.draft = joined
                         state.conversation.followUpDraft = ""
                     }
                 }
-                state.requests.turnChoice.bind(pending.slot)
-                state.requests.turnChoice.applied = pending.applied
+                state.requests.turnChoice(state.conversation.thread).bind(pending.slot)
+                state.requests.turnChoice(state.conversation.thread).applied = pending.applied
                 state.conversation.history = result
                 state.conversation.older = pending.older
                 if (pending.interactive) state.selection.writingRefused = false
                 val owner = connection.personalUiaSelections.value.selected
-                if (source != null && owner != null && !pending.older &&
+                if (source != null && owner != null && !pending.older && state.conversation.thread == null &&
                     connection.personalUiaWorkExportCurrent(source, owner) &&
                     connection.personalUiaReceipts.value.isEmpty()
                 ) {
@@ -898,25 +1052,40 @@ private fun PersonalUiaSendEffect(
             if (!ready || !connection.personalUiaReceiptCurrent(source, pending.receipt)) {
                 // A queued message stays in its list.
                 if (item == null) {
-                    state.conversation.retainedDraft = PersonalUiaRetainedDraft(
-                        pending.receipt.selection, pending.access.memoryPicks.typed(pending.text),
-                    )
+                    val typed = pending.access.memoryPicks.typed(pending.text)
+                    state.conversation.retainedDraft = PersonalUiaRetainedDraft(pending.receipt.selection, typed)
+                    state.conversation.saveReturned(typed)
                 }
                 state.selection.receiptNotice = if (ready) R.string.personal_uia_submit_not_started
                     else R.string.personal_uia_unsent_recovery
                 state.conversation.submitStatus = null
                 return@LaunchedEffect
             }
+            // A message under way must not come back as unsent text, also not after the process ended.
+            if (item == null && !withContext(NonCancellable) {
+                    val conversation = state.conversation
+                    pending.left = true
+                    conversation.savedDraft.save(conversation.followUpDraft)
+                    current().also {
+                        if (!it) conversation.saveReturned(pending.access.memoryPicks.typed(pending.text))
+                    }
+                }
+            ) return@LaunchedEffect
             submitted = true
+            var unanswered = false
             val result = try {
                 pending.attempt.submit()
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Exception) {
+            } catch (error: Exception) {
+                // Only Busy is certain to come before the dispatch.
+                unanswered = error !is MobileException.Busy
                 null
             }
             if (result == MobilePersonalUiaSubmitResult.CONFIRMED) {
-                connection.completePersonalUiaReceipt(source, pending.receipt)
+                // Only the main conversation has completed work to keep.
+                if (pending.thread != null) connection.forgetPersonalUiaReceipt(pending.receipt)
+                else connection.completePersonalUiaReceipt(source, pending.receipt)
                 if (item != null) followUps.confirmed(item)
                 if (current()) {
                     // A confirmed send consumes its proof. Fetch only the latest
@@ -939,6 +1108,15 @@ private fun PersonalUiaSendEffect(
                 }
                 return@LaunchedEffect
             }
+            if (unanswered && pending.thread != null && !pending.receipt.handle.isRecoverable()) {
+                // A reply in a named conversation also ends its receipt, so the message may have arrived.
+                if (connection.personalUiaSelections.value.selectedSlot === pending.receipt.selection) {
+                    state.selection.receiptNotice = R.string.uia_threads_sent_unclear
+                }
+                if (current()) state.conversation.submitStatus = null
+                if (item != null) followUps.unclear(item)
+                return@LaunchedEffect
+            }
             if (!pending.receipt.handle.isRecoverable()) {
                 keepFiles = true
                 val problem = pending.files?.let { pending.attempt.problem() }
@@ -949,6 +1127,7 @@ private fun PersonalUiaSendEffect(
                 val unsent = pending.access.memoryPicks.refuse(pending.text) ?: pending.text.takeIf { item == null }
                 unsent?.let { typed ->
                     state.conversation.retainedDraft = PersonalUiaRetainedDraft(pending.receipt.selection, typed)
+                    state.conversation.saveReturned(typed)
                 }
                 if (item != null) followUps.refused(item, R.string.assistant_follow_up_refused)
                 if (problem != null) pending.files?.failed(problem)
@@ -959,6 +1138,11 @@ private fun PersonalUiaSendEffect(
                 return@LaunchedEffect
             }
             if (item != null) followUps.unclear(item)
+            if (pending.thread != null) {
+                // The server cannot answer for a named conversation. The note at the receipt says so.
+                if (current()) state.conversation.submitStatus = null
+                return@LaunchedEffect
+            }
             state.requests.check = PersonalUiaFollowUpCheck(pending.receipt, item, due = !current())
             if (current()) {
                 state.conversation.submitStatus = PersonalUiaSubmitState.RefreshRequired
@@ -969,7 +1153,9 @@ private fun PersonalUiaSendEffect(
             }
         } catch (cancelled: CancellationException) {
             // The visit ended while the message was under way. The saved item comes back as unclear.
-            if (submitted && state.requests.check?.receipt !== pending.receipt && pending.receipt.handle.isRecoverable()) {
+            if (submitted && pending.thread == null && state.requests.check?.receipt !== pending.receipt &&
+                pending.receipt.handle.isRecoverable()
+            ) {
                 state.requests.check = PersonalUiaFollowUpCheck(pending.receipt, item, due = true)
             }
             throw cancelled
@@ -981,6 +1167,10 @@ private fun PersonalUiaSendEffect(
             if (submitted && !keepFiles) pending.files?.sent()
             if (submitted) pending.access.memoryPicks.settle(pending.text)
             discardUnstarted(connection, pending)
+            if (submitted && pending.thread != null && !pending.receipt.handle.isRecoverable()) {
+                // An ended receipt cannot be saved again and would refuse the next visit.
+                connection.forgetPersonalUiaReceipt(pending.receipt, persistSelection = false)
+            }
             if (!submitted) {
                 connection.forgetPersonalUiaReceipt(pending.receipt)
                 if (item != null) followUps.refused(item, R.string.assistant_follow_up_refused)
@@ -1006,6 +1196,7 @@ private fun PersonalUiaReceiptEffect(
             lifecycle.currentState == Lifecycle.State.RESUMED && connection.personalUiaSourceCurrent(pending.source)
         try {
             if (!current()) return@LaunchedEffect
+            val thread = pending.receipt.handle.thread()
             pending.check = coroutineContext[Job]
             // UniFFI frees the Rust future in finally. Let cancellation on
             // the main thread reach that cleanup without waiting for a frame.
@@ -1021,8 +1212,8 @@ private fun PersonalUiaReceiptEffect(
                     // Sending took the page away. Show the reply that has arrived since.
                     val access = latest.selection.access
                     val shown = latest.conversation
-                    if (access?.presentation() != null && shown.history == null && shown.historyRead == null &&
-                        shown.send == null && connection.personalUiaReceipts.value.isEmpty()
+                    if (shown.thread == thread && access?.presentation() != null && shown.history == null &&
+                        shown.historyRead == null && shown.send == null && connection.personalUiaReceipts.value.isEmpty()
                     ) {
                         shown.historyRead = PersonalUiaHistoryRead(
                             access, older = false, interactive = true, slot = pending.receipt.selection, afterReply = true,
@@ -1073,7 +1264,7 @@ private fun PersonalUiaFollowUpEffect(
         latest.selection.receiptRead = PersonalUiaStatusRead(source, check.receipt)
     }
     // Not keyed on the messages: a change made here must not cancel its own save.
-    LaunchedEffect(lifecycle, source, selected) {
+    LaunchedEffect(lifecycle, source, selected, state.conversation) {
         if (source == null || selected == null) return@LaunchedEffect
         val conversation = state.conversation
         val followUps = conversation.followUps
@@ -1083,9 +1274,9 @@ private fun PersonalUiaFollowUpEffect(
         launch {
             while (true) {
                 val settled = snapshotFlow {
-                    // An outcome of another entry waits for a visit there.
+                    // An outcome of another entry or conversation waits until that one is shown.
                     state.requests.check?.takeIf {
-                        it.status != null && it.receipt.selection === slot &&
+                        it.status != null && it.receipt.selection === slot && it.thread == conversation.thread &&
                             (it.item == null || followUps.item(it.item) != null)
                     }
                 }.filterNotNull().first()
@@ -1112,6 +1303,7 @@ private fun PersonalUiaFollowUpEffect(
                 continue
             }
             fun mayAct() = state.conversationIdle() && conversation.edit == null && state.selection.access === selected &&
+                selected.thread == conversation.thread &&
                 lifecycle.currentState == Lifecycle.State.RESUMED && connection.personalUiaSourceCurrent(source) &&
                 connection.personalUiaReceipts.value.isEmpty()
             val view = conversation.history
@@ -1143,7 +1335,7 @@ private fun PersonalUiaFollowUpEffect(
             }
             val draft = joinPersonalUiaDrafts(permit.draft, conversation.followUpDraft)
             // A next message uses the same choice. Without support it stays in its list.
-            if (draft == null || !state.requests.turnChoice.sendable(permit) || !permit.consume()) {
+            if (draft == null || !state.requests.turnChoice(conversation.thread).sendable(permit) || !permit.consume()) {
                 followUps.refused(id, R.string.assistant_follow_up_refused)
                 continue
             }
@@ -1163,6 +1355,8 @@ private fun checkPersonalUiaReceipt(
     outstanding: PersonalUiaReceiptEntry,
     onProtectHistory: () -> Unit,
 ) {
+    // The server never knows the outcome in a named conversation.
+    if (outstanding.handle.thread() != null) return
     if (source != null && state.conversationIdle() && connection.personalUiaReceiptCurrent(source, outstanding) &&
         outstanding.handle.isRecoverable() && lifecycle.currentState == Lifecycle.State.RESUMED
     ) {
@@ -1352,9 +1546,18 @@ private fun PersonalUiaReceiptControls(
     outstanding: PersonalUiaReceiptEntry?,
     hasSavedCycle: Boolean,
     onProtectHistory: () -> Unit,
+    onOpenThread: (String?) -> Unit,
 ) {
     if (outstanding != null && state.conversation.send == null) {
-        OutlinedButton(
+        val thread = outstanding.handle.thread()
+        if (state.selection.access != null && !state.threads.resolving && thread != state.conversation.thread) {
+            Text(stringResource(R.string.uia_threads_receipt_elsewhere))
+            OutlinedButton(enabled = state.conversationIdle(), onClick = { onOpenThread(thread) }) {
+                Text(stringResource(R.string.uia_threads_receipt_open))
+            }
+        }
+        if (thread != null) Text(stringResource(R.string.uia_threads_receipt_unknown))
+        else OutlinedButton(
             enabled = !state.requests.deleting && source != null && state.selection.receiptRead == null &&
                 state.conversation.historyRead == null && state.requests.read == null && outstanding.handle.isRecoverable(),
             onClick = { checkPersonalUiaReceipt(connection, source, lifecycle, state, outstanding, onProtectHistory) },
@@ -1431,7 +1634,7 @@ private fun PersonalUiaConversationControls(
     PersonalUiaHistory(
         view = view,
         name = name,
-        loading = state.conversation.historyRead != null,
+        loading = state.conversation.historyRead != null || state.threads.resolving,
         enabled = state.conversationIdle(),
         onReopen = { row, section ->
             if (view != null && current() && state.conversationIdle()) {
@@ -1462,26 +1665,28 @@ private fun PersonalUiaConversationControls(
         },
         slots = slots,
     )
-    PersonalUiaLiveReply(
-        access = selected,
-        name = name,
-        page = view,
-        sending = state.conversation.send != null,
-        idle = state::conversationIdle,
-        // Only the newest page, and never while the owner is writing.
-        mayRefresh = {
-            current() && unlocked() && !state.conversation.older && state.conversation.edit == null &&
-                state.conversation.retainedDraft == null && view?.permit?.draft.isNullOrEmpty()
-        },
-        onRefresh = {
-            val interactive = view?.interactive ?: !state.selection.writingRefused
-            requestPersonalUiaHistory(
-                connection, lifecycle, state, onProtectHistory,
-                older = false, interactive = interactive, afterReply = interactive,
-            )
-        },
-        onStopped = { state.conversation.followUps.pauseAll() },
-    )
+    key(state.threads.current?.id) {
+        PersonalUiaLiveReply(
+            access = selected,
+            name = name,
+            page = view,
+            sending = state.conversation.send != null,
+            idle = state::conversationIdle,
+            // Only the newest page, and never while the owner is writing.
+            mayRefresh = {
+                current() && unlocked() && !state.conversation.older && state.conversation.edit == null &&
+                    state.conversation.retainedDraft == null && view?.permit?.draft.isNullOrEmpty()
+            },
+            onRefresh = {
+                val interactive = view?.interactive ?: !state.selection.writingRefused
+                requestPersonalUiaHistory(
+                    connection, lifecycle, state, onProtectHistory,
+                    older = false, interactive = interactive, afterReply = interactive,
+                )
+            },
+            onStopped = { state.conversation.followUps.pauseAll() },
+        )
+    }
     OutlinedButton(enabled = state.conversationIdle(), onClick = {
         if (state.conversation.history === view) {
             // Keep the mode of the shown page.
@@ -1491,7 +1696,7 @@ private fun PersonalUiaConversationControls(
             )
         }
     }) { Text(stringResource(R.string.personal_uia_history_recent)) }
-    state.conversation.history?.permit?.takeIf { outstanding == null }?.let { permit ->
+    state.conversation.history?.permit?.takeIf { outstanding == null && state.conversation.thread == null }?.let { permit ->
         if (source != null && !permit.invalidated && !permit.used) {
             PersonalDocumentControls(
                 documentPicker, connection, source, selected, permit,
@@ -1536,7 +1741,8 @@ private fun PersonalUiaWritingArea(
         val text = setupQuestion?.take(local = false)
         if (text != null && permit.draft.isEmpty() && !permit.used && !permit.invalidated) permit.draft = text
     }
-    val files = rememberPersonalUiaFileBar(
+    // A named conversation takes no files yet. Files already chosen wait for the main one.
+    val files = if (state.conversation.thread != null) null else rememberPersonalUiaFileBar(
         selected, selected.presentation()?.displayName.orEmpty(), source.profile.serverNodeId, filePickers,
         current = {
             state.selection.access === selected && unlocked() && lifecycle.currentState == Lifecycle.State.RESUMED
@@ -1617,12 +1823,12 @@ private fun PersonalUiaWritingArea(
                 },
                 onSubmit = {
                     submitPersonalUiaMessage(
-                        connection, source, lifecycle, state, selected, onProtectHistory, text = it, files = files.outgoing(),
+                        connection, source, lifecycle, state, selected, onProtectHistory, text = it, files = files?.outgoing(),
                     )
                 },
                 files = files,
                 picks = selected.memoryPicks,
-                choice = state.requests.turnChoice,
+                choice = state.requests.turnChoice(conversation.thread),
             )
         }
     }
@@ -1680,7 +1886,7 @@ private fun PersonalUiaFollowUps(
                 checkPersonalUiaReceipt(connection, source, lifecycle, state, outstanding, onProtectHistory)
             }
         },
-        canCheck = outstanding?.handle?.isRecoverable() == true && state.conversationIdle(),
+        canCheck = outstanding?.handle?.let { it.isRecoverable() && it.thread() == null } == true && state.conversationIdle(),
         note = R.string.assistant_follow_up_ram_only.takeUnless { followUps.durable },
     )
 }
@@ -1699,13 +1905,17 @@ private fun requestPersonalUiaHistory(
     val previous = state.conversation.history
     if (!state.conversationIdle() || (older && previous?.hasOlder != true) ||
         (previous != null && !previous.selected(slot)) || expected.presentation() == null ||
+        expected.thread != state.conversation.thread ||
         lifecycle.currentState != Lifecycle.State.RESUMED
     ) return
     onProtectHistory()
     previous?.draftForReload(slot)?.let { state.conversation.retainedDraft = it }
     state.conversation.history = null
     state.selection.unavailableHistory = null
-    state.conversation.historyRead = PersonalUiaHistoryRead(expected, older, interactive, slot, afterReply = afterReply)
+    state.conversation.historyRead = PersonalUiaHistoryRead(
+        // A named conversation has no read-only page.
+        expected, older, interactive || state.conversation.thread != null, slot, afterReply = afterReply,
+    )
 }
 
 private fun submitPersonalUiaMessage(
@@ -1726,9 +1936,10 @@ private fun submitPersonalUiaMessage(
         lifecycle.currentState != Lifecycle.State.RESUMED
     ) return
     state.conversation.history = null
-    state.requests.turnChoice.applied = null
+    val choice = state.requests.turnChoice(state.conversation.thread)
+    choice.applied = null
     val attempt = try {
-        expected.prepareSubmit(text, state.requests.turnChoice, files?.handles().orEmpty())
+        expected.prepareSubmit(text, choice, files?.handles().orEmpty())
     } catch (_: Exception) {
         null
     }
@@ -1743,7 +1954,9 @@ private fun submitPersonalUiaMessage(
     val receipt = PersonalUiaReceiptEntry(
         PersonalUiaReceiptScope(route.profile, route.profileVisit, route.deviceNodeId), selectedEntry.slot, attempt.receipt(),
     )
-    if (!connection.retainPersonalUiaReceipt(route, receipt)) {
+    val thread = receipt.handle.thread()
+    // Never into another conversation than the shown one.
+    if (thread != state.conversation.thread || !connection.retainPersonalUiaReceipt(route, receipt)) {
         attempt.discardBeforeDispatch()
         receipt.handle.purge()
         return
@@ -1752,7 +1965,7 @@ private fun submitPersonalUiaMessage(
     state.selection.receiptNotice = null
     state.conversation.submitStatus = PersonalUiaSubmitState.Sending
     state.conversation.cycle?.close()
-    state.conversation.cycle = PersonalUiaCycle(receipt, text, expected::discardCycle)
+    state.conversation.cycle = if (thread == null) PersonalUiaCycle(receipt, text, expected::discardCycle) else null
     state.conversation.send = PersonalUiaSend(expected, attempt, receipt, text, followUp, files)
 }
 

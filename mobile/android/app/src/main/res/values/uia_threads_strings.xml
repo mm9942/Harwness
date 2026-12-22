@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_threads_title">Conversations</string>
+    <string name="uia_threads_main">Main conversation</string>
+    <string name="uia_threads_unnamed">Named conversation</string>
+    <string name="uia_threads_header">%1$s · %2$s</string>
+    <string name="uia_threads_current">Shown now</string>
+    <string name="uia_threads_created">Created: %1$s</string>
+    <string name="uia_threads_archived">Archived</string>
+    <string name="uia_threads_show_archived">Show archived conversations</string>
+    <string name="uia_threads_more">Show more</string>
+    <string name="uia_threads_open">Open</string>
+    <string name="uia_threads_new">New conversation</string>
+    <string name="uia_threads_name">Name</string>
+    <string name="uia_threads_create">Create</string>
+    <string name="uia_threads_rename">Rename</string>
+    <string name="uia_threads_archive">Archive</string>
+    <string name="uia_threads_restore">Bring back</string>
+    <string name="uia_threads_archive_confirm">Archive “%1$s”? Nothing is deleted. You can bring it back at any time.</string>
+    <string name="uia_threads_note">This conversation takes no files yet and uses no tools.</string>
+    <string name="uia_threads_read_only">This device can see the conversations but cannot change or open them.</string>
+    <string name="uia_threads_busy">You can switch when the current message or page is finished.</string>
+    <string name="uia_threads_too_many">There are already 64 named conversations. Archived ones count too.</string>
+    <string name="uia_threads_missing">This conversation no longer exists. Load the list again.</string>
+    <string name="uia_threads_is_archived">This conversation is archived. Bring it back to write in it.</string>
+    <string name="uia_threads_bad_name">This name cannot be used. Choose a shorter name without special characters.</string>
+    <string name="uia_threads_changed">The list was changed elsewhere. Nothing was changed here. Load it again.</string>
+    <string name="uia_threads_unconfirmed">It is not clear whether the change was saved.</string>
+    <string name="uia_threads_retry">Check again</string>
+    <string name="uia_threads_expired">The list is no longer current. Load it again.</string>
+    <string name="uia_threads_reload">Load again</string>
+    <string name="uia_threads_not_remembered">The conversation is open. This device could not save it as the last one.</string>
+    <string name="uia_threads_last_unknown">The last conversation could not be found. This is the main conversation.</string>
+    <string name="uia_threads_open_failed">This conversation could not be opened. The main conversation opens next.</string>
+    <string name="uia_threads_receipt_unknown">The server cannot say whether this message arrived. Look in the conversation, then remove the note.</string>
+    <string name="uia_threads_sent_unclear">It is not clear whether this message arrived. Look in the conversation before you send it again.</string>
+    <string name="uia_threads_receipt_elsewhere">A message in another conversation is still unconfirmed.</string>
+    <string name="uia_threads_receipt_open">Open that conversation</string>
+</resources>

@@ -21,7 +21,7 @@ use {
         AssistantLiveConnection, AssistantLiveCursor, AssistantLiveProgress, ConnectCancellation,
         ConnectFailure, ConnectFailureKind,
     },
-    harw_types::ItemId,
+    harw_types::{ItemId, ThreadId},
     std::{
         num::NonZeroU64,
         sync::{LazyLock, Mutex, MutexGuard, PoisonError},
@@ -83,9 +83,14 @@ pub enum MobilePersonalUiaLiveStatus {
 #[derive(Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum MobilePersonalUiaLiveEvent {
     /// Drops the text of an earlier turn. `own` means a message of this device.
-    Started { turn: u64, own: bool },
+    Started {
+        turn: u64,
+        own: bool,
+    },
     /// The next piece, without anything already delivered.
-    Text { text: String },
+    Text {
+        text: String,
+    },
     /// Text is missing here.
     Gap,
     /// The history now has the complete reply.
@@ -146,6 +151,9 @@ pub struct MobilePersonalUiaLive {
     poll: tokio::sync::Mutex<watch::Receiver<()>>,
     #[cfg(feature = "onion")]
     state: Mutex<State>,
+    /// None is the main conversation.
+    #[cfg(feature = "onion")]
+    thread: Option<ThreadId>,
 }
 
 #[uniffi::export]
@@ -159,8 +167,30 @@ impl MobilePersonalUiaVisit {
                 config_revision: self.config_revision,
                 poll: tokio::sync::Mutex::new(ROOM.subscribe()),
                 state: Mutex::default(),
+                thread: None,
             }));
         }
+        None
+    }
+
+    /// The view of a named conversation. An invalid ID gives none, never the
+    /// main conversation.
+    pub fn thread_live_reply(&self, thread: String) -> Option<Arc<MobilePersonalUiaLive>> {
+        #[cfg(feature = "onion")]
+        {
+            let thread = super::threads::thread_id(&thread)?;
+            if self.reader.current() && available(self) {
+                return Some(Arc::new(MobilePersonalUiaLive {
+                    reader: Arc::clone(&self.reader),
+                    config_revision: self.config_revision,
+                    poll: tokio::sync::Mutex::new(ROOM.subscribe()),
+                    state: Mutex::default(),
+                    thread: Some(thread),
+                }));
+            }
+        }
+        #[cfg(not(feature = "onion"))]
+        let _ = thread;
         None
     }
 
@@ -176,9 +206,11 @@ impl MobilePersonalUiaVisit {
                 return false;
             };
             !self.visible_notes.lock().is_ok_and(|notes| {
-                notes
-                    .as_ref()
-                    .is_some_and(|notes| notes.page.messages.iter().any(|row| row.id == newest))
+                notes.as_ref().is_some_and(|notes| {
+                    // A page of another conversation is never incomplete.
+                    notes.thread != live.thread
+                        || notes.page.messages.iter().any(|row| row.id == newest)
+                })
             })
         }
         #[cfg(not(feature = "onion"))]
@@ -423,9 +455,7 @@ impl MobilePersonalUiaLive {
             return MobilePersonalUiaLiveUpdate::empty(MobilePersonalUiaLiveStatus::Waiting);
         };
         if !self.reader.current() {
-            return self
-                .state()
-                .finish(Err(MobilePersonalUiaLiveStatus::Ended));
+            return self.state().finish(Err(MobilePersonalUiaLiveStatus::Ended));
         }
         let (view, cursor) = {
             let state = self.state();
@@ -439,6 +469,7 @@ impl MobilePersonalUiaLive {
         let task = AbortOnDropHandle::new(self.reader.runtime.spawn(step(
             Arc::clone(&self.reader),
             self.config_revision,
+            self.thread.clone(),
             view,
             cursor,
         )));
@@ -459,13 +490,14 @@ impl MobilePersonalUiaLive {
         };
         let reader = Arc::clone(&self.reader);
         let config_revision = self.config_revision;
+        let thread = self.thread.clone();
         let task = self.reader.runtime.spawn(async move {
             let cancellation = reader.stop.child_token();
             let _cancel_on_drop = cancellation.clone().drop_guard();
             view.stop(
                 &reader.expected,
                 config_revision,
-                None,
+                thread.as_ref(),
                 &request_id,
                 &cancellation,
             )
@@ -481,6 +513,7 @@ impl MobilePersonalUiaLive {
 async fn step(
     reader: Arc<PersonalUiaReader>,
     config_revision: NonZeroU64,
+    thread: Option<ThreadId>,
     view: Option<Arc<Carrier>>,
     cursor: Option<AssistantLiveCursor>,
 ) -> Result<Step, MobilePersonalUiaLiveStatus> {
@@ -493,7 +526,7 @@ async fn step(
         view.next(
             &reader.expected,
             config_revision,
-            None,
+            thread.as_ref(),
             cursor.as_ref(),
             &cancellation,
         )
@@ -774,7 +807,10 @@ mod tests {
             ConnectFailureKind::AuthorityDenied,
             ConnectFailureKind::UnsupportedRoute,
         ] {
-            assert_eq!(status(ConnectStage::SessionHello, kind), Status::Unsupported);
+            assert_eq!(
+                status(ConnectStage::SessionHello, kind),
+                Status::Unsupported
+            );
             assert_ne!(status(ConnectStage::Dial, kind), Status::Unsupported);
         }
         for (kind, expected) in [

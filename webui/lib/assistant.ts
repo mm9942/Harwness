@@ -62,7 +62,23 @@ export function usedTool({ tool, outcome }: UsedTool) {
   const name = Object.hasOwn(usedTools, tool) ? usedTools[tool] : "unbekannt";
   return name + (outcome === "done" ? "" : outcome === "refused" ? " (abgelehnt)" : " (Ausgang unbekannt)");
 }
-export type History = { messages: Message[]; older: string | null; head: string };
+// Without a thread this is the main conversation.
+export type History = { messages: Message[]; older: string | null; head: string; thread?: string | null };
+// The first row is the main conversation. It has neither an ID nor a name.
+export type Thread = {
+  thread: string | null; name: string | null;
+  // Null is unknown.
+  created_at: string | null;
+  archived: boolean; pending: boolean;
+};
+export type ThreadChange =
+  | { kind: "create"; name: string }
+  | { kind: "rename"; thread: string; name: string }
+  | { kind: "archive" | "restore"; thread: string };
+export type Threads = {
+  writable: boolean; current: string | null; rows: Thread[]; outcome?: string;
+  review?: { review: string; valid_ms: number; change: ThreadChange };
+};
 export type Model = { model: string; provider: string; effort?: string };
 export type Settings = {
   current: Model | null;
@@ -251,19 +267,68 @@ function recorded(value: unknown): boolean {
 // Never guess an order by timestamp or merge across a broken cursor.
 export function readPage(data: unknown, previous?: History): History {
   const page = data as History;
-  if (!isToken(page.head) || (page.older !== null && !isToken(page.older))
+  if ((page.thread != null && (typeof page.thread !== "string" || !page.thread))
+    || !isToken(page.head) || (page.older !== null && !isToken(page.older))
     || !Array.isArray(page.messages) || page.messages.length > 8
     || page.messages.some(m => typeof m.id !== "string" || typeof m.text !== "string"
       || !recorded(m.recorded_at) || typeof m.truncated !== "boolean"
       || (m.opening !== undefined && typeof m.opening !== "boolean")
       || !["user", "assistant"].includes(m.role) || (m.more !== null && (!m.truncated || !isToken(m.more))))
     || (page.messages.some(m => m.recorded_at != null) && page.messages.some(m => m.recorded_at == null))
-    || (previous?.messages.length && page.messages.length
+    || (previous && (page.thread ?? null) !== (previous.thread ?? null))
+    // Each page of a named conversation is a visit of its own.
+    || (page.thread == null && previous?.messages.length && page.messages.length
       && (previous.messages[0]?.recorded_at == null) !== (page.messages[0]?.recorded_at == null))
     || (previous && page.head !== previous.head)) throw Error();
   const messages = previous ? [...page.messages, ...previous.messages.map(m => ({ ...m, more: null }))] : page.messages;
   if (new Set(messages.map(m => m.id)).size !== messages.length) throw Error();
   return { ...page, messages };
+}
+
+function threadText(value: unknown): value is string {
+  return typeof value === "string" && value !== "";
+}
+
+function readThreadChange(value: unknown): ThreadChange {
+  const change = value as { kind?: unknown; thread?: unknown; name?: unknown } | null;
+  if (change?.kind === "create" && threadText(change.name)) return { kind: change.kind, name: change.name };
+  if (change?.kind === "rename" && threadText(change.thread) && threadText(change.name)) {
+    return { kind: change.kind, thread: change.thread, name: change.name };
+  }
+  if ((change?.kind === "archive" || change?.kind === "restore") && threadText(change.thread)) {
+    return { kind: change.kind, thread: change.thread };
+  }
+  throw Error();
+}
+
+// Undefined means that this server has only the main conversation, as far as
+// it is known. An unavailable list keeps the former one.
+export function readThreads(data: unknown, previous?: Threads): Threads | undefined {
+  const { status, writable, current, rows, outcome, review: open } = data as Record<string, unknown>;
+  if (status === "unsupported") return undefined;
+  if (status === "unavailable") return previous && { ...previous, outcome: "unavailable", review: undefined };
+  if (status !== "view" || typeof writable !== "boolean"
+    || (current !== null && !threadText(current))
+    || !Array.isArray(rows) || rows.length < 1 || rows.length > 256
+    || (outcome != null && !threadText(outcome))) throw Error();
+  const list = rows.map((value: unknown, index): Thread => {
+    const row = value as Thread | null;
+    if (!row || (index === 0 ? row.thread !== null || row.name !== null || row.archived !== false
+      : !threadText(row.thread) || !threadText(row.name))
+      || !recorded(row.created_at) || typeof row.archived !== "boolean" || typeof row.pending !== "boolean") throw Error();
+    return { thread: row.thread, name: row.name, created_at: row.created_at ?? null,
+      archived: row.archived, pending: row.pending };
+  });
+  if (new Set(list.map(row => row.thread)).size !== list.length
+    || !list.some(row => row.thread === current)) throw Error();
+  const threads: Threads = { writable, current, rows: list };
+  if (threadText(outcome)) threads.outcome = outcome;
+  if (open != null) {
+    const { review, valid_ms, change } = open as Record<string, unknown>;
+    if (!isToken(review) || typeof valid_ms !== "number" || !Number.isSafeInteger(valid_ms) || valid_ms < 0) throw Error();
+    threads.review = { review, valid_ms, change: readThreadChange(change) };
+  }
+  return threads;
 }
 
 export function appendPart(data: unknown, page: History, cursor: string): History {

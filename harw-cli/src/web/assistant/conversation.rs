@@ -13,12 +13,14 @@ use std::{
 use harw_tui::hosted::personal::slots::live::{LiveEnd, LiveReply};
 use harw_web::assistant::AssistantDomain;
 use harwness_sdk::{
-    AssistantConversationV2, AssistantHistoryCursor, AssistantHistoryMessage,
-    AssistantHistoryPartCursor, AssistantHistoryRole, AssistantHistoryVisit, AssistantLiveCursor,
-    AssistantLiveEvent, AssistantLiveFrame, AssistantLiveProgress, AssistantLiveQueue,
-    AssistantQueueChoice, AssistantStopOutcome, AssistantSubmissionError, AssistantSubmitOutcome,
-    AssistantSubmitReceipt, AssistantSubmitStatus, AssistantSubmitStop, AssistantSubmitV2Outcome,
-    AssistantTurnOptions, AssistantWithdrawOutcome, LiveTurn,
+    AssistantConversationV2, AssistantConversationV2Page, AssistantHistoryCursor,
+    AssistantHistoryMessage, AssistantHistoryPartCursor, AssistantHistoryRole,
+    AssistantHistoryV2Message, AssistantHistoryVisit, AssistantLiveCursor, AssistantLiveEvent,
+    AssistantLiveFrame, AssistantLiveProgress, AssistantLiveQueue, AssistantQueueChoice,
+    AssistantStopOutcome, AssistantSubmissionError, AssistantSubmitOutcome, AssistantSubmitReceipt,
+    AssistantSubmitStatus, AssistantSubmitStop, AssistantSubmitV2Outcome, AssistantThreadChange,
+    AssistantThreadRow, AssistantTurnOptions, AssistantWithdrawOutcome, LiveTurn,
+    PersonalUiaUpdate, ThreadId,
 };
 use tokio::{
     sync::{Mutex, mpsc, oneshot, watch},
@@ -60,6 +62,61 @@ pub(super) struct Chat {
     pending: bool,
     /// Owner of the live view. Its reader ends with it.
     follow: Option<Arc<Follow>>,
+    /// The named conversation on display. `None` is the main one.
+    thread: Option<ThreadId>,
+    /// Position in it. Its cursors end with each visit.
+    walk: Option<Walk>,
+    /// Receipts of conversations that are not on display.
+    resting: HashMap<Option<ThreadId>, Resting>,
+    /// What the host listed last. Display and row revisions only.
+    pub(super) threads: Threads,
+}
+
+#[derive(Default)]
+struct Resting {
+    receipt: Option<AssistantSubmitReceipt>,
+    checkpoint: Option<Checkpoint>,
+    pending: bool,
+}
+
+/// The shown pages of a named conversation, from the newest one.
+struct Walk {
+    pages: Vec<blake3::Hash>,
+    older: Option<String>,
+    /// Page, message and the fragment that this handle continues with.
+    parts: HashMap<String, (usize, usize, usize)>,
+}
+
+#[derive(Default)]
+pub(super) struct Threads {
+    /// `None` is unknown. Only an answered refusal hides the function.
+    pub(super) offered: Option<bool>,
+    /// The last conversation of this device was looked up since the login.
+    pub(super) opened: bool,
+    pub(super) writable: bool,
+    pub(super) rows: Vec<AssistantThreadRow>,
+    pub(super) review: Option<Review>,
+}
+
+impl Threads {
+    /// One missing conversation leaves the others usable.
+    pub(super) fn forget(&mut self, thread: &ThreadId) {
+        self.rows.retain(|row| {
+            let known = row.thread.as_ref();
+            known.is_none_or(|known| known.as_str() != thread.as_str())
+        });
+        self.review = None;
+    }
+}
+
+/// One previewed change. The page only gets its handle.
+pub(super) struct Review {
+    pub(super) change: AssistantThreadChange,
+    pub(super) review: String,
+    pub(super) review_until: jiff::Timestamp,
+    pub(super) request_id: String,
+    pub(super) handle: String,
+    pub(super) grant: NonZeroU64,
 }
 
 struct Page {
@@ -95,20 +152,137 @@ fn page_error(error: harwness_sdk::SdkError) -> Failure {
     }
 }
 
+/// Pages of a named conversation that one request may walk.
+const MAX_WALK: usize = 64;
+
+fn missing_thread(error: &SdkError) -> bool {
+    matches!(
+        error,
+        SdkError::RemoteCall(harwness_sdk::RemoteCallErrorKind::NotFound)
+    )
+}
+
+/// A missing conversation is no withdrawn access and must not end the login.
+fn thread_error(error: SdkError) -> Failure {
+    if missing_thread(&error) || older_server(&error) {
+        Failure::Page
+    } else {
+        page_error(error)
+    }
+}
+
+/// The content without its record times, tools and choices.
+fn plain(messages: &[AssistantHistoryV2Message]) -> Vec<AssistantHistoryMessage> {
+    let rows = messages.iter();
+    rows.map(|message| AssistantHistoryMessage {
+        id: message.id.clone(),
+        role: message.role,
+        text: message.text.clone(),
+        truncated: message.truncated,
+    })
+    .collect()
+}
+
+/// Walks from the newest page to `target`. Each page on the way must still be
+/// the one that was shown. `None` means that the host has no such conversation.
+async fn walk(
+    chat: &mut AssistantConversationV2<'_>,
+    thread: &ThreadId,
+    shown: &[blake3::Hash],
+    target: usize,
+) -> Result<Option<AssistantConversationV2Page>> {
+    let mut cursor = None;
+    for index in 0..=target {
+        let page = match chat.page(Some(thread), cursor.as_ref(), limit()).await {
+            Ok(page) => page,
+            Err(error) if missing_thread(&error) => return Ok(None),
+            Err(error) => return Err(page_error(error)),
+        };
+        if let Some(shown) = shown.get(index)
+            && digest(&plain(&page.messages), None)? != *shown
+        {
+            return Err(if index == 0 {
+                Failure::Refresh
+            } else {
+                Failure::Page
+            });
+        }
+        if index == target {
+            return Ok(Some(page));
+        }
+        cursor = Some(page.next.ok_or(Failure::Page)?);
+    }
+    Err(Failure::Page)
+}
+
 impl Chat {
     pub(super) fn completed(&self) -> Result<&AssistantSubmitReceipt> {
         self.receipt
             .as_ref()
-            .filter(|r| !self.pending && r.has_owner_work_reference())
+            .filter(|r| self.thread.is_none() && !self.pending && r.has_owner_work_reference())
             .ok_or(Failure::Invalid)
+    }
+
+    pub(super) fn thread(&self) -> Option<&ThreadId> {
+        self.thread.as_ref()
+    }
+
+    /// Shows another conversation. Its receipt comes back, and that of the
+    /// former one waits. No handle of a page survives.
+    pub(super) fn enter(&mut self, thread: Option<ThreadId>) {
+        if self.thread == thread {
+            return;
+        }
+        let next = self.resting.remove(&thread).unwrap_or_default();
+        let former = std::mem::replace(&mut self.thread, thread);
+        let rest = Resting {
+            receipt: std::mem::replace(&mut self.receipt, next.receipt),
+            checkpoint: std::mem::replace(&mut self.checkpoint, next.checkpoint),
+            pending: std::mem::replace(&mut self.pending, next.pending),
+        };
+        if rest.pending || rest.receipt.is_some() || rest.checkpoint.is_some() {
+            self.resting.insert(former, rest);
+        }
+        self.reset_history();
+        self.follow = None;
     }
 
     pub(super) fn exportable(&self) -> bool {
         self.completed().is_ok()
     }
 
+    /// An open receipt in any conversation holds back changes elsewhere.
     pub(super) fn pending(&self) -> bool {
+        self.pending || self.resting.values().any(|rest| rest.pending)
+    }
+
+    /// An open receipt of the conversation on display.
+    pub(super) fn pending_here(&self) -> bool {
         self.pending
+    }
+
+    pub(super) fn waits(&self, thread: Option<&ThreadId>) -> bool {
+        if self.thread.as_ref() == thread {
+            return self.pending;
+        }
+        let rest = self.resting.get(&thread.cloned());
+        rest.is_some_and(|rest| rest.pending)
+    }
+
+    /// Gives up the receipt of a message in a named conversation, which the
+    /// host never confirms. Nothing is sent.
+    pub(super) fn acknowledge(&mut self) -> Result<()> {
+        if self.thread.is_none() || !self.pending {
+            return Err(Failure::Invalid);
+        }
+        self.complete()?;
+        self.receipt = None;
+        Ok(())
+    }
+
+    /// A named conversation takes no files and keeps no receipt for a restart.
+    fn refuses(&self, files: bool, recovery: bool) -> bool {
+        self.thread.is_some() && (files || recovery)
     }
 
     pub(super) fn restore(&mut self, delivery: Delivery) -> Result<()> {
@@ -118,7 +292,7 @@ impl Chat {
     }
 
     pub(super) fn restored(&self) -> bool {
-        self.pending && self.receipt.is_none() && self.checkpoint.is_some()
+        self.pending_here() && self.receipt.is_none() && self.checkpoint.is_some()
     }
 
     fn complete(&mut self) -> Result<()> {
@@ -142,10 +316,15 @@ impl Chat {
         self.displayed.clear();
         self.page_index = 0;
         self.latest = None;
+        self.walk = None;
     }
 
+    /// Only the main conversation has a shared read position.
     pub(super) fn latest(&self, head: &str) -> Result<&harw_types::ItemId> {
-        if self.pending || self.head.as_ref().is_none_or(|row| row.token != head) {
+        if self.thread.is_some()
+            || self.pending
+            || self.head.as_ref().is_none_or(|row| row.token != head)
+        {
             return Err(Failure::Refresh);
         }
         self.latest.as_ref().ok_or(Failure::Refresh)
@@ -157,6 +336,25 @@ impl Chat {
         selected: &PersonalUiaSelection,
         before: Option<String>,
     ) -> Result<Value> {
+        let before = match self.thread.clone() {
+            None => before,
+            Some(thread) => {
+                let newest = before.is_none();
+                match self
+                    .thread_history(client, selected, &thread, before)
+                    .await?
+                {
+                    Some(page) => return Ok(page),
+                    // The page learns from the missing ID what it now shows.
+                    None if newest => {
+                        self.enter(None);
+                        self.threads.forget(&thread);
+                        None
+                    }
+                    None => return Err(Failure::Page),
+                }
+            }
+        };
         let (mut page, cursor) = if let Some(handle) = before {
             let page = self.page.as_mut().ok_or(Failure::Page)?;
             if page.older.as_ref().map(|(key, _)| key) != Some(&handle) {
@@ -253,8 +451,88 @@ impl Chat {
             self.page = Some(page);
         }
         Ok(
-            json!({"messages":messages, "older":older, "head":self.head.as_ref().map(|row| &row.token)}),
+            json!({"messages":messages, "older":older, "head":self.head.as_ref().map(|row| &row.token),
+            "thread":null}),
         )
+    }
+
+    /// One page of a named conversation. `None` means that it is gone.
+    async fn thread_history(
+        &mut self,
+        client: &Client,
+        selected: &PersonalUiaSelection,
+        thread: &ThreadId,
+        before: Option<String>,
+    ) -> Result<Option<Value>> {
+        let mut shown = if let Some(handle) = &before {
+            let walk = self.walk.as_ref().ok_or(Failure::Page)?;
+            if walk.older.as_ref() != Some(handle) || walk.pages.len() >= MAX_WALK {
+                return Err(Failure::Page);
+            }
+            walk.pages.clone()
+        } else {
+            self.reset_history();
+            Vec::new()
+        };
+        let position = shown.len();
+        let mut chat = match client.open_conversation_v2(selected).await {
+            Ok(chat) => chat,
+            // The first version knows no named conversation.
+            Err(error) if older_server(&error) => return Ok(None),
+            Err(error) => return Err(page_error(error)),
+        };
+        let Some(page) = walk(&mut chat, thread, &shown, position).await? else {
+            return Ok(None);
+        };
+        if page.messages.len() != page.continuations.len() {
+            return Err(Failure::Denied);
+        }
+        let version = digest(&plain(&page.messages), None)?;
+        if position == 0 {
+            self.head = Some(Head {
+                token: token()?,
+                page: version,
+                messages: version,
+            });
+            self.latest = page.messages.last().map(|message| message.id.clone());
+        }
+        shown.push(version);
+        // The page reads either every record time or none.
+        let timed = page.messages.iter().all(|msg| msg.recorded_at.is_some());
+        let mut parts = HashMap::new();
+        let mut messages = Vec::new();
+        for (index, (msg, part)) in page
+            .messages
+            .into_iter()
+            .zip(page.continuations)
+            .enumerate()
+        {
+            let more = if part.is_some() {
+                let key = token()?;
+                parts.insert(key.clone(), (position, index, 1));
+                Some(key)
+            } else {
+                None
+            };
+            let time = msg.recorded_at.filter(|_| timed);
+            let time = time.map(|time| time.to_string());
+            let opening = msg.role == AssistantHistoryRole::Assistant
+                && harw_protocol::uia::is_personal_interaction_item_id(&msg.id);
+            messages.push(
+                json!({"id":msg.id.as_str(), "role":msg.role, "text":msg.text,
+                "opening":opening,"recorded_at":time, "truncated":msg.truncated, "more":more, "tools":msg.tools}),
+            );
+        }
+        let older = page.next.map(|_| token()).transpose()?;
+        self.walk = Some(Walk {
+            pages: shown,
+            older: older.clone(),
+            parts,
+        });
+        Ok(Some(
+            json!({"messages":messages, "older":older, "head":self.head.as_ref().map(|row| &row.token),
+            "thread":thread.as_str()}),
+        ))
     }
 
     /// Replay only the cursor chain already traversed by this browser. A
@@ -268,6 +546,9 @@ impl Chat {
         turn: &str,
         current: impl Fn() -> bool,
     ) -> Result<harw_protocol::uia::AssistantHistoryPage> {
+        if self.thread.is_some() {
+            return Err(Failure::Page);
+        }
         let newest = self
             .head
             .as_ref()
@@ -309,9 +590,13 @@ impl Chat {
 
     pub(super) async fn part(
         &mut self,
+        client: &Client,
         selected: &PersonalUiaSelection,
         handle: String,
     ) -> Result<Value> {
+        if let Some(thread) = self.thread.clone() {
+            return self.thread_part(client, selected, &thread, &handle).await;
+        }
         let page = self.page.as_mut().ok_or(Failure::Page)?;
         let cursor = page.parts.remove(&handle).ok_or(Failure::Page)?;
         let part = page
@@ -332,6 +617,47 @@ impl Chat {
         )
     }
 
+    /// One more fragment. The walk to it starts again at the newest page.
+    async fn thread_part(
+        &mut self,
+        client: &Client,
+        selected: &PersonalUiaSelection,
+        thread: &ThreadId,
+        handle: &str,
+    ) -> Result<Value> {
+        let shown = self.walk.as_mut().ok_or(Failure::Page)?;
+        let (target, index, part) = *shown.parts.get(handle).ok_or(Failure::Page)?;
+        let mut chat = client
+            .open_conversation_v2(selected)
+            .await
+            .map_err(thread_error)?;
+        let page = walk(&mut chat, thread, &shown.pages, target)
+            .await?
+            .ok_or(Failure::Page)?;
+        let mut cursor = page.continuations.into_iter().nth(index).flatten();
+        let mut found = None;
+        for _ in 0..part {
+            let next = cursor.take().ok_or(Failure::Page)?;
+            let read = chat
+                .history_part(Some(thread), &next)
+                .await
+                .map_err(thread_error)?;
+            cursor = read.next;
+            found = Some(read.message);
+        }
+        let message = found.ok_or(Failure::Page)?;
+        shown.parts.remove(handle);
+        let more = if cursor.is_some() {
+            let key = token()?;
+            shown.parts.insert(key.clone(), (target, index, part + 1));
+            Some(key)
+        } else {
+            None
+        };
+        Ok(json!({"id":message.id.as_str(), "text":message.text,
+            "truncated":message.truncated, "more":more}))
+    }
+
     pub(super) async fn send(
         &mut self,
         client: &Client,
@@ -344,6 +670,9 @@ impl Chat {
         if self.pending {
             return Err(Failure::Unknown);
         }
+        if self.refuses(!message.options.attachments.is_empty(), delivery.is_some()) {
+            return Ok(json!({"delivery":"thread_unsupported"}));
+        }
         let seen = self
             .head
             .take()
@@ -353,9 +682,12 @@ impl Chat {
         let follow = self.follow.clone();
         // Only a page that can also withdraw lets a message wait.
         let queue = follow.as_ref().is_some_and(|follow| follow.queues());
+        message.options.thread = self.thread.clone();
         let files = !message.options.attachments.is_empty();
-        let chosen =
-            files || !message.options.purposes.is_empty() || message.options.restriction.is_some();
+        let chosen = files
+            || !message.options.purposes.is_empty()
+            || message.options.restriction.is_some()
+            || message.options.thread.is_some();
         if queue || chosen {
             match client.open_conversation_v2(selected).await {
                 Ok(chat) => {
@@ -369,7 +701,11 @@ impl Chat {
                 }
                 Err(error) if older_server(&error) => {
                     // The first version cannot carry the choice or files.
-                    // Nothing was prepared, stored or sent.
+                    // Nothing was prepared, stored or sent. It would write
+                    // into the main conversation.
+                    if self.thread.is_some() {
+                        return Ok(json!({"delivery":"thread_unsupported"}));
+                    }
                     if files {
                         return Ok(json!({"delivery":"attachments_unsupported"}));
                     }
@@ -454,7 +790,14 @@ impl Chat {
         current: impl Fn() -> bool,
     ) -> Result<Value> {
         let _live = follow.map(Lift::new);
-        let page = chat.page(None, None, limit()).await?;
+        let thread = message.options.thread.clone();
+        let page = match chat.page(thread.as_ref(), None, limit()).await {
+            Ok(page) => page,
+            Err(error) if thread.is_some() && missing_thread(&error) => {
+                return Err(Failure::Refresh);
+            }
+            Err(error) => return Err(error.into()),
+        };
         let can_submit = page.can_submit;
         let messages: Vec<_> = page
             .messages
@@ -544,6 +887,26 @@ impl Chat {
         selected: &mut PersonalUiaSelection,
         restart: bool,
     ) -> Result<Value> {
+        // After a restart the page has no conversation on display.
+        let waiting = |(_, rest): &(&Option<ThreadId>, &Resting)| rest.pending;
+        if restart
+            && !self.pending
+            && let Some(thread) = self
+                .resting
+                .iter()
+                .filter(waiting)
+                .map(|(thread, _)| thread.clone())
+                .min_by_key(Option::is_some)
+        {
+            self.enter(thread);
+            // The caller only prepared the receipt that was on display.
+            if self.restored()
+                && client.reauthorize_same_coordinator(selected).await?
+                    != PersonalUiaUpdate::Applied
+            {
+                return Err(Failure::Changed);
+            }
+        }
         if !self.pending {
             return Err(Failure::Invalid);
         }
@@ -1035,6 +1398,7 @@ pub(super) fn open_live(session: &mut Session, operation: Value) -> Result<Value
         follow: Arc::downgrade(&follow),
         client: Arc::clone(&session.client),
         selection,
+        thread: session.chat.thread.clone(),
         needed: paused,
         controls: asked,
         cursor: None,
@@ -1311,6 +1675,7 @@ struct Pump {
     follow: Weak<Follow>,
     client: Arc<Client>,
     selection: PersonalUiaSelection,
+    thread: Option<ThreadId>,
     needed: watch::Receiver<i32>,
     controls: mpsc::Receiver<Control>,
     cursor: Option<AssistantLiveCursor>,
@@ -1397,7 +1762,10 @@ impl Pump {
     /// One connection. The waiting read stays open beside a control, because
     /// dropping it would end the connection.
     async fn visit(&mut self) -> Left {
-        let turn = match self.client.open_live_turn(&self.selection, None).await {
+        let opened = self
+            .client
+            .open_live_turn(&self.selection, self.thread.as_ref());
+        let turn = match opened.await {
             Ok(Some(turn)) => turn,
             Ok(None) => return Left::Unsupported,
             Err(error) => return left(error, false),
@@ -1521,6 +1889,108 @@ mod tests {
             request: Zeroizing::new("secret-request".into()),
             started,
             position: None,
+        }
+    }
+
+    fn thread(name: &str) -> Option<ThreadId> {
+        ThreadId::try_from_str(name).ok()
+    }
+
+    /// A page of the conversation on display, as `history` leaves it.
+    fn shown(chat: &mut Chat) {
+        let page = blake3::hash(b"page");
+        chat.head = Some(Head {
+            token: "head".into(),
+            page,
+            messages: page,
+        });
+        chat.latest = Some(harw_types::ItemId::from_str("newest"));
+    }
+
+    #[test]
+    fn a_switch_keeps_receipts_apart_and_drops_every_handle() {
+        let mut chat = Chat {
+            pending: true,
+            ..Chat::default()
+        };
+        shown(&mut chat);
+        chat.walk = Some(Walk {
+            pages: Vec::new(),
+            older: Some("older".into()),
+            parts: HashMap::new(),
+        });
+        chat.enter(None);
+        assert!(chat.head.is_some() && chat.walk.is_some());
+        chat.enter(thread("first"));
+        assert_eq!(chat.thread(), thread("first").as_ref());
+        assert!(chat.head.is_none() && chat.latest.is_none());
+        assert!(chat.walk.is_none() && chat.follow.is_none());
+        // The open receipt still holds back every other change.
+        assert!(chat.pending() && !chat.pending_here());
+        assert!(chat.waits(None) && !chat.waits(thread("first").as_ref()));
+        chat.pending = true;
+        chat.enter(thread("second"));
+        assert!(chat.pending() && !chat.pending_here());
+        assert!(chat.waits(thread("first").as_ref()));
+        assert!(!chat.waits(thread("second").as_ref()));
+        chat.enter(None);
+        assert!(chat.pending_here() && chat.waits(None));
+        chat.pending = false;
+        assert!(chat.pending());
+        chat.enter(thread("first"));
+        assert!(chat.pending_here());
+    }
+
+    #[test]
+    fn only_the_main_conversation_has_a_read_position_and_a_source() {
+        let mut chat = Chat::default();
+        shown(&mut chat);
+        assert!(chat.latest("head").is_ok());
+        chat.enter(thread("first"));
+        shown(&mut chat);
+        assert!(matches!(chat.latest("head"), Err(Failure::Refresh)));
+        assert!(matches!(chat.completed(), Err(Failure::Invalid)));
+        assert!(!chat.exportable());
+    }
+
+    #[test]
+    fn only_a_named_conversation_gives_up_an_open_receipt() {
+        let mut chat = Chat {
+            pending: true,
+            ..Chat::default()
+        };
+        assert!(matches!(chat.acknowledge(), Err(Failure::Invalid)));
+        assert!(chat.pending_here());
+        chat.enter(thread("first"));
+        assert!(matches!(chat.acknowledge(), Err(Failure::Invalid)));
+        chat.pending = true;
+        assert!(chat.acknowledge().is_ok());
+        assert!(!chat.pending_here() && chat.receipt.is_none());
+        // The receipt of the main conversation is still open.
+        assert!(chat.waits(None) && chat.pending());
+    }
+
+    #[test]
+    fn a_named_conversation_takes_no_file_and_no_restart_receipt() {
+        let mut chat = Chat::default();
+        assert!(!chat.refuses(true, true));
+        chat.enter(thread("first"));
+        shown(&mut chat);
+        assert!(chat.refuses(true, false) && chat.refuses(false, true));
+        assert!(!chat.refuses(false, false));
+        assert!(chat.head.is_some());
+    }
+
+    #[test]
+    fn a_missing_conversation_never_ends_the_login() {
+        use harwness_sdk::RemoteCallErrorKind::{AuthorityRevoked, NotFound, Transport};
+        for (kind, expected) in [
+            (NotFound, Failure::Page),
+            (Transport, Failure::Page),
+            (AuthorityRevoked, Failure::Denied),
+        ] {
+            let found = thread_error(SdkError::RemoteCall(kind));
+            assert_eq!(found.state(), expected.state());
         }
     }
 

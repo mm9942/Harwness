@@ -177,13 +177,18 @@ pub(super) fn continuity(messages: &[Message], previous: Option<&str>) -> &'stat
 
 impl Chat {
     pub(super) fn page_review(&self, messages: &[Message]) -> Result<String, String> {
-        digest(&(
+        let review = (
             "harw.cli.personal.latest.v1",
             self.store.binding(),
             selection_review(self.selected()?)?,
             self.permissions.as_ref().map(|p| p.grant_revision),
             messages,
-        ))
+        );
+        match self.thread() {
+            // The digest of the main conversation stays as it is.
+            None => digest(&review),
+            Some(thread) => digest(&(review, thread)),
+        }
     }
 
     pub(super) async fn history(
@@ -192,6 +197,10 @@ impl Chat {
         item: Option<&str>,
         part: Option<u16>,
     ) -> Result<Report, String> {
+        // The first history version knows only the main conversation.
+        if before.is_none() && item.is_none() && part.is_none() && self.thread().is_some() {
+            return Box::pin(self.thread_latest()).await;
+        }
         self.require(Capability::ReadConversation)?;
         self.history = None;
         self.inbox_snapshot = None;

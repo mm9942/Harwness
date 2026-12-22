@@ -10,11 +10,11 @@ use crate::{MobileCore, MobileError, ServerProfile};
 #[cfg(feature = "onion")]
 use harw_node_transport::LocalNode;
 #[cfg(feature = "onion")]
-use harw_protocol::uia::{AssistantInstanceRef, DefinitionRef};
+use harw_protocol::uia::{AssistantInstanceRef, AssistantThreadId, DefinitionRef};
 #[cfg(feature = "onion")]
 use harw_session_remote::AssistantReceiptRecoveryScope;
 #[cfg(feature = "onion")]
-use harw_types::ContentDigest;
+use harw_types::{ContentDigest, ThreadId};
 #[cfg(feature = "onion")]
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "onion")]
@@ -44,6 +44,10 @@ struct Checkpoint {
     definition: DefinitionRef,
     config_revision: NonZeroU64,
     pending: Option<String>,
+    /// The named conversation of `pending`. It only selects where the message
+    /// belongs. An older app refuses a document that contains it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thread: Option<AssistantThreadId>,
 }
 
 #[cfg(feature = "onion")]
@@ -64,6 +68,7 @@ impl Checkpoint {
                 pending.is_empty()
                     || pending.len() > AssistantReceiptRecoveryScope::MAX_CHECKPOINT_BYTES
             })
+            || (checkpoint.thread.is_some() && checkpoint.pending.is_none())
         {
             return Err(unavailable());
         }
@@ -88,6 +93,13 @@ impl Checkpoint {
     fn instance_id(bytes: &[u8], profile: ContentDigest, device: ContentDigest) -> Option<String> {
         let checkpoint = Self::decode(bytes, profile, device).ok()?;
         Some(checkpoint.instance.key.instance_id.as_str().to_owned())
+    }
+
+    fn pending_thread(&self) -> Result<Option<ThreadId>, MobileError> {
+        self.thread
+            .as_ref()
+            .map(|thread| ThreadId::try_from_str(thread.as_str()).map_err(|_| unavailable()))
+            .transpose()
     }
 
     fn permits_epoch_reauthorization(&self, instance: &AssistantInstanceRef) -> bool {
@@ -186,6 +198,12 @@ impl MobileCore {
             {
                 return Err(unavailable());
             }
+            let thread = pending
+                .as_ref()
+                .and_then(|receipt| receipt.thread.as_ref())
+                .map(|thread| AssistantThreadId::parse(thread.as_str()))
+                .transpose()
+                .map_err(|_| unavailable())?;
             let pending = pending
                 .map(|receipt| {
                     if receipt.profile != expected_profile
@@ -215,6 +233,7 @@ impl MobileCore {
                 definition: selection.definition.clone(),
                 config_revision: selection.config_revision,
                 pending,
+                thread,
             })
             .map_err(|_| unavailable())?;
             if bytes.len() > MAX_RECOVERY_BYTES {
@@ -256,8 +275,12 @@ impl MobileCore {
             {
                 return Err(unavailable());
             }
-            let pending =
-                restore_pending(&expected_profile, &visit, checkpoint.pending.as_deref())?;
+            let pending = restore_pending(
+                &expected_profile,
+                &visit,
+                checkpoint.pending.as_deref(),
+                checkpoint.pending_thread()?,
+            )?;
             Ok(MobilePersonalUiaRecovery { visit, pending })
         }
         #[cfg(not(feature = "onion"))]
@@ -297,8 +320,12 @@ impl MobileCore {
             {
                 return Err(unavailable());
             }
-            let pending =
-                restore_pending(&expected_profile, &visit, checkpoint.pending.as_deref())?;
+            let pending = restore_pending(
+                &expected_profile,
+                &visit,
+                checkpoint.pending.as_deref(),
+                checkpoint.pending_thread()?,
+            )?;
             Ok(MobilePersonalUiaRecovery { visit, pending })
         }
         #[cfg(not(feature = "onion"))]
@@ -345,7 +372,12 @@ impl MobileCore {
                 )
                 .map_err(|_| unavailable())?;
             let checkpoint = std::str::from_utf8(&bytes).map_err(|_| unavailable())?;
-            restore_pending(&expected_profile, &visit, Some(checkpoint))
+            restore_pending(
+                &expected_profile,
+                &visit,
+                Some(checkpoint),
+                pending.thread.clone(),
+            )
         }
         #[cfg(not(feature = "onion"))]
         {
@@ -360,6 +392,7 @@ fn restore_pending(
     profile: &ServerProfile,
     visit: &MobilePersonalUiaVisit,
     bytes: Option<&str>,
+    thread: Option<ThreadId>,
 ) -> Result<Option<Arc<MobilePersonalUiaReceipt>>, MobileError> {
     let Some(bytes) = bytes else { return Ok(None) };
     let expected = &visit.reader.expected;
@@ -376,6 +409,7 @@ fn restore_pending(
         definition: visit.definition.clone(),
         handle,
         cycle: None,
+        thread,
     })))
 }
 
@@ -422,6 +456,7 @@ mod tests {
             definition,
             config_revision: revision,
             pending: None,
+            thread: None,
         };
         let bytes = serde_json::to_vec(&checkpoint)?;
         assert!(Checkpoint::selection_only(&bytes, profile, device));
@@ -451,6 +486,21 @@ mod tests {
             Checkpoint::instance_id(&pending, profile, device).as_deref(),
             recorded
         );
+        // A document without a named conversation keeps its earlier bytes.
+        assert!(!std::str::from_utf8(&pending)?.contains("thread"));
+        protected.thread = Some(AssistantThreadId::parse("fixture-thread")?);
+        let threaded = serde_json::to_vec(&protected)?;
+        assert!(!Checkpoint::selection_only(&threaded, profile, device));
+        let named = Checkpoint::decode(&threaded, profile, device)?;
+        assert_eq!(
+            named.pending_thread()?.as_ref().map(ThreadId::as_str),
+            Some("fixture-thread")
+        );
+        assert_eq!(serde_json::to_vec(&named)?, threaded);
+        // A conversation without an open message is no known document.
+        protected.pending = None;
+        let orphan = serde_json::to_vec(&protected)?;
+        assert!(Checkpoint::decode(&orphan, profile, device).is_err());
         let missing = std::str::from_utf8(&bytes)?.replace(",\"pending\":null", "");
         assert!(!Checkpoint::selection_only(
             missing.as_bytes(),

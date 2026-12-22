@@ -2,6 +2,7 @@
 //! port, slash-command parser, shell completion or private-room fallback.
 
 use std::{
+    collections::HashMap,
     io::{self, IsTerminal},
     time::{Duration, Instant},
 };
@@ -37,6 +38,7 @@ pub use notebook::{FullNote, NoteEditor, NotebookCommand, format_note};
 use slots::{
     Domain, attachments, chat_settings,
     live::{Action as LiveAction, LivePhase, LiveUpdate},
+    threads,
 };
 
 /// Pause between two history reads after live replies.
@@ -391,6 +393,10 @@ pub struct View {
     /// Confirmed display name of the selected assistant. `None` in a chooser
     /// or after an error.
     pub assistant: Option<String>,
+    /// ID of the active named conversation. `None` is the main one.
+    pub conversation: Option<String>,
+    /// The host offers several conversations.
+    pub threads: bool,
     pub rows: Vec<String>,
     pub options: Vec<OptionRow>,
     /// Complete visible conversation items only. No notebook request occurs
@@ -458,6 +464,8 @@ fn wipe(view: &mut View) {
     view.title.zeroize();
     view.subtitle.zeroize();
     view.assistant.zeroize();
+    view.conversation.zeroize();
+    view.threads = false;
     view.status.zeroize();
     view.rows.zeroize();
     for row in view.options.iter_mut().chain(&mut view.note_choices) {
@@ -497,8 +505,22 @@ struct Parked {
     document: bool,
     /// The only assistant whose composer may get the text back.
     assistant: Option<Zeroizing<String>>,
+    /// The only conversation of this assistant that may get it back.
+    conversation: Option<String>,
     /// The choice was refused, not a fact.
     choice: bool,
+}
+
+/// What waits in a conversation while another one is on display.
+#[derive(Default)]
+struct Composer {
+    draft: Zeroizing<String>,
+    cursor: usize,
+    /// The draft contains a document and needs its review again.
+    document: bool,
+    facts: Vec<FactPick>,
+    files: Vec<attachments::LocalFile>,
+    choice: TurnChoice,
 }
 
 #[derive(Default)]
@@ -542,6 +564,10 @@ struct Screen {
     /// The only assistant the choice belongs to. It outlives an error view,
     /// after which unsent text can come back.
     chosen_for: Option<Zeroizing<String>>,
+    /// The named conversation of the last view of this assistant.
+    conversation: Option<String>,
+    /// Unsent parts of the conversations of this assistant only.
+    resting: HashMap<Option<String>, Composer>,
 }
 
 impl Screen {
@@ -566,11 +592,15 @@ impl Screen {
                     text: text.clone(),
                     document: self.document,
                     assistant: self.assistant.clone().map(Zeroizing::new),
+                    conversation: self.conversation.clone(),
                     choice: false,
                 })
             }
             _ => None,
         };
+        // The text of an open editor belongs to its request.
+        let rests =
+            matches!(&command, Command::Domain(Domain::Threads(_))) && self.editor.is_none();
         match sender.try_send(command) {
             Ok(()) => {}
             // A stop or withdraw is still on its way to the driver.
@@ -599,6 +629,14 @@ impl Screen {
         if leaves {
             self.assistant.zeroize();
         }
+        if rests {
+            self.rest_draft();
+        }
+        let (conversation, resting) = if leaves {
+            Default::default()
+        } else {
+            (self.conversation.take(), std::mem::take(&mut self.resting))
+        };
         // Facts belong to one message and to one assistant.
         let asked = sent.is_some() || with_files;
         let facts = if leaves || asked {
@@ -633,9 +671,22 @@ impl Screen {
             asked,
             choice,
             chosen_for,
+            conversation,
+            resting,
             ..Self::default()
         };
         Ok(())
+    }
+
+    /// Leaves the draft in its conversation until that one is written in again.
+    fn rest_draft(&mut self) {
+        if self.draft.is_empty() {
+            return;
+        }
+        let rest = self.resting.entry(self.conversation.clone()).or_default();
+        rest.draft = std::mem::take(&mut self.draft);
+        rest.cursor = std::mem::take(&mut self.cursor);
+        rest.document = std::mem::take(&mut self.document);
     }
 
     /// Sends a stop or withdraw and keeps the view, the text and the draft.
@@ -684,15 +735,20 @@ impl Screen {
             .as_deref()
             .map(|name| clean(name).replace('\n', " "));
         let same = !failed && assistant.is_some() && assistant == self.assistant;
+        // Files exist only in the main conversation and wait for it.
+        let main = view.conversation.is_none();
         let (mut facts, mut files, mut returned) = if same {
             (
                 std::mem::take(&mut self.facts),
                 std::mem::take(&mut self.files),
-                view.returned.take().or_else(|| self.returned.take()),
+                view.returned
+                    .take()
+                    .or_else(|| self.returned.take_if(|_| main)),
             )
         } else {
             Default::default()
         };
+        let waiting = self.returned.take_if(|_| same && !main);
         // Once a send began, its text is never offered again.
         let own = !failed
             && assistant.is_some()
@@ -704,6 +760,14 @@ impl Screen {
             Parked::default()
         };
         parked.choice |= view.choice_refused;
+        // Nothing of one assistant waits for another one.
+        if assistant
+            .as_ref()
+            .is_some_and(|name| self.chosen_for.as_deref() != Some(name))
+        {
+            self.resting.clear();
+            self.conversation.clone_from(&view.conversation);
+        }
         // A view without a name decides nothing about the choice.
         let (mut choice, chosen_for) = match &assistant {
             Some(name) if self.chosen_for.as_deref() != Some(name) => {
@@ -711,6 +775,23 @@ impl Screen {
             }
             _ => (self.choice, self.chosen_for.take()),
         };
+        // An error names no conversation and changes none.
+        let conversation = if assistant.is_some() {
+            view.conversation.clone()
+        } else {
+            self.conversation.clone()
+        };
+        if conversation != self.conversation {
+            self.rest_draft();
+            let rest = self.resting.entry(self.conversation.take()).or_default();
+            rest.facts = facts;
+            rest.files = files;
+            rest.choice = choice;
+            let next = self.resting.entry(conversation.clone()).or_default();
+            facts = std::mem::take(&mut next.facts);
+            files = std::mem::take(&mut next.files);
+            choice = std::mem::take(&mut next.choice);
+        }
         // A draft typed during a send stays with this conversation only. An
         // upload shows one more view before the send itself.
         let sends = view.live.as_ref().is_some_and(|live| live.sending);
@@ -733,7 +814,10 @@ impl Screen {
             (text, cursor)
         } else if keep && !self.draft.is_empty() {
             (std::mem::take(&mut self.draft), self.cursor)
-        } else if view.submit_review.is_some() && !parked.text.is_empty() {
+        } else if view.submit_review.is_some()
+            && !parked.text.is_empty()
+            && parked.conversation == conversation
+        {
             let unsent = std::mem::take(&mut parked);
             document = unsent.document;
             // The facts are gone. Another Enter would send without them.
@@ -745,6 +829,15 @@ impl Screen {
             .into();
             let cursor = unsent.text.len();
             (unsent.text, cursor)
+        } else if view.submit_review.is_some()
+            && let Some(rest) = self.resting.get_mut(&conversation)
+            && !rest.draft.is_empty()
+        {
+            document = std::mem::take(&mut rest.document);
+            (
+                std::mem::take(&mut rest.draft),
+                std::mem::take(&mut rest.cursor),
+            )
         } else {
             Default::default()
         };
@@ -763,10 +856,12 @@ impl Screen {
             facts,
             files,
             file_at: self.file_at,
-            returned,
+            returned: returned.or(waiting),
             parked,
             choice,
             chosen_for,
+            conversation,
+            resting: std::mem::take(&mut self.resting),
             ..Self::default()
         };
     }
@@ -783,7 +878,9 @@ impl Screen {
         self.show(Err(
             tr("personal.expired", "View expired. Open it again.").into()
         ));
-        if !withdrawn {
+        if withdrawn {
+            self.resting.clear();
+        } else {
             self.parked = parked;
         }
     }
@@ -1050,7 +1147,12 @@ impl Screen {
         }
         if self.editor.is_none() && (self.view.submit_review.is_some() || self.sending()) {
             let keys = tr("personal.turn_keys", "Alt+P Purpose · Alt+R Restriction");
-            lines.push(format!("{} · {keys}", self.choice.text()));
+            let mut line = format!("{} · {keys}", self.choice.text());
+            if self.view.threads {
+                line.push_str(" · ");
+                line.push_str(tr("uia_threads.key", "Alt+T Conversations"));
+            }
+            lines.push(line);
         }
         if !self.facts.is_empty() {
             lines.extend(self.fact_names());
@@ -1293,6 +1395,15 @@ impl Screen {
                     self.choice.restriction = following(&RESTRICTIONS, self.choice.restriction);
                 }
                 self.hint.clear();
+            }
+            // The draft waits in its conversation, so nothing is discarded.
+            KeyCode::Char('t')
+                if key.modifiers == KeyModifiers::ALT
+                    && key.kind == KeyEventKind::Press
+                    && self.editor.is_none()
+                    && self.view.threads =>
+            {
+                return Some(Command::Domain(Domain::Threads(threads::Action::Open)));
             }
             KeyCode::Char(ch) if plain => self.insert(ch.encode_utf8(&mut [0; 4])),
             code if key.kind == KeyEventKind::Press => {
@@ -2450,6 +2561,130 @@ mod pane_tests {
         assert!(enter(&mut screen).is_none() && screen.confirmation.is_some());
         screen.facts[0].until = Instant::now();
         assert!(screen.expire_facts() && screen.confirmation.is_none());
+    }
+
+    /// The newest page of one conversation. `None` is the main one.
+    fn conversation(thread: Option<&str>) -> View {
+        View {
+            conversation: thread.map(str::to_owned),
+            threads: true,
+            ..chat("")
+        }
+    }
+
+    /// The list of conversations, which has no composer.
+    fn conversations(thread: Option<&str>) -> View {
+        View {
+            submit_review: None,
+            latest: false,
+            ..conversation(thread)
+        }
+    }
+
+    #[test]
+    fn unsent_parts_stay_with_their_conversation() -> Result<(), String> {
+        let (sender, mut commands) = mpsc::channel(1);
+        let mut screen = Screen::default();
+        screen.show(Ok(conversation(None)));
+        assert!(screen.fact_lines()[0].ends_with("Alt+T Conversations"));
+        screen.pick(fact("food"));
+        let file = attachments::prepare("plan.txt", Zeroizing::new(b"plan".to_vec()));
+        screen.files.push(file.map_err(|_| "no file")?);
+        alt(&mut screen, 'r');
+        screen.insert("Main question");
+        // No question about the draft, and it waits only after the request.
+        let list = tap(&mut screen, KeyCode::Char('t'), KeyModifiers::ALT);
+        let list = list.ok_or("no list")?;
+        assert!(screen.confirmation.is_none());
+        sender.try_send(Command::Open).map_err(|_| "full")?;
+        screen.request(list.clone(), &sender)?;
+        assert_eq!(screen.draft.as_str(), "Main question");
+        assert!(matches!(commands.try_recv(), Ok(Command::Open)));
+        screen.request(list, &sender)?;
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Domain(Domain::Threads(threads::Action::Open)))
+        ));
+        screen.show(Ok(conversations(None)));
+        assert!(screen.draft.is_empty());
+        assert_eq!((names(&screen).len(), screen.files.len()), (1, 1));
+        screen.show(Ok(conversation(Some("house"))));
+        assert!(screen.draft.is_empty() && screen.choice.is_default());
+        assert!(screen.facts.is_empty() && screen.files.is_empty());
+        screen.insert("House question");
+        screen.request(
+            Command::Domain(Domain::Threads(threads::Action::Open)),
+            &sender,
+        )?;
+        // An error in between changes no conversation.
+        screen.show(Err("Access lost".to_owned()));
+        assert!(screen.draft.is_empty());
+        screen.show(Ok(conversation(None)));
+        assert_eq!(screen.draft.as_str(), "Main question");
+        assert_eq!(screen.cursor, "Main question".len());
+        assert_eq!((names(&screen), screen.files.len()), (vec!["food"], 1));
+        assert_eq!(screen.choice, DISCUSS);
+        screen.show(Ok(conversation(Some("house"))));
+        assert_eq!(screen.draft.as_str(), "House question");
+        assert!(screen.facts.is_empty() && screen.choice.is_default());
+        Ok(())
+    }
+
+    #[test]
+    fn a_resting_draft_never_reaches_another_assistant() -> Result<(), String> {
+        let (sender, _commands) = mpsc::channel(4);
+        for leaves in [true, false] {
+            let mut screen = Screen::default();
+            screen.show(Ok(conversation(Some("house"))));
+            screen.insert("Question");
+            screen.request(
+                Command::Domain(Domain::Threads(threads::Action::Open)),
+                &sender,
+            )?;
+            screen.show(Ok(conversations(Some("house"))));
+            if leaves {
+                screen.request(Command::Directory, &sender)?;
+                assert!(screen.resting.is_empty() && screen.conversation.is_none());
+            }
+            screen.show(Ok(View {
+                assistant: Some("Someone else".into()),
+                ..conversation(Some("house"))
+            }));
+            assert!(screen.draft.is_empty() && screen.resting.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_refused_message_returns_only_to_its_conversation() -> Result<(), String> {
+        let (sender, _commands) = mpsc::channel(1);
+        let mut screen = Screen::default();
+        screen.show(Ok(conversation(Some("house"))));
+        alt(&mut screen, 'r');
+        screen.insert("Question");
+        let command = enter(&mut screen).ok_or("no message")?;
+        screen.request(command, &sender)?;
+        // The refusal first shows a view without a composer.
+        screen.show(Ok(View {
+            choice_refused: true,
+            ..conversations(Some("house"))
+        }));
+        screen.show(Ok(conversation(None)));
+        assert!(screen.draft.is_empty() && screen.choice.is_default());
+        screen.show(Ok(conversation(Some("house"))));
+        assert_eq!(screen.draft.as_str(), "Question");
+        assert_eq!(screen.choice, DISCUSS);
+        Ok(())
+    }
+
+    #[test]
+    fn the_key_does_nothing_without_the_function() {
+        let mut screen = composing(Vec::new());
+        screen.insert("Question");
+        alt(&mut screen, 't');
+        assert_eq!(screen.draft.as_str(), "Question");
+        assert!(screen.confirmation.is_none());
+        assert!(!screen.fact_lines()[0].contains("Alt+T"));
     }
 
     #[test]

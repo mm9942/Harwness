@@ -1,5 +1,10 @@
 // Eingabefeld für neue Chat-Nachrichten (Knoten UI-02).
-import { useRef, useState, type FormEvent, type JSX, type ReactNode } from "react";
+import { useRef, useState, type FormEvent, type JSX, type ReactNode, type SetStateAction } from "react";
+
+export interface ComposerDraft {
+  readonly text: string;
+  readonly literal: boolean;
+}
 
 export interface ChatComposerProps {
   readonly onSubmit: (text: string) => void;
@@ -11,6 +16,8 @@ export interface ChatComposerProps {
   readonly draftTool?: (props: {
     text: string; disabled: boolean; insert: (combined: string) => void;
   }) => ReactNode;
+  /** A caller with several conversations keeps the draft itself. */
+  readonly draft?: readonly [ComposerDraft, (next: SetStateAction<ComposerDraft>) => void];
 }
 
 /**
@@ -32,9 +39,9 @@ export interface ChatComposerProps {
  * # Returns
  * Ein `<form>` mit Textfeld und Sende-Schaltfläche.
  */
-export function ChatComposer({ onSubmit, disabled, pending, byteLimit, draftTool }: ChatComposerProps): JSX.Element {
-  const [text, setText] = useState("");
-  const [literal, setLiteral] = useState(false);
+export function ChatComposer({ onSubmit, disabled, pending, byteLimit, draftTool, draft }: ChatComposerProps): JSX.Element {
+  const own = useState<ComposerDraft>({ text: "", literal: false });
+  const [{ text, literal }, setDraft] = draft ?? own;
   const input = useRef<HTMLTextAreaElement>(null);
   const message = literal ? text : text.trim();
   const tooLong = byteLimit !== undefined && new TextEncoder().encode(message).length > byteLimit;
@@ -45,15 +52,13 @@ export function ChatComposer({ onSubmit, disabled, pending, byteLimit, draftTool
       return;
     }
     onSubmit(message);
-    setText("");
-    setLiteral(false);
+    setDraft({ text: "", literal: false });
   }
 
   return <>
     {draftTool?.({ text, disabled: disabled || pending, insert: combined => {
       if (disabled || pending) return;
-      setLiteral(true);
-      setText(combined);
+      setDraft({ text: combined, literal: true });
       input.current?.focus();
     } })}
     <form className="harw-chat-composer" onSubmit={handleSubmit} data-testid="chat-composer">
@@ -68,8 +73,7 @@ export function ChatComposer({ onSubmit, disabled, pending, byteLimit, draftTool
         disabled={disabled || pending}
         onChange={event => {
           const value = event.currentTarget.value;
-          setText(value);
-          if (!value) setLiteral(false);
+          setDraft(former => ({ text: value, literal: !!value && former.literal }));
         }}
         rows={literal ? 9 : 3}
         autoComplete="off"

@@ -149,6 +149,10 @@ impl Chat {
     /// message. Best effort with one time limit: the view stays usable without
     /// it, and no failure retires the selection.
     pub(in super::super) async fn load_attachments(&mut self, report: &mut Report) {
+        // A named conversation has no files.
+        if self.thread().is_some() {
+            return;
+        }
         let users: Option<Vec<String>> = report.json["data"]["messages"].as_array().map(|rows| {
             let users = rows.iter().filter(|message| is_user(message));
             users

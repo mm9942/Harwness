@@ -164,7 +164,9 @@ pub use slots::{
     MobileTeamContent, MobileTeamDraft, MobileTeamEvidence, MobileTeamGoal, MobileTeamGrant,
     MobileTeamMember, MobileTeamProposal, MobileTeamRole, MobileTeamSharedItem, MobileTeamStep,
     MobileTeamsChange, MobileTeamsCommand, MobileTeamsPage, MobileTeamsResult, MobileTeamsReview,
-    MobileTeamsSection, MobileTopicChange, MobileTopicCheck, MobileTopicContent, MobileTopicDetail,
+    MobileTeamsSection, MobileThreadChange, MobileThreadRefusal, MobileThreadRow,
+    MobileThreadsCommand, MobileThreadsPage, MobileThreadsResult, MobileThreadsReview,
+    MobileTopicChange, MobileTopicCheck, MobileTopicContent, MobileTopicDetail,
     MobileTopicEvidence, MobileTopicHypothesisDraft, MobileTopicRow, MobileTopicRun,
     MobileTopicState, MobileTopicTarget, MobileTopicsCommand, MobileTopicsPage, MobileTopicsResult,
     MobileTopicsReview, MobileWatchChange, MobileWatchEvent, MobileWatchField,
@@ -360,6 +362,9 @@ pub struct MobilePersonalUiaReceipt {
     handle: AssistantSubmitReceiptHandle,
     #[cfg(feature = "onion")]
     cycle: Option<cycle::Origin>,
+    /// The named conversation of this message. None is the main conversation.
+    #[cfg(feature = "onion")]
+    thread: Option<harw_types::ThreadId>,
 }
 
 #[uniffi::export]
@@ -1553,10 +1558,14 @@ impl MobilePersonalUiaVisit {
             let _slot = PersonalUiaLane::Conversation.acquire(&self.reader.shared)?;
             let mut history = self.history.lock().map_err(|_| unavailable())?;
             let lane = history.as_ref().ok_or_else(unavailable)?;
+            let thread = lane.thread().cloned();
             let intent = match lane.sender()? {
                 // Refuse before the page and its proof are taken.
                 history::Sender::First(_)
-                    if purpose.is_some() || restriction.is_some() || !attachments.is_empty() =>
+                    if purpose.is_some()
+                        || restriction.is_some()
+                        || !attachments.is_empty()
+                        || thread.is_some() =>
                 {
                     return Err(unavailable());
                 }
@@ -1575,6 +1584,7 @@ impl MobilePersonalUiaVisit {
                                 purposes: purpose.into_iter().collect(),
                                 restriction: restriction.map(Into::into),
                                 attachments,
+                                thread: thread.clone(),
                                 ..AssistantTurnOptions::default()
                             },
                         )
@@ -1589,15 +1599,22 @@ impl MobilePersonalUiaVisit {
                 config_revision: self.config_revision,
                 definition: self.definition.clone(),
                 handle: intent.receipt_handle(),
-                cycle: self
-                    .activity_binding()
-                    .ok()
-                    .map(|binding| cycle::Origin::new(binding, &self.cycle)),
+                // Only the main conversation can start a cycle.
+                cycle: if thread.is_some() {
+                    None
+                } else {
+                    self.activity_binding()
+                        .ok()
+                        .map(|binding| cycle::Origin::new(binding, &self.cycle))
+                },
+                thread,
             });
-            self.cycle
-                .lock()
-                .map_err(|_| unavailable())?
-                .attach_original(&receipt);
+            if receipt.thread.is_none() {
+                self.cycle
+                    .lock()
+                    .map_err(|_| unavailable())?
+                    .attach_original(&receipt);
+            }
             Ok(Arc::new(MobilePersonalUiaPendingSend {
                 receipt,
                 reader: Arc::clone(&self.reader),

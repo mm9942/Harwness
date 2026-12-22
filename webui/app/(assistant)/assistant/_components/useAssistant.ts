@@ -3,9 +3,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
-  appendPart, directory, isToken, readLifecycle, readPage, readTurn,
+  appendPart, directory, isToken, readLifecycle, readPage, readThreads, readTurn,
   type Action, type Activity, type Cycle, type Entry, type Failure,
-  type History, type Lifecycle, type Session, type Settings, type Turn,
+  type History, type Lifecycle, type Session, type Settings, type Threads, type Turn,
 } from "@/lib/assistant";
 import { readManagement, type Management } from "@/lib/assistantManagement";
 import { readNotebook, type Notebook } from "@/lib/assistantNotebook";
@@ -17,10 +17,11 @@ import { readDelivery, type Delivery } from "./slots/Attachments";
 
 export type Notice = Failure | "idle" | "completed" | "user_committed" | "applied" | "admitted"
   | "stopped" | "withdrawn_message" | "queue_full" | "failed" | "facts_changed" | "choice_unsupported"
-  | "attachment_refused" | "attachments_changed" | "attachments_unsupported";
+  | "attachment_refused" | "attachments_changed" | "attachments_unsupported" | "thread_unsupported";
 // Certain outcomes of one send. Anything else needs a receipt check.
 const deliveries: readonly Notice[] = ["completed", "user_committed", "stopped", "withdrawn_message", "queue_full", "failed",
-  "facts_changed", "choice_unsupported", "attachment_refused", "attachments_changed", "attachments_unsupported"];
+  "facts_changed", "choice_unsupported", "attachment_refused", "attachments_changed", "attachments_unsupported",
+  "thread_unsupported"];
 export type State = {
   session?: Session;
   notice?: Notice;
@@ -33,6 +34,8 @@ export type State = {
   setup?: Setup;
   incidents?: Incidents;
   history?: History;
+  // The conversations of this assistant. Absent without this function.
+  threads?: Threads;
   // What the host applied to the newest reply.
   turn?: Turn;
   // Why the last message ended without a reply, as far as it was reported.
@@ -63,6 +66,12 @@ function readable(session: Session) {
   return !!session.view?.capabilities.includes("read_conversation");
 }
 
+// The list names the conversation on display, so it comes before the history.
+function start(session: Session): Action {
+  return session.permissions_supported && session.domains?.includes("threads")
+    ? { action: "domain", domain: "threads", operation: { op: "open" } } : { action: "history" };
+}
+
 // Operations which only read. Any other one of a function may have taken
 // effect before its answer was lost.
 const domainReads: Record<string, readonly string[]> = {
@@ -72,6 +81,7 @@ const domainReads: Record<string, readonly string[]> = {
   memory_profile: ["preview", "show"],
   persona_editor: ["export", "history", "preview", "renew", "show"],
   policy: ["open", "preview"],
+  threads: ["open", "preview", "switch"],
   topics: ["checks", "evidence", "open", "page", "preview", "runs"],
   watches: ["page", "preview"],
   work_list: ["detail", "page"],
@@ -239,7 +249,7 @@ export function useAssistant() {
             if (session.context_only) break;
             if (diagnosticLogin) command = { action: "endpoints" };
             else if (!session.selection) command = { action: "discover" };
-            else if (readable(session)) command = { action: "history" };
+            else if (readable(session)) command = start(session);
             break;
           case "session_context": {
             if (!session.context_only) throw Error();
@@ -279,6 +289,13 @@ export function useAssistant() {
               next.turn = undefined;
               next.delivery = undefined;
             }
+            // The bridge went back to the main conversation.
+            const thread = next.history.thread ?? null;
+            if (next.threads && next.threads.current !== thread) {
+              next.threads = { ...next.threads, current: thread, outcome: "gone", review: undefined };
+              next.turn = undefined;
+              next.delivery = undefined;
+            }
             next.expanded = !!sent.before;
             break;
           }
@@ -291,9 +308,9 @@ export function useAssistant() {
           case "receipt": {
             const { delivery, turn } = data as { delivery: string; turn?: unknown };
             outcome = deliveries.find(name => name === delivery) ?? "unknown";
-            next = { session, notice: outcome, turn: outcome === "completed" ? readTurn(turn) : undefined,
+            next = { session, threads: next.threads, notice: outcome, turn: outcome === "completed" ? readTurn(turn) : undefined,
               delivery: sent.action === "send" ? readDelivery(data) : undefined };
-            if (readable(session)) command = { action: "history" };
+            if (readable(session)) command = next.threads ? { action: "history" } : start(session);
             break;
           }
           case "manage": {
@@ -378,6 +395,19 @@ export function useAssistant() {
             command = { action: "activity" };
             break;
           case "domain":
+            if (sent.domain === "threads") {
+              const shown = next.threads?.current ?? null;
+              next.threads = readThreads(data, next.threads);
+              // Nothing of one conversation is shown in another one.
+              if ((next.threads?.current ?? null) !== shown) {
+                next.history = undefined;
+                next.turn = undefined;
+                next.delivery = undefined;
+                next.expanded = undefined;
+              }
+              if (!next.history && readable(session)) command = { action: "history" };
+              break;
+            }
             next.domains = { ...next.domains, [sent.domain]: data };
             break;
           case "mark_read":

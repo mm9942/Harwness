@@ -17,7 +17,7 @@ use harw_fsutil::{
 };
 use harw_protocol::uia::MAX_PROFILE_ASSISTANTS;
 use harwness_sdk::{
-    AssistantCapability, AssistantInstanceKey, AssistantPresentationSnapshot as Snapshot,
+    AssistantCapability, AssistantInstanceKey, AssistantPresentationSnapshot as Snapshot, ThreadId,
 };
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -33,6 +33,8 @@ const STORAGE: &str = "Der geschützte UIA-Status ist belegt, beschädigt oder n
 // Budget for an encrypted receipt, projection and activity selector per
 // assistant, including the serialized envelope's byte representation.
 const MAX_BYTES: u64 = (MAX_PROFILE_ASSISTANTS as u64) * 256 * 1024;
+/// Conversations of one assistant that may still wait for a receipt.
+const MAX_RESTING: usize = 256;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -50,6 +52,19 @@ pub(super) struct Watch {
     pub(super) last: Option<super::activity::Observation>,
 }
 
+/// What waits in a conversation that is not on display.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Resting {
+    /// `None` is the main conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) thread: Option<ThreadId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) anchor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) pending: Option<Pending>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Slot {
@@ -58,6 +73,32 @@ pub(super) struct Slot {
     pub(super) anchor: Option<String>,
     pub(super) pending: Option<Pending>,
     pub(super) watch: Option<Watch>,
+    /// Active named conversation. `anchor` and `pending` belong to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) thread: Option<ThreadId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) resting: Vec<Resting>,
+}
+
+impl Slot {
+    /// Shows another conversation. A named one keeps only an open receipt, so
+    /// that a file without one stays readable for an older harw.
+    pub(super) fn enter(&mut self, thread: Option<ThreadId>) {
+        if self.thread == thread {
+            return;
+        }
+        let at = self.resting.iter().position(|rest| rest.thread == thread);
+        let next = at.map(|at| self.resting.swap_remove(at));
+        let (anchor, pending) = next.map_or((None, None), |rest| (rest.anchor, rest.pending));
+        let former = Resting {
+            thread: std::mem::replace(&mut self.thread, thread),
+            anchor: std::mem::replace(&mut self.anchor, anchor),
+            pending: std::mem::replace(&mut self.pending, pending),
+        };
+        if former.pending.is_some() || (former.thread.is_none() && former.anchor.is_some()) {
+            self.resting.push(former);
+        }
+    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -79,7 +120,13 @@ impl State {
             item.validate().map_err(|_| STORAGE)?;
             if self.slots[..index].iter().any(|other| other.snapshot.instance.key == item.instance.key)
                 || slot.anchor.as_ref().is_some_and(|id| id.is_empty() || id.len() > 256)
-                || slot.pending.as_ref().is_some_and(|pending| {
+                || slot.resting.len() > MAX_RESTING
+                || slot.resting.iter().enumerate().any(|(at, rest)| {
+                    rest.thread == slot.thread
+                        || slot.resting[..at].iter().any(|other| other.thread == rest.thread)
+                        || rest.anchor.as_ref().is_some_and(|id| id.is_empty() || id.len() > 256)
+                })
+                || slot.pending.iter().chain(slot.resting.iter().filter_map(|rest| rest.pending.as_ref())).any(|pending| {
                     pending.revision > item.config_revision
                         || pending.checkpoint.is_empty()
                         || pending.checkpoint.len() > harw_session_remote::AssistantReceiptRecoveryScope::MAX_CHECKPOINT_BYTES
@@ -153,6 +200,8 @@ impl State {
             {
                 slot.anchor = None;
                 slot.pending = None;
+                slot.thread = None;
+                slot.resting.clear();
             }
             if slot.snapshot.config_revision != live.config_revision {
                 slot.watch = None;
@@ -164,6 +213,8 @@ impl State {
                 anchor: None,
                 pending: None,
                 watch: None,
+                thread: None,
+                resting: Vec::new(),
             });
         }
         self.selected = Some(live.instance.key.clone());

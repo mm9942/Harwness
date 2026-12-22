@@ -32,7 +32,7 @@ use harwness_sdk::{
     AssistantQueueChoice, AssistantSubmissionError, AssistantSubmitIntent, AssistantSubmitOutcome,
     AssistantSubmitReceipt, AssistantSubmitStatus, AssistantSubmitStop, AssistantSubmitV2Intent,
     AssistantSubmitV2Outcome, AssistantTurnOptions, AssistantUploadFile, AssistantUploadStep,
-    PersonalUiaSelection, RemoteConnectErrorKind, RolloverFailure, SdkError,
+    PersonalUiaSelection, RemoteConnectErrorKind, RolloverFailure, SdkError, ThreadId,
 };
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
@@ -259,6 +259,7 @@ fn turn_options(
     choice: TurnChoice,
     queue: bool,
     files: Vec<AssistantAttachmentRef>,
+    thread: Option<ThreadId>,
 ) -> AssistantTurnOptions {
     AssistantTurnOptions {
         purposes: choice.purpose.into_iter().collect(),
@@ -269,6 +270,7 @@ fn turn_options(
             AssistantQueueChoice::CurrentHead
         },
         attachments: files,
+        thread,
         ..AssistantTurnOptions::default()
     }
 }
@@ -305,16 +307,19 @@ impl<'a> Visit<'a> {
     }
 
     /// Newest messages and whether they permit one send.
-    async fn page(&mut self) -> Result<(Vec<Message>, bool), String> {
+    async fn page(&mut self, thread: Option<&ThreadId>) -> Result<(Vec<Message>, bool), String> {
         let size = history::page_size()?;
         match self {
             Self::First(visit) => {
+                if thread.is_some() {
+                    return Err(CHANGED.into());
+                }
                 let page = visit.page(None, size).await.map_err(|_| UNAVAILABLE)?;
                 Ok((page.history.messages, page.can_submit))
             }
             Self::Second(visit) => {
                 let page = visit
-                    .page(None, None, size)
+                    .page(thread, None, size)
                     .await
                     .map_err(|_| UNAVAILABLE)?;
                 let messages = page.messages.into_iter().map(|message| Message {
@@ -335,11 +340,12 @@ impl<'a> Visit<'a> {
         choice: TurnChoice,
         queue: bool,
         files: Vec<AssistantAttachmentRef>,
+        thread: Option<ThreadId>,
     ) -> Result<(Intent, AssistantSubmitReceipt, String), String> {
         const INVALID: &str = "Nachricht ungültig oder neueste Seite abgelaufen.";
         let (intent, receipt, checkpoint) = match self {
             Self::First(visit) => {
-                if needs_second(choice, files.len()) {
+                if thread.is_some() || needs_second(choice, files.len()) {
                     return Err(CHANGED.into());
                 }
                 let intent = visit.prepare_submit(text).map_err(|_| INVALID)?;
@@ -348,7 +354,7 @@ impl<'a> Visit<'a> {
                 (Intent::First(intent), receipt, checkpoint)
             }
             Self::Second(visit) => {
-                let options = turn_options(choice, queue, files);
+                let options = turn_options(choice, queue, files, thread);
                 let intent = visit.prepare_submit(text, options).map_err(|_| INVALID)?;
                 let checkpoint = visit.encode_submit_checkpoint(&intent);
                 let receipt = intent.receipt_handle();
@@ -908,18 +914,23 @@ impl Chat {
         stage: Option<Stage<'_>>,
     ) -> Result<Option<Delivered>, String> {
         let files = self.attachments.take_outgoing().ok_or(CHANGED)?;
+        let thread = self.thread();
+        // A named conversation takes no files yet.
+        if thread.is_some() && !files.is_empty() {
+            return Ok(None);
+        }
         self.history = None;
         self.completed = None;
         self.verify().await?;
         // Only a view that can also withdraw lets a message wait.
         let queue = stage.is_some() && self.live.control;
-        let chosen = needs_second(choice, files.len());
+        let chosen = thread.is_some() || needs_second(choice, files.len());
         let Some(mut visit) = Visit::open(&self.client, &self.selection, queue, chosen).await?
         else {
             return Ok(None);
         };
         self.verify().await?;
-        let (messages, can_submit) = visit.page().await?;
+        let (messages, can_submit) = visit.page(thread.as_ref()).await?;
         if !can_submit || self.page_review(&messages)? != review {
             return Err(CHANGED.into());
         }
@@ -927,7 +938,8 @@ impl Chat {
             .iter()
             .map(AssistantAttachmentInfo::reference)
             .collect();
-        let (intent, receipt, checkpoint) = visit.prepare(text, choice, queue, references)?;
+        let (intent, receipt, checkpoint) =
+            visit.prepare(text, choice, queue, references, thread)?;
         self.verify().await?;
         hold(&mut self.store, revision, checkpoint)?;
         self.verify().await?;
@@ -1358,7 +1370,7 @@ mod tests {
             purpose: Some(AssistantTurnPurpose::Research),
             restriction: Some(AssistantTurnRestriction::DiscussOnly),
         };
-        let options = turn_options(choice, false, Vec::new());
+        let options = turn_options(choice, false, Vec::new(), None);
         assert_eq!(options.purposes, [AssistantTurnPurpose::Research]);
         assert_eq!(
             options.restriction,
@@ -1366,7 +1378,7 @@ mod tests {
         );
         assert_eq!(options.queue, AssistantQueueChoice::CurrentHead);
 
-        let options = turn_options(TurnChoice::default(), true, Vec::new());
+        let options = turn_options(TurnChoice::default(), true, Vec::new(), None);
         assert!(options.purposes.is_empty());
         assert_eq!(options.restriction, None);
         assert_eq!(options.queue, AssistantQueueChoice::Queue);
@@ -1390,7 +1402,7 @@ mod tests {
             "id": "a1".repeat(32), "name": "photo.png", "media": "png",
             "bytes": 3, "digest": "d4".repeat(32),
         }))?;
-        let options = turn_options(TurnChoice::default(), false, vec![file.reference()]);
+        let options = turn_options(TurnChoice::default(), false, vec![file.reference()], None);
         assert!(options.attachments == [file.reference()]);
         assert!(options.thread.is_none());
         Ok(())

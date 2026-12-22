@@ -18,7 +18,7 @@ use harw_session_remote::{
     AssistantHistoryPageWithParts, AssistantHistoryPartCursor, AssistantHistoryV2Cursor,
     AssistantHistoryV2PartCursor, ConnectCancellation, ConnectFailureKind,
 };
-use harw_types::{ItemId, SessionId};
+use harw_types::{ItemId, SessionId, ThreadId};
 
 use super::{
     ChoiceLane, ConversationLane, MobileError, MobilePersonalUiaConversationPage,
@@ -250,9 +250,15 @@ pub(super) struct HistoryLane {
     // Only the explicit newest conversation page can grant this. A part
     // response must never turn a read-only or older page into a composer.
     submit_reviewed: bool,
+    /// The named conversation of this page. None is the main conversation.
+    thread: Option<ThreadId>,
 }
 
 impl HistoryLane {
+    pub(super) fn thread(&self) -> Option<&ThreadId> {
+        self.thread.as_ref()
+    }
+
     pub(super) fn sender(&self) -> Result<&Sender, MobileError> {
         match &self.channel {
             Channel::Conversation(sender) if self.submit_reviewed => Ok(sender),
@@ -431,10 +437,30 @@ fn alert_index(messages: &[AssistantHistoryMessage], id: &ItemId) -> Result<usiz
     Ok(index)
 }
 
+/// Only the second version names a conversation, and only the interactive read
+/// speaks it. Everything else would silently read the main conversation.
+fn thread_allowed(thread: Option<&ThreadId>, interactive: bool, second: bool) -> bool {
+    thread.is_none() || (interactive && second)
+}
+
+/// An older page continues only the retained read of the same kind and of the
+/// same conversation.
+fn continues<C>(
+    parts: &PageParts<C>,
+    has_older: bool,
+    shown: Option<&ThreadId>,
+    interactive: bool,
+    thread: Option<&ThreadId>,
+) -> bool {
+    parts.interactive == interactive && has_older && shown == thread
+}
+
 /// Keep only the authenticated visible page. Never retain a submit
 /// proof, cursor or earlier pages for note suggestions.
 pub(super) struct VisibleNotes {
     pub(super) page: harw_protocol::uia::AssistantHistoryPage,
+    /// The named conversation of the page. None is the main conversation.
+    pub(super) thread: Option<ThreadId>,
     selectors: Vec<Option<SessionId>>,
 }
 
@@ -497,6 +523,21 @@ impl MobilePersonalUiaVisit {
         interactive: bool,
         target: Option<ItemId>,
     ) -> Result<MobilePersonalUiaConversationPage, MobileError> {
+        self.read_page_in(older, interactive, target, None).await
+    }
+
+    /// `thread` is a selection and never a grant. A named conversation that
+    /// cannot be read is an error, never a page of the main conversation.
+    pub(super) async fn read_page_in(
+        &self,
+        older: bool,
+        interactive: bool,
+        target: Option<ItemId>,
+        thread: Option<ThreadId>,
+    ) -> Result<MobilePersonalUiaConversationPage, MobileError> {
+        if !thread_allowed(thread.as_ref(), interactive, true) {
+            return Err(unavailable());
+        }
         let history = Arc::clone(&self.history);
         let revision = self.config_revision;
         let cycle = Arc::clone(&self.cycle);
@@ -512,7 +553,13 @@ impl MobilePersonalUiaVisit {
                     let (mut channel, before) = if older {
                         let mut state = history.lock().map_err(|_| unavailable())?;
                         if !state.as_ref().is_some_and(|lane| {
-                            lane.parts.interactive == interactive && lane.before.is_some()
+                            continues(
+                                &lane.parts,
+                                lane.before.is_some(),
+                                lane.thread(),
+                                interactive,
+                                thread.as_ref(),
+                            )
                         }) {
                             return Err(unavailable());
                         }
@@ -543,6 +590,10 @@ impl MobilePersonalUiaVisit {
                     };
                     if !reader.current() {
                         return Err(MobileError::Disconnected);
+                    }
+                    let second = matches!(channel, Channel::Conversation(Sender::Second(_)));
+                    if !thread_allowed(thread.as_ref(), interactive, second) {
+                        return Err(unavailable());
                     }
                     let limit = NonZeroU16::new(MAX_ASSISTANT_HISTORY_PAGE_MESSAGES)
                         .ok_or_else(unavailable)?;
@@ -579,12 +630,12 @@ impl MobilePersonalUiaVisit {
                             )
                         }
                         Channel::Conversation(Sender::Second(connection)) => {
-                            // The personal chat is the canonical conversation, not a thread.
+                            // No thread means the canonical conversation.
                             let page = connection
                                 .history(
                                     &reader.expected,
                                     revision,
-                                    None,
+                                    thread.as_ref(),
                                     PageCursor::second(before.as_ref())?,
                                     limit,
                                     &cancellation,
@@ -598,15 +649,20 @@ impl MobilePersonalUiaVisit {
                     if cancellation.is_cancelled() {
                         return Err(MobileError::Disconnected);
                     }
-                    cycle.lock().map_err(|_| unavailable())?.observe_page(
-                        older,
-                        can_submit,
-                        &page.messages,
-                    );
+                    {
+                        let mut cycle = cycle.lock().map_err(|_| unavailable())?;
+                        if thread.is_some() {
+                            // The reply handles belong to the main conversation.
+                            cycle.observe_page(true, false, &[]);
+                        } else {
+                            cycle.observe_page(older, can_submit, &page.messages);
+                        }
+                    }
+                    // The inbox pointer also belongs to the main conversation.
                     let through = page
                         .messages
                         .last()
-                        .filter(|_| !older)
+                        .filter(|_| !older && thread.is_none())
                         .map(|row| row.id.clone());
                     let linked = target
                         .as_ref()
@@ -638,9 +694,15 @@ impl MobilePersonalUiaVisit {
                             .ok_or_else(unavailable)?
                             .linked_alert = true;
                     }
-                    let selectors = note_selectors(&mut messages);
+                    // A named conversation has no notes to take from a message.
+                    let selectors = if thread.is_some() {
+                        vec![None; messages.len()]
+                    } else {
+                        note_selectors(&mut messages)
+                    };
                     let notes = VisibleNotes {
                         page: visible,
+                        thread: thread.clone(),
                         selectors,
                     };
                     let history = MobilePersonalUiaHistoryPage {
@@ -652,6 +714,7 @@ impl MobilePersonalUiaVisit {
                         before: page.next,
                         parts,
                         submit_reviewed: can_submit,
+                        thread,
                     };
                     Ok((history, lane, through, notes))
                 },
@@ -723,7 +786,7 @@ impl MobilePersonalUiaVisit {
                                 .history_part(
                                     &reader.expected,
                                     revision,
-                                    None,
+                                    lane.thread.as_ref(),
                                     cursor,
                                     &cancellation,
                                 )
@@ -777,6 +840,42 @@ mod tests {
         ] {
             assert!(!older_server(kind));
         }
+    }
+
+    fn thread(id: &str) -> Result<ThreadId, MobileError> {
+        ThreadId::try_from_str(id).map_err(|_| unavailable())
+    }
+
+    #[test]
+    fn a_named_conversation_needs_the_second_version_and_an_interactive_read()
+    -> Result<(), MobileError> {
+        let named = thread("named")?;
+        for (interactive, second) in [(false, false), (false, true), (true, false), (true, true)] {
+            assert!(thread_allowed(None, interactive, second));
+            assert_eq!(
+                thread_allowed(Some(&named), interactive, second),
+                interactive && second
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_older_page_stays_in_its_own_conversation() -> Result<(), MobileError> {
+        let (first, other) = (thread("first")?, thread("other")?);
+        let (_, parts) = PageParts::<u8>::project(true, vec![message("row", false)], vec![None])?;
+        assert!(continues(&parts, true, Some(&first), true, Some(&first)));
+        assert!(continues(&parts, true, None, true, None));
+        for (shown, asked) in [
+            (Some(&first), None),
+            (None, Some(&first)),
+            (Some(&first), Some(&other)),
+        ] {
+            assert!(!continues(&parts, true, shown, true, asked));
+        }
+        assert!(!continues(&parts, false, Some(&first), true, Some(&first)));
+        assert!(!continues(&parts, true, Some(&first), false, Some(&first)));
+        Ok(())
     }
 
     #[test]

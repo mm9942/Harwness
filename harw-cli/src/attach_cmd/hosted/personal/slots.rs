@@ -163,6 +163,10 @@ impl Chat {
 
     /// Adds the rows of offered functions for the messages on display.
     pub(super) fn decorate(&self, report: &mut Report) {
+        // These functions find a message only in the main conversation.
+        if self.thread().is_some() {
+            return;
+        }
         place(report, |id| self.message_rows(id));
     }
 }

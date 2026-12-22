@@ -33,13 +33,20 @@ internal class PersonalUiaAccess(
     /** Entries for the next message of this visit only. */
     val memoryPicks = PersonalUiaMemoryPicks { if (current()) visit.memoryPicks() else null }
 
+    /** The shown named conversation. Null is the main one. It selects and grants nothing. */
+    var thread: String? = null
+
     fun presentation() = if (current()) visit.presentation() else null
 
     /** Functions the selected coordinator offers on this visit now. A retired visit offers none. */
     fun offeredFunctions() = if (current()) visit.offeredFunctions() else emptyList()
 
     /** The view of a reply while it is written. The caller closes it. Null without one. */
-    fun liveReply(): uniffi.harw_mobile_ffi.MobilePersonalUiaLive? = if (current()) visit.liveReply() else null
+    fun liveReply(): uniffi.harw_mobile_ffi.MobilePersonalUiaLive? {
+        if (!current()) return null
+        val named = thread ?: return visit.liveReply()
+        return visit.threadLiveReply(named)
+    }
 
     /** Whether the shown page lacks the newest saved message the live view knows. */
     fun liveReplyMissing(live: uniffi.harw_mobile_ffi.MobilePersonalUiaLive): Boolean =
@@ -299,6 +306,24 @@ internal class PersonalUiaAccess(
         return null
     }
 
+    /** A local storage key, never a grant. */
+    fun conversationOwner(): String? = if (current()) visit.conversationOwner() else null
+
+    /** Null after the call leaves the outcome of a change unknown. */
+    suspend fun threads(
+        entry: PersonalUiaEntry, command: uniffi.harw_mobile_ffi.MobileThreadsCommand,
+        review: uniffi.harw_mobile_ffi.MobileThreadsReview?,
+    ): uniffi.harw_mobile_ffi.MobileThreadsPage? {
+        if (!matchesSelection(entry)) return null
+        val reply = visit.conversationThreads(command, review)
+        if (matchesSelection(entry)) return reply
+        reply.review?.close()
+        return null
+    }
+
+    suspend fun rememberThread(entry: PersonalUiaEntry, thread: String?): MobilePersonalUiaSettingsStatus =
+        if (matchesSelection(entry)) visit.rememberThread(thread) else MobilePersonalUiaSettingsStatus.REFRESH_REQUIRED
+
     /** Null after the call leaves the outcome of a change unknown. */
     suspend fun chatSettings(
         entry: PersonalUiaEntry, command: uniffi.harw_mobile_ffi.MobileChatSettingsCommand,
@@ -374,13 +399,16 @@ internal class PersonalUiaAccess(
         try {
             if (!current()) return null
             if (alertEvent != null && (interactive || older)) return null
+            val named = thread
+            // A named conversation has neither alerts nor a read-only page.
+            if (named != null && (!interactive || alertEvent != null)) return null
             if (!interactive) {
                 val page = if (alertEvent != null) visit.alertHistory(alertEvent) else visit.history(older)
                 if (!current() || visit.presentation() == null) return null
                 succeeded = true
                 return PersonalUiaHistoryView(page, interactive, null, slot)
             }
-            val page = visit.conversation(older)
+            val page = if (named != null) visit.threadConversation(named, older) else visit.conversation(older)
             if (!current() || visit.presentation() == null) return null
             val permit = if (!older && page.canSubmit && canSubmitNow()) {
                 PersonalUiaComposerPermit(choiceSupported = page.choiceSupported)

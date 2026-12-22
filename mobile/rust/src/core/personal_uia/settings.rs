@@ -598,6 +598,14 @@ reviewed_exchange!(
 );
 #[cfg(feature = "onion")]
 reviewed_exchange!(
+    exchange_threads,
+    harw_protocol::uia::AssistantThreadsRequest,
+    harw_protocol::uia::AssistantThreadsReply,
+    connect_assistant_threads,
+    threads
+);
+#[cfg(feature = "onion")]
+reviewed_exchange!(
     exchange_learning_control,
     harw_protocol::uia::AssistantLearningControlRequest,
     harw_protocol::uia::AssistantLearningControlReply,

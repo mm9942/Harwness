@@ -386,9 +386,9 @@ async fn visit(
 /// Only stop and withdraw are answered beside a running view.
 fn control(command: Option<Command>) -> Result<Action, Option<Command>> {
     match command {
-        Some(Command::Domain(Domain::Live(
-            action @ (Action::Stop { .. } | Action::Withdraw),
-        ))) => Ok(action),
+        Some(Command::Domain(Domain::Live(action @ (Action::Stop { .. } | Action::Withdraw)))) => {
+            Ok(action)
+        }
         other => Err(other),
     }
 }
@@ -426,16 +426,25 @@ impl Chat {
                 let rows = page.latest().iter();
                 rows.map(|row| row.id.as_str().to_owned()).collect()
             }
-            (None, _) => Vec::new(),
+            // The page of a named conversation has its own place.
+            (None, _) => {
+                let page = self.threads.page.iter();
+                let rows = page.flat_map(|page| &page.messages);
+                rows.map(|row| row.id.as_str().to_owned()).collect()
+            }
         };
         let mut progress = Progress::new(live, known, purpose);
         let mut pause = FIRST_PAUSE;
+        let thread = self.thread();
         loop {
             updates.send_replace(progress.update());
             if self.verify().await.is_err() {
                 return Ending::Revoked;
             }
-            let opened = self.client.open_live_turn(&self.selection, None).await;
+            let opened = self
+                .client
+                .open_live_turn(&self.selection, thread.as_ref())
+                .await;
             let left = match opened {
                 Ok(Some(turn)) => {
                     if self.verify().await.is_err() {

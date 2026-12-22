@@ -23,15 +23,15 @@ use std::{
 };
 
 use clap::{Args, Subcommand, ValueEnum};
-use harw_tui::hosted::personal::slots::{Domain, attachments, notices};
+use harw_tui::hosted::personal::slots::{Domain, attachments, notices, threads};
 use harw_tui::hosted::personal::{
     AssistantConnector, Command, DocumentReader, OptionRow, TurnChoice, View,
 };
 use harwness_sdk::{
     AssistantAvailability, AssistantCapability as Capability, AssistantCycleConfirmation,
-    AssistantPermissionsReply, AssistantPresentationClient,
-    AssistantPresentationSnapshot as Snapshot, AssistantSubmitReceipt, PersonalUiaSelection,
-    PersonalUiaUpdate,
+    AssistantHistoryMessage, AssistantInstanceKey, AssistantPermissionsReply,
+    AssistantPresentationClient, AssistantPresentationSnapshot as Snapshot, AssistantSubmitReceipt,
+    PersonalUiaSelection, PersonalUiaUpdate, ThreadId,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -568,6 +568,30 @@ struct Report {
     cli_notes: Vec<String>,
 }
 
+/// What is known about the named conversations of the selected assistant. The
+/// active one and its open receipt are in the protected state.
+#[derive(Default)]
+struct Threads {
+    /// `None` while the host has not answered.
+    offered: Option<bool>,
+    /// The host was asked once for this selection.
+    asked: bool,
+    writable: bool,
+    /// ID and name of every listed conversation.
+    names: Vec<(String, String)>,
+    page: Option<ThreadPage>,
+    /// The last conversation of this instance was already reopened.
+    opened: Option<AssistantInstanceKey>,
+}
+
+/// The page of a named conversation on display. It holds no cursor, because
+/// one ends with its visit.
+struct ThreadPage {
+    messages: Vec<AssistantHistoryMessage>,
+    /// Part on display for each message, beginning with 1.
+    parts: Vec<u16>,
+}
+
 struct Chat {
     language: harw_config::UiLanguage,
     source: Arc<PinnedSource>,
@@ -595,6 +619,7 @@ struct Chat {
     attachments: slots::AttachmentsState,
     /// Live view of the selected conversation.
     live: submit::Live,
+    threads: Threads,
     /// The caller manages several servers and takes over a server change.
     servers: bool,
 }
@@ -676,6 +701,7 @@ impl Chat {
             memory_profile: slots::MemoryProfileState::default(),
             attachments: slots::AttachmentsState::default(),
             live: submit::Live::default(),
+            threads: Threads::default(),
             servers: false,
         })
     }
@@ -751,6 +777,35 @@ impl Chat {
         self.memory_profile = slots::MemoryProfileState::default();
         self.attachments.retire();
         self.live = submit::Live::default();
+        // A changed grant is no reason to leave the conversation on display.
+        self.threads = Threads {
+            opened: self.threads.opened.take(),
+            ..Threads::default()
+        };
+    }
+
+    /// The active named conversation. `None` is the main one.
+    fn thread(&self) -> Option<ThreadId> {
+        self.store.state().current().ok()?.thread.clone()
+    }
+
+    /// Shows another conversation. Its open receipt comes back, and that of the
+    /// former one waits.
+    fn enter_thread(&mut self, thread: Option<ThreadId>) -> Result<(), String> {
+        if self.thread() == thread {
+            return Ok(());
+        }
+        self.store.edit(|state| {
+            state.current_mut()?.enter(thread);
+            Ok(())
+        })?;
+        self.history = None;
+        self.inbox_snapshot = None;
+        self.threads.page = None;
+        self.completed = None;
+        self.live.forget_text();
+        self.live.notice = None;
+        Ok(())
     }
 
     async fn directory(&self) -> Result<Vec<Snapshot>, String> {
@@ -922,10 +977,17 @@ impl Chat {
             )
         });
         let header = self.slot_header();
-        let pending = self.store.state().current()?.pending.is_some();
+        let slot = self.store.state().current()?;
+        let pending = slot.pending.is_some();
+        let conversation = slot
+            .thread
+            .as_ref()
+            .map(|thread| thread.as_str().to_owned());
         let view = View {
             title: format!("{} · {label}", selected.display_name),
             assistant: Some(selected.display_name.clone()),
+            threads: self.threads.offered == Some(true) || conversation.is_some(),
+            conversation: conversation.clone(),
             removal_review: Some(self.removal_review()?),
             valid_until: self.valid_until,
             subtitle: format!(
@@ -942,7 +1004,7 @@ impl Chat {
             },
             ..View::default()
         };
-        Ok(Report {
+        let mut report = Report {
             view,
             cli_notes: Vec::new(),
             json: json!({
@@ -952,7 +1014,11 @@ impl Chat {
                 "coordinator_epoch": selected.instance.coordinator.epoch, "unread_count": selected.unread_count,
                 "pending": pending, "data": data,
             }),
-        })
+        };
+        if let Some(thread) = conversation {
+            report.json["thread"] = json!(thread);
+        }
+        Ok(report)
     }
 
     async fn cli(&mut self, operation: Operation) -> Result<Report, String> {
@@ -966,6 +1032,8 @@ impl Chat {
         }
         self.refresh(None).await?;
         self.selected()?;
+        // One command alone always means the main conversation.
+        self.enter_thread(None)?;
         match operation {
             Operation::Draft { .. } => return Err(CHANGED.into()),
             Operation::Select | Operation::Status => self.info(),
@@ -1093,13 +1161,18 @@ impl Chat {
 
     fn removal_review(&self) -> Result<String, String> {
         let slot = self.store.state().current()?;
-        digest(&(
+        let main = (
             "harw.cli.personal.forget.v1",
             self.store.binding(),
             selection_review(self.selected()?)?,
             &slot.pending,
             &slot.watch,
-        ))
+        );
+        if slot.thread.is_none() && slot.resting.is_empty() {
+            return digest(&main);
+        }
+        // The receipts of the other conversations are removed as well.
+        digest(&(main, &slot.thread, &slot.resting))
     }
 
     fn forget(&mut self) -> Result<Report, String> {
@@ -1255,6 +1328,9 @@ impl Chat {
         if !matches!(command, Command::Domain(_) | Command::Memory { .. }) {
             self.probe_memory_profile().await;
         }
+        if !matches!(command, Command::Domain(Domain::Threads(_))) {
+            self.open_threads().await?;
+        }
         let mut result = match command {
             Command::Open | Command::Directory | Command::Select { .. } | Command::Latest => {
                 if self.require(Capability::ReadConversation).is_ok() {
@@ -1263,8 +1339,17 @@ impl Chat {
                     self.menu()?
                 }
             }
-            Command::Inbox => self.inbox(None).await?,
-            Command::MarkRead { review } => self.inbox(Some(&review)).await?,
+            // The common read position belongs to the main conversation.
+            Command::Inbox => {
+                self.enter_thread(None)?;
+                self.inbox(None).await?
+            }
+            Command::MarkRead { review } => {
+                self.enter_thread(None)?;
+                self.inbox(Some(&review)).await?
+            }
+            Command::Older if self.thread().is_some() => self.thread_older().await?,
+            Command::Continue(index) if self.thread().is_some() => self.thread_more(index).await?,
             Command::Older => self.older().await?,
             Command::Continue(index) => self.more(index).await?,
             Command::Submit { text, review } => self.submit(&text, &review, None).await?,
@@ -1314,7 +1399,15 @@ impl Chat {
                 let scopes = [LifecycleScope::Instance, LifecycleScope::Work];
                 self.lifecycle(Some((pause, &scopes, &review))).await?
             }
-            Command::Receipt => self.lookup().await?,
+            Command::Receipt => {
+                let mut report = self.lookup().await?;
+                let slot = self.store.state().current()?;
+                if slot.thread.is_some() && slot.pending.is_some() {
+                    let text = threads::no_receipt(self.language);
+                    report.view.rows.push(text.to_owned());
+                }
+                report
+            }
             Command::Acknowledge { review } => self.acknowledge(&review)?,
             Command::Activity => {
                 let mut report = self.activity().await?;

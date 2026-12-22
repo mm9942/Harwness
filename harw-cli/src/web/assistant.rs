@@ -486,7 +486,7 @@ impl Session {
                 value
             }),
             "permissions_supported": self.permissions.is_some(),
-            "pending":self.chat.pending(), "restored":self.chat.restored(), "exportable":self.chat.exportable(),
+            "pending":self.chat.pending_here(), "restored":self.chat.restored(), "exportable":self.chat.exportable(),
             "watching":self.work.watching(), "data":data,
             "inbox_alert_ms":self.unread_watch.remaining_ms(),
         });
@@ -743,7 +743,7 @@ impl Session {
                         Ok(json!({"read":true}))
                     }
                     Command::HistoryPart { cursor } => {
-                        self.chat.part(&self.selection, cursor).await
+                        self.chat.part(&self.client, &self.selection, cursor).await
                     }
                     Command::Send {
                         text,
