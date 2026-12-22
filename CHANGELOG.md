@@ -45,10 +45,33 @@ Semantic Versioning within the 0.x pre-release range.
 - An explicit orchestrator root (`--agent root-orchestrator`) mounts
   `delegate_wave`.
 
-## [0.10.0] — Upcoming
+## [0.11.0] — Upcoming
 
-PRs #154–#157 have merged into `dev`; these notes describe upcoming changes
-since published v0.9.1, not a published 0.10.0 release.
+The PR #180 development version includes the changes from the unreleased
+0.10.0 milestone. [Integrated acceptance](docs/planning/pr180-persistent-uia/20a-acceptance.md)
+and release approval are pending.
+
+### Added
+
+- Persistent personal assistants with a shared conversation across clients,
+  device-specific grants, pause and handover controls, and independent
+  background work.
+- Reviewed notebook, memory, learning and outreach controls in the CLI,
+  Android app and web client.
+- Supervised Onion endpoint changes with signed recipient confirmations
+  and separate recovery procedures for client and internal traffic.
+- DoD incident and question views with independent answer authority and
+  optional, per-device Firebase wake notifications.
+
+### Changed
+
+- Linux binary archives require a [release layout](docs/setup/install.md)
+  identifying the included launchers, job trampoline and Cloud Files helper.
+  Android APKs retain their independent version sequence.
+
+## [0.10.0] — Unreleased milestone
+
+PRs #154–#157 merged into `dev` after the published v0.9.1 release.
 
 ### Added
 

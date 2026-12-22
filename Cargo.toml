@@ -230,12 +230,11 @@ members = [
     "harw-dod/crates/harw-probe-fs",
     "harw-dod/crates/harw-probe-netlink",
     "harw-dod/crates/harw-sentinel",
-    "harw-dod/crates/harw-escalator",
     "harw-dod/crates/harw-warden",
 ]
 
 [workspace.package]
-version = "0.10.0"
+version = "0.11.0"
 # Kein Crate wird auf crates.io veröffentlicht; `cargo deny` behandelt sie
 # damit als privat (keine Lizenzpflicht ohne Entscheidung, Pfad-Abhängigkeiten
 # ohne Versionsangabe erlaubt).

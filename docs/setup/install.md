@@ -89,8 +89,9 @@ package/installer/runner smoke checks and all three R2 credentials are mandatory
 Android cross-builds remain experimental and are excluded from published assets
 until native Termux execution becomes an enforced gate. `make release` builds a
 local tarball; `make release-publish` refuses unverified publication.
-See [v0.10.0 release readiness](../releases/0.10.0-readiness.md) for the evidence
-limits and required gates.
+The [v0.10.0 readiness review](../releases/0.10.0-readiness.md) records the
+previous milestone. The [v0.11.0 integration checks](../planning/pr180-persistent-uia/20a-acceptance.md)
+follow the PR #180 candidate.
 
 Starting with v0.11.0, binary installers require a `release-layout` manifest
 and every executable declared by that layout. The official Linux layout
