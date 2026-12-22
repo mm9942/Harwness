@@ -6,6 +6,8 @@
 //! its optional message and is independent of the mandatory alerts. The look
 //! back makes one attempt a day and reserves it before its single request.
 //! Timers are hints: a delayed tick must never create a second occurrence.
+//! The measurements consumer has no cursor. It samples the queue rarely, saves
+//! counts only and starts nothing.
 
 use std::{
     fs::File,
@@ -28,6 +30,9 @@ use super::{MountedInstance, STORE, load_profile};
 use crate::{personal_uia_provision::open_private, personal_uia_workbench::setup::Source};
 
 const INTERVAL: Duration = Duration::from_secs(20);
+/// A crash or a host that already drains loses at most this much of the
+/// measurements.
+const MEASUREMENTS: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Clone)]
 pub(in crate::session_serve_remote) struct EventMount {
@@ -48,6 +53,7 @@ enum Consumer {
     Watches,
     Security,
     Reflection,
+    Measurements,
 }
 
 pub(in crate::session_serve_remote) struct EventDrivers {
@@ -57,6 +63,7 @@ pub(in crate::session_serve_remote) struct EventDrivers {
     watches: JoinHandle<()>,
     security: JoinHandle<()>,
     reflection: JoinHandle<()>,
+    measurements: JoinHandle<()>,
 }
 
 impl EventMount {
@@ -88,6 +95,7 @@ impl EventMount {
         shutdown: watch::Receiver<bool>,
         listener: AbortHandle,
     ) -> EventDrivers {
+        crate::personal_uia_metrics::watch();
         let mount = Arc::new(self);
         let start = |consumer| {
             tokio::spawn(Arc::clone(&mount).drive(
@@ -104,6 +112,11 @@ impl EventMount {
             watches: start(Consumer::Watches),
             security: start(Consumer::Security),
             reflection: start(Consumer::Reflection),
+            measurements: tokio::spawn(Arc::clone(&mount).measure(
+                Arc::clone(&host),
+                shutdown.clone(),
+                listener.clone(),
+            )),
         }
     }
 
@@ -159,6 +172,31 @@ impl EventMount {
         Ok(active)
     }
 
+    /// Save the rest once after the last tick. A draining host or a revoked
+    /// epoch has no active instance, and then nothing is written.
+    async fn measure(
+        self: Arc<Self>,
+        host: Arc<SessionHost>,
+        shutdown: watch::Receiver<bool>,
+        listener: AbortHandle,
+    ) {
+        Arc::clone(&self)
+            .drive(
+                Arc::clone(&host),
+                shutdown,
+                listener,
+                Consumer::Measurements,
+            )
+            .await;
+        let last = tokio::task::spawn_blocking(move || {
+            if let Ok(instances) = self.active(&host) {
+                let _ = crate::personal_uia_metrics::save(&self.remote, &self.catalog, &instances);
+            }
+        });
+        // Losing one interval of measurements needs no report.
+        let _ = last.await;
+    }
+
     async fn drive(
         self: Arc<Self>,
         host: Arc<SessionHost>,
@@ -180,7 +218,7 @@ impl EventMount {
             tokio::select! {
                 biased;
                 _ = shutdown.changed() => break,
-                () = tokio::time::sleep(INTERVAL) => {},
+                () = tokio::time::sleep(consumer.interval()) => {},
             }
             let current = Arc::clone(&self);
             let owner = Arc::clone(&host);
@@ -300,6 +338,14 @@ impl EventMount {
                 .await
                 .is_ok_and(|result| result.is_ok())
             }
+            Consumer::Measurements => {
+                let mount = Arc::clone(self);
+                tokio::task::spawn_blocking(move || {
+                    crate::personal_uia_metrics::sweep(&mount.remote, &mount.catalog, &instances)
+                })
+                .await
+                .is_ok_and(|result| result.is_ok())
+            }
         }
     }
 }
@@ -313,6 +359,15 @@ impl Consumer {
             Self::Watches => "watches",
             Self::Security => "security",
             Self::Reflection => "reflection",
+            Self::Measurements => "measurements",
+        }
+    }
+
+    /// Each measurement sample is one write, the others mostly only look.
+    fn interval(self) -> Duration {
+        match self {
+            Self::Measurements => MEASUREMENTS,
+            _ => INTERVAL,
         }
     }
 }
@@ -320,13 +375,14 @@ impl Consumer {
 impl EventDrivers {
     pub(in crate::session_serve_remote) async fn join(self) {
         // Do not detach a started blocking write during listener shutdown.
-        let (notebook, outreach, work, watches, security, reflection) = tokio::join!(
+        let (notebook, outreach, work, watches, security, reflection, measurements) = tokio::join!(
             self.notebook,
             self.outreach,
             self.work,
             self.watches,
             self.security,
-            self.reflection
+            self.reflection,
+            self.measurements
         );
         if notebook.is_err()
             || outreach.is_err()
@@ -334,6 +390,7 @@ impl EventDrivers {
             || watches.is_err()
             || security.is_err()
             || reflection.is_err()
+            || measurements.is_err()
         {
             tracing::warn!("Personal UIA event task stopped unexpectedly");
         }

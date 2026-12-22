@@ -583,7 +583,7 @@ use harw_types::{
     ApprovalActor, Clock, ReviewDecision, SessionId, SystemClock, TokenUsage, ToolCallId,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use tracing::Instrument as _;
 
@@ -1398,6 +1398,185 @@ fn stream_sink_for_round(
         }
         _ => {}
     }))
+}
+
+/// Token estimates of one model request of a personal turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PersonalRequestMeasurement {
+    /// All that the model sees except the tool schemas.
+    pub context_tokens: u64,
+    pub data_tokens: u64,
+    pub history_tokens: u64,
+    /// None if the request was only seen before its tools were added.
+    pub tool_schema_tokens: Option<u64>,
+}
+
+impl PersonalRequestMeasurement {
+    fn of(
+        size: crate::context_budget::RequestSizeBreakdown,
+        calibration: &crate::context_budget::TokenCalibration,
+        complete: bool,
+    ) -> Self {
+        let tokens = |bytes| calibration.bytes_to_tokens(bytes);
+        Self {
+            context_tokens: tokens(size.total_bytes().saturating_sub(size.tool_schema_bytes)),
+            data_tokens: tokens(size.data_bytes),
+            history_tokens: tokens(size.history_bytes),
+            tool_schema_tokens: complete.then(|| tokens(size.tool_schema_bytes)),
+        }
+    }
+}
+
+/// Numbers of one personal turn. It never holds text, a name or an ID.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PersonalTurnMeasurement {
+    /// The primary purpose first. Empty is unknown.
+    pub purposes: Vec<harw_protocol::uia::AssistantTurnPurpose>,
+    /// Fixed labels of the admitted recall and data sections.
+    pub sections: Vec<String>,
+    /// The first requests of the turn, up to a fixed limit.
+    pub requests: Vec<PersonalRequestMeasurement>,
+    /// None is unknown, for example without live text.
+    pub first_text: Option<Instant>,
+    /// None if the turn ended without a complete stored reply.
+    pub stored: Option<Instant>,
+}
+
+/// Receives the numbers of each personal turn once, when the turn ends.
+pub type PersonalTurnObserver = Arc<dyn Fn(&SessionId, PersonalTurnMeasurement) + Send + Sync>;
+
+static PERSONAL_OBSERVER: OnceLock<PersonalTurnObserver> = OnceLock::new();
+
+/// Observe the personal turns of this process. Only the first observer counts,
+/// and false means that there already is one. It must neither block nor panic.
+pub fn observe_personal_turns(observer: PersonalTurnObserver) -> bool {
+    PERSONAL_OBSERVER.set(observer).is_ok()
+}
+
+const MAX_MEASURED_REQUESTS: usize = 32;
+
+tokio::task_local! {
+    /// Set during the model call of an observed personal turn.
+    static PERSONAL_PROBE: Option<PersonalTurnProbe>;
+}
+
+struct ProbeState {
+    session: SessionId,
+    calibration: crate::context_budget::TokenCalibration,
+    measurement: Mutex<PersonalTurnMeasurement>,
+}
+
+/// Lets a model wrapper report what this loop cannot see: the request that is
+/// really sent and its first text. It changes nothing in the turn.
+#[derive(Clone)]
+pub struct PersonalTurnProbe(Arc<ProbeState>);
+
+impl PersonalTurnProbe {
+    fn new(
+        session: SessionId,
+        calibration: crate::context_budget::TokenCalibration,
+        measurement: PersonalTurnMeasurement,
+    ) -> Self {
+        Self(Arc::new(ProbeState {
+            session,
+            calibration,
+            measurement: Mutex::new(measurement),
+        }))
+    }
+
+    /// The probe of the running model call, None outside an observed personal
+    /// turn. A sink that runs elsewhere takes a clone along.
+    #[must_use]
+    pub fn current() -> Option<Self> {
+        PERSONAL_PROBE.try_with(Clone::clone).ok().flatten()
+    }
+
+    /// The complete request, directly before it is sent.
+    pub fn sending(&self, request: &ModelRequest) {
+        let size = crate::context_budget::request_size_breakdown(request);
+        self.push(PersonalRequestMeasurement::of(
+            size,
+            &self.0.calibration,
+            true,
+        ));
+    }
+
+    /// Visible text arrived. Only the first call of a turn counts.
+    pub fn text(&self) {
+        self.lock().first_text.get_or_insert_with(Instant::now);
+    }
+
+    fn push(&self, request: PersonalRequestMeasurement) {
+        let mut measurement = self.lock();
+        if measurement.requests.len() < MAX_MEASURED_REQUESTS {
+            measurement.requests.push(request);
+        }
+    }
+
+    fn requests(&self) -> usize {
+        self.lock().requests.len()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, PersonalTurnMeasurement> {
+        self.0
+            .measurement
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Reports on every way out of the turn, also when its future is dropped.
+struct PersonalMeasure {
+    probe: PersonalTurnProbe,
+    observer: PersonalTurnObserver,
+}
+
+impl PersonalMeasure {
+    /// None for an ordinary turn and without an observer.
+    fn begin(
+        session: &AgentSession,
+        control: &TurnControl,
+        observer: Option<&PersonalTurnObserver>,
+    ) -> Option<Self> {
+        let personal = control.personal_turn()?;
+        let observer = observer?.clone();
+        let recall = personal
+            .recall
+            .as_ref()
+            .map(|_| TurnControl::PERSONAL_RECALL_SECTION.to_owned());
+        let data = control
+            .personal_data()
+            .iter()
+            .map(|fragment| fragment.label.as_str().to_owned());
+        let measurement = PersonalTurnMeasurement {
+            purposes: personal
+                .context
+                .as_ref()
+                .map(|context| context.purposes().to_vec())
+                .unwrap_or_default(),
+            sections: recall.into_iter().chain(data).collect(),
+            ..PersonalTurnMeasurement::default()
+        };
+        Some(Self {
+            probe: PersonalTurnProbe::new(
+                session.id().clone(),
+                *session.token_calibration(),
+                measurement,
+            ),
+            observer,
+        })
+    }
+
+    fn stored(&self) {
+        self.probe.lock().stored = Some(Instant::now());
+    }
+}
+
+impl Drop for PersonalMeasure {
+    fn drop(&mut self) {
+        let measurement = std::mem::take(&mut *self.probe.lock());
+        (self.observer)(&self.probe.0.session, measurement);
+    }
 }
 
 /// Prüft einen `ToolCall` gegen alle `ApprovalHandler` und aggregiert.
@@ -3956,6 +4135,8 @@ async fn drive_turn(
     // Wiederholte Aufrufe (weiterer Schleifendurchlauf) sind ein No-op — nur
     // der erste zählt.
     control.start();
+    // Only for a personal turn, and it reports when this function ends.
+    let measured = PersonalMeasure::begin(session, &control, PERSONAL_OBSERVER.get());
 
     // Turn-Wächter (Addendum F+G): nur erzeugt, wenn die Session-Policy sie
     // einschaltet — `TurnGuard` lebt ausschließlich für die Dauer dieses
@@ -4149,6 +4330,14 @@ async fn drive_turn(
         // Byte-Zahl, mit der die Kalibrierung nach der Antwort nachgeführt wird.
         let request_size = crate::context_budget::request_size_breakdown(&request);
         let estimated_bytes = request_size.total_bytes();
+        // A personal request gets its tools only in the model wrapper, so this
+        // estimate counts only if the wrapper reports none of its own.
+        let probe = measured.as_ref().map(|measured| measured.probe.clone());
+        let unreported = probe.as_ref().map(|probe| {
+            let estimate =
+                PersonalRequestMeasurement::of(request_size, session.token_calibration(), false);
+            (probe.requests(), estimate)
+        });
         let mut request_diagnostics = harw_types::RequestDiagnostics {
             size: request_size,
             estimated_prompt_tokens: estimated_tokens,
@@ -4215,7 +4404,8 @@ async fn drive_turn(
                         "model.request"
                     );
                     Ok::<_, CoreError>(crate::model::with_context_attempt(
-                        attempt, async { model.respond(request).await },
+                        attempt,
+                        PERSONAL_PROBE.scope(probe, async { model.respond(request).await }),
                     ).await)
                 },
             ) => result,
@@ -4241,6 +4431,13 @@ async fn drive_turn(
             }
             Err(error) => return Err(error),
         };
+        // A refused or cancelled call may never have sent this request.
+        if response.is_ok()
+            && let (Some(measured), Some((seen, estimate))) = (&measured, unreported)
+            && measured.probe.requests() == seen
+        {
+            measured.probe.push(estimate);
+        }
         // `ModelError::Cancelled` can also surface from inside `respond()`
         // itself (a cancel-aware provider observed the token before this
         // `select!` did) — routed through the identical `cancel_turn` path
@@ -5453,6 +5650,15 @@ async fn drive_turn(
         session.history_mut().append_hint_to_last(&hint);
     }
 
+    if let Some(measured) = &measured
+        && matches!(
+            session.history().last(),
+            Some(TurnItem::AssistantMessage(_))
+        )
+    {
+        measured.stored();
+    }
+
     // 7. Observer + Turn-Ende.
     emit(
         session,
@@ -5517,4 +5723,111 @@ async fn drive_turn(
         tracing::warn!("title source completion was not confirmed");
     }
     Ok(TurnOutcome::Completed)
+}
+
+#[cfg(test)]
+mod personal_measure_tests {
+    use super::*;
+    use crate::context_budget::{RequestSizeBreakdown, TokenCalibration};
+
+    type Seen = Arc<Mutex<Vec<(SessionId, PersonalTurnMeasurement)>>>;
+
+    /// A guard with an observer of its own, never the one of the process.
+    fn measure(session: &SessionId) -> (PersonalMeasure, Seen) {
+        let seen = Seen::default();
+        let reported = Arc::clone(&seen);
+        let probe = PersonalTurnProbe::new(
+            session.clone(),
+            TokenCalibration::default(),
+            PersonalTurnMeasurement::default(),
+        );
+        let observer: PersonalTurnObserver =
+            Arc::new(move |session: &SessionId, turn: PersonalTurnMeasurement| {
+                reported
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((session.clone(), turn));
+            });
+        (PersonalMeasure { probe, observer }, seen)
+    }
+
+    fn taken(seen: &Seen) -> Vec<(SessionId, PersonalTurnMeasurement)> {
+        std::mem::take(&mut *seen.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    #[test]
+    fn a_turn_reports_once_and_later_text_changes_nothing() {
+        let session = SessionId::new();
+        let (measured, seen) = measure(&session);
+        let probe = measured.probe.clone();
+        probe.text();
+        let first = probe.lock().first_text;
+        probe.text();
+        assert!(first.is_some());
+        assert_eq!(probe.lock().first_text, first);
+        assert!(taken(&seen).is_empty());
+        drop(measured);
+        // For example a stream that still delivers after a stop.
+        probe.text();
+        drop(probe);
+        let reports = taken(&seen);
+        assert_eq!(reports.len(), 1);
+        for (reported, turn) in reports {
+            assert_eq!(reported, session);
+            assert_eq!(turn.first_text, first);
+            assert_eq!(turn.stored, None);
+            assert!(turn.requests.is_empty());
+        }
+    }
+
+    #[test]
+    fn only_a_complete_request_has_tool_schema_tokens() {
+        let size = RequestSizeBreakdown {
+            system_bytes: 600,
+            data_bytes: 60,
+            history_bytes: 6,
+            tool_schema_bytes: 6000,
+            ..RequestSizeBreakdown::default()
+        };
+        let calibration = TokenCalibration::default();
+        let early = PersonalRequestMeasurement::of(size, &calibration, false);
+        assert_eq!(early.tool_schema_tokens, None);
+        assert_eq!(early.context_tokens, calibration.bytes_to_tokens(666));
+        assert_eq!(early.data_tokens, calibration.bytes_to_tokens(60));
+        assert_eq!(early.history_tokens, calibration.bytes_to_tokens(6));
+        let sent = PersonalRequestMeasurement::of(size, &calibration, true);
+        assert_eq!(
+            sent.tool_schema_tokens,
+            Some(calibration.bytes_to_tokens(6000))
+        );
+
+        let (measured, _seen) = measure(&SessionId::new());
+        for _ in 0..=MAX_MEASURED_REQUESTS {
+            measured.probe.push(early);
+        }
+        assert_eq!(measured.probe.requests(), MAX_MEASURED_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn the_probe_is_only_visible_during_the_model_call() {
+        assert!(PersonalTurnProbe::current().is_none());
+        let (measured, seen) = measure(&SessionId::new());
+        let probe = Some(measured.probe.clone());
+        PERSONAL_PROBE
+            .scope(probe, async {
+                if let Some(probe) = PersonalTurnProbe::current() {
+                    probe.text();
+                }
+            })
+            .await;
+        let ordinary = PERSONAL_PROBE.scope(None, async { PersonalTurnProbe::current().is_none() });
+        assert!(ordinary.await);
+        assert!(PersonalTurnProbe::current().is_none());
+        drop(measured);
+        assert!(
+            taken(&seen)
+                .iter()
+                .all(|(_, turn)| turn.first_text.is_some())
+        );
+    }
 }

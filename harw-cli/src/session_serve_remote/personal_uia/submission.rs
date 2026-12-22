@@ -724,6 +724,8 @@ impl Submission {
         } = &end
             && (preference.is_some() || !follow_ups.is_empty())
         {
+            // The measurement always adds one follow-up and needs no closing check.
+            let closing = preference.is_some() || follow_ups.len() > 1;
             let committed = super::turn::Committed {
                 home: self.processor.spec().home.clone(),
                 admission: admission.clone(),
@@ -743,7 +745,9 @@ impl Submission {
                     .await;
             }
             super::turn::after_commit(follow_ups, committed).await;
-            connection.revalidate_persistent_uia(&admission).await?;
+            if closing {
+                connection.revalidate_persistent_uia(&admission).await?;
+            }
         }
         Ok(end)
     }

@@ -202,6 +202,7 @@ pub(super) fn classify(name: &str, legacy: bool) -> Name {
         // repeat a day and send the same sources again.
         "personal-reflection-v1.sealed" => Name::LeftOut("look_back"),
         "chat-tools-used-v1.sealed" => Name::LeftOut("chat_tools_used"),
+        "turn-metrics-v1.sealed" => Name::LeftOut("turn_metrics"),
         _ if name.starts_with(".uia-key-") => Name::LeftOut("local_keys"),
         _ => Name::Unknown,
     }

@@ -35,6 +35,7 @@ use jiff::{SignedDuration, Timestamp};
 use crate::{
     personal_uia_budget::{CheckBudget, Permit, reserve_check, reserve_wake},
     personal_uia_grant::{Target, require_delegate_owner},
+    personal_uia_metrics::{self, Queue},
     personal_uia_outreach::{
         enqueue_reminder,
         notices::{self, Writer},
@@ -410,6 +411,10 @@ pub(super) async fn run_due(
             Err(reason) => error = Some(reason),
         }
     }
+    if mount.is_none() {
+        // This process has no event pass that saves the counts later.
+        personal_uia_metrics::save_target(target);
+    }
     match error {
         Some(error) => Err(error),
         None => Ok(results),
@@ -500,6 +505,10 @@ fn begin(owner: &Owner<'_>, session: &mut Session<'_>, id: &WorkId) -> Result<Ad
         } else {
             Status::SourceChanged
         };
+        // It was due while its approval still held.
+        let lost = status == Status::Expired
+            && checked_kind(&row.plan.action).is_none()
+            && row.wake().is_some_and(|at| at < expiry);
         let row = session
             .state
             .agenda
@@ -508,6 +517,9 @@ fn begin(owner: &Owner<'_>, session: &mut Session<'_>, id: &WorkId) -> Result<Ad
         invalidate(owner, row, status)?;
         session.state.agenda.settle_surveys();
         session.save(owner.grant.expires_at)?;
+        if lost {
+            personal_uia_metrics::missed(&owner.record.instance, 1);
+        }
         return Ok(Advance::Done(None));
     }
     if row.wake().is_none_or(|wake| now < wake) {
@@ -1383,6 +1395,7 @@ fn record(
         .ok_or(HostError::NotFound)?;
     let deadline = row.plan.expires_at.min(owner.grant.expires_at);
     let reserved = row.reservation.ok_or_else(unavailable)?;
+    let reminder = checked_kind(&row.plan.action).is_none();
     let result = row
         .finish(
             reserved,
@@ -1396,6 +1409,9 @@ fn record(
     // A crash before this write reopens the terminal JobStore result. A
     // crash afterwards sees only the pending notification, never a new GET.
     session.save(deadline)?;
+    if reminder && let Some(seen) = result.occurrence {
+        personal_uia_metrics::missed(&owner.record.instance, seen.skipped);
+    }
     let publish = result.inbox == Notification::Pending
         && session
             .state
@@ -1499,6 +1515,7 @@ fn deliver(
     if row.plan.recurrence.is_some()
         && (matches!(row.plan.action, Action::Reminder) || row.plan.thinks() || row.plan.surveys())
     {
+        let reminder = matches!(row.plan.action, Action::Reminder);
         let run = pending(row)?;
         let until = run
             .completed_at
@@ -1509,6 +1526,9 @@ fn deliver(
             let result = run.clone();
             row.release_source();
             session.save(deadline)?;
+            if reminder {
+                personal_uia_metrics::missed(&owner.record.instance, 1);
+            }
             return Ok(result);
         }
         retry_until = retry_until.min(until);
@@ -1821,6 +1841,34 @@ impl Expiry<'_> {
             session.save(Timestamp::MAX)?;
         }
         Ok(u32::try_from(removed.len()).unwrap_or(u32::MAX))
+    }
+}
+
+impl Queue {
+    /// The due reminders, checks and held notices of one notebook. It saves
+    /// nothing. Without a due device the notebook stays closed.
+    pub(crate) fn read(
+        dir: &File,
+        record: &PersonalUiaRecord,
+        now: Timestamp,
+    ) -> Result<Self, HostError> {
+        if due_devices(dir, now)?.is_empty() {
+            return Ok(Self::default());
+        }
+        let session = Session::existing(dir, super::notebook_scope(record)?)?;
+        Ok(session.map_or_else(Self::default, |session| {
+            Self::of(&session.state.agenda.entries, now)
+        }))
+    }
+
+    fn of(rows: &[Entry], now: Timestamp) -> Self {
+        let mut queue = Self::default();
+        for at in rows.iter().filter_map(Entry::wake).filter(|at| *at <= now) {
+            let age = u64::try_from(now.duration_since(at).as_secs()).unwrap_or(0);
+            queue.size = queue.size.saturating_add(1);
+            queue.oldest_secs = queue.oldest_secs.max(Some(age));
+        }
+        queue
     }
 }
 
@@ -2209,6 +2257,33 @@ mod tests {
         let mut uncertain = done;
         uncertain.reservation = Some(uncertain.runs[0].reservation);
         assert!(!expired(&uncertain));
+        Ok(())
+    }
+
+    #[test]
+    fn the_queue_counts_only_what_is_due() -> TestResult {
+        let now = Timestamp::now();
+        let waiting = |hours| -> TestResult<Entry> {
+            let due = now.checked_sub(SignedDuration::from_hours(hours))?;
+            let mut row = ended(Action::Reminder, Timestamp::MAX, due)?;
+            row.runs.clear();
+            row.status = Status::Scheduled;
+            row.next_due = Some(due);
+            Ok(row)
+        };
+        // Nothing waits without a due row, and its age is then unknown.
+        let done = ended(Action::Reminder, now, now)?;
+        let rows = [done.clone(), waiting(-1)?];
+        assert_eq!(Queue::of(&rows, now), Queue::default());
+
+        let mut held = done;
+        held.runs[0].inbox = Notification::Pending;
+        let rows = [waiting(1)?, waiting(3)?, waiting(-1)?, held];
+        let expected = Queue {
+            size: 3,
+            oldest_secs: Some(3 * 3600),
+        };
+        assert_eq!(Queue::of(&rows, now), expected);
         Ok(())
     }
 

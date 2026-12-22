@@ -55,7 +55,8 @@ type Prepare = fn(
 ) -> Option<Preparation>;
 type Listen = fn(&Submission, &PersonalForegroundMessage) -> Option<FollowUp>;
 
-const BEFORE: [Prepare; 10] = [
+const BEFORE: [Prepare; 11] = [
+    metrics::prepare,
     checkpoint::prepare,
     topic_recall::prepare,
     working_context::prepare,

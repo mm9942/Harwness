@@ -364,6 +364,7 @@ fn inspect_or_apply(
                     // Unreadable stays null, which is not the same as false.
                     value["restore_pending"] =
                         json!(catalog.restore_pending(&record.instance).ok());
+                    value["measurements"] = crate::personal_uia_metrics::report(target);
                     return Ok(value);
                 };
                 require_local_writer(target)?;

@@ -8,7 +8,8 @@ use harw_core::cancel::{CancelReason, CancelToken};
 use harw_core::compaction::{estimate_history_bytes, is_pinned_summary};
 use harw_core::state_store::{StateStoreError, StateStoreResult};
 use harw_core::turn_loop::{
-    PersonalTurnContext, PersonalTurnPurpose, TurnControl, TurnInput, TurnOutcome, run_turn,
+    PersonalTurnContext, PersonalTurnProbe, PersonalTurnPurpose, TurnControl, TurnInput,
+    TurnOutcome, run_turn,
 };
 use harw_core::{
     AgentSession, AutoCompactPolicy, CompactDecision, ConversationHistory, CoreError, CoreResult,
@@ -1363,11 +1364,14 @@ fn prepare_personal_request(request: &mut ModelRequest, direct_xai: bool) -> boo
 }
 
 /// Pass on reply text only, never reasoning, tool or usage events.
-fn text_only(sink: StreamSink) -> StreamSink {
+fn text_only(sink: StreamSink, probe: Option<PersonalTurnProbe>) -> StreamSink {
     StreamSink::new(move |event| {
         if let ModelStreamEvent::TextDelta(text) = event
             && !text.is_empty()
         {
+            if let Some(probe) = &probe {
+                probe.text();
+            }
             sink.emit(ModelStreamEvent::TextDelta(text));
         }
     })
@@ -1460,11 +1464,16 @@ impl AdmittedModel<'_> {
                     .and_then(|tools| tools.guard())
                     .map(|guard| guard.current),
             ];
+            // Numbers only, and only while this turn is measured.
+            let probe = PersonalTurnProbe::current().filter(|_| foreground);
             if foreground && let Some(open) = &self.live {
                 let (check, shown) = (Arc::clone(&check), disclosures.clone());
-                request.stream = Some(text_only(open(Arc::new(move || {
-                    check() && shown.iter().flatten().all(|check| check())
-                }))));
+                request.stream = Some(text_only(
+                    open(Arc::new(move || {
+                        check() && shown.iter().flatten().all(|check| check())
+                    })),
+                    probe.clone(),
+                ));
             }
             let send_disclosures = disclosures.clone();
             // From here on the call may have been sent. Its use stays unknown
@@ -1477,6 +1486,9 @@ impl AdmittedModel<'_> {
                 meter.model_calls = meter.model_calls.saturating_add(1);
                 meter.tokens.take()
             };
+            if let Some(probe) = &probe {
+                probe.sending(&request);
+            }
             let response = ExactRequestAdmission::with_scope(
                 move || check() && send_disclosures.iter().flatten().all(|check| check()),
                 async { self.inner.respond(request).await },

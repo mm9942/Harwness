@@ -630,6 +630,7 @@ fn exports(target: &Target) -> Result<Vec<Holding>, HostError> {
             "chat-attachments-v1" => "chat_attachments",
             "personal-reflection-v1.sealed" => "look_back",
             "chat-tools-used-v1.sealed" => "chat_tools_used",
+            "turn-metrics-v1.sealed" => "turn_metrics",
             name if name.starts_with("persona-") => "persona",
             name if name.starts_with("memory-spaces-") => "memory_spaces",
             _ => {

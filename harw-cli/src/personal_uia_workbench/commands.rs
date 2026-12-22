@@ -601,7 +601,7 @@ pub(super) async fn execute(
     if let Command::Diagnose(request) = &args.command {
         let report = super::diagnosis::run(home, target, request).await?;
         return Ok(
-            json!({"version":1,"instance":args.instance,"device":args.device,"result":report}),
+            json!({"version":1,"instance":args.instance,"device":args.device,"result":report,"measurements":crate::personal_uia_metrics::report(target)}),
         );
     }
     if let Command::RunDue { id: selected } = &args.command {
