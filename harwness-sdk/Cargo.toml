@@ -23,7 +23,7 @@ browser = ["harw-runtime/browser"]
 # Transport keinen Client mitziehen.
 remote = ["dep:harw-node-transport", "dep:harw-session-remote"]
 # Authenticated remote sessions over the embedded Tor client.
-onion = ["remote", "harw-session-remote/onion", "dep:sha2"]
+onion = ["remote", "harw-session-remote/onion", "dep:sha2", "dep:hex", "dep:jiff"]
 cloud-files = ["onion", "dep:aws-lc-rs"]
 cloud-files-shared-carrier = ["cloud-files"]
 dod-shared-carrier = ["onion"]
@@ -44,6 +44,7 @@ fleet = ["operator-command", "dep:harw-cloud-gateway", "dep:harw-onion", "dep:se
 unstable-internals = ["dep:harw-provider-http"]
 
 [dependencies]
+jiff = { workspace = true, optional = true }
 sha2 = { version = "0.11", optional = true }
 aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"], optional = true }
 harw-config = { path = "../harw-config" }

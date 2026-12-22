@@ -52,8 +52,8 @@ impl AssistantArtifactDraft {
             Image => return Err(UiaProtocolError::Submit),
         };
         let size = bytes.len();
-        let digest = Sha256::digest(bytes);
-        let mut proposal = format!("[Local {label} · {size} bytes · SHA-256 {digest:x}]\n");
+        let digest = hex::encode(Sha256::digest(bytes));
+        let mut proposal = format!("[Local {label} · {size} bytes · SHA-256 {digest}]\n");
         if kind == Text {
             let text = std::str::from_utf8(bytes).map_err(|_| UiaProtocolError::Submit)?;
             if text.trim().is_empty() || !displayable(text) {
