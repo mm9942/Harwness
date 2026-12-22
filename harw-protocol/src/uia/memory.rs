@@ -2756,6 +2756,11 @@ mod tests {
         Ok(())
     }
 
+    /// Hashing never gives this value; it stands for a missing proof.
+    fn empty_digest() -> ContentDigest {
+        serde_json::from_value(serde_json::json!("0".repeat(64))).expect("a digest in text form")
+    }
+
     #[test]
     fn settings_refuse_zero_days_unknown_fields_and_a_missing_proof() {
         let valid = |action| tuning(action).validate(NonZeroU64::new(1)).is_ok();
@@ -2774,7 +2779,7 @@ mod tests {
             space: "ideas".into(),
             expected: 0,
             settings: rules(None, None),
-            proof: ContentDigest::from_bytes([0; 32]),
+            proof: empty_digest(),
         }));
         assert!(
             serde_json::from_str::<AssistantMemorySpaceSettings>(

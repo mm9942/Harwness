@@ -938,9 +938,10 @@ mod tests {
         row.agenda.void_domain_answers(ContentDigest::of(b"other"));
         assert_eq!(row.agenda.domain_decisions(&id(), list()).count(), 2);
         row.agenda.void_domain_answers(device);
+        let survey = id();
         let left: Vec<_> = row
             .agenda
-            .domain_decisions(&id(), list())
+            .domain_decisions(&survey, list())
             .map(|row| row.host.as_str())
             .collect();
         assert_eq!(left, ["b.example.org"]);
