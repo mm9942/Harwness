@@ -8,6 +8,8 @@ use harw_protocol::{
         EndpointKind, MAX_PAGE_EVENTS, Observed, ProviderClass, WorkCounts,
     },
 };
+use harwness_sdk::{RecoveryProposal, RecoveryVerification, propose_recovery};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -368,6 +370,9 @@ pub(super) struct SourceReport {
     session: Option<SessionView>,
     last_event: Option<Age>,
     progress: Option<Page>,
+    /// What the full inspection supports. It is shown once for all sources.
+    #[serde(skip)]
+    recovery: Option<RecoveryProposal>,
 }
 
 impl SourceReport {
@@ -380,6 +385,7 @@ impl SourceReport {
             session: None,
             last_event: None,
             progress: None,
+            recovery: None,
         }
     }
 
@@ -443,6 +449,7 @@ impl SourceReport {
                 last_event_age_ms,
                 inspect,
             } => {
+                self.recovery = propose_recovery(inspect, *last_event_age_ms);
                 let inspect = BundleInspection::from(&**inspect);
                 self.session = Some(SessionView {
                     last_event: Age::from(*last_event_age_ms),
@@ -590,6 +597,34 @@ enum Cause {
     NotEstablished,
 }
 
+/// The causes that a notice to the owner can name.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum AlertCause {
+    Approval,
+    Work,
+    Connection,
+    Display,
+    Unreachable,
+}
+
+impl AlertCause {
+    fn of(cause: Cause) -> Option<Self> {
+        match cause {
+            Cause::WaitsForOwnerApproval => Some(Self::Approval),
+            Cause::WaitsForOtherWork => Some(Self::Work),
+            Cause::ConnectionInterrupted => Some(Self::Connection),
+            Cause::PhoneDisplayStalled => Some(Self::Display),
+            Cause::PhoneNotReachable | Cause::ServerNotReachable => Some(Self::Unreachable),
+            Cause::WaitsForInputOrHasFinished
+            | Cause::SessionFailed
+            | Cause::PhoneShowsAnotherChat
+            | Cause::ServerWorkStalled
+            | Cause::AccessChanged
+            | Cause::NotEstablished => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Certainty {
@@ -620,7 +655,8 @@ enum NextCheck {
 }
 
 /// Everything the assistant and its model learn. It names no host, device,
-/// session, approval or grant and holds no error text.
+/// session, approval or grant and holds no error text. The assistant can only
+/// name the proposed way to help. It never carries it out.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub(crate) struct Investigation {
     symptom: Symptom,
@@ -629,6 +665,7 @@ pub(crate) struct Investigation {
     failures: Vec<Failed>,
     hypotheses: Vec<Hypothesis>,
     next_check: NextCheck,
+    recovery: Option<RecoveryProposal>,
 }
 
 impl Investigation {
@@ -641,6 +678,7 @@ impl Investigation {
         let findings = findings(&sources, recorded);
         let hypotheses = hypotheses(&sources, &findings, &failures);
         let next_check = next_check(&sources, &findings, &failures);
+        let recovery = sources.iter().find_map(|source| source.recovery);
         Self {
             symptom,
             sources,
@@ -648,6 +686,7 @@ impl Investigation {
             failures,
             hypotheses,
             next_check,
+            recovery,
         }
     }
 
@@ -662,6 +701,42 @@ impl Investigation {
     pub(super) fn failures(&self) -> usize {
         self.failures.len()
     }
+
+    pub(super) fn recovery(&self) -> Option<RecoveryProposal> {
+        self.recovery
+    }
+
+    /// Whether a server says that the session works right now.
+    pub(super) fn progresses(&self) -> bool {
+        self.sources.iter().any(SourceReport::progressing)
+    }
+
+    /// The causes for a notice, each once. True only if a finding states
+    /// exactly this. Any other one is a guess.
+    pub(super) fn causes(&self) -> Vec<(AlertCause, bool)> {
+        let mut causes: Vec<(AlertCause, bool)> = Vec::new();
+        for row in &self.hypotheses {
+            let Some(cause) = AlertCause::of(row.cause) else {
+                continue;
+            };
+            let confirmed = row.certainty == Certainty::Supported;
+            match causes.iter_mut().find(|(other, _)| *other == cause) {
+                Some((_, known)) => *known |= confirmed,
+                None => causes.push((cause, confirmed)),
+            }
+        }
+        causes
+    }
+}
+
+/// What became of one proposal. The owner carries it out elsewhere, and that
+/// operation keeps its own receipt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RecoveryReceipt {
+    pub(super) proposal: RecoveryProposal,
+    pub(super) verification: RecoveryVerification,
+    pub(super) checked_at: Timestamp,
 }
 
 fn findings(sources: &[SourceReport], recorded: Vec<Fact>) -> Vec<Fact> {
@@ -991,6 +1066,56 @@ mod tests {
         let silent = SourceReport::new(0, EndpointKind::Server);
         let result = Investigation::new(Symptom::Other, vec![silent], Vec::new(), Vec::new());
         assert_eq!(result.findings, [Fact::NothingAnswered]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_proposal_is_a_closed_name_and_a_guess_stays_a_guess() -> TestResult {
+        let mut still = SourceReport::new(0, EndpointKind::Server);
+        assert!(still.add(&DiagnosticResult::InspectionV2 {
+            last_event_age_ms: Some(987_654),
+            inspect: Box::new(inspection(known(HostedState::Running))?),
+        }));
+        let away = SourceReport::new(1, EndpointKind::Android);
+        let offline = Failed {
+            source: 1,
+            step: Step::Connect,
+            failure: Failure::Offline,
+        };
+        let result = Investigation::new(
+            Symptom::NoAnswer,
+            vec![still, away],
+            vec![offline],
+            Vec::new(),
+        );
+        assert!(!result.progresses());
+        assert_eq!(result.causes(), [(AlertCause::Unreachable, false)]);
+        let view = serde_json::to_value(&result)?;
+        assert_eq!(
+            view["recovery"],
+            json!({
+                "action": "interrupt_turn", "target": "turn", "impact": "turn_ends",
+                "reversible": false, "approval": "owner_stops_turn",
+            })
+        );
+        assert!(view["sources"][0].get("recovery").is_none());
+        assert!(!view.to_string().contains("987654"));
+
+        let working = Investigation::new(
+            Symptom::NoAnswer,
+            vec![server(inspection(known(HostedState::Running))?)],
+            Vec::new(),
+            Vec::new(),
+        );
+        assert!(working.progresses() && working.causes().is_empty());
+        assert_eq!(working.recovery(), None);
+        let waiting = Investigation::new(
+            Symptom::NoAnswer,
+            vec![server(inspection(known(HostedState::WaitingForApproval))?)],
+            Vec::new(),
+            Vec::new(),
+        );
+        assert_eq!(waiting.causes(), [(AlertCause::Approval, true)]);
         Ok(())
     }
 

@@ -260,6 +260,7 @@ impl Publisher {
             policy: &self.policy,
             account: &self.account,
             filesystem: self.filesystem.as_ref(),
+            enrolled: None,
         }
     }
 }

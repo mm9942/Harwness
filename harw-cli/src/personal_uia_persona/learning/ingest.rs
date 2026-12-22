@@ -181,8 +181,17 @@ impl Signal {
             };
             source.validate().map_err(|_| HostError::Revoked)?;
             let device = &admission.member().device;
-            // Ordinary text ends here while nothing wants it.
-            if self.directive.is_none() {
+            let target = if self.directive.is_some() {
+                handle
+                    .block_on(Target::open(
+                        &home,
+                        device,
+                        Some(source.instance.key.instance_id.as_str()),
+                    ))
+                    .map_err(|_| HostError::Revoked)?
+            } else {
+                // Ordinary text ends here while nothing wants it, and it never
+                // waits for a lookup in the network.
                 let mounted = Target::open_mounted(&home, device, admission.instance())
                     .map_err(|_| HostError::Revoked)?;
                 let wanted = mounted.with_current_work_directory(|directory, record| {
@@ -191,14 +200,8 @@ impl Signal {
                 if !wanted {
                     return Ok(());
                 }
-            }
-            let target = handle
-                .block_on(Target::open(
-                    &home,
-                    device,
-                    Some(source.instance.key.instance_id.as_str()),
-                ))
-                .map_err(|_| HostError::Revoked)?;
+                mounted
+            };
             if target.member() != admission.member() {
                 return Err(HostError::Revoked);
             }

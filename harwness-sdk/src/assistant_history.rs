@@ -1,6 +1,11 @@
 //! A read-only UIA history visit bound to the current SDK selection.
 
+mod files;
 mod visit;
+pub use files::{
+    AssistantFiles, AssistantRecordedFile, AssistantUpload, AssistantUploadFile,
+    AssistantUploadStep,
+};
 pub use visit::AssistantHistoryVisit;
 
 use std::num::NonZeroU16;

@@ -66,6 +66,7 @@ internal fun DodWakeControls(connection: HarwConnection, scope: DodAlertScope? =
                 status.busy -> stringResource(R.string.dod_status_loading)
                 !enabled -> stringResource(R.string.dod_wake_disabled)
                 status.rotating -> stringResource(R.string.dod_overview_wake_rotating)
+                status.grant?.standing == true -> stringResource(R.string.dod_wake_permanent_on)
                 // An end time is absolute: dodWhenText would call the last minute before it "just now".
                 else -> stringResource(
                     R.string.dod_wake_until, dodValue(status.grant?.let { dodNoticeTime(it.expires) }),
@@ -81,6 +82,15 @@ internal fun DodWakeControls(connection: HarwConnection, scope: DodAlertScope? =
     status.error?.let {
         Text(stringResource(it), Modifier.semantics { liveRegion = LiveRegionMode.Polite })
     }
+    val upgrade = enabled && status.grant?.standing == false && status.offer?.standing == true
+    if (upgrade || (status.offer?.standing == true && status.error == R.string.dod_wake_expired)) {
+        Text(stringResource(R.string.dod_wake_permanent_once))
+    }
+    if (upgrade && allowed && !status.busy && visit != null && visit == status.visit) {
+        TextButton(onClick = {
+            if (resumed() && visit == DodWakeVisit.of(connection.state.value)) prompt = status
+        }) { Text(stringResource(R.string.dod_wake_permanent_keep)) }
+    }
     if (!status.busy && visit != null && (status.offer == null || status.rotating)) {
         TextButton(onClick = { if (resumed()) registration.inspect(visit) }) {
             Text(stringResource(R.string.dod_wake_check))
@@ -91,7 +101,11 @@ internal fun DodWakeControls(connection: HarwConnection, scope: DodAlertScope? =
         AlertDialog(
             onDismissRequest = { prompt = null },
             title = { Text(stringResource(R.string.dod_overview_wake_label)) },
-            text = { Text(stringResource(R.string.dod_wake_consent, state.profile?.serverNodeId.orEmpty())) },
+            text = {
+                val consent = if (expected.offer?.standing == true) R.string.dod_wake_permanent_consent
+                else R.string.dod_wake_consent
+                Text(stringResource(consent, state.profile?.serverNodeId.orEmpty()))
+            },
             dismissButton = {
                 TextButton(onClick = { prompt = null }) { Text(stringResource(android.R.string.cancel)) }
             },

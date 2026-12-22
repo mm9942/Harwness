@@ -240,6 +240,8 @@ internal fun SettingsHub(
     diagnosticsLocal: Boolean = false,
     protectDiagnostics: () -> Unit = {},
     endpointAuthorization: ApprovalAuthorization? = null,
+    endpointConnection: HarwConnection = diagnosticsConnection,
+    endpointDevice: HarwConnection? = null,
     workspacePick: WorkspaceDocumentPick,
     chooseWorkspaceFile: (WorkspaceDocument) -> Unit,
     localDisconnected: Boolean,
@@ -355,7 +357,7 @@ internal fun SettingsHub(
                 HubRow(stringResource(R.string.settings_hub_share_diagnostics), stringResource(R.string.settings_hub_share_diagnostics_detail), null) {
                     shareDiagnostic(context, diagnosticReport(state, appVersionOf(context)) { context.getString(it) })
                 }
-                if (!diagnosticsLocal) HubRow(
+                if (!diagnosticsLocal || endpointConnection !== diagnosticsConnection) HubRow(
                     stringResource(R.string.endpoint_title),
                     stringResource(R.string.endpoint_summary), null,
                 ) {
@@ -382,8 +384,9 @@ internal fun SettingsHub(
     if (workspaceOpen && !diagnosticsLocal) {
         WorkspaceReaderDialog(diagnosticsConnection, workspacePick, chooseWorkspaceFile) { workspaceOpen = false }
     }
-    if (endpointOpen && !diagnosticsLocal) {
-        EndpointDialog(diagnosticsConnection, endpointAuthorization) { endpointOpen = false }
+    // Always over the server connection, also for a chat in the local view.
+    if (endpointOpen && (!diagnosticsLocal || endpointConnection !== diagnosticsConnection)) {
+        EndpointDialog(endpointConnection, endpointAuthorization, endpointDevice, diagnosticsLocal) { endpointOpen = false }
     }
     if (assignmentOpen && !diagnosticsLocal) {
         DodAssistantAssignmentDialog(diagnosticsConnection, protectDiagnostics) { assignmentOpen = false }

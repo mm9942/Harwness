@@ -184,6 +184,7 @@ pub(super) fn classify(name: &str, legacy: bool) -> Name {
         "memory-disclosures" => Name::LeftOut("standing_consents"),
         "assistant-policy-access-v1.sealed" => Name::LeftOut("policy_devices"),
         ".personal-persona-editors.json" => Name::LeftOut("persona_editors"),
+        "diagnosis-requester.json" => Name::LeftOut("diagnosis_permission"),
         _ if name.starts_with(".uia-key-") => Name::LeftOut("local_keys"),
         _ => Name::Unknown,
     }
@@ -473,7 +474,9 @@ impl<'a, W: Write> Writer<'a, W> {
         if !admitted(path, kind) {
             return Err(damaged());
         }
-        if len > MAX_ENTRY || self.total > MAX_TOTAL || (kind != EntryKind::Plain && len > MAX_WHOLE)
+        if len > MAX_ENTRY
+            || self.total > MAX_TOTAL
+            || (kind != EntryKind::Plain && len > MAX_WHOLE)
         {
             return Err(denied(TOO_LARGE));
         }
@@ -645,7 +648,7 @@ pub(super) fn verify(
     frames.take(&mut id)?;
     frames.id = id;
 
-    let mut check = |purpose: &str, sealed: &SecretRecord| -> Result<SecretRecord, HostError> {
+    let mut check = |purpose: &str, sealed: &SecretRecord| -> Result<_, HostError> {
         key.check(purpose, sealed).map_err(|_| damaged())?;
         Ok(sealed.clone())
     };
@@ -681,7 +684,11 @@ pub(super) fn verify(
             None if offset == 0
                 && admitted(&path, kind)
                 && seen.len() < MAX_ENTRIES + SIDECARS.len() + 1
-                && seen.insert((kind == EntryKind::Memory, kind == EntryKind::Sidecar, path.clone())) =>
+                && seen.insert((
+                    kind == EntryKind::Memory,
+                    kind == EntryKind::Sidecar,
+                    path.clone(),
+                )) =>
             {
                 Current {
                     path,

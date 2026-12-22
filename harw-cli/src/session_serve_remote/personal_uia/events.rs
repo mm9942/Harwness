@@ -3,8 +3,9 @@
 //! finished and blocked work the stored inbox entry itself is that receipt.
 //! A watch keeps its position in the notebook, and the entry of an event is
 //! the receipt there too. The security consumer reserves an occurrence before
-//! its optional message and is independent of the mandatory alerts. Timers are
-//! hints: a delayed tick must never create a second occurrence.
+//! its optional message and is independent of the mandatory alerts. The look
+//! back makes one attempt a day and reserves it before its single request.
+//! Timers are hints: a delayed tick must never create a second occurrence.
 
 use std::{
     fs::File,
@@ -46,6 +47,7 @@ enum Consumer {
     Work,
     Watches,
     Security,
+    Reflection,
 }
 
 pub(in crate::session_serve_remote) struct EventDrivers {
@@ -54,6 +56,7 @@ pub(in crate::session_serve_remote) struct EventDrivers {
     work: JoinHandle<()>,
     watches: JoinHandle<()>,
     security: JoinHandle<()>,
+    reflection: JoinHandle<()>,
 }
 
 impl EventMount {
@@ -100,6 +103,7 @@ impl EventMount {
             work: start(Consumer::Work),
             watches: start(Consumer::Watches),
             security: start(Consumer::Security),
+            reflection: start(Consumer::Reflection),
         }
     }
 
@@ -281,6 +285,21 @@ impl EventMount {
                 .await
                 .is_ok_and(|result| result.is_ok())
             }
+            Consumer::Reflection => {
+                let mount = Arc::clone(self);
+                let host = Arc::clone(host);
+                tokio::task::spawn_blocking(move || {
+                    Source::reflection_tick(
+                        &mount.home,
+                        &host,
+                        &mount.remote,
+                        &mount.catalog,
+                        &instances,
+                    )
+                })
+                .await
+                .is_ok_and(|result| result.is_ok())
+            }
         }
     }
 }
@@ -293,6 +312,7 @@ impl Consumer {
             Self::Work => "work",
             Self::Watches => "watches",
             Self::Security => "security",
+            Self::Reflection => "reflection",
         }
     }
 }
@@ -300,18 +320,20 @@ impl Consumer {
 impl EventDrivers {
     pub(in crate::session_serve_remote) async fn join(self) {
         // Do not detach a started blocking write during listener shutdown.
-        let (notebook, outreach, work, watches, security) = tokio::join!(
+        let (notebook, outreach, work, watches, security, reflection) = tokio::join!(
             self.notebook,
             self.outreach,
             self.work,
             self.watches,
-            self.security
+            self.security,
+            self.reflection
         );
         if notebook.is_err()
             || outreach.is_err()
             || work.is_err()
             || watches.is_err()
             || security.is_err()
+            || reflection.is_err()
         {
             tracing::warn!("Personal UIA event task stopped unexpectedly");
         }

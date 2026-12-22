@@ -635,7 +635,8 @@ pub enum AssistantUploadStep {
     /// an image, so size and digest can differ from the local file.
     Ready {
         attachment: AssistantAttachmentInfo,
-        expires_at: jiff::Timestamp,
+        /// Until then a message must use the file. Unix time in milliseconds.
+        expires_at_ms: i64,
     },
     Discarded,
     /// Definite. Nothing of this step was accepted.
@@ -834,7 +835,6 @@ impl AssistantAttachmentConnection {
     ///
     /// # Errors
     /// After an error the host decides what it accepted, see `held`.
-    #[allow(clippy::too_many_arguments)]
     pub async fn upload(
         &self,
         expected: &AssistantInstanceRef,
@@ -1106,7 +1106,7 @@ fn ended(state: AssistantAttachmentPutState) -> Result<AssistantUploadStep, Port
             expires_at,
         } => Ok(AssistantUploadStep::Ready {
             attachment,
-            expires_at,
+            expires_at_ms: expires_at.as_millisecond(),
         }),
         AssistantAttachmentPutState::Discarded { .. } => Ok(AssistantUploadStep::Discarded),
         AssistantAttachmentPutState::Refused { reason } => Ok(AssistantUploadStep::Refused(reason)),
@@ -1151,10 +1151,10 @@ fn encode_base64(bytes: &[u8]) -> String {
     let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for group in bytes.chunks(3) {
         let byte = |at: usize| u32::from(group.get(at).copied().unwrap_or(0));
-        let bits = byte(0) << 16 | byte(1) << 8 | byte(2);
+        let bits = (byte(0) << 16) | (byte(1) << 8) | byte(2);
         for place in 0..4 {
             text.push(if place <= group.len() {
-                char::from(BASE64[(bits >> (18 - 6 * place)) as usize & 63])
+                char::from(BASE64[((bits >> (18 - 6 * place)) & 63) as usize])
             } else {
                 '='
             });
@@ -1189,7 +1189,7 @@ fn decode_base64(text: &str) -> Option<Vec<u8>> {
                 b'/' => 63,
                 _ => return None,
             };
-            bits = bits << 6 | u32::from(value);
+            bits = (bits << 6) | u32::from(value);
         }
         let [_, decoded @ ..] = (bits << (6 * padding)).to_be_bytes();
         let (kept, rest) = decoded.split_at(3 - padding);
@@ -2029,12 +2029,13 @@ mod attachment_tests {
         AssistantAttachmentId::from_opaque_digest(ContentDigest::of(b"upload"))
     }
 
-    fn receiving(offset: u64) -> AssistantAttachmentPutState {
-        AssistantAttachmentPutState::Receiving {
-            upload: handle(),
-            offset,
-            expires_at: jiff::Timestamp::MAX,
-        }
+    fn receiving(offset: u64) -> TestResult<AssistantAttachmentPutState> {
+        Ok(serde_json::from_value(serde_json::json!({
+            "state": "receiving",
+            "upload": handle(),
+            "offset": offset,
+            "expires_at": "2026-11-05T10:00:00Z",
+        }))?)
     }
 
     fn info(bytes: &[u8]) -> AssistantAttachmentInfo {
@@ -2090,7 +2091,7 @@ mod attachment_tests {
         }
         assert!(accepted(&[read], 1, ClientCaps::OBSERVE));
         for features in [
-            &[][..],
+            &[] as &[&str],
             &[read, put],
             &[put, put],
             &[put, ASSISTANT_HISTORY_FEATURE],
@@ -2125,7 +2126,7 @@ mod attachment_tests {
             async {
                 let (id, action) = put(&mut server).await?;
                 assert!(matches!(action, AssistantAttachmentPutAction::Begin { .. }));
-                state(&mut server, id, receiving(0)).await?;
+                state(&mut server, id, receiving(0)?).await?;
                 let (_, action) = put(&mut server).await?;
                 assert!(matches!(
                     action,
@@ -2157,30 +2158,32 @@ mod attachment_tests {
                     action,
                     AssistantAttachmentPutAction::Status { .. }
                 ));
-                state(&mut server, id, receiving(whole)).await?;
+                state(&mut server, id, receiving(whole)?).await?;
                 let (id, action) = put(&mut server).await?;
                 assert!(matches!(
                     action,
                     AssistantAttachmentPutAction::Chunk { offset, data_b64, .. }
                         if offset == whole && data_b64 == encode_base64(&[b'x'; 10])
                 ));
-                state(&mut server, id, receiving(whole + 10)).await?;
+                state(&mut server, id, receiving(whole + 10)?).await?;
                 let (id, action) = put(&mut server).await?;
                 assert!(matches!(
                     action,
                     AssistantAttachmentPutAction::Finish { .. }
                 ));
-                let ready = AssistantAttachmentPutState::Ready {
-                    attachment: info(&bytes),
-                    expires_at: jiff::Timestamp::MAX,
-                };
+                let ready = serde_json::from_value(serde_json::json!({
+                    "state": "ready",
+                    "attachment": info(&bytes),
+                    "expires_at": "1970-01-01T00:00:01Z",
+                }))?;
                 state(&mut server, id, ready).await
             }
         );
         served?;
         assert!(matches!(
             result?,
-            AssistantUploadStep::Ready { attachment, .. } if attachment == info(&bytes)
+            AssistantUploadStep::Ready { attachment, expires_at_ms: 1000 }
+                if attachment == info(&bytes)
         ));
         assert!(held.is_none());
         assert_eq!(seen, [0, whole, whole + 10]);

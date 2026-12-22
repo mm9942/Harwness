@@ -81,6 +81,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import uniffi.harw_mobile_ffi.Domain
+import uniffi.harw_mobile_ffi.LocalSessionExposure
 import uniffi.harw_mobile_ffi.MobileCore
 import uniffi.harw_mobile_ffi.MobileEndpoint
 import uniffi.harw_mobile_ffi.MobileEndpointAccess
@@ -113,8 +114,10 @@ import uniffi.harw_mobile_ffi.MobileEndpointSourceState
 import uniffi.harw_mobile_ffi.MobileEndpointStage
 import uniffi.harw_mobile_ffi.MobileEndpointStatus as Status
 import uniffi.harw_mobile_ffi.MobileEndpointVisit
+import uniffi.harw_mobile_ffi.MobileEndpointWaitReason
 import uniffi.harw_mobile_ffi.MobileEndpointWork
 import uniffi.harw_mobile_ffi.MobileException
+import uniffi.harw_mobile_ffi.MobileSession
 import uniffi.harw_mobile_ffi.MobileStandingDiagnosis
 import uniffi.harw_mobile_ffi.MobileStandingEnd
 import uniffi.harw_mobile_ffi.MobileStandingGrant
@@ -174,8 +177,9 @@ internal data class StandingDiagnosisView(
 )
 
 /** The standing grant of this phone. Unlike a visit it outlives the dialog, a pause and the
- * core, so [EndpointAccess.suspendAll] and [EndpointAccess.stopAll] do not touch it. Rust
- * decides about access. This only orders the calls and mirrors the state. */
+ * core, so [EndpointAccess.suspendAll] and [EndpointAccess.stopAll] do not end it. A pause only
+ * hides the chat which the grant may name. Rust decides about access. This only orders the
+ * calls and mirrors the state. */
 internal class StandingDiagnosis(private val scope: CoroutineScope) {
     private val mutableView = MutableStateFlow<StandingDiagnosisView?>(null)
     /** Null without a loaded core. */
@@ -185,6 +189,8 @@ internal class StandingDiagnosis(private val scope: CoroutineScope) {
     @Volatile private var generation = Any()
     private var native: MobileStandingDiagnosis? = null
     private var watch: Job? = null
+    private val sessionOrder = Any()
+    @Volatile private var session: LocalSessionExposure? = null
 
     fun attach(core: MobileCore, directory: File) {
         val visit = Any()
@@ -239,8 +245,17 @@ internal class StandingDiagnosis(private val scope: CoroutineScope) {
     /** In the scope of the app, because the lock screen can close the dialog meanwhile. */
     fun grant(
         reviewId: ULong, domain: Domain, allowCapture: Boolean, allowSubscribe: Boolean,
-        onResult: (Boolean) -> Unit,
-    ) = act(onResult) { it.grant(reviewId, domain, allowCapture, allowSubscribe) }
+        exposure: LocalSessionExposure? = null, onResult: (Boolean) -> Unit,
+    ) = act(onResult) { it.grant(reviewId, domain, allowCapture, allowSubscribe, exposure) }
+
+    /** The chat of the grant is readable from here until it is hidden. The calls run on several
+     * threads, so each one applies the latest choice and a hidden chat stays hidden. */
+    fun attachSession(exposure: LocalSessionExposure?) {
+        session = exposure
+        act { standing -> synchronized(sessionOrder) { standing.attachSession(session) } }
+    }
+
+    fun hideSession() = attachSession(null)
 
     /** Local access ends at once. A failed save shows as [MobileStandingStatus.unsaved]. */
     fun withdraw() = act { it.withdraw() }
@@ -541,9 +556,68 @@ private fun EndpointTimedBar(access: EndpointAccess) {
     }
 }
 
+/** Null for anything but an open chat of the host on this phone. */
+private suspend fun endpointExposure(
+    device: HarwConnection, session: String, authorized: () -> Boolean,
+): LocalSessionExposure? {
+    val generation = device.state.value.generation ?: return null
+    return try {
+        val local = device.localAssistantSearchTarget(generation, authorized)?.access ?: return null
+        withContext(Dispatchers.IO) {
+            try {
+                local.sessionExposure(session)
+            } finally {
+                local.close()
+            }
+        }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        null
+    }
+}
+
+/** Lets the chat of the standing grant be read while this app is unlocked, in front and has the
+ * chat open. Draws nothing. The app lock removes it, which hides the chat. */
+@Composable
+internal fun EndpointLocalSession(access: EndpointAccess, device: HarwConnection) {
+    val view by access.standing.view.collectAsState()
+    val state by device.state.collectAsState()
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val phase by lifecycle.currentStateFlow.collectAsState()
+    val session = view?.status?.grant?.session ?: return
+    val open = phase == Lifecycle.State.RESUMED && state.local && state.online && session in state.windows
+    LaunchedEffect(access, device, session, state.generation, open) {
+        if (!open) return@LaunchedEffect
+        val standing = access.standing
+        fun resumed() = lifecycle.currentState == Lifecycle.State.RESUMED
+        var attached: LocalSessionExposure? = null
+        try {
+            while (true) {
+                val status = standing.view.value?.status
+                // Again if the chat was not ready yet or Rust has lost it.
+                val unread = status != null && status.phase == MobileStandingPhase.SHARING && !status.sessionReadable
+                if (resumed() && (attached == null || unread)) {
+                    val next = endpointExposure(device, session, ::resumed)
+                    if (next != null && resumed()) {
+                        standing.attachSession(next)
+                        attached = next
+                    }
+                }
+                delay(2_000L)
+            }
+        } finally {
+            standing.hideSession()
+        }
+    }
+}
+
+/** [connection] is always the one to the server. [device] runs the chats of this phone. In the
+ * [localView] a timed share needs one of them. */
 @Composable
 internal fun EndpointDialog(
-    connection: HarwConnection, authorization: ApprovalAuthorization? = null, onClose: () -> Unit,
+    connection: HarwConnection, authorization: ApprovalAuthorization? = null,
+    device: HarwConnection? = null, localView: Boolean = false, onClose: () -> Unit,
 ) {
     val state by connection.state.collectAsState()
     val source = state.endpointAnchor()
@@ -791,13 +865,14 @@ internal fun EndpointDialog(
                         if (active != null) {
                             EndpointTimedBar(access)
                         } else if (standing?.status?.grant == null) {
-                            EndpointOffer(access, open, source, !working, onClose)
+                            EndpointOffer(access, open, source, device, localView, !working, onClose)
                         }
                     }
                 }
                 if (choice == null && plan == null) {
                     EndpointStandingSection(
                         access.standing, connected = source != null, sharing = active != null, authorization, confirming,
+                        device,
                     )
                 }
             }
@@ -859,7 +934,7 @@ private fun EndpointHeldShares(
 @Composable
 private fun EndpointStandingSection(
     standing: StandingDiagnosis, connected: Boolean, sharing: Boolean, authorization: ApprovalAuthorization?,
-    confirming: MutableState<LocalUiaDevSession?>,
+    confirming: MutableState<LocalUiaDevSession?>, device: HarwConnection?,
 ) {
     val view by standing.view.collectAsState()
     val status = view?.status ?: return
@@ -867,7 +942,7 @@ private fun EndpointStandingSection(
     val grant = status.grant
     if (grant != null) {
         EndpointStandingFacts(status)
-        EndpointStandingGrantDetail(grant)
+        EndpointStandingGrantDetail(grant, status.sessionReadable, device)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) { EndpointStandingActions(standing, status) }
         Text(stringResource(R.string.endpoint_standing_single))
     } else {
@@ -876,20 +951,63 @@ private fun EndpointStandingSection(
         Text(stringResource(R.string.endpoint_standing_hint))
         when {
             sharing -> Text(stringResource(R.string.endpoint_standing_single))
-            connected -> EndpointStandingOffer(standing, authorization, confirming)
+            connected -> EndpointStandingOffer(standing, authorization, confirming, device)
         }
     }
     EndpointAccessList(standing)
 }
 
 @Composable
-private fun EndpointStandingGrantDetail(grant: MobileStandingGrant) {
+private fun EndpointStandingGrantDetail(grant: MobileStandingGrant, readable: Boolean, device: HarwConnection?) {
     Text(stringResource(R.string.endpoint_standing_bound, grant.node, grant.keyFingerprint))
     Text(stringResource(R.string.endpoint_rights, endpointNames(listOfNotNull(
         R.string.endpoint_right_read,
         R.string.endpoint_right_subscribe.takeIf { grant.allowSubscribe },
         R.string.endpoint_right_capture.takeIf { grant.allowCapture },
     ))))
+    grant.session?.let { session ->
+        Text(stringResource(R.string.endpoint_session_shared, endpointChatName(device, session)))
+        Text(stringResource(if (readable) R.string.endpoint_session_readable else R.string.endpoint_session_paused))
+    }
+}
+
+/** The title is shown on this phone only. Another device never receives it. */
+@Composable
+private fun endpointChatName(device: HarwConnection?, session: String): String {
+    if (device == null) return session
+    val state by device.state.collectAsState()
+    val chat = state.sessions.takeIf { state.local }.orEmpty().firstOrNull { it.sessionId == session }
+    return if (chat == null) session else endpointChatTitle(chat)
+}
+
+@Composable
+private fun endpointChatTitle(chat: MobileSession): String =
+    chat.title?.takeIf(String::isNotBlank) ?: stringResource(R.string.uia_monitor_untitled)
+
+/** One open chat of this phone at most, and none unless the person chooses it. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun EndpointSessionChoice(
+    device: HarwConnection?, chosen: String?, enabled: Boolean, onChoose: (String?) -> Unit,
+) {
+    if (device == null) return
+    val state by device.state.collectAsState()
+    val chats = state.sessions.takeIf { state.local && state.online }.orEmpty().filter { it.sessionId in state.windows }
+    Text(stringResource(R.string.endpoint_session_title), style = MaterialTheme.typography.titleSmall)
+    Text(stringResource(R.string.endpoint_session_hint))
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        FilterChip(
+            selected = chosen == null, enabled = enabled, onClick = { onChoose(null) },
+            label = { Text(stringResource(R.string.endpoint_session_none)) },
+        )
+        for (chat in chats) key(chat.sessionId) {
+            FilterChip(
+                selected = chosen == chat.sessionId, enabled = enabled, onClick = { onChoose(chat.sessionId) },
+                label = { Text(endpointChatTitle(chat)) },
+            )
+        }
+    }
+    if (chats.isEmpty()) Text(stringResource(R.string.endpoint_session_empty))
 }
 
 /** Only devices from the server's list of own devices can be chosen. Every confirmation asks
@@ -899,6 +1017,7 @@ private fun EndpointStandingGrantDetail(grant: MobileStandingGrant) {
 @Composable
 private fun EndpointStandingOffer(
     standing: StandingDiagnosis, authorization: ApprovalAuthorization?, confirming: MutableState<LocalUiaDevSession?>,
+    device: HarwConnection?,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -907,6 +1026,9 @@ private fun EndpointStandingOffer(
     var domain by remember { mutableStateOf(Domain.STREAM) }
     var subscribe by remember { mutableStateOf(true) }
     var trace by remember { mutableStateOf(false) }
+    var chat by remember { mutableStateOf<String?>(null) }
+    // Made before the confirmation, so that exactly the reviewed chat is granted.
+    var exposure by remember { mutableStateOf<LocalSessionExposure?>(null) }
     var working by remember { mutableStateOf(false) }
     var failure by remember { mutableStateOf<String?>(null) }
     var auth by confirming
@@ -919,12 +1041,43 @@ private fun EndpointStandingOffer(
     val activity = context.findVaultActivity()
 
     fun grant(reviewer: MobileEndpointReview) {
-        standing.grant(reviewer.reviewId, domain, allowCapture = trace, allowSubscribe = subscribe) { granted ->
+        standing.grant(
+            reviewer.reviewId, domain, allowCapture = trace, allowSubscribe = subscribe, exposure = exposure,
+        ) { granted ->
             working = false
+            exposure = null
+            chat = null
             // A device can be confirmed once. Trying again needs a fresh list.
             found = null
             chosen = null
             failure = unavailable.takeUnless { granted }
+        }
+    }
+
+    fun confirm(reviewer: MobileEndpointReview) {
+        val profile = readAppPinProfile(context)
+        if (profile != null) {
+            val app = context.applicationContext as? HarwApplication
+            val opened = if (app == null || activity == null) null
+            else LocalUiaVaultReset.open(app, profile, VaultAccess.AppStart)
+            if (opened == null) failure = lockRequired
+            else {
+                working = true
+                auth = opened
+            }
+        } else if (authorization == null || authorization.busy) {
+            failure = lockRequired
+        } else {
+            working = true
+            authorization.confirm(
+                "${reviewer.device} · $category", title, onAbandoned = { working = false },
+            ) { error ->
+                if (error == null) grant(reviewer)
+                else {
+                    working = false
+                    failure = error
+                }
+            }
         }
     }
 
@@ -978,33 +1131,30 @@ private fun EndpointStandingOffer(
             Checkbox(checked = trace, enabled = !working, onCheckedChange = { trace = it })
             Text(stringResource(R.string.endpoint_capture_consent))
         }
+        EndpointSessionChoice(device, chat, !working) { chat = it }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             TextButton(enabled = !working, onClick = {
                 failure = null
-                val profile = readAppPinProfile(context)
-                if (profile != null) {
-                    val app = context.applicationContext as? HarwApplication
-                    val opened = if (app == null || activity == null) null
-                    else LocalUiaVaultReset.open(app, profile, VaultAccess.AppStart)
-                    if (opened == null) failure = lockRequired
-                    else {
-                        working = true
-                        auth = opened
-                    }
-                } else if (authorization == null || authorization.busy) {
-                    failure = lockRequired
+                val session = chat
+                if (session == null || device == null) {
+                    exposure = null
+                    confirm(exact)
                 } else {
                     working = true
-                    authorization.confirm("${exact.device} · $category", title, onAbandoned = { working = false }) { error ->
-                        if (error == null) grant(exact)
-                        else {
+                    scope.launch {
+                        try {
+                            exposure = endpointExposure(device, session) { true }
+                        } finally {
                             working = false
-                            failure = error
                         }
+                        if (exposure == null) failure = unavailable else confirm(exact)
                     }
                 }
             }) { Text(stringResource(R.string.endpoint_standing_confirm)) }
-            TextButton(enabled = !working, onClick = { chosen = null }) {
+            TextButton(enabled = !working, onClick = {
+                chosen = null
+                chat = null
+            }) {
                 Text(stringResource(R.string.endpoint_devices))
             }
         }
@@ -1114,7 +1264,7 @@ private fun endpointNames(labels: List<Int>): String =
 @Composable
 private fun EndpointOffer(
     access: EndpointAccess, visit: MobileEndpointVisit, anchor: PinnedOnionAnchor,
-    enabled: Boolean, onShared: () -> Unit,
+    device: HarwConnection?, localView: Boolean, enabled: Boolean, onShared: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     var code by remember { mutableStateOf("") }
@@ -1123,6 +1273,7 @@ private fun EndpointOffer(
     var subscribe by remember { mutableStateOf(true) }
     var trace by remember { mutableStateOf(false) }
     var export by remember { mutableStateOf(false) }
+    var chat by remember { mutableStateOf<String?>(null) }
     var minutes by remember { mutableStateOf(DefaultEndpointShareMinutes) }
     var working by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
@@ -1185,6 +1336,9 @@ private fun EndpointOffer(
             Checkbox(checked = export, enabled = ready, onCheckedChange = { export = it })
             Text(stringResource(R.string.endpoint_file_consent))
         }
+        EndpointSessionChoice(device, chat, ready) { chat = it }
+        val missing = localView && (chat == null || device == null)
+        if (missing) Text(stringResource(R.string.endpoint_session_required))
         Text(stringResource(R.string.endpoint_deadline), style = MaterialTheme.typography.titleSmall)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             for (choice in EndpointShareMinutes) {
@@ -1195,15 +1349,19 @@ private fun EndpointOffer(
             }
         }
         EndpointShareEnd(minutes)
-        TextButton(enabled = ready, onClick = {
+        TextButton(enabled = ready && !missing, onClick = {
             if (!access.current(visit, anchor)) return@TextButton
+            val session = chat
             working = true
             scope.launch {
                 try {
-                    val shared = access.share(
+                    val exposure = if (session == null || device == null) null
+                    else endpointExposure(device, session) { access.current(visit, anchor) }
+                    // The chosen chat is gone. Nothing is shared without it.
+                    val shared = if (session != null && exposure == null) false else access.share(
                         visit = visit, anchor = anchor, reviewer = exact, domain = domain,
                         allowSubscribe = subscribe, allowCapture = trace, minutes = minutes,
-                        allowExport = export,
+                        allowExport = export, exposure = exposure,
                     )
                     if (shared) onShared() else failed = true
                 } catch (cancelled: CancellationException) {
@@ -1216,6 +1374,7 @@ private fun EndpointOffer(
                     subscribe = true
                     trace = false
                     export = false
+                    chat = null
                     minutes = DefaultEndpointShareMinutes
                 }
             }
@@ -1535,6 +1694,12 @@ private fun EndpointReader(
         TextButton(enabled = !working && duration > 0u.toUShort(), onClick = {
             if (!working) scope.launch { prepareFile() }
         }) { Text(stringResource(R.string.endpoint_file_prepare)) }
+    }
+    // Without a name, because only the phone chooses the chat.
+    if (endpoint.android && MobileEndpointFeature.INSPECT in endpoint.features) {
+        TextButton(enabled = !working, onClick = { run(Action.INSPECT) }) {
+            Text(stringResource(R.string.endpoint_session_inspect))
+        }
     }
     if (sessions.isNotEmpty()) {
         Text(stringResource(R.string.endpoint_inspect))
@@ -1873,9 +2038,25 @@ private fun EndpointInspection(inspection: MobileEndpointInspection) {
             ),
             style = MaterialTheme.typography.titleSmall,
         )
+        val reason = inspection.reason
+        EndpointFact(
+            R.string.endpoint_fact_reason,
+            when {
+                // Without this check an unknown state would read as not waiting.
+                inspection.state == null -> null
+                reason == null -> stringResource(R.string.endpoint_reason_none)
+                else -> stringResource(reason.endpointLabel)
+            },
+            inspection.stateMark,
+        )
+        val depth = inspection.queueDepth
         EndpointFact(
             R.string.endpoint_fact_state,
-            inspection.state?.let { stringResource(homeStateLabel(it)) }, inspection.stateMark,
+            inspection.state?.let { state ->
+                val label = stringResource(homeStateLabel(state))
+                if (depth == null) label else stringResource(R.string.endpoint_state_queued, label, depth.toString())
+            },
+            inspection.stateMark,
         )
         val approval = inspection.approval
         EndpointFact(
@@ -1967,6 +2148,21 @@ private val MobileStandingEnd.endpointLabel: Int
         MobileStandingEnd.WITHDRAWN -> R.string.endpoint_standing_end_withdrawn
         MobileStandingEnd.DEVICE_REVOKED -> R.string.endpoint_standing_end_revoked
         MobileStandingEnd.NOT_OWNER_DEVICE -> R.string.endpoint_standing_end_owner
+    }
+
+private val MobileEndpointWaitReason.endpointLabel: Int
+    get() = when (this) {
+        MobileEndpointWaitReason.APPROVAL -> R.string.endpoint_reason_approval
+        MobileEndpointWaitReason.QUESTION -> R.string.endpoint_reason_question
+        MobileEndpointWaitReason.CHILD -> R.string.endpoint_reason_child
+        MobileEndpointWaitReason.QUEUE -> R.string.endpoint_reason_queue
+        MobileEndpointWaitReason.MODEL_START -> R.string.endpoint_reason_model_start
+        MobileEndpointWaitReason.MODEL_OUTPUT -> R.string.endpoint_reason_model_output
+        MobileEndpointWaitReason.NO_PROGRESS -> R.string.endpoint_reason_no_progress
+        MobileEndpointWaitReason.CONNECTION -> R.string.endpoint_reason_connection
+        MobileEndpointWaitReason.INTERRUPTED -> R.string.endpoint_reason_interrupted
+        MobileEndpointWaitReason.FAILED -> R.string.endpoint_reason_failed
+        MobileEndpointWaitReason.CLOSED -> R.string.endpoint_reason_closed
     }
 
 private val MobileEndpointAccessKind.endpointLabel: Int

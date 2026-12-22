@@ -236,6 +236,8 @@ pub(crate) struct ChangeHost<'a> {
     pub account: &'a Account,
     /// Only with a filesystem export.
     pub filesystem: Option<&'a Account>,
+    /// Asked once more directly before a change is made.
+    pub enrolled: Option<&'a crate::host_session::OwnerCheck>,
 }
 impl<'a> ChangeHost<'a> {
     fn account_of(&self, root: &Path) -> Option<&'a Account> {
@@ -365,8 +367,7 @@ pub(crate) fn upload_folder(
     ensure_not_shared_writable(folder.as_fd()).map_err(|error| write_error(&error))?;
     // Otherwise a large file would arrive for nothing.
     let access = Access::WRITE_OK | Access::EXEC_OK;
-    accessat(&folder, ".", access, AtFlags::empty())
-        .map_err(|errno| write_error(&errno.into()))?;
+    accessat(&folder, ".", access, AtFlags::empty()).map_err(|errno| write_error(&errno.into()))?;
     Ok(folder)
 }
 /// Writes, checks and publishes the file once. `write` gets the staged hidden
@@ -954,6 +955,9 @@ impl<'a> Run<'a> {
 
     /// Whether everything is still as it was when the step was prepared.
     fn unchanged(&self, step: &Step, object: FileIdentity) -> Result<()> {
+        if self.host.enrolled.is_some_and(|enrolled| !enrolled()) {
+            return Err(HostRefusal::Revoked);
+        }
         let export = self
             .host
             .policy

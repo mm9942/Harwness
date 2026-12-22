@@ -292,9 +292,7 @@ pub(super) mod exposure {
             let listed = tokio::time::timeout(LIST_TIMEOUT, AbortOnDropHandle::new(list)).await;
             let row = if let Ok(Ok(Ok(rows))) = listed {
                 // Its title and model stay here.
-                let row = rows
-                    .into_iter()
-                    .find(|row| row.session_id == self.session)?;
+                let row = rows.into_iter().find(|row| row.session_id == self.session)?;
                 if row.state == HostedState::Closed {
                     self.hide();
                     return None;

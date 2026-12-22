@@ -9,6 +9,8 @@
 //! lock is held for the last check of a permission and for charging its
 //! budget, so a withdrawal comes before an investigation or stops it at its
 //! next step. What was charged is never given back.
+//!
+//! The optional [`alerts`] belong to one permission and end with it.
 
 use std::{
     ffi::OsStr,
@@ -37,6 +39,8 @@ use crate::{
     personal_uia_provision::{INVALID_CONFIRMATION, open_private},
     personal_uia_workbench::notebook_scope,
 };
+
+pub(super) mod alerts;
 
 const VERSION: u8 = 1;
 const FILE: &str = "diagnosis-requester.json";
@@ -251,6 +255,13 @@ pub(super) struct State {
     grant: Option<UiaDiagnosticGrant>,
     window: Window,
     receipts: Vec<Receipt>,
+    /// Off without an entry. They hold only for the permission they name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    alerts: Option<alerts::Alerts>,
+    /// Oldest entry first. It stays when the alerts end, so that switching
+    /// them off and on repeats nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    incidents: Vec<alerts::Incident>,
 }
 
 impl State {
@@ -262,6 +273,8 @@ impl State {
             grant: None,
             window: Window::default(),
             receipts: Vec::new(),
+            alerts: None,
+            incidents: Vec::new(),
         }
     }
 
@@ -272,6 +285,7 @@ impl State {
                 .grant
                 .as_ref()
                 .is_none_or(|grant| grant.valid() && grant.revision.get() <= self.revision)
+            && alerts::valid(self)
     }
 
     fn next(&self) -> Result<NonZeroU64> {
@@ -279,6 +293,13 @@ impl State {
             .checked_add(1)
             .and_then(NonZeroU64::new)
             .ok_or_else(damaged)
+    }
+
+    /// Replace or end the permission. Its alerts end with it.
+    fn set_grant(&mut self, revision: NonZeroU64, grant: Option<UiaDiagnosticGrant>) {
+        self.revision = revision.get();
+        self.grant = grant;
+        self.alerts = None;
     }
 
     pub(super) fn granted(&self, now: Timestamp) -> Option<&UiaDiagnosticGrant> {
@@ -631,6 +652,19 @@ enum Action {
         #[arg(long)]
         confirm: Option<String>,
     },
+    /// Bei Stillstand der erlaubten Sitzung von selbst einmal nachsehen und melden. Ohne diese Freigabe aus.
+    Alerts {
+        #[command(flatten)]
+        settings: alerts::Settings,
+        /// Bestätigt genau die angezeigten Meldungen.
+        #[arg(long)]
+        confirm: Option<String>,
+    },
+    /// Die Meldungen bei Stillstand wieder ausschalten.
+    AlertsOff {
+        #[arg(long)]
+        confirm: Option<String>,
+    },
     /// Die Erlaubnis und eine unbenutzte Aufzeichnungsfreigabe zurückziehen.
     Withdraw {
         #[arg(long)]
@@ -760,14 +794,14 @@ async fn allow(home: &Path, target: &Target, args: &Allow) -> Result<Value> {
                 "expires_at":grant.expires,
                 "valid_until":if grant.expires.is_some() {"expiry_or_withdrawal"} else {"withdrawal"},
                 "replaces_current_permission":state.grant.is_some(),
+                "alerts_end":state.alerts.is_some(),
                 "confirmation_per_investigation":false,
                 "destination":"closed_results_to_this_assistant_and_its_approved_model_provider",
                 "capture":false, "automatic_retry":false, "remote_effects":false,
             }));
         };
         confirmed(confirm, token)?;
-        state.revision = grant.revision.get();
-        state.grant = Some(grant.clone());
+        state.set_grant(grant.revision, Some(grant.clone()));
         held.save(&state, &|| {
             grant.current(Timestamp::now()) && owner.require_live(owner.grant.expires_at).is_ok()
         })?;
@@ -856,12 +890,13 @@ fn withdraw(directory: &File, scope: ContentDigest, confirm: Option<&str>) -> Re
         return Ok(json!({
             "state":"preview", "confirmation":token, "instance":grant.instance,
             "unused_capture_approval":grant.capture.is_some(),
+            "alerts_end":state.alerts.is_some(),
             "running_investigation":"stops_at_its_next_step",
         }));
     };
     confirmed(confirm, token)?;
-    state.revision = state.next()?.get();
-    state.grant = None;
+    let next = state.next()?;
+    state.set_grant(next, None);
     held.save(&state, &|| true)?;
     Ok(json!({"state":"withdrawn"}))
 }
@@ -875,8 +910,8 @@ pub(super) fn retire(directory: &File) -> Result<()> {
     let Some(mut state) = load(directory)?.filter(|state| state.grant.is_some()) else {
         return Ok(());
     };
-    state.revision = state.next()?.get();
-    state.grant = None;
+    let next = state.next()?;
+    state.set_grant(next, None);
     held.save(&state, &|| true)
 }
 
@@ -891,6 +926,8 @@ fn show(directory: &File, scope: ContentDigest, now: Timestamp) -> Result<Value>
         "state":name, "permission":state.grant,
         "queries_left":state.grant.as_ref().map(|grant| state.window.left(grant.max_queries, now)),
         "receipts":state.receipts, "reserved_receipt":"outcome_unknown_and_never_repeated",
+        "alerts":state.alerts,
+        "incidents":state.incidents.iter().map(alerts::Incident::shown).collect::<Vec<_>>(),
     }))
 }
 
@@ -908,6 +945,14 @@ pub(super) async fn run(home: &Path, target: &Target, args: &Args) -> Result<Val
             };
             approve_capture(home, target, permit, confirm.as_deref()).await
         }
+        Action::Alerts { settings, confirm } => {
+            alerts::permit(home, target, *settings, confirm.as_deref()).await
+        }
+        Action::AlertsOff { confirm } => alerts::end(
+            &open_private(&target.instance_dir())?,
+            notebook_scope(target.record())?,
+            confirm.as_deref(),
+        ),
         Action::Withdraw { confirm } => withdraw(
             &open_private(&target.instance_dir())?,
             notebook_scope(target.record())?,
@@ -929,9 +974,9 @@ pub(super) mod tests {
 
     use super::*;
 
-    type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+    pub(super) type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-    fn at(second: i64) -> TestResult<Timestamp> {
+    pub(super) fn at(second: i64) -> TestResult<Timestamp> {
         Ok(Timestamp::from_second(second)?)
     }
 
@@ -971,7 +1016,7 @@ pub(super) mod tests {
         })
     }
 
-    fn state(scope: ContentDigest) -> TestResult<State> {
+    pub(super) fn state(scope: ContentDigest) -> TestResult<State> {
         Ok(State {
             revision: 1,
             grant: Some(grant()?),
@@ -986,7 +1031,7 @@ pub(super) mod tests {
         }
     }
 
-    fn directory() -> TestResult<(tempfile::TempDir, File)> {
+    pub(super) fn directory() -> TestResult<(tempfile::TempDir, File)> {
         let root = tempfile::tempdir()?;
         std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700))?;
         let file = open_private(root.path())?;

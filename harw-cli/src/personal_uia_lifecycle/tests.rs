@@ -215,3 +215,49 @@ fn retire_takes_a_default_and_decisions_for_single_work_items() -> TestResult {
     assert!(retire_args(&["--open-work", "delete"]).is_err());
     Ok(())
 }
+
+#[test]
+fn backup_and_restore_require_both_files_and_are_no_transition() -> TestResult {
+    use clap::Parser as _;
+    let parse = |command: &str, extra: &[&str]| {
+        let base = [
+            "harw",
+            "uia",
+            "lifecycle",
+            command,
+            "--device",
+            "original-device",
+            "--instance",
+            "assistant-1",
+        ];
+        crate::cli::Cli::try_parse_from([&base[..], extra].concat())
+    };
+    let files = ["--file", "/media/backup/one", "--key-file", "/media/keys/key"];
+    for command in ["backup", "restore"] {
+        assert!(parse(command, &files[..2]).is_err());
+        assert!(parse(command, &files[2..]).is_err());
+        let cli = parse(command, &[&files[..], &["--confirm", "reviewed"]].concat())?;
+        let Some(crate::cli::Command::Uia {
+            action: crate::cli::UiaAction::Lifecycle(args),
+        }) = cli.command
+        else {
+            return Err("wrong command".into());
+        };
+        assert_eq!(args.operation.work_paused(), None);
+        let (selected, confirm) = args.operation.selection().ok_or("missing selection")?;
+        assert_eq!(selected.instance, "assistant-1");
+        assert_eq!(confirm, Some("reviewed"));
+        match args.operation {
+            Operation::Backup(args) => assert_eq!(args.file, Path::new(files[1])),
+            Operation::Restore(args) => {
+                assert_eq!(args.key_file, Path::new(files[3]));
+                assert!(!args.previous_coordinator_retired);
+            }
+            _ => return Err("wrong operation".into()),
+        }
+    }
+    let flag = ["--previous-coordinator-retired"];
+    assert!(parse("restore", &[&files[..], &flag].concat()).is_ok());
+    assert!(parse("backup", &[&files[..], &flag].concat()).is_err());
+    Ok(())
+}

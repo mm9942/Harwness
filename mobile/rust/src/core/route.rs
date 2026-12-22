@@ -492,6 +492,55 @@ impl Dialer {
         .await
     }
 
+    /// Open the files of a conversation on their own visit. A refusal for which
+    /// `AssistantAttachmentConnection::is_unavailable` is true keeps the text
+    /// conversation.
+    #[cfg(feature = "onion")]
+    #[allow(dead_code)] // The exported file calls are not connected yet.
+    pub(super) async fn connect_assistant_attachments(
+        &self,
+        route: &OptionalOnionRoute,
+        profile: &ValidatedProfile,
+        local: &LocalNode,
+        managed_rollover: bool,
+        deadline: tokio::time::Instant,
+        cancellation: &ConnectCancellation,
+    ) -> Result<harw_session_remote::AssistantAttachmentConnection, ConnectFailure> {
+        // Use the active visit's transport. Never bind a new network or fall
+        // back to the original locator on a managed enrollment.
+        #[cfg(all(unix, feature = "android-vpn"))]
+        if let Some(managed) = self.managed_for(profile, local) {
+            if !managed_rollover {
+                return Err(route_retired());
+            }
+            return managed::on_bound_route(
+                &route.lifetime,
+                cancellation,
+                deadline,
+                managed.owner.connect_assistant_attachments(deadline, cancellation),
+            )
+            .await;
+        }
+        if managed_rollover {
+            return Err(route_retired());
+        }
+        let _ = deadline;
+        let target = assistant_target(profile)?;
+        let stream = self
+            .dial_assistant(route, target.locator, cancellation)
+            .await?;
+        harw_session_remote::connect_assistant_attachments_over(
+            stream,
+            target,
+            local,
+            &profile.verifier,
+            &onion_transport_options(),
+            cancellation,
+            route.lifetime.clone(),
+        )
+        .await
+    }
+
     #[cfg(feature = "onion")]
     pub(super) async fn connect_endpoint(
         &self,
@@ -1652,6 +1701,22 @@ mod tests {
                     tokio::time::Instant::now() + budget,
                     &cancel,
                 )),
+                Box::pin(dialer.connect_assistant_attachments(
+                    &assistant_route,
+                    &profile,
+                    &device,
+                    false,
+                    tokio::time::Instant::now() + budget,
+                    &cancel,
+                )),
+                Box::pin(dialer.connect_assistant_attachments(
+                    &assistant_route,
+                    &profile,
+                    &device,
+                    true,
+                    tokio::time::Instant::now() + budget,
+                    &cancel,
+                )),
                 dialer.connect_file_source(&profile, &profile, &device, files_options, 1, &cancel,),
                 async {
                     let client = dialer.owner_status_client(&status_route)?;
@@ -1668,6 +1733,8 @@ mod tests {
             missing_settings_mount,
             live,
             missing_live_mount,
+            attachments,
+            missing_attachments_mount,
             files,
             status,
         ) = tokio::select! {
@@ -1690,6 +1757,12 @@ mod tests {
         assert!(matches!(live, Err(error) if error.kind() == ConnectFailureKind::Unavailable));
         assert!(
             matches!(missing_live_mount, Err(error) if error.kind() == ConnectFailureKind::Cancelled)
+        );
+        assert!(
+            matches!(attachments, Err(error) if error.kind() == ConnectFailureKind::Unavailable)
+        );
+        assert!(
+            matches!(missing_attachments_mount, Err(error) if error.kind() == ConnectFailureKind::Cancelled)
         );
         assert!(matches!(files, Err(CloudBrowseError::Offline)));
         assert!(matches!(status, Err(MobileError::Connect { .. })));

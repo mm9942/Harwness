@@ -186,4 +186,27 @@
     <string name="endpoint_file_failed">The file was not saved completely. Delete an empty or incomplete file at the chosen place.</string>
     <string name="endpoint_file_expired">The time to save this file is over and it was removed from this app. Prepare a new one.</string>
     <string name="endpoint_access_file">diagnosis file</string>
+    <string name="endpoint_session_title">Also share the state of one chat</string>
+    <string name="endpoint_session_hint">The device sees state, last progress, queue and why the chat waits. It never sees messages, the title or file names. The chat can be read only while this app is open and unlocked.</string>
+    <string name="endpoint_session_none">No chat</string>
+    <string name="endpoint_session_empty">Open a chat that runs on this phone first.</string>
+    <string name="endpoint_session_required">Choose a chat to share from the local view.</string>
+    <string name="endpoint_session_shared">Shared chat: %1$s</string>
+    <string name="endpoint_session_readable">The chat can be read now.</string>
+    <string name="endpoint_session_paused">The chat cannot be read now. Open it in this app.</string>
+    <string name="endpoint_session_inspect">Check the shared chat</string>
+    <string name="endpoint_state_queued">%1$s · %2$s waiting</string>
+    <string name="endpoint_fact_reason">Why it waits</string>
+    <string name="endpoint_reason_none">no known reason</string>
+    <string name="endpoint_reason_approval">an approval is open</string>
+    <string name="endpoint_reason_question">a question is open</string>
+    <string name="endpoint_reason_child">a helper agent is still working</string>
+    <string name="endpoint_reason_queue">waiting in the queue</string>
+    <string name="endpoint_reason_model_start">the model has not started to answer</string>
+    <string name="endpoint_reason_model_output">the model stopped sending</string>
+    <string name="endpoint_reason_no_progress">no new step for some time</string>
+    <string name="endpoint_reason_connection">the connection was interrupted</string>
+    <string name="endpoint_reason_interrupted">the turn was interrupted</string>
+    <string name="endpoint_reason_failed">the turn failed</string>
+    <string name="endpoint_reason_closed">the chat is closed</string>
 </resources>

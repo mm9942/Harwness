@@ -7,6 +7,7 @@ use std::{
     num::NonZeroU64,
     os::fd::AsFd as _,
     path::Path,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -20,7 +21,7 @@ use harw_protocol::uia::{
     AssistantBackgroundMode, AssistantInstanceRef, AssistantNoticeKind, AssistantNoticeSource,
 };
 use harw_session_host::{
-    HostError,
+    HostError, SessionHost,
     uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord},
 };
 use harw_session_store::JobStore;
@@ -42,7 +43,7 @@ use crate::{
 };
 
 use super::{
-    Mount, Owner, Session, digest,
+    Mount, Owner, Session, diagnosis, digest,
     jobs::{self, Attempt, Receipt, Step},
     research::Started,
     store::due_devices,
@@ -62,10 +63,14 @@ const LAST_CHANCE: SignedDuration = SignedDuration::from_hours(1);
 /// Retention removes a settled check at the earliest after this time, so the
 /// same reviewed command cannot revive it.
 const SETTLED_AFTER: SignedDuration = SignedDuration::from_hours(48);
+/// How long the end of an alert pass waits for its connections.
+const ALERT_SHUTDOWN: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 struct Routes {
     due: Vec<(AssistantInstanceRef, Vec<DeviceId>)>,
+    /// Instances whose owner switched on alerts about one session.
+    alerts: Vec<(AssistantInstanceRef, DeviceId)>,
     failed: bool,
 }
 
@@ -82,32 +87,96 @@ fn routes(remote_dir: &Path, mounted: &[AssistantInstanceRef]) -> Result<Routes,
         };
         // Keep shared profile errors fatal. A damaged notebook can only
         // withhold its own work, even if it is the first mounted instance.
-        match slot
-            .open_root(&state, &instance.key)
-            .and_then(|dir| due_devices(&dir, now))
-        {
+        let Ok(dir) = slot.open_root(&state, &instance.key) else {
+            routes.failed = true;
+            continue;
+        };
+        match due_devices(&dir, now) {
             Ok(devices) if !devices.is_empty() => routes.due.push((instance.clone(), devices)),
             Ok(_) => {}
+            Err(_) => routes.failed = true,
+        }
+        match diagnosis::armed(&dir, now) {
+            Ok(Some(device)) => routes.alerts.push((instance.clone(), device)),
+            Ok(None) => {}
             Err(_) => routes.failed = true,
         }
     }
     Ok(routes)
 }
 
+/// Resolves once the gateway shuts down.
+async fn ended(host: &SessionHost) {
+    while !host.is_draining() {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// One pass of the optional alerts. An investigation stays on one thread, so
+/// the pass has a runtime of its own. A shutdown drops it. What it started
+/// then has an unknown outcome and is not repeated. True is a failure.
+fn alert_pass(
+    home: &Path,
+    remote: &Path,
+    host: &SessionHost,
+    instance: &AssistantInstanceRef,
+    device: &DeviceId,
+) -> bool {
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return true;
+    };
+    let failed = runtime.block_on(async {
+        let watch = async {
+            let instance_id = Some(instance.key.instance_id.as_str());
+            let Ok(target) = Target::open(home, device, instance_id).await else {
+                // Revoked memberships cannot be used to inspect private data.
+                return false;
+            };
+            let mount = Mount { remote, instance };
+            !matches!(
+                diagnosis::watch(home, &target, mount, host).await,
+                Ok(()) | Err(HostError::Revoked | HostError::Busy(_) | HostError::Denied(_))
+            )
+        };
+        tokio::select! {
+            biased;
+            () = ended(host) => false,
+            failed = watch => failed,
+        }
+    });
+    runtime.shutdown_timeout(ALERT_SHUTDOWN);
+    failed
+}
+
 /// Called by the gateway only for currently mounted local instances.
 /// No global scan, no loop per schedule, no model initialization or wake
 /// when no routing prefix is due. An unavailable device cannot authorize a
-/// replacement device with the same label.
+/// replacement device with the same label. Only an instance with confirmed
+/// alerts also looks at its one allowed session.
 pub(crate) async fn tick(
     home: &Path,
     remote_dir: &Path,
+    host: &Arc<SessionHost>,
     instances: &[AssistantInstanceRef],
 ) -> Result<(), String> {
     if instances.is_empty() {
         return Ok(());
     }
-    let Routes { due, mut failed } = routes(remote_dir, instances).map_err(|_| SWEEP_ERROR)?;
+    let Routes {
+        due,
+        alerts,
+        mut failed,
+    } = routes(remote_dir, instances).map_err(|_| SWEEP_ERROR)?;
     let mut passes = tokio::task::JoinSet::new();
+    for (instance, device) in alerts {
+        let home = home.to_path_buf();
+        let remote = remote_dir.to_path_buf();
+        let host = Arc::clone(host);
+        passes.spawn_blocking(move || alert_pass(&home, &remote, &host, &instance, &device));
+    }
     for (instance, devices) in due {
         let home = home.to_path_buf();
         let remote = remote_dir.to_path_buf();
@@ -276,6 +345,7 @@ pub(super) async fn run_due(
                 let observation = request.observe().await;
                 let result = with_owner(home, target, mount, |owner, session| {
                     let binding = owner.enrollment(session)?;
+                    super::links::refresh(owner, session)?;
                     let row = authorized(owner, session, &binding, &id)?;
                     if !row.source_live(&session.state.notes) {
                         return Err(HostError::Revoked);
@@ -325,6 +395,7 @@ fn finish_wake(
     mut observation: Observation,
 ) -> Result<Run, HostError> {
     let binding = owner.enrollment(session)?;
+    super::links::refresh(owner, session)?;
     let row = authorized(owner, session, &binding, id)?;
     if !row.source_live(&session.state.notes) || !row.plan.thinks() {
         return Err(HostError::Revoked);
@@ -354,6 +425,8 @@ fn authorized<'a>(
 
 fn begin(owner: &Owner<'_>, session: &mut Session<'_>, id: &WorkId) -> Result<Advance, HostError> {
     let binding = owner.enrollment(session)?;
+    // A forgotten source ends its schedule here.
+    super::links::refresh(owner, session)?;
     let row = authorized(owner, session, &binding, id)?;
     let now = Timestamp::now();
     let expiry = row.plan.expires_at;
@@ -924,11 +997,18 @@ pub(crate) fn with_recorded<T>(
         scope: super::notebook_scope(record)?,
     };
     owner.require_live(grant.expires_at)?;
-    let Some(session) = Session::existing(dir, owner.scope)? else {
+    let Some(mut session) = Session::existing(dir, owner.scope)? else {
         return effect(Vec::new());
     };
     match owner.enrollment(&session) {
-        Ok(binding) => effect(recorded(&owner, &session, &binding)?),
+        Ok(binding) => {
+            // Only for this answer, nothing is saved.
+            super::links::look(
+                &super::links::Sight::owner(&owner, &binding),
+                &mut session.state,
+            );
+            effect(recorded(&owner, &session, &binding)?)
+        }
         Err(HostError::Denied(_) | HostError::Revoked) => effect(Vec::new()),
         Err(error) => Err(error),
     }

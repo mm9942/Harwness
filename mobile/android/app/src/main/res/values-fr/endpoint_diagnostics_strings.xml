@@ -186,4 +186,27 @@
     <string name="endpoint_file_failed">Le fichier n’a pas été enregistré entièrement. Supprimez le fichier vide ou incomplet à l’emplacement choisi.</string>
     <string name="endpoint_file_expired">Le délai d’enregistrement est écoulé et le fichier a été retiré de cette application. Préparez-en un nouveau.</string>
     <string name="endpoint_access_file">fichier de diagnostic</string>
+    <string name="endpoint_session_title">Partager aussi l’état d’un chat</string>
+    <string name="endpoint_session_hint">L’appareil voit l’état, la dernière progression, la file d’attente et la raison de l’attente. Il ne voit jamais les messages, le titre ni les noms de fichiers. Le chat n’est lisible que lorsque cette application est ouverte et déverrouillée.</string>
+    <string name="endpoint_session_none">Aucun chat</string>
+    <string name="endpoint_session_empty">Ouvrez d’abord un chat qui s’exécute sur ce téléphone.</string>
+    <string name="endpoint_session_required">Choisissez un chat pour partager depuis la vue locale.</string>
+    <string name="endpoint_session_shared">Chat partagé : %1$s</string>
+    <string name="endpoint_session_readable">Le chat est lisible maintenant.</string>
+    <string name="endpoint_session_paused">Le chat n’est pas lisible pour le moment. Ouvrez-le dans cette application.</string>
+    <string name="endpoint_session_inspect">Vérifier le chat partagé</string>
+    <string name="endpoint_state_queued">%1$s · %2$s en attente</string>
+    <string name="endpoint_fact_reason">Raison de l’attente</string>
+    <string name="endpoint_reason_none">aucune raison connue</string>
+    <string name="endpoint_reason_approval">une approbation est en attente</string>
+    <string name="endpoint_reason_question">une question est en attente</string>
+    <string name="endpoint_reason_child">un agent auxiliaire travaille encore</string>
+    <string name="endpoint_reason_queue">dans la file d’attente</string>
+    <string name="endpoint_reason_model_start">le modèle n’a pas encore commencé à répondre</string>
+    <string name="endpoint_reason_model_output">le modèle n’envoie plus rien</string>
+    <string name="endpoint_reason_no_progress">aucune nouvelle étape depuis un moment</string>
+    <string name="endpoint_reason_connection">la connexion a été interrompue</string>
+    <string name="endpoint_reason_interrupted">le tour a été interrompu</string>
+    <string name="endpoint_reason_failed">le tour a échoué</string>
+    <string name="endpoint_reason_closed">le chat est fermé</string>
 </resources>

@@ -4831,6 +4831,7 @@ dependencies = [
  "harw-node-transport",
  "harw-onion",
  "harw-protocol",
+ "harw-sealed-files",
  "harw-session-host",
  "harw-session-remote",
  "harw-session-store",

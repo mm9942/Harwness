@@ -19,7 +19,7 @@ export type NotebookCommand =
   | { op: "suggest"; turn: string; head: string }
   | { op: "confirm_suggestion"; review: string }
   | { op: "more"; cursor: string }
-  | { op: "get" | "preview_delete"; note: string }
+  | { op: "get" | "preview_delete" | "related"; note: string }
   | { op: "preview_create"; id: string; text: string }
   | { op: "preview_save"; note: string; text: string }
   | { op: "save"; review: string; text: string }
@@ -88,6 +88,11 @@ type Review = {
   id: string; expected: string; delete: boolean;
   full?: true; edit?: NoteEdit; choice?: ScheduleChoice | null; schedules?: LinkedSchedule[];
 };
+export type Relation = {
+  kind: "note" | "topic"; id: string; incoming: boolean; state: "current" | "needs_review";
+};
+// An older host offers no relations.
+export type Related = { supported: boolean; rows: Relation[]; removed: number; more: boolean };
 // The host changed nothing. The same edit needs an explicit decision.
 export type Choice = { edit: NoteEdit; schedules: LinkedSchedule[] };
 
@@ -96,7 +101,7 @@ export type RunHistory = Access & { status: "runs"; schedule: string; rows: RunR
 export type Notes = Access & { status: "notes"; full?: true; rows: Note[]; more: string | null };
 export type Opened = Access & {
   status: "note"; note: Note; text: string;
-  full?: true; checklist?: ChecklistItem[]; schedules?: LinkedSchedule[]; choice?: Choice;
+  full?: true; checklist?: ChecklistItem[]; schedules?: LinkedSchedule[]; choice?: Choice; related?: Related;
 };
 type Suggested = Access & { status: "suggestion"; review: Review; text: string; turn: string; id: string };
 export type Notebook = Notes | Opened | Suggested
@@ -208,11 +213,12 @@ function runRow(row: RunRow) {
 export function readNotebook(data: unknown, op: NotebookCommand, previous?: Notebook, history?: History): Notebook {
   const view = data as Exclude<Notebook, Suggested> | Review | { status: "renewed"; valid_ms: number; writable: boolean }
     | { status: "choice"; full: true; valid_ms: number; writable: boolean; id: string; schedules: LinkedSchedule[] }
+    | ({ status: "related"; full: true; valid_ms: number; writable: boolean; id: string } & Related)
     | { status: "suggestion"; valid_ms: number; writable: boolean; turn: string; review: string; id: string; text: string };
   if (view.status === "unavailable" || view.status === "changed" || view.status === "uncertain") {
     return { status: view.status };
   }
-  if (["note", "notes", "scheduled", "renewed", "review", "suggestion", "choice", "runs"].includes(view.status) && !("valid_ms" in view)) throw Error();
+  if (["note", "notes", "scheduled", "renewed", "review", "suggestion", "choice", "related", "runs"].includes(view.status) && !("valid_ms" in view)) throw Error();
   if ("valid_ms" in view && (!Number.isInteger(view.valid_ms) || view.valid_ms < 0
     || view.valid_ms > 90_000 || typeof view.writable !== "boolean")) throw Error();
   // A view never moves between the two notebook versions.
@@ -268,6 +274,18 @@ export function readNotebook(data: unknown, op: NotebookCommand, previous?: Note
         || (op.op !== "preview_delete" && op.op !== "preview_full") || previous.note.handle !== op.note
         || previous.note.id !== view.id || !linked(view.schedules) || !view.schedules.length) throw Error();
       return { ...previous, valid_ms: view.valid_ms, review: undefined, choice: { edit, schedules: view.schedules } };
+    }
+    case "related": {
+      if (op.op !== "related" || !full || !before || previous?.status !== "note"
+        || previous.note.handle !== op.note || previous.note.id !== view.id || previous.writable !== view.writable
+        || typeof view.supported !== "boolean" || typeof view.more !== "boolean" || !count(view.removed, 16)
+        || !Array.isArray(view.rows) || view.rows.length > 64
+        || (!view.supported && (view.rows.length || view.removed || view.more))
+        || !view.rows.every(row => !!row && noteId(row.id) && typeof row.incoming === "boolean"
+          && (row.kind === "note" || (row.kind === "topic" && row.incoming))
+          && (row.state === "current" || row.state === "needs_review"))) throw Error();
+      return { ...previous, valid_ms: view.valid_ms, review: undefined, choice: undefined,
+        related: { supported: view.supported, rows: view.rows, removed: view.removed, more: view.more } };
     }
     case "review": {
       if (!view.writable || !isToken(view.review) || !noteId(view.id) || !previous

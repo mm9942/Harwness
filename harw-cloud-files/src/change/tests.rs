@@ -64,11 +64,7 @@ impl Fixture {
             fs::create_dir_all(home.join(private))?;
             protected.push(home.join(private));
         }
-        let account = Account::at(
-            home.clone(),
-            protected,
-            rustix::process::geteuid().as_raw(),
-        )?;
+        let account = Account::at(home.clone(), protected, rustix::process::geteuid().as_raw())?;
         let admin = Policy::initialize(&state, "source")?;
         let policy = Policy::open(&state, "source")?;
         let mut fixture = Self {
@@ -111,6 +107,7 @@ impl Fixture {
             policy: &self.policy,
             account: &self.account,
             filesystem: self.filesystem.as_ref(),
+            enrolled: None,
         }
     }
     fn apply(&self, change: &Change) -> Result<ChangeResult> {
@@ -378,7 +375,11 @@ fn links_and_exchanged_folders_lead_nowhere() -> io::Result<()> {
     symlink(outside.join("a.txt"), f.path("alias.txt"))?;
     f.write("hard.txt", "two names")?;
     fs::hard_link(f.path("hard.txt"), f.path("other.txt"))?;
-    for (id, path) in [("c1", "alias.txt"), ("c2", "hard.txt"), ("c3", "link/a.txt")] {
+    for (id, path) in [
+        ("c1", "alias.txt"),
+        ("c2", "hard.txt"),
+        ("c3", "link/a.txt"),
+    ] {
         let edit = f.existing(id, path, full("mine"))?;
         assert_eq!(f.apply(&edit), Err(HostRefusal::Changed), "{path}");
         let away = f.existing(id, path, delete(true, true))?;
@@ -743,7 +744,10 @@ fn hidden_content_is_counted_before_a_folder_goes() -> io::Result<()> {
     assert!(f.path("folder/seen.txt").exists());
     let change = f.existing("c2", "folder", delete(false, true))?;
     let trash_id = f.apply(&change).map_err(refused)?.trash_id;
-    let place = f.home.join(".harw-trash").join(trash_id.unwrap_or_default());
+    let place = f
+        .home
+        .join(".harw-trash")
+        .join(trash_id.unwrap_or_default());
     assert!(place.join("folder/sub/.profile").exists());
     assert!(!f.path("folder").exists());
     Ok(())
@@ -844,7 +848,10 @@ fn clean_up_ends_the_trash_after_a_month_and_leftovers_after_a_day() -> io::Resu
     }
     f.clean_up()?;
     assert!(staged_file.exists() && gone_file.exists());
-    f.sql(&format!("UPDATE leftovers SET time=unixepoch()-{}", 2 * DAY))?;
+    f.sql(&format!(
+        "UPDATE leftovers SET time=unixepoch()-{}",
+        2 * DAY
+    ))?;
     f.clean_up()?;
     assert!(!staged_file.exists() && !gone_file.exists());
     // Only names of the host are ever removed.

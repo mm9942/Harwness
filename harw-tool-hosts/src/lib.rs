@@ -151,8 +151,8 @@ pub trait HostFiles: Send + Sync + 'static {
                     if !same {
                         return Err(HostError::Refused(HostRefusal::Changed).into());
                     }
-                    let changed = apply_text_change(current.as_bytes(), edit)
-                        .map_err(HostError::Refused)?;
+                    let changed =
+                        apply_text_change(current.as_bytes(), edit).map_err(HostError::Refused)?;
                     let changed = String::from_utf8(changed)
                         .map_err(|_| HostError::Refused(HostRefusal::Unsupported))?;
                     Some(preview(&current, &changed))
@@ -641,7 +641,10 @@ impl Kind {
                      profiles and whether each host is online. null means not known now. {DATA}"
                 ),
                 object_schema_from_pairs(
-                    &[("host", string_property("Only this host, by id or exact name."))],
+                    &[(
+                        "host",
+                        string_property("Only this host, by id or exact name."),
+                    )],
                     &[],
                 ),
             ),
@@ -656,8 +659,14 @@ impl Kind {
                         host(),
                         export(),
                         path("Folder to search, relative to the export. Omit for all of it."),
-                        ("name", string_property("Part of the name, at most 1024 bytes.")),
-                        ("text", string_property("Text in the file, at most 1024 bytes.")),
+                        (
+                            "name",
+                            string_property("Part of the name, at most 1024 bytes."),
+                        ),
+                        (
+                            "text",
+                            string_property("Text in the file, at most 1024 bytes."),
+                        ),
                     ],
                     &["host"],
                 ),
@@ -799,8 +808,14 @@ impl Kind {
                 object_schema_from_pairs(
                     &[
                         ("to_path", string_property("Complete path of the copy.")),
-                        ("from_host", string_property("Id or exact name of the source host.")),
-                        ("from_export", string_property("Id or exact label on from_host.")),
+                        (
+                            "from_host",
+                            string_property("Id or exact name of the source host."),
+                        ),
+                        (
+                            "from_export",
+                            string_property("Id or exact label on from_host."),
+                        ),
                         (
                             "from_path",
                             string_property("Source path, relative to export or workspace."),
@@ -809,9 +824,18 @@ impl Kind {
                             "from_revision",
                             string_property("Revision of the source on from_host."),
                         ),
-                        ("attachment", string_property("A file attached to this chat.")),
-                        ("to_host", string_property("Id or exact name of the target host.")),
-                        ("to_export", string_property("Id or exact label on to_host.")),
+                        (
+                            "attachment",
+                            string_property("A file attached to this chat."),
+                        ),
+                        (
+                            "to_host",
+                            string_property("Id or exact name of the target host."),
+                        ),
+                        (
+                            "to_export",
+                            string_property("Id or exact label on to_host."),
+                        ),
                         (
                             "if_exists",
                             choice(
@@ -861,7 +885,10 @@ impl Kind {
                                 )
                             },
                         ),
-                        ("line", string_property("The shell line, for a shell profile.")),
+                        (
+                            "line",
+                            string_property("The shell line, for a shell profile."),
+                        ),
                     ],
                     &["host", "profile"],
                 ),
@@ -1072,10 +1099,7 @@ fn export_label(export: &HostExport) -> (&str, &str) {
     (&export.id, &export.label)
 }
 
-fn choices<'a, T: 'a>(
-    items: impl Iterator<Item = &'a T>,
-    label: fn(&T) -> (&str, &str),
-) -> String {
+fn choices<'a, T: 'a>(items: impl Iterator<Item = &'a T>, label: fn(&T) -> (&str, &str)) -> String {
     let named: Vec<String> = items
         .take(MAX_CHOICES)
         .map(|item| {
@@ -1143,10 +1167,7 @@ fn resolve_export<'a>(host: &'a HostEntry, wanted: Option<&str>) -> Result<&'a H
 }
 
 /// Refused here before anything is sent. The host still decides itself.
-fn writable_export<'a>(
-    host: &'a HostEntry,
-    wanted: Option<&str>,
-) -> Result<&'a HostExport, Fault> {
+fn writable_export<'a>(host: &'a HostEntry, wanted: Option<&str>) -> Result<&'a HostExport, Fault> {
     let export = resolve_export(host, wanted)?;
     if export.writable {
         Ok(export)
@@ -1219,11 +1240,7 @@ struct Walk<'a, F: ?Sized> {
 }
 
 impl<'a, F: HostFiles + ?Sized> Walk<'a, F> {
-    async fn start(
-        files: &'a F,
-        host: &'a str,
-        origin: &'a FileOrigin,
-    ) -> Result<Self, HostFail> {
+    async fn start(files: &'a F, host: &'a str, origin: &'a FileOrigin) -> Result<Self, HostFail> {
         let first = files.read_text(host, origin, 0).await?;
         if first.size > MAX_TEXT_FILE as u64 {
             return Err(HostError::Refused(HostRefusal::TooLarge).into());
@@ -1262,9 +1279,7 @@ impl<'a, F: HostFiles + ?Sized> Walk<'a, F> {
     async fn more(mut self) -> Result<Self, HostFail> {
         let offset = self.text.len() as u64;
         let piece = self.files.read_text(self.host, self.origin, offset).await?;
-        if piece.revision != self.revision
-            || piece.digest != self.digest
-            || piece.size != self.size
+        if piece.revision != self.revision || piece.digest != self.digest || piece.size != self.size
         {
             return Err(HostError::Refused(HostRefusal::Changed).into());
         }
@@ -1331,24 +1346,38 @@ fn fail_text(fail: &HostFail, effect: bool) -> String {
 
 fn host_text(error: HostError, effect: bool) -> String {
     match error {
-        HostError::Busy => "The connection to the host is busy. Nothing was changed. Try again \
-                            later.",
+        HostError::Busy => {
+            "The connection to the host is busy. Nothing was changed. Try again \
+                            later."
+        }
         HostError::Offline => "The host cannot be reached. Nothing was changed. Try again later.",
         HostError::Unanswered | HostError::Protocol if effect => UNKNOWN_OUTCOME,
         HostError::Unanswered => "The host gave no answer. Try again later.",
         HostError::Protocol => "The host gave an unexpected answer. Try again later.",
-        HostError::LaneRefused => "The host allows no further connection now. Nothing was \
-                                   changed. Try again later.",
-        HostError::Unsupported => "The host does not support this. Nothing was changed. The owner \
-                                   may have to update harw there.",
-        HostError::Revoked => "The access of this device was withdrawn. The owner must check the \
-                               host.",
-        HostError::IdentityChanged => "The identity of the host has changed. The owner must check \
-                                       the host. Do not try another way.",
-        HostError::Locked => "The keys of this device are locked. Nothing was changed. Try again \
-                              after it was unlocked.",
-        HostError::VisitRefused => "The host refused the protected connection. Nothing was \
-                                    changed. The owner must check the host.",
+        HostError::LaneRefused => {
+            "The host allows no further connection now. Nothing was \
+                                   changed. Try again later."
+        }
+        HostError::Unsupported => {
+            "The host does not support this. Nothing was changed. The owner \
+                                   may have to update harw there."
+        }
+        HostError::Revoked => {
+            "The access of this device was withdrawn. The owner must check the \
+                               host."
+        }
+        HostError::IdentityChanged => {
+            "The identity of the host has changed. The owner must check \
+                                       the host. Do not try another way."
+        }
+        HostError::Locked => {
+            "The keys of this device are locked. Nothing was changed. Try again \
+                              after it was unlocked."
+        }
+        HostError::VisitRefused => {
+            "The host refused the protected connection. Nothing was \
+                                    changed. The owner must check the host."
+        }
         HostError::Invalid => "The request is not valid. Nothing was sent. Check the arguments.",
         HostError::Refused(refusal) => return refusal_text(refusal),
     }
@@ -1357,23 +1386,37 @@ fn host_text(error: HostError, effect: bool) -> String {
 
 fn refusal_text(refusal: HostRefusal) -> String {
     match refusal {
-        HostRefusal::NotShared => "This is not shared with this device. Use hosts.list to see \
-                                   what is; only the owner can share more.",
-        HostRefusal::Revoked => "The access of this device was withdrawn. The owner must check \
-                                 the host.",
+        HostRefusal::NotShared => {
+            "This is not shared with this device. Use hosts.list to see \
+                                   what is; only the owner can share more."
+        }
+        HostRefusal::Revoked => {
+            "The access of this device was withdrawn. The owner must check \
+                                 the host."
+        }
         HostRefusal::NotWritable => NOT_WRITABLE,
-        HostRefusal::Changed => "It has changed since it was read. Nothing was changed by this \
-                                 call. Read it again, then repeat with the new revision.",
-        HostRefusal::Exists => "Something with this name already exists. Nothing was changed. \
-                                Read it and use its revision, or use another name.",
+        HostRefusal::Changed => {
+            "It has changed since it was read. Nothing was changed by this \
+                                 call. Read it again, then repeat with the new revision."
+        }
+        HostRefusal::Exists => {
+            "Something with this name already exists. Nothing was changed. \
+                                Read it and use its revision, or use another name."
+        }
         HostRefusal::NotEmpty => "The folder is not empty. Nothing was changed.",
-        HostRefusal::Reload => "The host has loaded its shares anew. Read again, then repeat with \
-                                the new revision.",
+        HostRefusal::Reload => {
+            "The host has loaded its shares anew. Read again, then repeat with \
+                                the new revision."
+        }
         HostRefusal::Busy => "The host is busy. Nothing was changed. Try again later.",
-        HostRefusal::TooLarge => "This is too large for this tool. Nothing was changed. Use \
-                                  hosts.copy for large files.",
-        HostRefusal::NoSpace => "The host has no space left. Nothing was changed. The owner must \
-                                 free some.",
+        HostRefusal::TooLarge => {
+            "This is too large for this tool. Nothing was changed. Use \
+                                  hosts.copy for large files."
+        }
+        HostRefusal::NoSpace => {
+            "The host has no space left. Nothing was changed. The owner must \
+                                 free some."
+        }
         HostRefusal::PatchMismatch { line } => {
             return format!(
                 "The old text or patch does not fit the file exactly once; line {line} of it is \
@@ -1381,12 +1424,16 @@ fn refusal_text(refusal: HostRefusal) -> String {
                  new revision and the exact text."
             );
         }
-        HostRefusal::CannotKeepAttributes => "Owner, mode or other attributes of the file could \
+        HostRefusal::CannotKeepAttributes => {
+            "Owner, mode or other attributes of the file could \
                                               not be kept. Nothing was changed. Only the owner \
-                                              can change this file on the host itself.",
-        HostRefusal::HoldsPrivatePath => "The folder holds a private path or another export. It \
+                                              can change this file on the host itself."
+        }
+        HostRefusal::HoldsPrivatePath => {
+            "The folder holds a private path or another export. It \
                                           cannot be renamed, moved or deleted. Nothing was \
-                                          changed.",
+                                          changed."
+        }
         HostRefusal::HiddenContent { count } => {
             return format!(
                 "The folder holds {count} entries that this device cannot see. Nothing was \
@@ -1394,15 +1441,23 @@ fn refusal_text(refusal: HostRefusal) -> String {
                  a new approval."
             );
         }
-        HostRefusal::NoTrash => "This cannot be moved to the trash. Nothing was changed. Only \
-                                 permanent deletion with hosts.purge is possible.",
+        HostRefusal::NoTrash => {
+            "This cannot be moved to the trash. Nothing was changed. Only \
+                                 permanent deletion with hosts.purge is possible."
+        }
         HostRefusal::OutcomeUnknown => UNKNOWN_OUTCOME,
-        HostRefusal::Conflict => "The host knows this request with other content. Read the \
-                                  current state before anything else.",
-        HostRefusal::Unsupported => "The host cannot do this with this file, for example because \
-                                     it is not text. Use hosts.copy for other files.",
-        HostRefusal::Unavailable => "The host cannot do this now. Read the current state before \
-                                     you try again later.",
+        HostRefusal::Conflict => {
+            "The host knows this request with other content. Read the \
+                                  current state before anything else."
+        }
+        HostRefusal::Unsupported => {
+            "The host cannot do this with this file, for example because \
+                                     it is not text. Use hosts.copy for other files."
+        }
+        HostRefusal::Unavailable => {
+            "The host cannot do this now. Read the current state before \
+                                     you try again later."
+        }
     }
     .to_owned()
 }
@@ -1509,6 +1564,7 @@ mod test_support {
             account: "worker".to_owned(),
             folders: vec!["project".to_owned()],
             mode,
+            interpreter: None,
         };
         HostEntry {
             id: id.to_owned(),
@@ -1667,11 +1723,7 @@ mod test_support {
             })
         }
 
-        fn change<'a>(
-            &'a self,
-            _: &'a str,
-            change: &'a Change,
-        ) -> HostFuture<'a, ChangeResult> {
+        fn change<'a>(&'a self, _: &'a str, change: &'a Change) -> HostFuture<'a, ChangeResult> {
             Box::pin(async move { self.state().apply(change) })
         }
 
@@ -1852,7 +1904,10 @@ mod tests {
         let hosts = FakeHosts::new("one\n");
         hosts.state().hosts.push(host("h2", "server"));
         let error = error_of(call(&hosts, &context, HOSTS_EDIT_TOOL, edit(&hosts)).await?)?;
-        assert!(error.contains("id h1") && error.contains("id h2"), "{error}");
+        assert!(
+            error.contains("id h1") && error.contains("id h2"),
+            "{error}"
+        );
         let mut similar = edit(&hosts);
         similar["host"] = json!("serv");
         let error = error_of(call(&hosts, &context, HOSTS_EDIT_TOOL, similar).await?)?;

@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import uniffi.harw_mobile_ffi.Domain
+import uniffi.harw_mobile_ffi.LocalSessionExposure
 import uniffi.harw_mobile_ffi.MobileEndpoint
 import uniffi.harw_mobile_ffi.MobileEndpointActivity
 import uniffi.harw_mobile_ffi.MobileEndpointPresence
@@ -69,6 +70,8 @@ internal class EndpointAccess(
     private var generation = Any()
     private val visits = mutableSetOf<MobileEndpointVisit>()
     private var sharing: MobileEndpointVisit? = null
+    /** The share names a chat of this phone, so it continues in the local view. */
+    private var sharingSession = false
 
     suspend fun open(anchor: PinnedOnionAnchor): MobileEndpointVisit? {
         val epoch = generation
@@ -96,6 +99,7 @@ internal class EndpointAccess(
     fun stopSharing() {
         val active = sharing ?: return
         sharing = null
+        sharingSession = false
         mutableDisclosure.value = null
         closeViewer(active)
     }
@@ -111,13 +115,21 @@ internal class EndpointAccess(
         visits.toList().forEach(::closeViewer)
     }
 
-    /** Leaving the foreground. A share ends as suspended and is not resumable.
+    /** The local view takes over. Only a share of a chat on this phone continues. */
+    fun enterLocalView() {
+        if (sharing != null && !sharingSession) stopSharing()
+    }
+
+    /** Leaving the foreground. A share ends as suspended and is not resumable. The chat of the
+     * standing grant is hidden, and that grant stays.
      * Safe to repeat, because the dialog and the Activity both observe a pause. */
     fun suspendAll() {
         generation = Any()
         val active = sharing
         sharing = null
+        sharingSession = false
         mutableDisclosure.value = null
+        standing.hideSession()
         if (active != null && visits.remove(active)) end(active) { it.pause() }
         visits.toList().forEach(::closeViewer)
     }
@@ -136,6 +148,7 @@ internal class EndpointAccess(
         visit: MobileEndpointVisit, anchor: PinnedOnionAnchor,
         reviewer: MobileEndpointReview, domain: Domain,
         allowSubscribe: Boolean, allowCapture: Boolean, minutes: Int, allowExport: Boolean = false,
+        exposure: LocalSessionExposure? = null,
     ): Boolean {
         val seconds = endpointShareSeconds(minutes) ?: return false
         if (!current(visit, anchor) || sharing != null) return false
@@ -144,11 +157,13 @@ internal class EndpointAccess(
             visit.share(
                 reviewId = reviewer.reviewId, domain = domain, allowCapture = allowCapture,
                 durationSecs = seconds, allowSubscribe = allowSubscribe, allowExport = allowExport,
+                exposure = exposure,
             )
             currentCoroutineContext().ensureActive()
             if (!current(visit, anchor) || sharing != null) return false
             val first = visit.activity() ?: return false
             sharing = visit
+            sharingSession = exposure != null
             retained = true
             mutableDisclosure.value = EndpointDisclosure(reviewer.node, domain, allowCapture, first)
             scope.launch {

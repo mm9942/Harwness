@@ -7,13 +7,18 @@ use std::{
     time::{Duration, Instant},
 };
 
-use harw_protocol::endpoint::{
-    CaptureAlias, CapturePurpose, CaptureState, CorrelationId, DiagnosticBundle,
-    DiagnosticDestination, DiagnosticEventV2, DiagnosticRequester, DiagnosticStage, EndpointDescriptorV2, EndpointKind,
-    EndpointRequest, EndpointResponse, LastProgress, Observed, StandingRow,
+use harw_protocol::{
+    HostedState,
+    endpoint::{
+        CaptureAlias, CapturePurpose, CaptureState, CorrelationId, DiagnosticBundle,
+        DiagnosticDestination, DiagnosticEventV2, DiagnosticRequester, DiagnosticStage,
+        EndpointDescriptorV2, EndpointKind, EndpointRequest, EndpointResponse, LastProgress,
+        Observed, SessionInspect, StandingRow,
+    },
 };
 use harw_session_remote::{ConnectCancellation, EndpointConnection};
 use harw_types::ContentDigest;
+use serde::{Deserialize, Serialize};
 
 use super::AssistantPresentationClient;
 use crate::{
@@ -984,11 +989,209 @@ fn merge_events(a: &SourceView, b: &SourceView) -> Vec<ComparedEvent> {
         .collect()
 }
 
+/// One closed way to help a session that stands still. Nothing here runs it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryAction {
+    /// Open the session once more.
+    ReconnectViewer,
+    /// Stop the running turn.
+    InterruptTurn,
+    /// End the job that the session waits for.
+    CancelJob,
+}
+
+/// What a recovery touches.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryTarget {
+    /// The view of one device.
+    Viewer,
+    /// The running turn of the session.
+    Turn,
+    /// A job of the session.
+    Job,
+}
+
+/// What a recovery ends.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryImpact {
+    /// The work goes on.
+    NothingStops,
+    /// The turn does not continue afterwards.
+    TurnEnds,
+    /// The job does not continue afterwards.
+    JobEnds,
+}
+
+/// Which existing operation of the owner carries a recovery out.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryApproval {
+    /// The owner opens the session.
+    OwnerOpensSession,
+    /// The owner stops the turn in the session.
+    OwnerStopsTurn,
+    /// The preview and confirmation of the work control.
+    WorkControlReview,
+}
+
+/// A way to help with its effect and the approval it needs. It names no
+/// expected revision, because an inspection has none. The operation itself
+/// binds the exact turn or the exact state of the job.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryProposal {
+    /// What the owner can do.
+    pub action: RecoveryAction,
+    /// What it touches.
+    pub target: RecoveryTarget,
+    /// What it ends.
+    pub impact: RecoveryImpact,
+    /// Whether the effect can be undone.
+    pub reversible: bool,
+    /// Who decides, and where.
+    pub approval: RecoveryApproval,
+}
+
+impl RecoveryAction {
+    /// The one proposal of this action.
+    #[must_use]
+    pub const fn proposal(self) -> RecoveryProposal {
+        let (target, impact, reversible, approval) = match self {
+            Self::ReconnectViewer => (
+                RecoveryTarget::Viewer,
+                RecoveryImpact::NothingStops,
+                true,
+                RecoveryApproval::OwnerOpensSession,
+            ),
+            Self::InterruptTurn => (
+                RecoveryTarget::Turn,
+                RecoveryImpact::TurnEnds,
+                false,
+                RecoveryApproval::OwnerStopsTurn,
+            ),
+            Self::CancelJob => (
+                RecoveryTarget::Job,
+                RecoveryImpact::JobEnds,
+                false,
+                RecoveryApproval::WorkControlReview,
+            ),
+        };
+        RecoveryProposal {
+            action: self,
+            target,
+            impact,
+            reversible,
+            approval,
+        }
+    }
+}
+
+/// What a later, independent read shows. It does not prove that the proposed
+/// step was carried out.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryVerification {
+    /// The session moves again.
+    Recovered,
+    /// Nothing has moved since the proposal.
+    NotRecovered,
+    /// The read does not show it either way.
+    Unverified,
+}
+
+/// Without a new event for this long, a stop may be proposed.
+pub const RECOVERY_STILL_MS: u64 = 60_000;
+
+/// The value of this very moment.
+fn certain<T>(observed: &Observed<T>) -> Option<&T> {
+    match observed {
+        Observed::Known { value, .. } => Some(value),
+        Observed::Partial { .. } | Observed::Stale { .. } | Observed::Unknown => None,
+    }
+}
+
+/// The way to help that one inspection supports. Unknown and outdated values
+/// propose nothing. Neither does a pending approval, because the answer to it
+/// is the way on.
+#[must_use]
+pub fn propose_recovery(
+    inspect: &SessionInspect,
+    last_event_age_ms: Option<u64>,
+) -> Option<RecoveryProposal> {
+    let still = last_event_age_ms? >= RECOVERY_STILL_MS;
+    if !inspect.valid() || matches!(inspect.approval.value(), Some(Some(_))) {
+        return None;
+    }
+    // A host only ever knows a part of the jobs. One that runs is enough.
+    let working = match &inspect.jobs {
+        Observed::Known { value, .. } | Observed::Partial { value, .. } => value.running > 0,
+        Observed::Stale { .. } | Observed::Unknown => false,
+    };
+    let action = match certain(&inspect.state)? {
+        HostedState::Running if still => RecoveryAction::InterruptTurn,
+        HostedState::WaitingForChild if still && working => RecoveryAction::CancelJob,
+        HostedState::Running if certain(&inspect.attached) == Some(&false) => {
+            RecoveryAction::ReconnectViewer
+        }
+        _ => return None,
+    };
+    Some(action.proposal())
+}
+
+/// Compare a later inspection with the time of the proposal. `before_ms` is
+/// the `observed_at` of the inspection that led to it.
+#[must_use]
+pub fn verify_recovery(
+    action: RecoveryAction,
+    before_ms: u64,
+    later: &SessionInspect,
+    last_event_age_ms: Option<u64>,
+) -> RecoveryVerification {
+    use RecoveryVerification::{NotRecovered, Recovered, Unverified};
+    if !later.valid() || later.observed_at <= before_ms {
+        return Unverified;
+    }
+    if action == RecoveryAction::ReconnectViewer {
+        return match certain(&later.attached) {
+            Some(true) => Recovered,
+            Some(false) => NotRecovered,
+            None => Unverified,
+        };
+    }
+    let Some(state) = certain(&later.state) else {
+        return Unverified;
+    };
+    let queued = matches!(state, HostedState::Queued { .. });
+    let over = if action == RecoveryAction::CancelJob {
+        !queued && *state != HostedState::WaitingForChild
+    } else {
+        matches!(
+            state,
+            HostedState::Idle
+                | HostedState::Interrupted
+                | HostedState::Failed
+                | HostedState::Closed
+        )
+    };
+    match last_event_age_ms {
+        _ if over => Recovered,
+        // An event after the proposal is a new step.
+        Some(age) if age < later.observed_at - before_ms => Recovered,
+        Some(_) if action == RecoveryAction::InterruptTurn || !queued => NotRecovered,
+        _ => Unverified,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harw_protocol::endpoint::CorrelatedPage;
-    use harw_types::{SessionId, TurnId};
+    use harw_protocol::endpoint::{
+        ApprovalClass, CorrelatedPage, PendingApproval, SessionOwner, WorkCounts,
+    };
+    use harw_types::{ApprovalId, SessionId, TurnId};
 
     use DiagnosticStage as Stage;
     use EndpointKind::{Android, Server};
@@ -1425,5 +1628,171 @@ mod tests {
             .collect();
         assert_eq!(rounds, [Some(1), Some(2), None, Some(2)]);
         Ok(())
+    }
+
+    fn now<T>(value: T) -> Observed<T> {
+        Observed::Known { value, age_ms: 0 }
+    }
+
+    fn inspection(state: HostedState) -> SessionInspect {
+        SessionInspect {
+            session: SessionId::from_str("chat"),
+            owner: SessionOwner::Server,
+            observed_at: 1_000_000,
+            attached: now(true),
+            state: now(state),
+            stage: Observed::Unknown,
+            approval: now(None),
+            workers: Observed::Unknown,
+            jobs: Observed::Unknown,
+            provider_class: Observed::Unknown,
+            provider_stage: Observed::Unknown,
+        }
+    }
+
+    fn jobs(running: u16) -> WorkCounts {
+        WorkCounts {
+            running,
+            ..WorkCounts::default()
+        }
+    }
+
+    #[test]
+    fn a_proposal_follows_only_from_current_facts() {
+        const STILL: Option<u64> = Some(RECOVERY_STILL_MS);
+        let action = |inspect: &SessionInspect, age| {
+            propose_recovery(inspect, age).map(|proposal| proposal.action)
+        };
+        let running = inspection(HostedState::Running);
+        assert_eq!(action(&running, STILL), Some(RecoveryAction::InterruptTurn));
+        assert_eq!(action(&running, Some(RECOVERY_STILL_MS - 1)), None);
+        assert_eq!(action(&running, None), None);
+
+        let mut detached = running.clone();
+        detached.attached = now(false);
+        assert_eq!(
+            action(&detached, Some(5)),
+            Some(RecoveryAction::ReconnectViewer)
+        );
+        assert_eq!(action(&detached, STILL), Some(RecoveryAction::InterruptTurn));
+        detached.attached = Observed::Unknown;
+        assert_eq!(action(&detached, Some(5)), None);
+
+        let mut child = inspection(HostedState::WaitingForChild);
+        assert_eq!(action(&child, STILL), None);
+        for (seen, expected) in [
+            (now(jobs(1)), Some(RecoveryAction::CancelJob)),
+            (
+                Observed::Partial {
+                    value: jobs(1),
+                    age_ms: 0,
+                },
+                Some(RecoveryAction::CancelJob),
+            ),
+            (
+                Observed::Stale {
+                    value: jobs(1),
+                    age_ms: 0,
+                },
+                None,
+            ),
+            (now(jobs(0)), None),
+        ] {
+            child.jobs = seen;
+            assert_eq!(action(&child, STILL), expected);
+            assert_eq!(action(&child, Some(5)), None);
+        }
+
+        for state in [
+            Observed::Unknown,
+            Observed::Stale {
+                value: HostedState::Running,
+                age_ms: 0,
+            },
+            Observed::Partial {
+                value: HostedState::Running,
+                age_ms: 0,
+            },
+            now(HostedState::Idle),
+            now(HostedState::WaitingForApproval),
+            now(HostedState::Queued { depth: 1 }),
+        ] {
+            let mut other = running.clone();
+            other.state = state;
+            assert_eq!(action(&other, STILL), None);
+        }
+
+        let mut pending = running.clone();
+        pending.approval = Observed::Stale {
+            value: Some(PendingApproval {
+                id: ApprovalId::from_str("approval"),
+                kind: ApprovalClass::Command,
+            }),
+            age_ms: 0,
+        };
+        assert_eq!(action(&pending, STILL), None);
+        let mut invalid = running;
+        invalid.observed_at = 0;
+        assert_eq!(action(&invalid, STILL), None);
+    }
+
+    #[test]
+    fn a_later_read_tells_recovered_not_recovered_and_unverified_apart() {
+        use RecoveryAction::{CancelJob, InterruptTurn, ReconnectViewer};
+        use RecoveryVerification::{NotRecovered, Recovered, Unverified};
+        // The later read came 100 seconds after the proposal.
+        const BEFORE: u64 = 900_000;
+        let check = |action, state, age| verify_recovery(action, BEFORE, &inspection(state), age);
+        for (action, state, age, expected) in [
+            (InterruptTurn, HostedState::Idle, None, Recovered),
+            (InterruptTurn, HostedState::Interrupted, None, Recovered),
+            (InterruptTurn, HostedState::Running, Some(5), Recovered),
+            (InterruptTurn, HostedState::Running, Some(100_000), NotRecovered),
+            (InterruptTurn, HostedState::Running, None, Unverified),
+            (CancelJob, HostedState::Running, None, Recovered),
+            (CancelJob, HostedState::WaitingForChild, Some(5), Recovered),
+            (CancelJob, HostedState::WaitingForChild, Some(100_000), NotRecovered),
+            (CancelJob, HostedState::Queued { depth: 1 }, Some(5), Recovered),
+            (CancelJob, HostedState::Queued { depth: 1 }, Some(100_000), Unverified),
+            (ReconnectViewer, HostedState::Running, None, Recovered),
+        ] {
+            assert_eq!(check(action, state, age), expected);
+        }
+        let mut later = inspection(HostedState::Running);
+        later.attached = now(false);
+        assert_eq!(
+            verify_recovery(ReconnectViewer, BEFORE, &later, Some(5)),
+            NotRecovered
+        );
+        later.attached = Observed::Unknown;
+        assert_eq!(
+            verify_recovery(ReconnectViewer, BEFORE, &later, Some(5)),
+            Unverified
+        );
+        later.state = Observed::Unknown;
+        assert_eq!(
+            verify_recovery(InterruptTurn, BEFORE, &later, Some(5)),
+            Unverified
+        );
+        // The same read proves nothing about itself.
+        assert_eq!(
+            verify_recovery(InterruptTurn, 1_000_000, &inspection(HostedState::Idle), None),
+            Unverified
+        );
+    }
+
+    #[test]
+    fn only_a_reconnection_ends_nothing() {
+        for action in [
+            RecoveryAction::ReconnectViewer,
+            RecoveryAction::InterruptTurn,
+            RecoveryAction::CancelJob,
+        ] {
+            let proposal = action.proposal();
+            let harmless = action == RecoveryAction::ReconnectViewer;
+            assert_eq!(proposal.action, action);
+            assert_eq!(proposal.reversible, harmless);
+            assert_eq!(proposal.impact == RecoveryImpact::NothingStops, harmless);
+        }
     }
 }

@@ -588,6 +588,7 @@ fn row(
         Status::Cancelled => Label::Cancelled,
         Status::Finished => Label::Finished,
         Status::Expired => Label::Expired,
+        Status::SourceChanged if entry.source_forgotten(&state.notes) => Label::SourceForgotten,
         Status::SourceChanged => Label::SourceChanged,
         Status::Revoked => Label::Revoked,
     };

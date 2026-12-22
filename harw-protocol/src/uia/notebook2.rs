@@ -23,6 +23,7 @@ pub const ASSISTANT_NOTE_TAGS: usize = 16;
 pub const ASSISTANT_NOTE_CHECKLIST: usize = 64;
 pub const ASSISTANT_NOTE_SCHEDULES: usize = 32;
 pub const ASSISTANT_NOTE_LINKS: usize = 16;
+pub const ASSISTANT_NOTE_RELATIONS: usize = 64;
 const MAX_OFFSET: u16 = 512;
 const TITLE_BYTES: usize = 256;
 const TAG_BYTES: usize = 64;
@@ -175,6 +176,10 @@ pub enum AssistantNotebook2Action {
     Get {
         id: String,
     },
+    /// Notes and topics linked with this note.
+    Relations {
+        id: String,
+    },
     Preview {
         change: AssistantNotebook2Change,
     },
@@ -216,7 +221,7 @@ impl AssistantNotebook2Request {
             A::List { query, offset, .. } => {
                 *offset <= MAX_OFFSET && (*offset == 0 || bound) && text_valid(query, 256, false)
             }
-            A::Get { id } => bound && id_valid(id),
+            A::Get { id } | A::Relations { id } => bound && id_valid(id),
             A::Preview { change } => bound && change.valid(),
             A::Apply { change, review, .. } => bound && change.valid() && token(review),
         };
@@ -268,6 +273,39 @@ pub enum AssistantNoteLinkState {
     NeedsReview,
     /// The source was forgotten, so the link no longer names it.
     Withdrawn,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantNoteRelationKind {
+    Note,
+    Topic,
+}
+
+/// Another entry that points to the note, or a note that it points to.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantNoteRelation {
+    pub kind: AssistantNoteRelationKind,
+    pub id: String,
+    pub incoming: bool,
+    pub state: AssistantNoteLinkState,
+}
+
+fn relations_valid(rows: &[AssistantNoteRelation]) -> bool {
+    rows.len() <= ASSISTANT_NOTE_RELATIONS
+        && rows.iter().enumerate().all(|(index, row)| {
+            id_valid(&row.id)
+                && row.state != AssistantNoteLinkState::Withdrawn
+                && (row.incoming || row.kind == AssistantNoteRelationKind::Note)
+                && !rows[..index].iter().any(|other| {
+                    other.kind == row.kind && other.id == row.id && other.incoming == row.incoming
+                })
+        })
+}
+
+fn no_removed(count: &u16) -> bool {
+    *count == 0
 }
 
 /// One typed link pinned to a source revision. Following it needs the right
@@ -382,6 +420,15 @@ pub enum AssistantNotebook2Result {
         schedules: Vec<AssistantLinkedSchedule>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         links: Vec<AssistantNoteLink>,
+    },
+    Relations {
+        id: String,
+        rows: Vec<AssistantNoteRelation>,
+        /// Links to notes that were deleted.
+        #[serde(default, skip_serializing_if = "no_removed")]
+        removed: u16,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        more: bool,
     },
     Review {
         review: String,
@@ -544,6 +591,20 @@ impl AssistantNotebook2Reply {
             ) => id == &change.id && current_revision.is_none_or(|revision| revision > 0),
             (A::Preview { change } | A::Apply { change, .. }, R::Protected { id }) => {
                 id == &change.id
+            }
+            (
+                A::Relations { id },
+                R::Relations {
+                    id: found,
+                    rows,
+                    removed,
+                    more,
+                },
+            ) => {
+                found == id
+                    && relations_valid(rows)
+                    && usize::from(*removed) <= ASSISTANT_NOTE_LINKS
+                    && (!*more || rows.len() == ASSISTANT_NOTE_RELATIONS)
             }
             _ => false,
         };

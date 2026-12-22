@@ -173,12 +173,13 @@ pub use slots::{
 };
 pub use workbench::{
     MobilePersonalUiaChecklistItem, MobilePersonalUiaFullNote, MobilePersonalUiaNote,
-    MobilePersonalUiaNoteChange, MobilePersonalUiaNoteContent, MobilePersonalUiaNoteSchedule,
-    MobilePersonalUiaNoteScheduleChoice, MobilePersonalUiaNoteScheduleKind,
-    MobilePersonalUiaNoteScheduleStatus, MobilePersonalUiaRun, MobilePersonalUiaRunChange,
-    MobilePersonalUiaRunGap, MobilePersonalUiaRunOutcome, MobilePersonalUiaRunReport,
-    MobilePersonalUiaSchedule, MobilePersonalUiaScheduleKind, MobilePersonalUiaScheduleStatus,
-    MobilePersonalUiaWorkbench, MobilePersonalUiaWorkbenchCommand,
+    MobilePersonalUiaNoteChange, MobilePersonalUiaNoteContent, MobilePersonalUiaNoteLink,
+    MobilePersonalUiaNoteLinkKind, MobilePersonalUiaNoteLinkState, MobilePersonalUiaNoteRelation,
+    MobilePersonalUiaNoteSchedule, MobilePersonalUiaNoteScheduleChoice,
+    MobilePersonalUiaNoteScheduleKind, MobilePersonalUiaNoteScheduleStatus, MobilePersonalUiaRun,
+    MobilePersonalUiaRunChange, MobilePersonalUiaRunGap, MobilePersonalUiaRunOutcome,
+    MobilePersonalUiaRunReport, MobilePersonalUiaSchedule, MobilePersonalUiaScheduleKind,
+    MobilePersonalUiaScheduleStatus, MobilePersonalUiaWorkbench, MobilePersonalUiaWorkbenchCommand,
     MobilePersonalUiaWorkbenchResult, MobilePersonalUiaWorkbenchReview,
 };
 mod inbox;

@@ -3,8 +3,10 @@
 import { useState, type JSX, type ReactNode } from "react";
 
 import {
-  approvals, comparable, features, findings, owners, presences, providers, reachable, sessionStates, sourceStates, stages,
-  type Bundle, type Comparison, type Counts, type Diagnostics, type Inspection, type Observed, type Operation, type SessionDetail, type Target,
+  approvals, comparable, features, findings, owners, presences, providers, reachable, recoveries, sessionStates, sourceStates,
+  stages, verifications,
+  type Bundle, type Comparison, type Counts, type Diagnostics, type Inspection, type Observed, type Operation, type Recovery,
+  type SessionDetail, type Target,
 } from "@/lib/diagnostics";
 import { CodeForm } from "./CodeForm";
 import type { Run } from "./useAssistant";
@@ -17,6 +19,13 @@ const states = {
   busy: "Der Endpunkt ist ausgelastet. Bitte später erneut versuchen.",
   unavailable: "Die Aktion ist abgelaufen oder nicht mehr freigegeben.",
   conflict: "Die Kennung bezeichnet bereits eine andere Aktion.",
+} as const;
+const impacts = {
+  nothing_stops: "Es wird nichts beendet.", turn_ends: "Die laufende Runde endet.", job_ends: "Der Auftrag endet.",
+} as const;
+const deciders = {
+  owner_opens_session: "Du öffnest die Sitzung selbst.", owner_stops_turn: "Du stoppst die Runde selbst in der Sitzung.",
+  work_control_review: "Du prüfst und bestätigst es bei den Aufträgen.",
 } as const;
 const captures = { active: "aktiv", expired: "abgelaufen", stopped: "beendet", exhausted: "Limit erreicht" } as const;
 
@@ -208,6 +217,26 @@ function SessionFacts({ id, age, detail }: { id: string; age: string | null; det
   );
 }
 
+function RecoveryAdvice({ recovery, verification }: {
+  recovery: Recovery | null; verification: keyof typeof verifications | null;
+}): JSX.Element {
+  return (
+    <>
+      {verification && <p role="status">{verifications[verification]}</p>}
+      {recovery && <section aria-label="Vorschlag">
+        <h3>Vorschlag</h3>
+        <p>{recoveries[recovery.action]}</p>
+        <dl className="assistant-facts">
+          <div><dt>Folge</dt><dd>{impacts[recovery.impact]}</dd></div>
+          <div><dt>Rückgängig machen</dt><dd>{recovery.reversible ? "möglich" : "nicht möglich"}</dd></div>
+          <div><dt>Freigabe</dt><dd>{deciders[recovery.approval]}</dd></div>
+        </dl>
+        <p>Hier wird nichts von selbst ausgeführt.</p>
+      </section>}
+    </>
+  );
+}
+
 function save(text: string) {
   const url = URL.createObjectURL(new Blob([text], { type: "application/json" }));
   const link = window.document.createElement("a");
@@ -312,8 +341,10 @@ function Observation({ host, row, view, run, busy }: Props & { row: Target; view
         {view.session && !view.session.detail && <p><bdi>{view.session.id}</bdi> · {view.session.state}
           {view.session.age !== null && <> · Letztes Ereignis vor {view.session.age} ms</>}</p>}
       </form>}
-      {row.kind === "server" && view.session?.detail
-        && <SessionFacts id={view.session.id} age={view.session.age} detail={view.session.detail} />}
+      {row.kind === "server" && view.session?.detail && <>
+        <SessionFacts id={view.session.id} age={view.session.age} detail={view.session.detail} />
+        <RecoveryAdvice recovery={view.session.recovery ?? null} verification={view.session.verification ?? null} />
+      </>}
     </>
   );
 }

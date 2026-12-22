@@ -169,7 +169,7 @@ pub use core::personal_uia::{
     MobilePersonalUiaLiveEvent, MobilePersonalUiaLiveStatus, MobilePersonalUiaLiveStop,
     MobilePersonalUiaLiveUpdate, MobilePersonalUiaMessage, MobilePersonalUiaMessageRole,
     MobilePersonalUiaModelChoice, MobilePersonalUiaNote, MobilePersonalUiaNoteChange,
-    MobilePersonalUiaNoteContent, MobilePersonalUiaNoteSchedule,
+    MobilePersonalUiaNoteContent, MobilePersonalUiaNoteLink, MobilePersonalUiaNoteLinkKind, MobilePersonalUiaNoteLinkState, MobilePersonalUiaNoteRelation, MobilePersonalUiaNoteSchedule,
     MobilePersonalUiaNoteScheduleChoice, MobilePersonalUiaNoteScheduleKind,
     MobilePersonalUiaNoteScheduleStatus, MobilePersonalUiaNotice, MobilePersonalUiaNoticeAlert,
     MobilePersonalUiaNoticeAnswer, MobilePersonalUiaNoticeKind, MobilePersonalUiaNoticeResult,

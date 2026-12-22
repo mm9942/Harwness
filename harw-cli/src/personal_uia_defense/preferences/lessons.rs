@@ -507,6 +507,18 @@ fn review(locked: &Locked<'_>, a: &Assignment, incident: Option<&str>) -> Result
     }))
 }
 
+/// The outcome which the stored incidents show for this decision.
+fn proven(locked: &Locked<'_>, decision: &Decision) -> Result<Option<reflection::DecisionOutcome>> {
+    let records = assessment::recorded(locked)?;
+    let Some(record) = records
+        .iter()
+        .find(|record| reflection::answered(record, decision).is_some())
+    else {
+        return Ok(None);
+    };
+    reflection::outcome(record, decision)
+}
+
 /// Changes only the note and the read outcome. The decision itself, its receipt
 /// and every observation of it stay as they are.
 fn annotate(
@@ -523,13 +535,11 @@ fn annotate(
         .find(|d| d.receipt.request.request_id == receipt)
         .ok_or(HostError::Revoked)?;
     let text = own_text(rationale)?;
-    let records = assessment::recorded(locked)?;
-    let read = records
-        .iter()
-        .find(|record| reflection::answered(record, decision).is_some())
-        .map(|record| reflection::outcome(record, decision))
-        .transpose()?
-        .flatten();
+    let read = match proven(locked, decision) {
+        // Taking the own text back needs no readable incident store.
+        Err(_) if clear => None,
+        read => read?,
+    };
     let mut next = locked.current.revised()?;
     let noted = next
         .edit(&locked.principal)?
@@ -554,7 +564,10 @@ fn annotate(
             "state":"unchanged", "revision":locked.current.revision, "details":details,
         }));
     }
-    fits(locked, &next)?;
+    // A newly read outcome must not block the withdrawal of the own text.
+    if !clear {
+        fits(locked, &next)?;
+    }
     commit(locked, next, "decision_note", review, details)
 }
 

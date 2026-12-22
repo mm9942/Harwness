@@ -63,6 +63,9 @@ fn the_requester_role_needs_fixed_sources_and_separate_approvals() {
         "allow --source studio=0123 --session one --inspect-session --expires-at 2030-01-01T10:00:00Z",
         "approve-capture --seconds 30 --purpose stalled",
         "withdraw --confirm 0123",
+        "alerts",
+        "alerts --after-minutes 5 --max-per-day 1 --cooldown-minutes 10 --confirm 0123",
+        "alerts-off",
         "show",
     ] {
         assert!(parse(line), "{line}");
@@ -81,6 +84,11 @@ fn the_requester_role_needs_fixed_sources_and_separate_approvals() {
         "approve-capture --seconds 4 --purpose stalled",
         "approve-capture --seconds 30",
         "approve-capture --seconds 30 --purpose anything",
+        "alerts --after-minutes 4",
+        "alerts --after-minutes 241",
+        "alerts --max-per-day 11",
+        "alerts --cooldown-minutes 9",
+        "alerts --stop",
     ] {
         assert!(!parse(line), "{line}");
     }

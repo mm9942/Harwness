@@ -4,7 +4,9 @@
 //!
 //! The separate `requester` role is off by default. It lets one assistant
 //! start bounded reads of fixed sources by itself. The viewer stays the
-//! owner's own enrolled device, and no diagnostic viewer is delegated.
+//! owner's own enrolled device, and no diagnostic viewer is delegated. Its
+//! optional alerts are off as well. They look at the one allowed session and
+//! report a standstill once.
 
 mod history;
 mod investigate;
@@ -15,6 +17,7 @@ pub(super) use history::History;
 pub(crate) use investigate::InvestigationRequest;
 pub(crate) use investigator::{InvestigationOffer, Investigator, Refused};
 pub(crate) use report::Symptom;
+pub(super) use requester::alerts::{armed, watch};
 
 use super::{Binding, HostError, Owner, Session, Target, denied, digest, with_owner};
 use crate::diagnose::{AuthorizedEndpoint, OwnerRead, ReviewVisit};

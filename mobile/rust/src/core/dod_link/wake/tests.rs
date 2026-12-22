@@ -171,8 +171,9 @@ async fn unconfirmed_writes_are_never_replayed_or_echoed() {
         |request| {
             calls.set(calls.get() + 1);
             ready(match request {
-                WakeRequest::Inspect => Ok(slot(3)),
-                WakeRequest::Register { token, .. } => Err(PortError::Transport(token)),
+                WakeRequest::Inspect | WakeRequest::InspectStanding => Ok(slot(3)),
+                WakeRequest::Register { token, .. }
+                | WakeRequest::RegisterStanding { token, .. } => Err(PortError::Transport(token)),
                 WakeRequest::Withdraw { .. } => unreachable!(),
             })
         },

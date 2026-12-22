@@ -609,10 +609,9 @@ impl HostSession {
         if !self.consent {
             return Err(HostRefusal::NotWritable);
         }
-        let consent = WriteConsent::owner(self.recipient.clone(), export.to_owned(), || {
-            (self.owner)()
-        })
-        .ok_or(HostRefusal::NotWritable)?;
+        let consent =
+            WriteConsent::owner(self.recipient.clone(), export.to_owned(), || (self.owner)())
+                .ok_or(HostRefusal::NotWritable)?;
         self.publisher.policy.allow_writing(consent)
     }
     fn commands(&self) -> Result<&dyn HostCommandPort> {
@@ -751,7 +750,10 @@ pub(crate) mod tests {
                 identity: root_identity(&root)?,
                 generation: String::new(),
             };
-            let devices = [peer("phone", 1)?.recipient(), peer("tablet", 2)?.recipient()];
+            let devices = [
+                peer("phone", 1)?.recipient(),
+                peer("tablet", 2)?.recipient(),
+            ];
             Ok(self.admin.share(&export, &devices)?)
         }
         /// As the local command does it.
@@ -894,10 +896,7 @@ pub(crate) mod tests {
 
         let (seen, _) = next.split_once('-').ok_or("cursor expected")?;
         for odd in ["odd".into(), format!("{seen}-0"), format!("{seen}-259")] {
-            assert_eq!(
-                f.list(&f.phone()?, Some(odd)),
-                refused(HostRefusal::Reload)
-            );
+            assert_eq!(f.list(&f.phone()?, Some(odd)), refused(HostRefusal::Reload));
         }
         fs::write(f.path("0000"), b"longer")?;
         assert_eq!(
@@ -1249,6 +1248,7 @@ pub(crate) mod tests {
                 account: "tools".into(),
                 folders: Vec::new(),
                 mode: RunMode::Shell,
+                interpreter: None,
             }])
         }
         fn start(

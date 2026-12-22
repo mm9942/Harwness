@@ -671,6 +671,9 @@ impl Site {
 
     fn run(&self, args: &RestoreArgs) -> Result<Value, HostError> {
         let confirm = args.change.confirm.as_deref();
+        // Two restores never work on one instance at the same time, and no
+        // new assistant takes the place meanwhile. A preview takes no lock.
+        let _exclusive = confirm.map(|_| self.provision_lock()).transpose()?;
         let (slot, _) = self.slot()?;
         let directory = self.instance_dir(slot)?;
         if let Some(journal) =
@@ -711,7 +714,7 @@ impl Site {
         let target = match plan.mode {
             Mode::Replace => {
                 let target = self.target()?;
-                let transcript = checkpoint_if_paused(&target);
+                let transcript = checkpoint(&target);
                 guarded(&target, plan.epoch, pin(&target)?, |_, record| {
                     if Some(record) != plan.current.as_ref() {
                         return Err(changed());
@@ -972,7 +975,8 @@ impl Site {
             next: plan.next.clone(),
             bundle: verified.digest,
             old: Vec::new(),
-            new: names(&new)?,
+            // Lock files that arose while staging stay behind.
+            new: movable(&new, plan.slot == StoreSlot::Legacy)?,
             grant_revision: verified.manifest.grant_revision,
             forgotten: forgotten.clone(),
             open_work: verified.manifest.open_work.clone(),
@@ -1035,7 +1039,12 @@ impl Site {
             catalog.record_forgotten(&record.instance, &forgotten)
         })?;
         discard(directory)?;
-        let (work, mut journal) = self.stage(&root, plan, source, Some(&root), &forgotten)?;
+        let (work, mut journal) = self
+            .stage(&root, plan, source, Some(&root), &forgotten)
+            .inspect_err(|_| {
+                // The first error counts. The next run discards the rest.
+                let _ = discard(directory);
+            })?;
         let done = (|| {
             let epoch = self.raise_epoch(plan)?;
             guarded(target, epoch, identity, |catalog, record| {
@@ -1104,7 +1113,6 @@ impl Site {
             return Err(unfinished(journal.id));
         }
         if journal.mode == Mode::Import {
-            let _provision = self.provision_lock()?;
             return self
                 .finish_import(slot, directory, journal)
                 .map(Some)
@@ -1184,7 +1192,6 @@ impl Site {
         plan: &Plan,
         source: &mut Source,
     ) -> Result<Value, HostError> {
-        let _provision = self.provision_lock()?;
         let root = self.with_owner(|| {
             if self.slot()? != (plan.slot, false) {
                 return Err(changed());
@@ -1205,7 +1212,11 @@ impl Site {
         })?;
         let forgotten = source.verified.manifest.forgotten.clone();
         discard(directory)?;
-        let (work, mut journal) = self.stage(&root, plan, source, None, &forgotten)?;
+        let (work, mut journal) = self
+            .stage(&root, plan, source, None, &forgotten)
+            .inspect_err(|_| {
+                let _ = discard(directory);
+            })?;
         self.raise_epoch(plan)?;
         journal.phase = Phase::Importing;
         journal.save(&work)?;
@@ -1295,12 +1306,6 @@ impl Site {
     }
 }
 
-/// An active instance has no retained transcript to commit to. That refuses
-/// the later steps, so it is only shown as unreadable here.
-fn checkpoint_if_paused(target: &Target) -> Result<ContentDigest, HostError> {
-    checkpoint(target)
-}
-
 fn read_sidecars(path: &Path) -> Result<Vec<(String, Vec<u8>)>, HostError> {
     let directory = open_private(path)?;
     names(&directory)?
@@ -1319,4 +1324,341 @@ fn read_sidecars(path: &Path) -> Result<Vec<(String, Vec<u8>)>, HostError> {
             Ok((name, bytes))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, os::unix::fs::PermissionsExt as _};
+
+    use super::super::{bundle::tests::Vault, retirement::tests::paused_record};
+    use super::*;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn number(value: u64) -> TestResult<NonZeroU64> {
+        Ok(NonZeroU64::new(value).ok_or("zero")?)
+    }
+
+    fn manifest(revision: u64, epoch: u64) -> TestResult<Manifest> {
+        let mut record = paused_record("assistant")?;
+        record.config_revision = number(revision)?;
+        Ok(Manifest {
+            format: bundle::FORMAT.into(),
+            created_at: Timestamp::UNIX_EPOCH,
+            record,
+            epoch: number(epoch)?,
+            entries: Vec::new(),
+            sidecars: Vec::new(),
+            memory: None,
+            grants: Vec::new(),
+            grant_revision: None,
+            open_work: None,
+            forgotten: BTreeMap::new(),
+            not_included: Vec::new(),
+        })
+    }
+
+    fn floor(revision: u64, epoch: u64) -> PersonalUiaFloor {
+        PersonalUiaFloor {
+            coordinator_epoch: epoch,
+            config_revision: revision,
+            retired: false,
+            restoring: false,
+            grant_revision: 0,
+        }
+    }
+
+    #[test]
+    fn a_newer_or_ended_assistant_refuses_an_older_backup() -> TestResult {
+        let manifest = manifest(4, 7)?;
+        let same = manifest.record.clone();
+        acceptable(&manifest, None, None)?;
+        acceptable(&manifest, Some(&same), Some(floor(4, 7)))?;
+        // Device rights are never restored, so their revision does not count.
+        let granted = PersonalUiaFloor {
+            grant_revision: 99,
+            ..floor(4, 7)
+        };
+        acceptable(&manifest, Some(&same), Some(granted))?;
+
+        assert!(acceptable(&manifest, None, Some(floor(5, 7))).is_err());
+        assert!(acceptable(&manifest, None, Some(floor(4, 8))).is_err());
+        let mut other = same.clone();
+        other.canonical_session = harw_types::SessionId::try_from_str("another")?;
+        assert!(acceptable(&manifest, Some(&other), None).is_err());
+        let mut newer = same.clone();
+        newer.config_revision = number(5)?;
+        assert!(acceptable(&manifest, Some(&newer), None).is_err());
+        let mut retired = same;
+        retired.config_revision = number(1)?;
+        retired.lifecycle.state = PersonalUiaState::Retired;
+        assert!(acceptable(&manifest, Some(&retired), None).is_err());
+        let gone = PersonalUiaFloor {
+            retired: true,
+            ..floor(1, 1)
+        };
+        assert!(acceptable(&manifest, None, Some(gone)).is_err());
+        let fenced = PersonalUiaFloor {
+            restoring: true,
+            ..floor(4, 7)
+        };
+        assert!(matches!(
+            acceptable(&manifest, None, Some(fenced)),
+            Err(HostError::Busy(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn the_restored_record_is_paused_above_everything_known() -> TestResult {
+        let manifest = manifest(4, 7)?;
+        let host = ContentDigest::of(b"host");
+        let mut current = manifest.record.clone();
+        current.lifecycle.host = Some(host);
+        current.lifecycle.minimum_epoch = Some(number(20)?);
+        let next = successor(
+            &manifest,
+            Some(&current),
+            Some(floor(9, 12)),
+            number(15)?,
+            host,
+        )?;
+        assert_eq!(next.config_revision.get(), 10);
+        assert_eq!(next.lifecycle.state, PersonalUiaState::Paused);
+        assert_eq!(next.lifecycle.host, Some(host));
+        assert_eq!(next.lifecycle.minimum_epoch, Some(number(21)?));
+        assert_eq!(next.canonical_session, manifest.record.canonical_session);
+        let fresh = successor(&manifest, None, None, number(1)?, host)?;
+        assert_eq!(fresh.config_revision.get(), 5);
+        assert_eq!(fresh.lifecycle.minimum_epoch, Some(number(8)?));
+        assert!(successor(&manifest, None, None, NonZeroU64::MAX, host).is_err());
+        Ok(())
+    }
+
+    /// An instance with old data and a staged replacement.
+    struct Fixture {
+        path: PathBuf,
+        root: File,
+        work: File,
+        journal: Journal,
+        _vault: Vault,
+    }
+
+    impl Fixture {
+        fn new() -> TestResult<Self> {
+            let vault = Vault::new()?;
+            let path = vault.path("instance");
+            let root = open_private(&path)?;
+            for name in ["transcripts", "grants", ".uia-key-outreach"] {
+                private_child(&root, name)?;
+                fs::write(path.join(name).join("a"), b"old")?;
+            }
+            for name in ["future-store.v3", ".outreach.lock", "outreach-v1.sealed"] {
+                fs::write(path.join(name), b"old")?;
+            }
+            let work = private_child(&root, STAGING)?;
+            let new = private_child(&work, NEW)?;
+            private_child(&new, "transcripts")?;
+            let staged = path.join(STAGING).join(NEW);
+            fs::write(staged.join("transcripts/a"), b"new")?;
+            fs::write(staged.join("outreach-v1.sealed"), b"new")?;
+            fs::write(staged.join("persona-a"), b"new")?;
+            fs::write(staged.join(".memory.lock"), b"")?;
+            let manifest = manifest(4, 7)?;
+            let host = ContentDigest::of(b"host");
+            let journal = Journal {
+                version: 1,
+                id: ContentDigest::of(b"confirmation"),
+                phase: Phase::Swapping,
+                mode: Mode::Replace,
+                legacy: false,
+                current: Some(manifest.record.clone()),
+                next: successor(&manifest, None, None, number(7)?, host)?,
+                bundle: ContentDigest::of(b"bundle"),
+                old: movable(&root, false)?,
+                new: movable(&new, false)?,
+                grant_revision: None,
+                forgotten: BTreeMap::new(),
+                open_work: None,
+                ended: Vec::new(),
+                sidecars_kept: Vec::new(),
+            };
+            journal.save(&work)?;
+            Ok(Self {
+                path,
+                root,
+                work,
+                journal,
+                _vault: vault,
+            })
+        }
+
+        fn read(&self, name: &str) -> Option<Vec<u8>> {
+            fs::read(self.path.join(name)).ok()
+        }
+
+        fn assert_old(&self) {
+            for name in [
+                "transcripts/a",
+                "grants/a",
+                ".uia-key-outreach/a",
+                "future-store.v3",
+                ".outreach.lock",
+                "outreach-v1.sealed",
+            ] {
+                assert_eq!(self.read(name).as_deref(), Some(&b"old"[..]), "{name}");
+            }
+            assert!(self.read("persona-a").is_none());
+        }
+    }
+
+    #[test]
+    fn an_exchange_keeps_grants_locks_and_the_replaced_data() -> TestResult {
+        let fixture = Fixture::new()?;
+        swap(&fixture.root, &fixture.work, &fixture.journal)?;
+        for name in ["transcripts/a", "outreach-v1.sealed", "persona-a"] {
+            assert_eq!(fixture.read(name).as_deref(), Some(&b"new"[..]), "{name}");
+        }
+        assert_eq!(fixture.read("grants/a").as_deref(), Some(&b"old"[..]));
+        assert!(fixture.read("future-store.v3").is_none());
+        assert!(fixture.read(".uia-key-outreach/a").is_none());
+        assert!(fixture.read(".memory.lock").is_none());
+        // The replaced data is never thrown away together with the staging.
+        assert!(discard(&fixture.path).is_err());
+        shift(
+            &fixture.work,
+            OLD,
+            &fixture.root,
+            &fixture.journal.previous(),
+        )?;
+        discard(&fixture.path)?;
+        assert!(fixture.read(STAGING).is_none());
+        let kept = fixture.path.join(fixture.journal.previous());
+        assert_eq!(fs::read(kept.join("future-store.v3"))?, b"old");
+        Ok(())
+    }
+
+    #[test]
+    fn an_interruption_at_any_move_returns_the_old_bytes() -> TestResult {
+        let moves = {
+            let fixture = Fixture::new()?;
+            fixture.journal.old.len() + fixture.journal.new.len()
+        };
+        for stop in 0..=moves {
+            let fixture = Fixture::new()?;
+            let old = private_child(&fixture.work, OLD)?;
+            let new = private_child(&fixture.work, NEW)?;
+            let away = fixture.journal.old.iter().map(|name| (true, name));
+            let back = fixture.journal.new.iter().map(|name| (false, name));
+            for (replaced, name) in away.chain(back).take(stop) {
+                if replaced {
+                    shift(&fixture.root, name, &old, name)?;
+                } else {
+                    shift(&new, name, &fixture.root, name)?;
+                }
+            }
+            unswap(&fixture.root, &fixture.work, &fixture.journal)?;
+            fixture.assert_old();
+            // The rollback itself can be interrupted and repeated.
+            unswap(&fixture.root, &fixture.work, &fixture.journal)?;
+            fixture.assert_old();
+            discard(&fixture.path)?;
+            fixture.assert_old();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_rollback_moves_files_that_appeared_meanwhile_out_of_the_way() -> TestResult {
+        let fixture = Fixture::new()?;
+        let old = private_child(&fixture.work, OLD)?;
+        shift(&fixture.root, "future-store.v3", &old, "future-store.v3")?;
+        fs::write(fixture.path.join("future-store.v3"), b"foreign")?;
+        fs::write(fixture.path.join("appeared"), b"foreign")?;
+        unswap(&fixture.root, &fixture.work, &fixture.journal)?;
+        fixture.assert_old();
+        assert!(fixture.read("appeared").is_none());
+        let aside = fixture.path.join(STAGING).join(ASIDE);
+        assert_eq!(fs::read(aside.join("appeared"))?, b"foreign");
+        Ok(())
+    }
+
+    #[test]
+    fn an_import_goes_on_where_it_stopped() -> TestResult {
+        let fixture = Fixture::new()?;
+        for name in ["transcripts", ".uia-key-outreach"] {
+            fs::remove_dir_all(fixture.path.join(name))?;
+        }
+        fs::remove_file(fixture.path.join("outreach-v1.sealed"))?;
+        let new = private_child(&fixture.work, NEW)?;
+        shift(&new, "persona-a", &fixture.root, "persona-a")?;
+        for _ in 0..2 {
+            place_new(&fixture.root, &fixture.work, &fixture.journal)?;
+            assert_eq!(
+                fixture.read("transcripts/a").as_deref(),
+                Some(&b"new"[..])
+            );
+        }
+        // A name on both sides belongs to somebody else.
+        fs::write(fixture.path.join(STAGING).join(NEW).join("persona-a"), b"x")?;
+        assert!(place_new(&fixture.root, &fixture.work, &fixture.journal).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_journal_names_only_direct_entries_and_reports_unknown_work() -> TestResult {
+        let fixture = Fixture::new()?;
+        let stored = Journal::load(&fixture.path)?.ok_or("no journal")?;
+        assert_eq!(stored.id, fixture.journal.id);
+        assert_eq!(stored.old, fixture.journal.old);
+        let mut journal = fixture.journal.clone();
+        journal.open_work = Some(vec![WorkRow {
+            work: "elsewhere".into(),
+            kind: retirement::WorkKind::Cycle,
+            state: retirement::OpenWorkState::Running,
+            attempt: 1,
+        }]);
+        journal.ended = vec![
+            json!({"work": "queued", "kind": "cycle", "outcome": "cancelled"}),
+            json!({"work": "started", "kind": "cycle", "outcome": "outcome_unknown"}),
+        ];
+        let report = journal.report(false);
+        assert_eq!(report["outcome_unknown"], json!(["started", "elsewhere"]));
+        assert_eq!(report["lifecycle"], json!(PersonalUiaState::Paused));
+        assert_eq!(report["new_device_grants_required"], json!(true));
+
+        journal.new.push("../catalog".into());
+        journal.save(&fixture.work)?;
+        assert!(Journal::load(&fixture.path).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn staged_files_are_private_and_never_replace_another() -> TestResult {
+        let vault = Vault::new()?;
+        let root = open_private(&vault.path("instance"))?;
+        let place = Place::new(&vault.path("home"), &vault.path("backups").join("one"))?;
+        let (key, _) = place.recovery_key(&vault.path("home"), &vault.path("keys").join("key"))?;
+        let mut stage = Stage {
+            root: &root,
+            key: &key,
+            open: None,
+            directories: BTreeSet::new(),
+        };
+        let piece = |first, last, bytes| Piece {
+            path: "jobs/records/a.json",
+            kind: EntryKind::Plain,
+            first,
+            last,
+            bytes,
+        };
+        stage.take(&piece(true, false, b"one"))?;
+        stage.take(&piece(false, true, b"two"))?;
+        assert!(stage.take(&piece(true, true, b"again")).is_err());
+        stage.finish()?;
+        let file = vault.path("instance").join("jobs/records/a.json");
+        assert_eq!(fs::read(&file)?, b"onetwo");
+        assert_eq!(fs::metadata(&file)?.permissions().mode() & 0o777, 0o600);
+        Ok(())
+    }
 }

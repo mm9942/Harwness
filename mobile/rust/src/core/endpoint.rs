@@ -1216,9 +1216,7 @@ impl MobileEndpointVisit {
             terms.destinations.push(DiagnosticDestination::File);
         }
         // An older relay refuses the name. It is never offered without it.
-        terms.session = exposure
-            .as_ref()
-            .map(|exposure| exposure.session().clone());
+        terms.session = exposure.as_ref().map(|exposure| exposure.session().clone());
         // A v1 relay cannot state every term. The local window enforces them.
         let offer = if carrier.connection.supports_v2() {
             Request::OfferV2 {
@@ -1261,9 +1259,7 @@ impl MobileEndpointVisit {
                 pending.viewer.device.to_string(),
                 false,
             )
-            || exposure
-                .as_ref()
-                .is_some_and(|exposure| !exposure.expose())
+            || exposure.as_ref().is_some_and(|exposure| !exposure.expose())
         {
             carrier.stop();
             return Err(MobileError::Disconnected);
@@ -2451,23 +2447,22 @@ impl Standing {
         if !exposure.expose() {
             return false;
         }
-        let previous = {
+        let named = {
             let held = locked(&self.held);
-            let named = held.document.grant.as_ref().is_some_and(|grant| {
-                !self.stop.is_cancelled() && grant.terms.session.as_ref() == Some(exposure.session())
-            });
-            // Under `held`, so that a withdrawal meanwhile finds it.
-            named.then(|| locked(&self.exposed).replace(Arc::clone(&exposure)))
-        };
-        match previous {
-            Some(Some(previous)) => previous.hide(),
-            Some(None) => {}
-            None => {
-                exposure.hide();
-                return false;
+            let named = !self.stop.is_cancelled()
+                && held.document.grant.as_ref().is_some_and(|grant| {
+                    grant.terms.session.as_ref() == Some(exposure.session())
+                });
+            if named {
+                // Under `held`, so that a withdrawal meanwhile finds it.
+                *locked(&self.exposed) = Some(Arc::clone(&exposure));
             }
+            named
+        };
+        if !named {
+            exposure.hide();
         }
-        true
+        named
     }
 }
 

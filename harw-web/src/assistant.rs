@@ -205,6 +205,10 @@ pub enum NotebookCommand {
     Get {
         note: String,
     },
+    /// Notes and topics that point to an open note, and where it points.
+    Related {
+        note: String,
+    },
     Renew {},
     PreviewCreate {
         id: String,

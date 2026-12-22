@@ -64,6 +64,27 @@ export const approvals = {
 
 export const providers = { local: "Lokal", remote: "Entfernt" } as const;
 
+// What the owner can do. No operation of this panel carries it out.
+export const recoveries = {
+  reconnect_viewer: "Öffne die Sitzung noch einmal. Es wird nichts beendet.",
+  interrupt_turn: "Öffne die Sitzung am Handy oder im Terminal und stoppe die laufende Runde. Die Runde läuft danach nicht weiter.",
+  cancel_job: "Öffne „Laufende und wartende Aufträge“ und beende dort den Auftrag. Du siehst zuerst eine Vorschau und bestätigst sie.",
+} as const;
+
+export const verifications = {
+  recovered: "Seit dem Vorschlag geht es wieder weiter.",
+  not_recovered: "Seit dem Vorschlag hat sich nichts bewegt.",
+  unverified: "Ob es wieder läuft, ist nicht belegt.",
+} as const;
+
+export type Recovery = {
+  action: keyof typeof recoveries;
+  target: "viewer" | "turn" | "job";
+  impact: "nothing_stops" | "turn_ends" | "job_ends";
+  reversible: boolean;
+  approval: "owner_opens_session" | "owner_stops_turn" | "work_control_review";
+};
+
 export const presences = {
   reachable: "Erreichbar", starting: "Wird gestartet", suspended: "Pausiert", offline: "Offline", unknown: "Unbekannt",
 } as const;
@@ -138,8 +159,14 @@ export type Inspection = {
   receipt: { seconds: number; state: "active" | "expired" | "stopped" | "exhausted" } | null;
   state: "busy" | "unavailable" | "conflict" | null;
   status: { age: string | null; subscriptions: number; captures: number } | null;
-  // The detail is missing on an older host.
-  session: { id: string; age: string | null; state: string; detail?: SessionDetail | null } | null;
+  session: {
+    id: string; age: string | null; state: string;
+    // Missing on an older host.
+    detail?: SessionDetail | null;
+    // Missing on an older server.
+    recovery?: Recovery | null;
+    verification?: keyof typeof verifications | null;
+  } | null;
   // Missing on an older server.
   bundle?: Bundle | null;
 };
@@ -230,6 +257,21 @@ function detailed(detail: SessionDetail): boolean {
     && seen(detail.request, milestone);
 }
 
+const effects = {
+  reconnect_viewer: ["viewer", "nothing_stops", "owner_opens_session"],
+  interrupt_turn: ["turn", "turn_ends", "owner_stops_turn"],
+  cancel_job: ["job", "job_ends", "work_control_review"],
+} as const;
+
+function helped({ detail, recovery, verification }: NonNullable<Inspection["session"]>): boolean {
+  if (recovery == null && verification == null) return true;
+  if (!detail || (verification != null && !known(verifications, verification))) return false;
+  if (recovery == null) return true;
+  if (!known(recoveries, recovery.action) || typeof recovery.reversible !== "boolean") return false;
+  const [target, impact, approval] = effects[recovery.action];
+  return recovery.target === target && recovery.impact === impact && recovery.approval === approval;
+}
+
 /** Only a reachable row accepts an operation. Any other one is a status. */
 export function reachable(target: Target): boolean {
   return target.presence == null || target.presence === "reachable";
@@ -315,6 +357,7 @@ export function readDiagnostics(value: unknown): Diagnostics {
       || !["active", "expired", "stopped", "exhausted"].includes(receipt.state)))
     || (inspection.bundle != null && !reviewed(inspection.bundle, row))
     || (inspection.session && row.kind !== "server")
-    || (inspection.session?.detail && !detailed(inspection.session.detail))) throw Error();
+    || (inspection.session?.detail && !detailed(inspection.session.detail))
+    || (inspection.session && !helped(inspection.session))) throw Error();
   return data;
 }

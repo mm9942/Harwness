@@ -525,6 +525,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                     } else {
                         Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
                             EndpointDisclosureBar(cloud.endpointAccess)
+                            EndpointLocalSession(cloud.endpointAccess, onDevice)
                             Box(Modifier.weight(1f).fillMaxSize()) {
                             val commands = window.operatorCommands
                             val terminal = window.remoteTerminal?.takeIf { it.isPresentedBy(terminalPresentation) }
@@ -783,7 +784,8 @@ internal open class MainActivity : HarwLocaleActivity() {
     @Composable
     private fun Workspace() {
         val cloudState by cloud.state.collectAsState()
-        if (viewLocal || assistantDev != null) SideEffect { cloud.endpointAccess.stopAll() }
+        if (assistantDev != null) SideEffect { cloud.endpointAccess.stopAll() }
+        else if (viewLocal) SideEffect { cloud.endpointAccess.enterLocalView() }
         val personalSelections by cloud.personalUiaSelections.collectAsState()
         var homeMenuExpanded by rememberSaveable { mutableStateOf(false) }
         val localState by onDevice.state.collectAsState()
@@ -1716,6 +1718,8 @@ internal open class MainActivity : HarwLocaleActivity() {
                     diagnosticsLocal = viewLocal,
                     protectDiagnostics = ::preparePrivateWindow,
                     endpointAuthorization = approvalAuthorization,
+                    endpointConnection = cloud,
+                    endpointDevice = onDevice,
                     workspacePick = window.workspacePick,
                     chooseWorkspaceFile = { document ->
                         when (document) {

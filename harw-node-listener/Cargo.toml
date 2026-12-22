@@ -56,6 +56,7 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 [dev-dependencies]
 harw-session-store = { path = "../harw-session-store" }
 harw-session-remote = { path = "../harw-session-remote" }
+harw-sealed-files = { path = "../harw-sealed-files" }
 # Test-only ML-DSA-65 signer for the stream-intake tests (same pin as harw-node-transport).
 aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 tempfile = { workspace = true }

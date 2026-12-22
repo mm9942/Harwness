@@ -186,4 +186,27 @@
     <string name="endpoint_file_failed">Die Datei wurde nicht vollständig gespeichert. Lösche eine leere oder unvollständige Datei am gewählten Ort.</string>
     <string name="endpoint_file_expired">Die Zeit zum Speichern ist abgelaufen, die Datei wurde aus dieser App entfernt. Bereite eine neue vor.</string>
     <string name="endpoint_access_file">Diagnosedatei</string>
+    <string name="endpoint_session_title">Auch den Zustand eines Chats freigeben</string>
+    <string name="endpoint_session_hint">Das Gerät sieht Zustand, letzten Fortschritt, Warteschlange und warum der Chat wartet. Nachrichten, Titel und Dateinamen sieht es nie. Lesbar ist der Chat nur, solange diese App offen und entsperrt ist.</string>
+    <string name="endpoint_session_none">Kein Chat</string>
+    <string name="endpoint_session_empty">Öffne zuerst einen Chat, der auf diesem Handy läuft.</string>
+    <string name="endpoint_session_required">Wähle einen Chat, um aus der lokalen Ansicht freizugeben.</string>
+    <string name="endpoint_session_shared">Freigegebener Chat: %1$s</string>
+    <string name="endpoint_session_readable">Der Chat ist jetzt lesbar.</string>
+    <string name="endpoint_session_paused">Der Chat ist gerade nicht lesbar. Öffne ihn in dieser App.</string>
+    <string name="endpoint_session_inspect">Freigegebenen Chat prüfen</string>
+    <string name="endpoint_state_queued">%1$s · %2$s wartend</string>
+    <string name="endpoint_fact_reason">Warum er wartet</string>
+    <string name="endpoint_reason_none">kein Grund bekannt</string>
+    <string name="endpoint_reason_approval">eine Freigabe ist offen</string>
+    <string name="endpoint_reason_question">eine Frage ist offen</string>
+    <string name="endpoint_reason_child">ein Hilfsagent arbeitet noch</string>
+    <string name="endpoint_reason_queue">wartet in der Warteschlange</string>
+    <string name="endpoint_reason_model_start">das Modell hat noch nicht geantwortet</string>
+    <string name="endpoint_reason_model_output">das Modell sendet nichts mehr</string>
+    <string name="endpoint_reason_no_progress">seit einiger Zeit kein neuer Schritt</string>
+    <string name="endpoint_reason_connection">die Verbindung wurde unterbrochen</string>
+    <string name="endpoint_reason_interrupted">der Lauf wurde unterbrochen</string>
+    <string name="endpoint_reason_failed">der Lauf ist fehlgeschlagen</string>
+    <string name="endpoint_reason_closed">der Chat ist geschlossen</string>
 </resources>

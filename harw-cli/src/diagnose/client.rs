@@ -19,9 +19,9 @@ use harw_tui::{
 };
 use harw_types::SessionId;
 use harwness_sdk::{
-    Comparison, EndpointVisit, Finding, RemoteCallErrorKind as Call,
+    Comparison, EndpointVisit, Finding, RecoveryAction, RemoteCallErrorKind as Call,
     RemoteConnectErrorKind as Connect, RolloverFailure, SdkError, SourceState, SourceView,
-    merge_sources,
+    merge_sources, propose_recovery,
 };
 use serde_json::json;
 use tokio::time::{Instant, sleep, sleep_until};
@@ -1521,6 +1521,27 @@ fn list(listing: &Listing, language: UiLanguage, printer: Printer) -> Result<(),
     printer.value(&text.join("\n"), serde_json::Value::Array(json))
 }
 
+/// How the owner can help. Nothing here carries it out.
+fn recovery_text(language: UiLanguage, action: RecoveryAction) -> &'static str {
+    match action {
+        RecoveryAction::ReconnectViewer => tr_for(
+            language,
+            "personal.recovery_reconnect",
+            "You can open the session once more. Nothing is ended.",
+        ),
+        RecoveryAction::InterruptTurn => tr_for(
+            language,
+            "personal.recovery_interrupt",
+            "You can open the session and stop the running turn. The turn does not continue afterwards.",
+        ),
+        RecoveryAction::CancelJob => tr_for(
+            language,
+            "personal.recovery_cancel",
+            "You can end the job in the list of running and waiting jobs. You see a preview first.",
+        ),
+    }
+}
+
 pub(super) fn text(reply: &Reply, language: UiLanguage) -> String {
     let age =
         |age: &Option<u64>| age.map_or_else(|| "unbekannt".into(), |ms| format!("vor {ms} ms"));
@@ -1579,7 +1600,21 @@ pub(super) fn text(reply: &Reply, language: UiLanguage) -> String {
         Reply::InspectionV2 {
             last_event_age_ms,
             inspect,
-        } => inspect_lines(language, inspect, *last_event_age_ms).join("\n"),
+        } => {
+            let mut lines = inspect_lines(language, inspect, *last_event_age_ms);
+            if let Some(proposal) = propose_recovery(inspect, *last_event_age_ms) {
+                lines.push(recovery_text(language, proposal.action).into());
+                lines.push(
+                    tr_for(
+                        language,
+                        "personal.recovery_confirm",
+                        "Nothing is done automatically. You decide and confirm it yourself.",
+                    )
+                    .into(),
+                );
+            }
+            lines.join("\n")
+        }
         Reply::Bundle { bundle, .. } => bundle.document().unwrap_or_else(|| UNSUPPORTED.into()),
         Reply::Capabilities {
             protocol,
@@ -1610,6 +1645,7 @@ fn value(reply: &Reply) -> Result<serde_json::Value, String> {
         } => Ok(json!({
             "result":"inspection", "session":inspect.session, "state":inspect.state.value(),
             "last_event_age_ms":last_event_age_ms, "inspect":inspect,
+            "recovery":propose_recovery(inspect, *last_event_age_ms),
         })),
         _ => serde_json::to_value(reply).map_err(|_| DISABLED.into()),
     }
@@ -2115,6 +2151,18 @@ mod tests {
         assert_eq!(full["state"], json!({"state":"idle"}));
         assert_eq!(full["last_event_age_ms"], json!(7));
         assert_eq!(full["inspect"]["workers"], json!({"certainty":"unknown"}));
+        assert_eq!(full.get("recovery"), Some(&json!(null)));
+        inspect.attached = Observed::Known {
+            value: false,
+            age_ms: 0,
+        };
+        inspect.state = Observed::Known {
+            value: HostedState::Running,
+            age_ms: 0,
+        };
+        let detached = shown(&inspect)?;
+        assert_eq!(detached["recovery"]["action"], json!("reconnect_viewer"));
+        assert_eq!(detached["recovery"]["reversible"], json!(true));
         inspect.state = Observed::Unknown;
         assert_eq!(shown(&inspect)?["state"], json!(null));
         Ok(())

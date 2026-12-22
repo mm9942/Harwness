@@ -795,6 +795,10 @@ pub struct RunProfile {
     pub account: String,
     pub folders: Vec<String>,
     pub mode: RunMode,
+    /// Fixed interpreter of a shell profile. With it the client rebuilds the
+    /// profile whose fingerprint is part of the receipt digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interpreter: Option<Vec<String>>,
 }
 
 impl RunProfile {
@@ -808,9 +812,15 @@ impl RunProfile {
                 .folders
                 .iter()
                 .all(|folder| plain(folder, MAX_PATH_BYTES))
-            && match &self.mode {
-                RunMode::Argv { argv } => operator_command::valid_argv(argv),
-                RunMode::Shell => true,
+            && match (&self.mode, &self.interpreter) {
+                (RunMode::Argv { argv }, None) => operator_command::valid_argv(argv),
+                (RunMode::Argv { .. }, Some(_)) => false,
+                (RunMode::Shell, None) => true,
+                (RunMode::Shell, Some(interpreter)) => {
+                    operator_command::valid_argv(interpreter)
+                        && interpreter.len() >= 2
+                        && interpreter.last().is_some_and(|last| last == "-c")
+                }
             }
     }
 }
@@ -1799,6 +1809,7 @@ mod tests {
                         account: "worker".into(),
                         folders: vec!["work".into()],
                         mode: RunMode::Shell,
+                        interpreter: Some(vec!["/usr/bin/bash".into(), "-c".into()]),
                     },
                     RunProfile {
                         id: "date".into(),
@@ -1807,6 +1818,7 @@ mod tests {
                         mode: RunMode::Argv {
                             argv: vec!["/usr/bin/date".into()],
                         },
+                        interpreter: None,
                     },
                 ],
             },

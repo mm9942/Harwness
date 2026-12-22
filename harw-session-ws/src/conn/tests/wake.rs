@@ -79,12 +79,16 @@ impl SessionPort for Registration {
                 self.resume.notified().await;
             }
             match query {
-                WakeRequest::Inspect => Ok(WakeReply {
+                WakeRequest::Inspect | WakeRequest::InspectStanding => Ok(WakeReply {
                     authority: "a".repeat(64),
                     revision: 0,
                     expires_unix: None,
                 }),
                 WakeRequest::Register {
+                    expected_revision: 0,
+                    ..
+                }
+                | WakeRequest::RegisterStanding {
                     expected_revision: 0,
                     ..
                 } => Ok(WakeReply {
@@ -93,7 +97,8 @@ impl SessionPort for Registration {
                     expires_unix: Some(jiff::Timestamp::now().as_second() + 60),
                 }),
                 // Simulate a provider returning untrusted detail in an error.
-                WakeRequest::Register { token, .. } => Err(PortError::Denied(token)),
+                WakeRequest::Register { token, .. }
+                | WakeRequest::RegisterStanding { token, .. } => Err(PortError::Denied(token)),
                 WakeRequest::Withdraw { .. } => Ok(WakeReply {
                     authority: "a".repeat(64),
                     revision: 2,

@@ -965,8 +965,13 @@ impl Live {
             if owner.epoch != self.epoch {
                 return Ok(false);
             }
-            let session = Session::existing(owner.dir, owner.scope)?.ok_or(HostError::Revoked)?;
+            let mut session =
+                Session::existing(owner.dir, owner.scope)?.ok_or(HostError::Revoked)?;
             let binding = owner.enrollment(&session)?;
+            super::links::look(
+                &super::links::Sight::owner(owner, &binding),
+                &mut session.state,
+            );
             let row = session
                 .state
                 .agenda

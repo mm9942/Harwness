@@ -10,7 +10,7 @@
 use crate::{
     boundary::{denied, raw_directory},
     browse::Publisher,
-    change::{Incoming, settle_upload, store_upload, upload_folder, write_error},
+    change::{ChangeHost, Incoming, settle_upload, store_upload, upload_folder, write_error},
     host_session::{
         HostSession, OwnerCheck, PLACE_WAIT, Result, Workers, is_enrolled, lock, unavailable,
     },
@@ -847,8 +847,12 @@ fn store(
         still_allowed(publisher, upload, owner, enrolled)
     };
     upload.done.store(0, Ordering::Relaxed);
+    let host = ChangeHost {
+        enrolled,
+        ..publisher.change_host()
+    };
     let stored = store_upload(
-        &publisher.change_host(),
+        &host,
         &upload.recipient,
         owner,
         &plan.incoming,

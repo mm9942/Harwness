@@ -186,4 +186,27 @@
     <string name="endpoint_file_failed">El archivo no se guardó por completo. Elimina el archivo vacío o incompleto del lugar elegido.</string>
     <string name="endpoint_file_expired">El plazo para guardar este archivo terminó y se eliminó de esta aplicación. Prepara uno nuevo.</string>
     <string name="endpoint_access_file">archivo de diagnóstico</string>
+    <string name="endpoint_session_title">Compartir también el estado de un chat</string>
+    <string name="endpoint_session_hint">El dispositivo ve el estado, el último avance, la cola y por qué espera el chat. Nunca ve mensajes, el título ni nombres de archivo. El chat solo se puede leer mientras esta aplicación esté abierta y desbloqueada.</string>
+    <string name="endpoint_session_none">Ningún chat</string>
+    <string name="endpoint_session_empty">Abre primero un chat que se ejecute en este teléfono.</string>
+    <string name="endpoint_session_required">Elige un chat para compartir desde la vista local.</string>
+    <string name="endpoint_session_shared">Chat compartido: %1$s</string>
+    <string name="endpoint_session_readable">El chat se puede leer ahora.</string>
+    <string name="endpoint_session_paused">El chat no se puede leer ahora. Ábrelo en esta aplicación.</string>
+    <string name="endpoint_session_inspect">Revisar el chat compartido</string>
+    <string name="endpoint_state_queued">%1$s · %2$s en espera</string>
+    <string name="endpoint_fact_reason">Por qué espera</string>
+    <string name="endpoint_reason_none">sin motivo conocido</string>
+    <string name="endpoint_reason_approval">hay una aprobación pendiente</string>
+    <string name="endpoint_reason_question">hay una pregunta pendiente</string>
+    <string name="endpoint_reason_child">un agente auxiliar sigue trabajando</string>
+    <string name="endpoint_reason_queue">espera en la cola</string>
+    <string name="endpoint_reason_model_start">el modelo aún no ha empezado a responder</string>
+    <string name="endpoint_reason_model_output">el modelo dejó de enviar</string>
+    <string name="endpoint_reason_no_progress">sin pasos nuevos desde hace un rato</string>
+    <string name="endpoint_reason_connection">se interrumpió la conexión</string>
+    <string name="endpoint_reason_interrupted">el turno se interrumpió</string>
+    <string name="endpoint_reason_failed">el turno falló</string>
+    <string name="endpoint_reason_closed">el chat está cerrado</string>
 </resources>

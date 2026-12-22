@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_wake_permanent_on">On until you turn it off. Delivery is not guaranteed.</string>
+    <string name="dod_wake_permanent_consent">Node %1$s\n\nReminders stay on until you turn them off here, or until the node withdraws the permission or this phone loses its owner role. Harw renews the registration by itself and does not ask again. It shares this phone’s Firebase token with the node and its dedicated DoD relay. Google receives delivery metadata and a random hint outside Tor. Findings and questions stay on the node.\n\nReminders can be delayed or lost. A tap opens the inbox only after unlock and an authorized connection check. While you are manually disconnected, this phone shows no reminders. Selecting another node ends them.</string>
+    <string name="dod_wake_permanent_once">This consent is from an older version and ends after 24 hours. Confirm once more, then reminders stay on until you turn them off.</string>
+    <string name="dod_wake_permanent_keep">Keep on permanently</string>
+    <string name="dod_wake_permanent_pending">Off on this phone. The node has not confirmed the removal yet. Harw repeats it at the next connection.</string>
+    <string name="dod_wake_permanent_refused">Paused. The node does not allow reminders right now. Harw checks again by itself.</string>
+    <string name="dod_wake_permanent_ended">The node ended the reminders. Turn them on again if you still want them.</string>
+</resources>

@@ -8,7 +8,9 @@ use super::*;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-pub(in crate::personal_uia_lifecycle) fn paused_record(name: &str) -> TestResult<PersonalUiaRecord> {
+pub(in crate::personal_uia_lifecycle) fn paused_record(
+    name: &str,
+) -> TestResult<PersonalUiaRecord> {
     let node = NodeId::try_from_str("coordinator")?;
     Ok(PersonalUiaRecord {
         created_at: None,

@@ -17,7 +17,10 @@ use harw_protocol::endpoint::{
 };
 use harw_types::{ContentDigest, SessionId};
 use harw_web::assistant::EndpointCommand as Action;
-use harwness_sdk::{Comparison, EndpointVisit, SourceState, SourceView, merge_sources};
+use harwness_sdk::{
+    Comparison, EndpointVisit, RecoveryProposal, RecoveryVerification, SourceState, SourceView,
+    merge_sources, propose_recovery, verify_recovery,
+};
 use tokio::sync::watch;
 
 use super::{
@@ -191,8 +194,34 @@ struct Inspection {
     state: Option<&'static str>,
     status: Option<Value>,
     session: Option<Value>,
+    /// The shown way to help, its session and when that was read.
+    proposed: Option<(SessionId, u64, RecoveryProposal)>,
     receipt: Option<Value>,
     bundle: Option<Reviewed>,
+}
+
+impl Inspection {
+    /// Check the last proposal against this later read, then replace it. A
+    /// proposal stays until the same session moves again, because the browser
+    /// does not know when the owner acts.
+    fn recover(
+        &mut self,
+        inspect: &SessionInspect,
+        last_event_age_ms: Option<u64>,
+    ) -> (Option<RecoveryProposal>, Option<RecoveryVerification>) {
+        self.proposed
+            .take_if(|(session, ..)| *session != inspect.session);
+        let verification = self.proposed.as_ref().map(|(_, before, proposal)| {
+            verify_recovery(proposal.action, *before, inspect, last_event_age_ms)
+        });
+        let recovery = propose_recovery(inspect, last_event_age_ms);
+        if let Some(proposal) = recovery {
+            self.proposed = Some((inspect.session.clone(), inspect.observed_at, proposal));
+        } else if verification == Some(RecoveryVerification::Recovered) {
+            self.proposed = None;
+        }
+        (recovery, verification)
+    }
 }
 
 /// The same grant, also after its endpoint became unreachable.
@@ -985,6 +1014,7 @@ impl Inspection {
                 state,
                 last_event_age_ms,
             } => {
+                self.proposed = None;
                 self.session = Some(json!({
                     "id":session.as_str(),"state":format!("{state:?}"),
                     "age":last_event_age_ms.map(|v| v.to_string()), "detail":null,
@@ -994,11 +1024,13 @@ impl Inspection {
                 last_event_age_ms,
                 inspect,
             } => {
+                let (recovery, verification) = self.recover(&inspect, last_event_age_ms);
                 let state = inspect.state.value();
                 self.session = Some(json!({
                     "id":inspect.session.as_str(),
                     "state":state.map_or_else(|| "unknown".into(), |state| format!("{state:?}")),
                     "age":last_event_age_ms.map(|v| v.to_string()), "detail":detailed(&inspect),
+                    "recovery":recovery, "verification":verification,
                 }))
             }
             // Rights arrive with the directory and are never requested here.
@@ -1019,6 +1051,7 @@ impl Inspection {
                 }
                 if matches!(op, Op::Inspect { .. } | Op::InspectV2 { .. }) {
                     self.session = None;
+                    self.proposed = None;
                 }
                 self.state = Some("unavailable");
             }
@@ -1040,11 +1073,60 @@ impl Inspection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harw_protocol::endpoint::{
-        BUNDLE_FORMAT, BundleManifest, CorrelatedPage, DiagnosticDomain, DiagnosticEventV2,
-        DiagnosticRights, EndpointRef, LastProgress, PendingApproval, WorkCounts,
+    use harw_protocol::{
+        HostedState,
+        endpoint::{
+            BUNDLE_FORMAT, BundleManifest, CorrelatedPage, DiagnosticDomain, DiagnosticEventV2,
+            DiagnosticRights, EndpointRef, LastProgress, PendingApproval, SessionOwner, WorkCounts,
+        },
     };
     use harw_types::NodeId;
+
+    #[test]
+    fn a_proposal_is_checked_only_against_a_later_read_of_its_session() -> Result<()> {
+        const STILL: Option<u64> = Some(120_000);
+        let read = |session: &str, observed_at, state| -> Result<SessionInspect> {
+            Ok(SessionInspect {
+                session: SessionId::try_from_str(session).map_err(|_| Failure::Invalid)?,
+                owner: SessionOwner::Server,
+                observed_at,
+                attached: Observed::Unknown,
+                state: Observed::Known {
+                    value: state,
+                    age_ms: 0,
+                },
+                stage: Observed::Unknown,
+                approval: Observed::Unknown,
+                workers: Observed::Unknown,
+                jobs: Observed::Unknown,
+                provider_class: Observed::Unknown,
+                provider_stage: Observed::Unknown,
+            })
+        };
+        let mut view = Inspection::default();
+        let running = HostedState::Running;
+
+        let (recovery, verification) =
+            view.recover(&read("one", 1_000_000, running.clone())?, STILL);
+        assert!(recovery.is_some() && verification.is_none());
+        let (recovery, verification) =
+            view.recover(&read("one", 1_030_000, running.clone())?, STILL);
+        assert!(recovery.is_some());
+        assert_eq!(verification, Some(RecoveryVerification::NotRecovered));
+        let (recovery, verification) = view.recover(&read("one", 1_060_000, running.clone())?, None);
+        assert!(recovery.is_none() && view.proposed.is_some());
+        assert_eq!(verification, Some(RecoveryVerification::Unverified));
+        let (recovery, verification) =
+            view.recover(&read("one", 1_090_000, HostedState::Idle)?, STILL);
+        assert!(recovery.is_none() && view.proposed.is_none());
+        assert_eq!(verification, Some(RecoveryVerification::Recovered));
+
+        view.recover(&read("one", 1_100_000, running)?, STILL);
+        let (recovery, verification) =
+            view.recover(&read("two", 1_110_000, HostedState::Idle)?, STILL);
+        assert!(recovery.is_none() && verification.is_none() && view.proposed.is_none());
+        Ok(())
+    }
 
     #[test]
     fn an_unknown_value_has_neither_a_value_nor_an_age() {

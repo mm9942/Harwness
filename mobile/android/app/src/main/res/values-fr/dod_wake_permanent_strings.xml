@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_wake_permanent_on">Activé jusqu’à ce que vous le désactiviez. Réception non garantie.</string>
+    <string name="dod_wake_permanent_consent">Nœud %1$s\n\nLes rappels restent activés jusqu’à ce que vous les désactiviez ici, que le nœud retire l’autorisation ou que ce téléphone perde son rôle de propriétaire. Harw renouvelle l’inscription de lui-même et ne redemande rien. Il partage le jeton Firebase de ce téléphone avec le nœud et son relais DoD dédié. Google reçoit les métadonnées de livraison et un identifiant aléatoire hors de Tor. Les constats et questions restent sur le nœud.\n\nLes rappels peuvent être retardés ou perdus. La boîte de réception ne s’ouvre qu’après déverrouillage et vérification de la connexion autorisée. Tant que vous êtes déconnecté manuellement, ce téléphone n’affiche aucun rappel. La sélection d’un autre nœud y met fin.</string>
+    <string name="dod_wake_permanent_once">Ce consentement provient d’une ancienne version et prend fin après 24 heures. Confirmez une dernière fois, puis les rappels restent activés jusqu’à ce que vous les désactiviez.</string>
+    <string name="dod_wake_permanent_keep">Garder activé en permanence</string>
+    <string name="dod_wake_permanent_pending">Désactivé sur ce téléphone. Le nœud n’a pas encore confirmé le retrait. Harw le répétera à la prochaine connexion.</string>
+    <string name="dod_wake_permanent_refused">En pause. Le nœud n’autorise pas les rappels pour le moment. Harw vérifie de nouveau de lui-même.</string>
+    <string name="dod_wake_permanent_ended">Le nœud a mis fin aux rappels. Réactivez-les si vous les souhaitez toujours.</string>
+</resources>

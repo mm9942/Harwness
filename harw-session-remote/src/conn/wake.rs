@@ -45,8 +45,13 @@ impl GuardedWakeRequest {
 impl Drop for GuardedWakeRequest {
     fn drop(&mut self) {
         match &mut self.0 {
-            WakeRequest::Inspect => {}
+            WakeRequest::Inspect | WakeRequest::InspectStanding => {}
             WakeRequest::Register {
+                token,
+                expected_authority,
+                ..
+            }
+            | WakeRequest::RegisterStanding {
                 token,
                 expected_authority,
                 ..
@@ -109,12 +114,11 @@ impl WakeCall<'_> {
         reply: &WakeReply,
     ) -> Result<(), PortError> {
         reply.validate_for(query)?;
-        if matches!(query, WakeRequest::Inspect) {
+        if query.is_inspection() {
             *self.slot = Some(reply.clone());
         } else {
             let inspected = self.inspected.as_ref().ok_or(PortError::Revoked)?;
-            reply
-                .validate_change_after(inspected, matches!(query, WakeRequest::Register { .. }))?;
+            reply.validate_change_after(inspected, query.registers())?;
         }
         Ok(())
     }
@@ -148,7 +152,7 @@ impl super::RemoteConnection {
             .map_err(|_| PortError::Busy("DoD wake request pending".into()))?;
         let inspected = slot.take();
         query.validate()?;
-        if !matches!(query, WakeRequest::Inspect)
+        if !query.is_inspection()
             && !inspected
                 .as_ref()
                 .is_some_and(|seen| query.matches_inspection(seen))

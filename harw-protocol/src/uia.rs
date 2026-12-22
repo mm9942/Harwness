@@ -243,9 +243,10 @@ pub use learning_control::{
 mod notebook2;
 pub use notebook2::{
     ASSISTANT_DOMAIN_REVIEW_SECS, ASSISTANT_NOTE_CHECKLIST, ASSISTANT_NOTE_LINKS,
-    ASSISTANT_NOTE_SCHEDULES, ASSISTANT_NOTE_TAGS, ASSISTANT_NOTEBOOK2_PAGE,
-    AssistantChecklistItem, AssistantLinkedSchedule, AssistantNoteContent, AssistantNoteLink,
-    AssistantNoteLinkKind, AssistantNoteLinkState, AssistantNotebook2Action,
+    ASSISTANT_NOTE_RELATIONS, ASSISTANT_NOTE_SCHEDULES, ASSISTANT_NOTE_TAGS,
+    ASSISTANT_NOTEBOOK2_PAGE, AssistantChecklistItem, AssistantLinkedSchedule,
+    AssistantNoteContent, AssistantNoteLink, AssistantNoteLinkKind, AssistantNoteLinkState,
+    AssistantNoteRelation, AssistantNoteRelationKind, AssistantNotebook2Action,
     AssistantNotebook2Change, AssistantNotebook2Edit, AssistantNotebook2Reply,
     AssistantNotebook2Request, AssistantNotebook2Result, AssistantNotebook2Row,
     AssistantScheduleChoice,
