@@ -99,7 +99,13 @@ pub(super) fn install(mount: &Mount<'_>) -> Result<(), HostError> {
             open_dir_at(mounted.instance_state.as_fd(), Path::new("grants"))?,
             mounted.instance.clone(),
             mount.membership.clone(),
-        )?;
+        )?
+        .with_floor(crate::personal_uia_provision::open_private(
+            &mount
+                .remote_dir
+                .join(crate::personal_uia_provision::STORE)
+                .join("catalog"),
+        )?)?;
         let entry = Mounted {
             instance: mounted.clone(),
             source,
@@ -262,7 +268,14 @@ impl Recovery {
             instance.coordinator.node.clone(),
             instance.coordinator.key_fingerprint,
             self.membership.clone(),
-        )?;
+        )?
+        .with_floor(crate::personal_uia_provision::open_private(
+            &self
+                .source
+                .remote
+                .join(crate::personal_uia_provision::STORE)
+                .join("catalog"),
+        )?)?;
         let mut complete = true;
         for (device, grant, _) in grant_inventory(&open_grants()?, &store)? {
             if grant.revoked || Timestamp::now() >= grant.expires_at {

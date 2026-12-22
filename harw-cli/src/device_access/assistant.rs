@@ -124,7 +124,8 @@ impl Local {
             record.coordinator_node.clone(),
             record.coordinator_key,
             self.registry.clone(),
-        )?;
+        )?
+        .with_floor(open_child(state, "catalog")?)?;
         let grants = grant_inventory(&grants, &store)?;
         let name = agents
             .and_then(|agents| agents.agent_irs.get(&record.definition.id))

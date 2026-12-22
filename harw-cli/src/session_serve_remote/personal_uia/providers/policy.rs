@@ -20,7 +20,13 @@ pub(super) fn install(mount: &Mount<'_>) -> Result<(), HostError> {
             open_dir_at(directory.as_fd(), Path::new("grants"))?,
             instance.clone(),
             mount.membership.clone(),
-        )?;
+        )?
+        .with_floor(crate::personal_uia_provision::open_private(
+            &mount
+                .remote_dir
+                .join(crate::personal_uia_provision::STORE)
+                .join("catalog"),
+        )?)?;
         served.push(Served {
             source: Source {
                 home: mount.home.to_owned(),

@@ -27,4 +27,9 @@
     <string name="workspace_reader_wait">Procesando…</string>
     <string name="workspace_reader_untrusted">Datos no fiables. Esta vista privada se cierra al salir.</string>
     <string name="workspace_reader_truncated">Solo se muestran los primeros 64 KiB.</string>
+    <string name="workspace_reader_agent_use">Usar con el asistente del dispositivo</string>
+    <string name="workspace_reader_agent_hint">El asistente del dispositivo podrá leer esta carpeta en todos los chats del dispositivo a partir del próximo mensaje. Lo que lea se envía al modelo de ese chat. El acceso termina con la conexión Onion.</string>
+    <string name="workspace_reader_agent_active">El asistente del dispositivo puede leer esta carpeta:\nPuerta de enlace %1$s\nHuella %2$s\nSesión %3$s</string>
+    <string name="workspace_reader_agent_ended">La conexión con esta carpeta ha terminado. El asistente del dispositivo ya no puede leerla.</string>
+    <string name="workspace_reader_agent_stop">Dejar de usar esta carpeta</string>
 </resources>

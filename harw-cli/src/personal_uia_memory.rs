@@ -56,6 +56,9 @@ pub(crate) use spaces::{
     SharedAuthor, SharedChange, SharedLessons, SharedRecord, SharedWithdrawal,
     shared_lesson_receipt, shared_lessons, shared_withdraw, shared_write,
 };
+pub(crate) use spaces::{
+    WholeMemory, check_whole_memory, export_whole_memory, restore_whole_memory, whole_memory,
+};
 #[cfg(test)]
 pub(crate) use storage::open_fact_store;
 #[cfg(test)]

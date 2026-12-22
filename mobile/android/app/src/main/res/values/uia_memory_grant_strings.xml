@@ -2,7 +2,7 @@
 <resources>
     <string name="uia_memory_grant_title">Rights on memories</string>
     <string name="uia_memory_grant_intro">Rights for this device last until you withdraw them. The assistant can never give itself a right.</string>
-    <string name="uia_memory_grant_only_host">This device can only view and withdraw rights. Grant new rights on the host.</string>
+    <string name="uia_memory_grant_only_host">New rights are granted on the host.</string>
     <string name="uia_memory_grant_none">No rights yet</string>
     <string name="uia_memory_grant_ended">Ended, because the entry or a right below it changed</string>
     <string name="uia_memory_grant_allow">Allow %1$s</string>

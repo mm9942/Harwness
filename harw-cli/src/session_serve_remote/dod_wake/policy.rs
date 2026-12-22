@@ -651,7 +651,7 @@ mod own_change_tests {
             let remote = remote_state_dir(&home)?;
             private_dir(&remote)?;
             let mut config = RemoteServeConfig::new(remote.parent().ok_or("state")?, &home, &root);
-            let pins = pin("endpoint", &PHONE) + &pin("tablet-node", &TABLET);
+            let pins = format!("{}{}", pin("endpoint", &PHONE), pin("tablet-node", &TABLET));
             fixture_key(&remote.join(PEERS_FILE), pins.as_bytes())?;
             config.peer_pins_digest = Some(*blake3::hash(pins.as_bytes()).as_bytes());
             let peers = crate::session_listener::parse_peers(&pins).0;

@@ -12,6 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use harw_tui::hosted::HostedConnector as _;
 use harwness_sdk::{
     AssistantLearnedField as Field, AssistantLearnedPreference as Preference,
     AssistantLearningActivityRow as ActivityRow, AssistantLearningControlAction as Call,

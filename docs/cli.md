@@ -208,7 +208,8 @@ notices; it does not translate completed historical content.
 
 - [Set up a device](guides/personal-device-access.md), [chat from a named
   host](setup/personal-uia-chat.md) or [diagnose a connection](setup/personal-uia-diagnosis.md).
-- [Pause, resume, retire or transfer](setup/personal-uia-lifecycle.md) a
+- [Pause, resume, back up, restore, retire or
+  transfer](setup/personal-uia-lifecycle.md) a
   specific personal assistant with `harw uia lifecycle`.
 - [Limit the daily background work](#share-one-daily-budget) of all your
   personal assistants with `harw uia budget`.

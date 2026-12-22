@@ -2,11 +2,12 @@
 
 use clap::{Args, Subcommand, ValueEnum};
 use harw_protocol::uia::{
-    AssistantInstanceId, AssistantMemoryNarrowing, AssistantMemoryPreset,
+    AssistantInstanceId, AssistantMemoryGrantAction as Rights, AssistantMemoryGrantOffer,
+    AssistantMemoryGrantRight, AssistantMemoryNarrowing, AssistantMemoryPreset,
     AssistantMemoryProfileAction, AssistantSharedMemoryAction as Shared,
     AssistantSharedMemoryPurpose, AssistantSharedMemoryRight,
 };
-use harw_types::ContentDigest;
+use harw_types::{ContentDigest, DeviceId};
 use harwness_sdk::{ASSISTANT_MEMORY_BYTES, ASSISTANT_PLANNING_TEXT_BYTES};
 
 use super::super::notebook::arguments::read;
@@ -96,6 +97,8 @@ enum MemoryAction {
     Shared(SharedMemory),
     /// Prüfen und festlegen, was sich dieses Gespräch auf diesem Gerät merken darf.
     Profile(MemoryProfile),
+    /// Rechte dieses Geräts auf Speicher prüfen, erteilen und entziehen.
+    Rights(MemoryRights),
 }
 
 #[derive(Debug, Args)]
@@ -142,6 +145,132 @@ struct SharedMemory {
     confirm: Option<String>,
     #[command(subcommand)]
     action: SharedAction,
+}
+
+#[derive(Debug, Args)]
+struct MemoryRights {
+    /// Freigabewert aus der aktuellen Übersicht. Nur die erste Seite von „list“ kommt ohne ihn aus.
+    #[arg(long, global = true)]
+    review: Option<String>,
+    /// Bestätigt genau die zuvor geprüfte Änderung.
+    #[arg(long, global = true)]
+    confirm: Option<String>,
+    #[command(subcommand)]
+    action: RightsAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum RightsAction {
+    /// Rechte und mögliche Rechte ohne Inhalte.
+    List {
+        #[arg(long, default_value_t = 0)]
+        offset: u16,
+    },
+    /// Ein Recht prüfen, ohne es zu erteilen.
+    Propose(RightTerms),
+    /// Genau das geprüfte Recht erteilen.
+    Approve {
+        #[command(flatten)]
+        terms: RightTerms,
+        /// Der Text geht an das gezeigte Modell. Nötig für inference und outreach.
+        #[arg(long)]
+        acknowledge: bool,
+        /// Prüfwert aus „propose“ mit denselben Angaben.
+        #[arg(long)]
+        proof: ContentDigest,
+    },
+    /// Ein Recht dieses Geräts entziehen.
+    Withdraw {
+        #[arg(long)]
+        space: String,
+        #[arg(long)]
+        fact: Option<String>,
+        #[arg(long, value_enum)]
+        right: DeviceRight,
+        /// Aktuelle Revision dieses Rechts.
+        #[arg(long)]
+        revision: u64,
+    },
+}
+
+// Flattened into two commands, so it has no help text of its own.
+#[derive(Debug, Args)]
+struct RightTerms {
+    #[arg(long)]
+    space: String,
+    /// Entfällt nur beim Schreibrecht auf den ganzen Speicher.
+    #[arg(long)]
+    fact: Option<String>,
+    #[arg(long, value_enum)]
+    right: DeviceRight,
+    /// Anderes Owner-Gerät. Ergibt nur einen Vorschlag für den Host.
+    #[arg(long, value_parser = |value: &str| DeviceId::try_from_str(value))]
+    device: Option<DeviceId>,
+    /// Absoluter RFC-3339-Ablauf, nur mit --device. Ohne Angabe gilt das Recht bis zum Widerruf.
+    #[arg(long, requires = "device")]
+    expires_at: Option<Timestamp>,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum DeviceRight {
+    Read,
+    Inference,
+    Outreach,
+    Write,
+}
+
+impl From<DeviceRight> for AssistantMemoryGrantRight {
+    fn from(right: DeviceRight) -> Self {
+        match right {
+            DeviceRight::Read => Self::Read,
+            DeviceRight::Inference => Self::Inference,
+            DeviceRight::Outreach => Self::Outreach,
+            DeviceRight::Write => Self::Write,
+        }
+    }
+}
+
+impl From<RightTerms> for AssistantMemoryGrantOffer {
+    fn from(terms: RightTerms) -> Self {
+        Self {
+            space: terms.space,
+            fact: terms.fact,
+            right: terms.right.into(),
+            device: terms.device,
+            expires_at: terms.expires_at,
+        }
+    }
+}
+
+impl From<RightsAction> for Rights {
+    fn from(action: RightsAction) -> Self {
+        match action {
+            RightsAction::List { offset } => Self::List { offset },
+            RightsAction::Propose(terms) => Self::Propose {
+                offer: terms.into(),
+            },
+            RightsAction::Approve {
+                terms,
+                acknowledge,
+                proof,
+            } => Self::Approve {
+                offer: terms.into(),
+                acknowledged: acknowledge,
+                proof,
+            },
+            RightsAction::Withdraw {
+                space,
+                fact,
+                right,
+                revision,
+            } => Self::Withdraw {
+                space,
+                fact,
+                right: right.into(),
+                expected: revision,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -370,6 +499,19 @@ impl Memory {
             }) => {
                 let action = action.command()?;
                 return Ok((Fact::Shared { action }, review, confirm));
+            }
+            MemoryAction::Rights(MemoryRights {
+                review,
+                confirm,
+                action,
+            }) => {
+                return Ok((
+                    Fact::Rights {
+                        action: action.into(),
+                    },
+                    review,
+                    confirm,
+                ));
             }
             MemoryAction::Profile(MemoryProfile { action }) => {
                 return Ok(match action {

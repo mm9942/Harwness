@@ -10,6 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use harw_tui::hosted::HostedConnector as _;
 use harwness_sdk::{
     AssistantChatBudget as Budget, AssistantChatBudgetRow as BudgetRow,
     AssistantChatDisclosure as Disclosure, AssistantChatRoute as Route,
@@ -409,7 +410,10 @@ fn summary(instance: &str, confirm: &Confirm) -> String {
             format!("Arbeitskontext: {}", if *enabled { "an" } else { "aus" })
         }
         Change::WorkerRoute { route } => {
-            format!("Modell für neu freigegebene Aufträge: {}", route_name(route))
+            format!(
+                "Modell für neu freigegebene Aufträge: {}",
+                route_name(route)
+            )
         }
         Change::ReflectionRoute { route } => {
             format!("Modell für Reflexion: {}", route_name(route))
@@ -443,9 +447,9 @@ fn purpose_name(purpose: Option<AssistantTurnPurpose>) -> &'static str {
         Some(P::Draft) => "Entwurf schreiben",
         Some(P::Plan) => "Plan erstellen",
         // The host does not accept these as a default.
-        Some(
-            P::Research | P::Recall | P::Execute | P::FollowUp | P::Reflect | P::Report,
-        ) => "anderer Zweck",
+        Some(P::Research | P::Recall | P::Execute | P::FollowUp | P::Reflect | P::Report) => {
+            "anderer Zweck"
+        }
     }
 }
 
@@ -581,7 +585,10 @@ mod tests {
             return Err("call".into());
         };
         assert!(one == two);
-        assert_eq!(serde_json::to_value(&one)?["request_id"], json!("request-1"));
+        assert_eq!(
+            serde_json::to_value(&one)?["request_id"],
+            json!("request-1")
+        );
         let until: Timestamp = UNTIL.parse()?;
         let before = until.checked_sub(jiff::SignedDuration::from_secs(30))?;
         assert_eq!(remaining(until, before), Some(Duration::from_secs(30)));

@@ -301,6 +301,9 @@ mod tools {
     const MAX_STARTED: usize = 100;
     const MAX_FOLDER_DEPTH: usize = 64;
     const MAX_FOLDER_ENTRIES: usize = 10_000;
+    /// When the store of commands is full, the newest ones and those of the last 30 days stay.
+    const KEPT_COMMANDS: usize = 500;
+    const COMMAND_KEEP: Duration = Duration::from_secs(30 * 24 * 60 * 60);
     const STORE_TRIES: u32 = 10;
     const STORE_PAUSE: Duration = Duration::from_millis(200);
     /// An attachment that was copied out but never became a transfer.
@@ -331,6 +334,9 @@ mod tools {
         "This phone holds too many transfers. Nothing was started. The owner must remove some.";
     const COMMANDS_LOST: &str = "The records of commands on this phone cannot be used now. No \
         command was started by this call.";
+    const TOO_MANY_COMMANDS: &str = "This phone holds the records of too many commands. No \
+        command was started by this call. Records older than 30 days make room by themselves; \
+        those of a host leave when the owner removes that host from this phone.";
     const RECORD_UNREADABLE: &str = "The record of this command cannot be read now. It may have \
         run. Never start it again; ask for its state later.";
     const TRANSFERS_UNKNOWN: &str = "The state of the transfers is not known now. Do not start \
@@ -392,12 +398,12 @@ mod tools {
         match error {
             StoreError::Wrap(WrapError::Locked) => LocalError::Locked.into(),
             StoreError::NoSpace => LocalError::NoSpace.into(),
+            StoreError::TooMany => notice(TOO_MANY_COMMANDS),
             StoreError::Io(_)
             | StoreError::Damaged
             | StoreError::Newer
             | StoreError::ReadOnly
             | StoreError::Exists
-            | StoreError::TooMany
             | StoreError::Wrap(WrapError::Lost | WrapError::Failed) => notice(COMMANDS_LOST),
         }
     }
@@ -823,7 +829,8 @@ mod tools {
                 return;
             }
             if let Ok(Some(transfers)) = self.ask(|sources| sources.transfers()).await {
-                let _ = blocking(move || tidy_staging(&staging, &transfers, SystemTime::now())).await;
+                let now = SystemTime::now();
+                let _ = blocking(move || tidy_staging(&staging, &transfers, now)).await;
             }
         }
 
@@ -1369,6 +1376,41 @@ mod tools {
         .map_err(|_| HostError::Invalid)
     }
 
+    /// The IDs of old commands that make room for a new one. What cannot be read is never among
+    /// them, because its age and its host are not known.
+    fn outdated(commands: Vec<StoredCommand>, now_ms: u64) -> Vec<String> {
+        let mut readable: Vec<CommandRecord> = commands
+            .into_iter()
+            .filter_map(|command| match command {
+                StoredCommand::Readable(record) => Some(record),
+                StoredCommand::Unreadable { .. } => None,
+            })
+            .collect();
+        readable.sort_by_key(|record| std::cmp::Reverse(record.started_ms));
+        readable
+            .into_iter()
+            .skip(KEPT_COMMANDS)
+            .filter(|record| {
+                let age = Duration::from_millis(now_ms.saturating_sub(record.started_ms));
+                age > COMMAND_KEEP
+            })
+            .map(|record| record.receipt.request_id)
+            .collect()
+    }
+
+    /// A full store first loses its old records. Nothing was sent yet, so storing again is safe.
+    fn record_command(store: &TransferStore, record: &CommandRecord) -> Result<(), StoreError> {
+        match store.put_command(record) {
+            Err(StoreError::TooMany) => {
+                for id in outdated(store.commands()?, record.started_ms) {
+                    store.remove_command(&id)?;
+                }
+                store.put_command(record)
+            }
+            stored => stored,
+        }
+    }
+
     /// Stores the record and only then sends the start, once. Its ID is returned whenever the
     /// command may have run.
     async fn launch(
@@ -1378,7 +1420,7 @@ mod tools {
     ) -> Result<String, HostFail> {
         let id = record.receipt.request_id.clone();
         let writer = store.clone();
-        blocking(move || writer.put_command(&record))
+        blocking(move || record_command(&writer, &record))
             .await
             .unwrap_or(Err(StoreError::Io(io::ErrorKind::Other)))
             .map_err(store_fail)?;
@@ -1533,9 +1575,10 @@ mod tools {
             let (digest, command) = prepared(host, profile, &folder, command)?;
             // An unreachable host is found out before there is anything to record.
             source
-                .host_call(HostError::Offline, |client| async move {
-                    client.open().await
-                })
+                .host_call(
+                    HostError::Offline,
+                    |client| async move { client.open().await },
+                )
                 .await?;
             let store = visit.command_store(&source).await?;
             let receipt = Receipt {
@@ -1621,7 +1664,7 @@ mod tools {
             let unchanged = visit
                 .profile(&proposal.host_id, &proposal.profile)
                 .is_some_and(|profile| {
-                    profile.mode == RunMode::Shell
+                    matches!(profile.mode, RunMode::Shell)
                         && profile.account == proposal.account
                         && profile.folders.contains(&proposal.folder)
                 });
@@ -1737,11 +1780,7 @@ mod tools {
             Box::pin(self.entries())
         }
 
-        fn find<'a>(
-            &'a self,
-            host: &'a str,
-            query: &'a HostQuery,
-        ) -> HostFuture<'a, SearchResult> {
+        fn find<'a>(&'a self, host: &'a str, query: &'a HostQuery) -> HostFuture<'a, SearchResult> {
             let query = query.clone();
             Box::pin(self.read(host, move |client| async move {
                 client
@@ -1757,7 +1796,10 @@ mod tools {
 
         fn stat<'a>(&'a self, host: &'a str, origin: &'a FileOrigin) -> HostFuture<'a, FileRow> {
             let origin = origin.clone();
-            Box::pin(self.read(host, move |client| async move { client.stat(&origin).await }))
+            Box::pin(self.read(
+                host,
+                move |client| async move { client.stat(&origin).await },
+            ))
         }
 
         fn read_text<'a>(
@@ -1772,11 +1814,7 @@ mod tools {
             }))
         }
 
-        fn change<'a>(
-            &'a self,
-            host: &'a str,
-            change: &'a Change,
-        ) -> HostFuture<'a, ChangeResult> {
+        fn change<'a>(&'a self, host: &'a str, change: &'a Change) -> HostFuture<'a, ChangeResult> {
             Box::pin(self.changed(host, change.clone()))
         }
 
@@ -1934,6 +1972,913 @@ mod tools {
                 command: question.command,
                 permanent: question.permanent,
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        use harw_local_host::ext::{ToolProvider, ToolSpec};
+        use harw_protocol::operator_command::OWNER_HOST_CWD;
+        use harw_sealed_files::store::KeyWrap;
+        use harw_tool_hosts::{HOST_READ_TOOLS, HOSTS_EDIT_TOOL, HOSTS_READ_TOOL};
+        use harw_types::ContentDigest;
+        use zeroize::Zeroizing;
+
+        use super::*;
+        use crate::{MobileCore, ServerProfile};
+
+        type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+        const ONION: &str = "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion:443";
+        const HOST: &str = "node-one";
+
+        /// Hosts of a platform without any network.
+        #[derive(Default)]
+        struct Platform {
+            hosts: Vec<MobileAssistantHost>,
+            core: Option<Arc<MobileCore>>,
+            /// The list is given only after this was dropped or used.
+            hold: Mutex<Option<mpsc::Receiver<()>>>,
+            asked: AtomicUsize,
+            sources: AtomicUsize,
+            transfers: Option<Vec<MobileTransfer>>,
+            line: Option<MobileHostLineAnswer>,
+            /// Is switched off while the line is shown.
+            lowered: Option<AppHome>,
+            stored: AtomicUsize,
+        }
+
+        fn profile(second: bool) -> Result<ServerProfile, crate::MobileError> {
+            let seed = [1 + u8::from(second); 32];
+            let (owner, _) = crate::identity::restore_identity(&seed, "Host".into())?;
+            Ok(ServerProfile {
+                version: 1,
+                label: "Host".into(),
+                endpoint: String::new(),
+                server_node_id: owner.node_id,
+                server_public_key_hex: owner.public_key_hex,
+                onion: Some(ONION.into()),
+                admin_url: None,
+                owner_status_hub: None,
+            })
+        }
+
+        impl HostSources for Platform {
+            fn hosts(&self) -> Result<Vec<MobileAssistantHost>, HostSourceError> {
+                self.asked.fetch_add(1, Ordering::SeqCst);
+                let hold = lock(&self.hold).take();
+                if let Some(hold) = hold {
+                    let _ = hold.recv();
+                }
+                Ok(self.hosts.clone())
+            }
+
+            fn source(&self, _: String) -> Result<Arc<MobileFileSource>, HostSourceError> {
+                self.sources.fetch_add(1, Ordering::SeqCst);
+                let core = self.core.as_ref().ok_or(HostSourceError::Unavailable)?;
+                let (Ok(anchor), Ok(target)) = (profile(false), profile(true)) else {
+                    return Err(HostSourceError::Unavailable);
+                };
+                core.cloud_file_source(anchor, target)
+                    .map_err(|_| HostSourceError::Unavailable)
+            }
+
+            fn download(&self, _: MobileDownload) -> Result<String, HostSourceError> {
+                self.stored.fetch_add(1, Ordering::SeqCst);
+                Err(HostSourceError::Unanswered)
+            }
+
+            fn upload(&self, _: MobileUpload) -> Result<String, HostSourceError> {
+                self.stored.fetch_add(1, Ordering::SeqCst);
+                Ok("own".into())
+            }
+
+            fn copy(&self, _: MobileCopy) -> Result<String, HostSourceError> {
+                self.stored.fetch_add(1, Ordering::SeqCst);
+                Err(HostSourceError::TooMany)
+            }
+
+            fn transfers(&self) -> Result<Option<Vec<MobileTransfer>>, HostSourceError> {
+                Ok(self.transfers.clone())
+            }
+
+            fn confirm_line(
+                &self,
+                _: MobileHostLine,
+            ) -> Result<MobileHostLineAnswer, HostSourceError> {
+                if let Some(home) = &self.lowered {
+                    let _ = home.set_host_tools_mode(MobileHostToolsMode::Read);
+                }
+                self.line.ok_or(HostSourceError::Unanswered)
+            }
+
+            fn withdraw_line(&self, _: String) {}
+        }
+
+        fn known(id: &str, unverified: bool) -> MobileAssistantHost {
+            MobileAssistantHost {
+                node_id: id.into(),
+                name: "Server".into(),
+                unverified,
+            }
+        }
+
+        struct Setup {
+            phone: Arc<PhoneHosts>,
+            platform: Arc<Platform>,
+            dir: tempfile::TempDir,
+        }
+
+        impl Setup {
+            fn new(mode: MobileHostToolsMode, platform: Platform) -> TestResult<Self> {
+                let dir = tempfile::tempdir()?;
+                let home = AppHome::open(&dir.path().join("app"))?;
+                home.set_host_tools_mode(mode)?;
+                std::fs::create_dir(dir.path().join("files"))?;
+                let hub = Arc::new(HostToolsHub::default());
+                let setup = Self {
+                    phone: Arc::new(PhoneHosts { hub, home }),
+                    platform: Arc::new(platform),
+                    dir,
+                };
+                setup.connect();
+                Ok(setup)
+            }
+
+            fn files(&self) -> PathBuf {
+                self.dir.path().join("files")
+            }
+
+            fn connect(&self) {
+                self.phone
+                    .hub
+                    .set(Some(self.platform.clone()), self.files());
+            }
+        }
+
+        fn said<T>(result: Result<T, HostFail>) -> TestResult<String> {
+            match result {
+                Err(HostFail::Notice(text)) => Ok(text),
+                Err(other) => Err(format!("{other:?}").into()),
+                Ok(_) => Err("no error".into()),
+            }
+        }
+
+        fn fails<T>(result: Result<T, HostFail>) -> TestResult<HostFail> {
+            result.err().ok_or_else(|| "no error".into())
+        }
+
+        fn origin(path: &str) -> FileOrigin {
+            FileOrigin {
+                export: "home".into(),
+                path: path.into(),
+            }
+        }
+
+        fn fixed_order() -> RunOrder {
+            RunOrder {
+                profile: "disk".into(),
+                folder: "home".into(),
+                command: HostCommand::Fixed(vec!["/usr/bin/df".into()]),
+            }
+        }
+
+        fn upload_order(root: &Path) -> CopyOrder {
+            CopyOrder {
+                from: CopyFrom::Workspace(LocalPlace {
+                    root: root.to_path_buf(),
+                    path: PathBuf::from("note.txt"),
+                }),
+                to: CopyTo::Host {
+                    host: HOST.into(),
+                    target: origin("note.txt"),
+                    rule: TargetRule::NewOnly,
+                },
+            }
+        }
+
+        fn change() -> Change {
+            Change {
+                change_id: "change-1".into(),
+                origin: origin("new"),
+                expected: harw_protocol::cloud_files_v2::Expected::Absent,
+                op: harw_protocol::cloud_files_v2::ChangeOp::CreateFolder,
+            }
+        }
+
+        fn shell_profile() -> RunProfile {
+            RunProfile {
+                id: "shell".into(),
+                account: "worker".into(),
+                folders: vec!["home".into()],
+                mode: RunMode::Shell,
+                interpreter: Some(vec!["/bin/bash".into(), "-c".into()]),
+            }
+        }
+
+        fn proposal() -> ShellProposal {
+            ShellProposal {
+                host_id: HOST.into(),
+                host_name: "Server".into(),
+                account: "worker".into(),
+                profile: "shell".into(),
+                folder: "home".into(),
+                line: "uptime".into(),
+            }
+        }
+
+        fn names(provider: &HostToolProvider) -> Vec<String> {
+            provider
+                .tools()
+                .into_iter()
+                .map(|spec| {
+                    let ToolSpec::Function(spec) = spec;
+                    spec.name.0
+                })
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn the_switch_counts_in_every_call_also_after_it_was_lowered() -> TestResult {
+            let platform = Platform {
+                hosts: vec![known(HOST, false)],
+                ..Platform::default()
+            };
+            let setup = Setup::new(MobileHostToolsMode::ReadAndChange, platform)?;
+            let phone = &setup.phone;
+            std::fs::write(setup.files().join("note.txt"), "x")?;
+            assert!(phone.visit(true).is_ok());
+
+            phone.home.set_host_tools_mode(MobileHostToolsMode::Read)?;
+            assert!(phone.entries().await.is_ok());
+            let session = SessionId::new();
+            let order = upload_order(&setup.files());
+            assert_eq!(said(phone.changed(HOST, change()).await)?, READ_ONLY);
+            assert_eq!(said(phone.copied(session.clone(), order).await)?, READ_ONLY);
+            assert_eq!(said(phone.started(HOST, fixed_order()).await)?, READ_ONLY);
+
+            phone.home.set_host_tools_mode(MobileHostToolsMode::Off)?;
+            let order = upload_order(&setup.files());
+            assert_eq!(said(phone.entries().await)?, SWITCHED_OFF);
+            assert_eq!(said(phone.jobs(None, 0, 0).await)?, SWITCHED_OFF);
+            let stat = phone.stat(HOST, &origin("a")).await;
+            assert_eq!(said(stat)?, SWITCHED_OFF);
+            assert_eq!(said(phone.changed(HOST, change()).await)?, SWITCHED_OFF);
+            assert_eq!(said(phone.copied(session, order).await)?, SWITCHED_OFF);
+            assert_eq!(
+                said(phone.started(HOST, fixed_order()).await)?,
+                SWITCHED_OFF
+            );
+            assert_eq!(setup.platform.stored.load(Ordering::SeqCst), 0);
+            Ok(())
+        }
+
+        #[test]
+        fn only_the_highest_choice_offers_changing_tools() -> TestResult {
+            let dir = tempfile::tempdir()?;
+            let home = AppHome::open(dir.path())?;
+            let contributor = HostToolsContributor::new(Arc::default(), home.clone());
+            assert_eq!(names(&contributor.provider()), HOST_READ_TOOLS);
+            home.set_host_tools_mode(MobileHostToolsMode::Read)?;
+            assert_eq!(names(&contributor.provider()), HOST_READ_TOOLS);
+            home.set_host_tools_mode(MobileHostToolsMode::ReadAndChange)?;
+            assert_eq!(names(&contributor.provider()).len(), 10);
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn without_a_host_the_tools_say_how_to_add_one() -> TestResult {
+            let setup = Setup::new(MobileHostToolsMode::Read, Platform::default())?;
+            assert_eq!(said(setup.phone.entries().await)?, NO_HOST);
+            assert_eq!(said(setup.phone.jobs(None, 0, 0).await)?, NO_HOST);
+            setup.phone.hub.set(None, setup.files());
+            assert_eq!(said(setup.phone.entries().await)?, NOT_AVAILABLE);
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn an_unverified_host_is_listed_as_unknown_and_never_opened() -> TestResult {
+            let platform = Platform {
+                hosts: vec![known(HOST, true)],
+                ..Platform::default()
+            };
+            let setup = Setup::new(MobileHostToolsMode::ReadAndChange, platform)?;
+            let entries = setup.phone.entries().await.map_err(|_| "no list")?;
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].id, HOST);
+            assert_eq!(entries[0].online, None);
+            assert!(entries[0].exports.is_none() && entries[0].profiles.is_none());
+            let changed = HostFail::Host(HostError::IdentityChanged);
+            let stat = setup.phone.stat(HOST, &origin("a")).await;
+            assert_eq!(fails(stat)?, changed);
+            assert_eq!(fails(setup.phone.changed(HOST, change()).await)?, changed);
+            let order = upload_order(&setup.files());
+            let copy = setup.phone.copied(SessionId::new(), order).await;
+            assert_eq!(fails(copy)?, changed);
+            let other = setup.phone.stat("other", &origin("a")).await;
+            assert_eq!(said(other)?, HOST_GONE);
+            assert_eq!(setup.platform.sources.load(Ordering::SeqCst), 0);
+            assert_eq!(setup.platform.stored.load(Ordering::SeqCst), 0);
+            Ok(())
+        }
+
+        /// The source comes from another core, and nothing here is connected to a server.
+        #[tokio::test]
+        async fn the_on_device_mode_uses_the_source_of_the_platform() -> TestResult {
+            let platform = Platform {
+                hosts: vec![known(HOST, false)],
+                core: Some(MobileCore::new(vec![3; 32], "Phone".into())?),
+                ..Platform::default()
+            };
+            let setup = Setup::new(MobileHostToolsMode::Read, platform)?;
+            // This source has no keys, which is an answer of the source itself.
+            for _ in 0..2 {
+                let stat = setup.phone.stat(HOST, &origin("a")).await;
+                assert_eq!(fails(stat)?, HostFail::Host(HostError::Unsupported));
+            }
+            assert_eq!(setup.platform.sources.load(Ordering::SeqCst), 1);
+            let entries = setup.phone.entries().await.map_err(|_| "no list")?;
+            assert_eq!(entries[0].online, None);
+
+            // Changed pins: the open source ends and a new one is made.
+            let visit = setup.phone.hub.visit().ok_or("no visit")?;
+            let old = visit.opened(HOST).await.map_err(|_| "no source")?;
+            setup.connect();
+            let ended = old
+                .host_call(HostError::Unanswered, |client| async move {
+                    client.open().await
+                })
+                .await;
+            assert_eq!(ended, Err(HostError::Offline));
+            let stat = setup.phone.stat(HOST, &origin("a")).await;
+            assert_eq!(fails(stat)?, HostFail::Host(HostError::Unsupported));
+            assert_eq!(setup.platform.sources.load(Ordering::SeqCst), 2);
+            assert!(matches!(
+                visit.keep_open(HOST, old),
+                Err(HostFail::Host(HostError::Offline))
+            ));
+            assert!(lock(&visit.open).is_empty());
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn new_sources_end_a_running_question_and_its_late_answer_is_dropped() -> TestResult {
+            let (release, hold) = mpsc::channel();
+            let platform = Platform {
+                hosts: vec![known(HOST, true)],
+                hold: Mutex::new(Some(hold)),
+                ..Platform::default()
+            };
+            let setup = Setup::new(MobileHostToolsMode::Read, platform)?;
+            let phone = setup.phone.clone();
+            let running = tokio::spawn(async move { phone.entries().await });
+            while setup.platform.asked.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let old = setup.phone.hub.visit().ok_or("no visit")?;
+            setup.connect();
+            assert_eq!(fails(running.await?)?, HostFail::Host(HostError::Offline));
+            release.send(())?;
+            assert!(old.known.lock().await.is_none());
+            assert!(setup.phone.entries().await.is_ok());
+            assert_eq!(setup.platform.asked.load(Ordering::SeqCst), 2);
+            Ok(())
+        }
+
+        /// Seals nothing: these tests are not about the keys.
+        struct Plain;
+
+        impl KeyWrap for Plain {
+            fn wrap(&self, clear: &[u8]) -> Result<Vec<u8>, WrapError> {
+                Ok(clear.to_vec())
+            }
+
+            fn unwrap(&self, wrapped: &[u8]) -> Result<Zeroizing<Vec<u8>>, WrapError> {
+                Ok(Zeroizing::new(wrapped.to_vec()))
+            }
+        }
+
+        fn record(id: char) -> CommandRecord {
+            CommandRecord {
+                host: HOST.into(),
+                receipt: Receipt {
+                    request_id: id.to_string().repeat(32),
+                    digest: [7; 32],
+                },
+                profile: "disk".into(),
+                folder: "home".into(),
+                started_ms: 1,
+            }
+        }
+
+        #[tokio::test]
+        async fn a_command_is_recorded_before_it_is_sent_and_sent_once() -> TestResult {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("commands");
+            let store = Arc::new(TransferStore::open(&path, Arc::new(Plain))?);
+            for (id, outcome) in [
+                ('a', HostError::Unanswered),
+                ('b', HostError::Protocol),
+                ('c', HostError::Refused(HostRefusal::OutcomeUnknown)),
+            ] {
+                let started = launch(store.clone(), record(id), async {
+                    assert!(store.commands().is_ok_and(|all| !all.is_empty()));
+                    Err(outcome)
+                })
+                .await
+                .map_err(|_| "an unknown outcome is no failure")?;
+                assert_eq!(started, id.to_string().repeat(32));
+            }
+            assert_eq!(store.commands()?.len(), 3);
+            for refused in [
+                HostError::Offline,
+                HostError::Refused(HostRefusal::Busy),
+                HostError::Refused(HostRefusal::Unavailable),
+            ] {
+                let started = launch(store.clone(), record('d'), async { Err(refused) }).await;
+                assert_eq!(fails(started)?, HostFail::Host(refused));
+                assert_eq!(store.commands()?.len(), 3, "it certainly did not run");
+            }
+
+            let second = Arc::new(TransferStore::open(&path, Arc::new(Plain))?);
+            let sent = AtomicBool::new(false);
+            let started = launch(second, record('e'), async {
+                sent.store(true, Ordering::SeqCst);
+                Err(HostError::Unanswered)
+            })
+            .await;
+            assert_eq!(said(started)?, COMMANDS_LOST);
+            assert!(!sent.load(Ordering::SeqCst));
+            Ok(())
+        }
+
+        #[test]
+        fn only_old_readable_commands_make_room() {
+            let day = 24 * 60 * 60 * 1000;
+            let now = 100 * day;
+            let command = |number: usize, started_ms| {
+                let mut record = record('a');
+                record.receipt.request_id = format!("{number:032x}");
+                record.started_ms = started_ms;
+                StoredCommand::Readable(record)
+            };
+            let unreadable = || StoredCommand::Unreadable {
+                request_id: "f".repeat(32),
+                error: StoreError::Damaged,
+            };
+            let mut commands = vec![unreadable(), command(KEPT_COMMANDS + 1, 1)];
+            commands.extend((0..KEPT_COMMANDS).map(|number| command(number, 2 * day)));
+            commands.push(command(KEPT_COMMANDS + 2, 2));
+            assert_eq!(
+                outdated(commands, now),
+                [KEPT_COMMANDS + 2, KEPT_COMMANDS + 1].map(|number| format!("{number:032x}"))
+            );
+
+            let mut commands = vec![unreadable()];
+            commands.extend((0..KEPT_COMMANDS).map(|number| command(number, 1)));
+            assert!(outdated(commands, now).is_empty(), "the newest ones stay");
+            let recent = (0..2 * KEPT_COMMANDS).map(|number| command(number, 90 * day));
+            assert!(outdated(recent.collect(), now).is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_store_full_of_unreadable_commands_loses_none_and_sends_nothing() -> TestResult {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("commands");
+            let store = Arc::new(TransferStore::open(&path, Arc::new(Plain))?);
+            for number in 0..1000 {
+                std::fs::write(path.join(format!("r-{number:032x}")), b"")?;
+            }
+            let sent = AtomicBool::new(false);
+            let started = launch(store.clone(), record('a'), async {
+                sent.store(true, Ordering::SeqCst);
+                Err(HostError::Unanswered)
+            })
+            .await;
+            assert_eq!(said(started)?, TOO_MANY_COMMANDS);
+            assert!(!sent.load(Ordering::SeqCst));
+            assert_eq!(store.commands()?.len(), 1000);
+            Ok(())
+        }
+
+        #[test]
+        fn the_receipt_covers_what_the_host_computes() -> TestResult {
+            let node = || NodeId::try_from_str(HOST);
+            let argv = vec!["/usr/bin/df".to_owned(), "-h".to_owned()];
+            let fixed = RunProfile {
+                id: "disk".into(),
+                mode: RunMode::Argv { argv: argv.clone() },
+                interpreter: None,
+                ..shell_profile()
+            };
+            let command = HostCommand::Fixed(argv.clone());
+            let (digest, command) = prepared(HOST, fixed, "home", command)?;
+            assert!(matches!(command, RunCommand::Argv { argv: sent } if sent == argv));
+            let spec = CommandSpec {
+                node: node()?,
+                profile: "disk".into(),
+                cwd: "home".into(),
+                argv,
+            };
+            assert_eq!(Ok(digest), spec.digest());
+
+            let root = RunProfile {
+                id: "owner-root-shell".into(),
+                account: "root".into(),
+                folders: vec![OWNER_HOST_CWD.into()],
+                ..shell_profile()
+            };
+            for (profile, folder) in [(shell_profile(), "home"), (root, OWNER_HOST_CWD)] {
+                let reviewed = ExpressionProfile {
+                    id: profile.id.clone(),
+                    account: profile.account.clone(),
+                    cwds: profile.folders.clone(),
+                    interpreter: profile.interpreter.clone().unwrap_or_default(),
+                };
+                let spec = reviewed
+                    .spec(node()?, folder.into(), "uptime".into())
+                    .map_err(|_| "not a valid line")?;
+                let digest = shell_digest(node()?, profile, folder.into(), "uptime".into())?;
+                assert_eq!(Ok(digest), spec.digest());
+            }
+            let old = RunProfile {
+                interpreter: None,
+                ..shell_profile()
+            };
+            let digest = shell_digest(node()?, old, "home".into(), "uptime".into());
+            assert_eq!(digest, Err(HostError::Unsupported));
+            Ok(())
+        }
+
+        fn transfer(id: &str, state: MobileTransferState) -> MobileTransfer {
+            MobileTransfer {
+                id: id.into(),
+                kind: None,
+                name: None,
+                host: None,
+                to: None,
+                state,
+                bytes_done: None,
+                bytes_total: Some(0),
+                bytes_per_second: None,
+                files_total: Some(3),
+                files_done: None,
+                files_skipped: None,
+                files_failed: Some(0),
+                folders_failed: None,
+            }
+        }
+
+        #[test]
+        fn what_is_not_known_of_a_transfer_stays_unknown() {
+            let failed = MobileTransferState::Failed {
+                reason: MobileTransferFailure::OutcomeUnknown,
+                can_resume: false,
+            };
+            let view = transfer_view(transfer("a", failed));
+            assert_eq!(
+                view.state,
+                TransferState::Failed(FailReason::OutcomeUnknown)
+            );
+            assert!(view.kind.is_none() && view.name.is_none());
+            assert_eq!((view.bytes_done, view.bytes_total), (None, Some(0)));
+            assert_eq!((view.files_total, view.files_done), (Some(3), None));
+            assert_eq!((view.files_failed, view.folders_failed), (Some(0), None));
+
+            let facts = Facts::of(Err(HostError::Offline), Err(HostError::Offline));
+            assert_eq!(facts.online, Some(false));
+            assert!(facts.exports.is_none() && facts.profiles.is_none());
+            let facts = Facts::of(Err(HostError::Busy), Err(HostError::Busy));
+            assert_eq!(facts.online, None);
+            let none = HostError::Refused(HostRefusal::NotShared);
+            let facts = Facts::of(Ok(Vec::new()), Err(none));
+            assert_eq!(facts.online, Some(true));
+            assert!(facts.profiles.is_some_and(|profiles| profiles.is_empty()));
+            let facts = Facts::of(Ok(Vec::new()), Err(HostError::Offline));
+            assert!(facts.exports.is_some() && facts.profiles.is_none());
+        }
+
+        #[tokio::test]
+        async fn only_transfers_of_the_assistant_are_shown_to_it() -> TestResult {
+            let platform = Platform {
+                hosts: vec![known(HOST, false)],
+                transfers: Some(vec![
+                    transfer("foreign", MobileTransferState::Running),
+                    transfer("own", MobileTransferState::Running),
+                ]),
+                ..Platform::default()
+            };
+            let setup = Setup::new(MobileHostToolsMode::ReadAndChange, platform)?;
+            let phone = &setup.phone;
+            assert!(
+                phone
+                    .jobs(None, 0, 0)
+                    .await
+                    .is_ok_and(|jobs| jobs.is_empty())
+            );
+
+            std::fs::write(setup.files().join("note.txt"), "x")?;
+            let order = upload_order(&setup.files());
+            let id = phone.copied(SessionId::new(), order).await;
+            assert!(id.is_ok_and(|id| id == "own"));
+            let jobs = phone.jobs(None, 0, 0).await.map_err(|_| "no jobs")?;
+            assert!(matches!(jobs.as_slice(), [HostJob::Transfer(view)] if view.id == "own"));
+            assert!(phone.jobs(Some("own"), 0, 0).await.is_ok());
+            let foreign = phone.jobs(Some("foreign"), 0, 0).await;
+            assert_eq!(fails(foreign)?, HostFail::UnknownJob);
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn transfers_that_are_not_loaded_are_not_an_empty_list() -> TestResult {
+            let platform = Platform {
+                hosts: vec![known(HOST, false)],
+                ..Platform::default()
+            };
+            let setup = Setup::new(MobileHostToolsMode::Read, platform)?;
+            remember_started(&setup.files(), "own".into())?;
+            let one = setup.phone.jobs(Some("own"), 0, 0).await;
+            assert_eq!(said(one)?, TRANSFERS_UNKNOWN);
+            assert!(said(setup.phone.jobs(None, 0, 0).await)?.contains("own"));
+            // A record of an earlier command cannot be read without the keys.
+            std::fs::create_dir(setup.files().join(COMMANDS_DIR))?;
+            let commands = setup.phone.jobs(Some("other"), 0, 0).await;
+            assert!(!said(commands)?.is_empty());
+            Ok(())
+        }
+
+        #[test]
+        fn a_missing_directory_is_not_made_again_and_old_entries_leave() -> TestResult {
+            let dir = tempfile::tempdir()?;
+            let gone = dir.path().join("gone");
+            remember_started(&gone, "a".into())?;
+            assert!(!gone.exists());
+            for number in 0..=MAX_STARTED {
+                remember_started(dir.path(), number.to_string())?;
+            }
+            let started = read_started(&dir.path().join(STARTED_FILE))?;
+            assert_eq!(started.len(), MAX_STARTED);
+            assert_eq!(started[0].id, "1");
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn a_lost_answer_while_storing_is_unknown() -> TestResult {
+            let platform = Platform {
+                hosts: vec![known(HOST, false)],
+                ..Platform::default()
+            };
+            let setup = Setup::new(MobileHostToolsMode::ReadAndChange, platform)?;
+            let from = || CopyFrom::Host {
+                host: HOST.into(),
+                origin: origin("a.txt"),
+                revision: "r1".into(),
+                kind: EntryKind::File,
+                size: None,
+            };
+            let down = |path: &str| CopyOrder {
+                from: from(),
+                to: CopyTo::Workspace {
+                    place: LocalPlace {
+                        root: setup.files(),
+                        path: path.into(),
+                    },
+                    rule: harw_sealed_files::transfer::LocalRule::NewOnly,
+                },
+            };
+            let protected = setup.phone.copied(SessionId::new(), down(".git/a")).await;
+            assert_eq!(said(protected)?, PROTECTED);
+            assert_eq!(setup.platform.stored.load(Ordering::SeqCst), 0);
+            let lost = setup.phone.copied(SessionId::new(), down("a.txt")).await;
+            assert_eq!(fails(lost)?, HostFail::Host(HostError::Unanswered));
+            let across = CopyOrder {
+                from: from(),
+                to: CopyTo::Host {
+                    host: HOST.into(),
+                    target: origin("b.txt"),
+                    rule: TargetRule::KeepBoth,
+                },
+            };
+            let full = setup.phone.copied(SessionId::new(), across).await;
+            assert_eq!(said(full)?, TOO_MANY);
+            let attached = CopyOrder {
+                from: CopyFrom::Attachment("photo.jpg".into()),
+                to: CopyTo::Host {
+                    host: HOST.into(),
+                    target: origin("photo.jpg"),
+                    rule: TargetRule::NewOnly,
+                },
+            };
+            let attached = setup.phone.copied(SessionId::new(), attached).await;
+            assert_eq!(said(attached)?, NO_ATTACHMENTS);
+            assert_eq!(setup.platform.stored.load(Ordering::SeqCst), 2);
+            Ok(())
+        }
+
+        #[test]
+        fn a_folder_is_copied_completely_or_not_at_all() -> TestResult {
+            let dir = tempfile::tempdir()?;
+            std::fs::create_dir_all(dir.path().join("a/b"))?;
+            std::fs::write(dir.path().join("a/b/c"), "x")?;
+            let place = |path: &str| LocalPlace {
+                root: dir.path().to_path_buf(),
+                path: path.into(),
+            };
+            let tree = local_tree(&place("a")).map_err(|_| "no tree")?;
+            assert_eq!(tree.folders, ["", "b"]);
+            assert_eq!(tree.files, ["b/c"]);
+            assert_eq!(fails(local_tree(&place("x")))?, LocalError::Gone.into());
+            std::os::unix::fs::symlink("/etc", dir.path().join("a/link"))?;
+            assert_eq!(said(local_tree(&place("a")))?, UNUSABLE_FOLDER);
+            assert!(local_tree(&place("a/link/passwd")).is_err());
+            Ok(())
+        }
+
+        #[test]
+        fn staged_attachments_stay_while_a_transfer_may_need_them() -> TestResult {
+            let dir = tempfile::tempdir()?;
+            let staged = |name: &str, transfer: Option<&str>| -> TestResult<PathBuf> {
+                let folder = dir.path().join(name);
+                std::fs::create_dir(&folder)?;
+                if let Some(id) = transfer {
+                    std::fs::write(folder.join(STAGED_TRANSFER), id)?;
+                }
+                Ok(folder)
+            };
+            let done = staged("1", Some("done"))?;
+            let running = staged("2", Some("running"))?;
+            let missing = staged("3", Some("missing"))?;
+            let fresh = staged("4", None)?;
+            let transfers = [
+                transfer("done", MobileTransferState::Done),
+                transfer("running", MobileTransferState::Running),
+            ];
+            let now = SystemTime::now();
+            tidy_staging(dir.path(), &transfers, now)?;
+            assert!(!done.exists());
+            assert!(running.exists() && missing.exists() && fresh.exists());
+            tidy_staging(dir.path(), &transfers, now + STAGING_KEEP * 2)?;
+            assert!(running.exists() && !missing.exists() && !fresh.exists());
+            Ok(())
+        }
+
+        async fn answer(
+            line: Option<MobileHostLineAnswer>,
+            account: &str,
+            lowered: bool,
+        ) -> TestResult<Confirmation> {
+            let mut setup = Setup::new(MobileHostToolsMode::ReadAndChange, Platform::default())?;
+            setup.platform = Arc::new(Platform {
+                line,
+                lowered: lowered.then(|| setup.phone.home.clone()),
+                ..Platform::default()
+            });
+            setup.connect();
+            let visit = setup.phone.hub.visit().ok_or("no visit")?;
+            let facts = Facts {
+                profiles: Some(vec![RunProfile {
+                    account: account.into(),
+                    ..shell_profile()
+                }]),
+                ..Facts::default()
+            };
+            let slot = HostFacts {
+                last: Mutex::new(Some((Instant::now(), facts))),
+                ..HostFacts::default()
+            };
+            lock(&visit.facts).insert(HOST.into(), Arc::new(slot));
+            Ok(setup.phone.confirmed(proposal()).await)
+        }
+
+        #[tokio::test]
+        async fn only_a_person_confirms_a_line() -> TestResult {
+            let yes = Some(MobileHostLineAnswer::Confirmed);
+            assert_eq!(answer(yes, "worker", false).await?, Confirmation::Confirmed);
+            let no = Some(MobileHostLineAnswer::Declined);
+            assert_eq!(answer(no, "worker", false).await?, Confirmation::Declined);
+            for (line, account, lowered) in [
+                (None, "worker", false),
+                (Some(MobileHostLineAnswer::NoPerson), "worker", false),
+                // Another account than the one that was shown.
+                (yes, "root", false),
+                // The switch was lowered while the window was open.
+                (yes, "worker", true),
+            ] {
+                let answer = answer(line, account, lowered).await?;
+                assert_eq!(answer, Confirmation::NoPerson);
+            }
+            Ok(())
+        }
+
+        /// One host with one text.
+        struct OneText;
+
+        const TEXT: &str = "one\ntwo\n";
+
+        impl HostFiles for OneText {
+            fn hosts(&self) -> HostFuture<'_, Vec<HostEntry>> {
+                Box::pin(async {
+                    Ok(vec![HostEntry {
+                        id: HOST.into(),
+                        name: "Server".into(),
+                        online: Some(true),
+                        exports: Some(vec![HostExport {
+                            id: "home".into(),
+                            label: "Home".into(),
+                            absolute_path: None,
+                            writable: true,
+                            may_allow_writing: false,
+                        }]),
+                        profiles: None,
+                    }])
+                })
+            }
+
+            fn find<'a>(&'a self, _: &'a str, _: &'a HostQuery) -> HostFuture<'a, SearchResult> {
+                Box::pin(async { Err(HostError::Offline.into()) })
+            }
+
+            fn stat<'a>(&'a self, _: &'a str, _: &'a FileOrigin) -> HostFuture<'a, FileRow> {
+                Box::pin(async { Err(HostError::Offline.into()) })
+            }
+
+            fn read_text<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a FileOrigin,
+                offset: u64,
+            ) -> HostFuture<'a, TextPiece> {
+                Box::pin(async move {
+                    Ok(TextPiece {
+                        revision: "r1".into(),
+                        digest: *ContentDigest::of(TEXT.as_bytes()).as_bytes(),
+                        size: TEXT.len() as u64,
+                        offset,
+                        text: TEXT.into(),
+                    })
+                })
+            }
+
+            fn change<'a>(&'a self, _: &'a str, _: &'a Change) -> HostFuture<'a, ChangeResult> {
+                Box::pin(async { Err(HostError::Offline.into()) })
+            }
+
+            fn copy<'a>(
+                &'a self,
+                _: &'a ToolExecutionContext,
+                _: CopyOrder,
+            ) -> HostFuture<'a, String> {
+                Box::pin(async { Err(HostError::Offline.into()) })
+            }
+
+            fn run<'a>(&'a self, _: &'a str, _: RunOrder) -> HostFuture<'a, String> {
+                Box::pin(async { Err(HostError::Offline.into()) })
+            }
+
+            fn status<'a>(
+                &'a self,
+                _: Option<&'a str>,
+                _: u64,
+                _: u64,
+            ) -> HostFuture<'a, Vec<HostJob>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+        }
+
+        #[tokio::test]
+        async fn the_question_of_an_edit_shows_host_path_and_difference() -> TestResult {
+            let digest = hex::encode(ContentDigest::of(TEXT.as_bytes()).as_bytes());
+            let edit = |revision: String| {
+                serde_json::json!({
+                    "host": HOST, "export": "home", "path": "a.txt", "revision": revision,
+                    "old_text": "two", "new_text": "three",
+                })
+            };
+            let tool = || HOSTS_EDIT_TOOL.to_owned();
+            let review = review_with(&OneText, tool(), edit(format!("r1.{digest}"))).await;
+            let Some(MobileHostReview::Ready { question }) = review else {
+                return Err("no question".into());
+            };
+            assert_eq!(question.action, MobileHostAction::EditFile);
+            assert_eq!(question.host.as_deref(), Some("Server"));
+            assert_eq!(question.host_id.as_deref(), Some(HOST));
+            assert!(question.path.is_some_and(|place| place.path == "a.txt"));
+            let changes = question.changes.ok_or("no difference")?;
+            assert!(changes.diff.contains("-two") && changes.diff.contains("+three"));
+            assert_eq!((changes.added, changes.removed), (1, 1));
+
+            let old = review_with(&OneText, tool(), edit(format!("r0.{digest}"))).await;
+            assert!(matches!(old, Some(MobileHostReview::Refused { .. })));
+            let read = HOSTS_READ_TOOL.to_owned();
+            assert!(
+                review_with(&OneText, read, edit("r1".into()))
+                    .await
+                    .is_none()
+            );
+            Ok(())
         }
     }
 }
@@ -2186,7 +3131,9 @@ mod workspace {
                 .map_err(file_error)?;
             let own = || {
                 same_file_at(folder.as_fd(), name, &reserved).unwrap_or(false)
-                    && reserved.metadata().is_ok_and(|metadata| metadata.len() == 0)
+                    && reserved
+                        .metadata()
+                        .is_ok_and(|metadata| metadata.len() == 0)
             };
             if !own() {
                 return Err(TransferFileError::Exists);
@@ -2360,6 +3307,213 @@ mod workspace {
                 None => self.0.open_sink(place, rule),
                 Some(own) => Ok(Arc::new(own?.sink(rule)?)),
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        use super::*;
+
+        type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+        /// The platform knows only its own places.
+        #[derive(Default)]
+        struct Platform(Mutex<Vec<String>>);
+
+        impl TransferFiles for Platform {
+            fn check(&self, place: String, _: MobileLocalRule, _: Option<u64>) -> Result<()> {
+                lock(&self.0).push(place);
+                Ok(())
+            }
+
+            fn create_folder(&self, place: String) -> Result<()> {
+                lock(&self.0).push(place);
+                Ok(())
+            }
+
+            fn open_source(&self, place: String) -> Result<Arc<dyn TransferSource>> {
+                lock(&self.0).push(place);
+                Err(TransferFileError::Locked)
+            }
+
+            fn open_sink(
+                &self,
+                place: String,
+                _: MobileLocalRule,
+            ) -> Result<Arc<dyn TransferSink>> {
+                lock(&self.0).push(place);
+                Err(TransferFileError::Locked)
+            }
+        }
+
+        fn files() -> Arc<dyn TransferFiles> {
+            with_workspace(Arc::new(Platform::default()))
+        }
+
+        fn place(root: &Path, path: &str) -> TestResult<String> {
+            Ok(Place::text(root, Path::new(path)).ok_or("no place")?)
+        }
+
+        fn save(root: &Path, path: &str, rule: MobileLocalRule, text: &str) -> TestResult {
+            let sink = files().open_sink(place(root, path)?, rule)?;
+            sink.restart()?;
+            sink.write(text.as_bytes().to_vec())?;
+            Ok(sink.finish()?)
+        }
+
+        #[test]
+        fn other_places_go_to_the_platform_untouched() -> TestResult {
+            let platform = Arc::new(Platform::default());
+            let files = with_workspace(platform.clone());
+            let uri = "content://documents/tree/a";
+            files.check(uri.into(), MobileLocalRule::NewOnly, None)?;
+            files.create_folder(uri.into())?;
+            let source = files.open_source(uri.into());
+            assert_eq!(source.err(), Some(TransferFileError::Locked));
+            let sink = files.open_sink(uri.into(), MobileLocalRule::Skip);
+            assert_eq!(sink.err(), Some(TransferFileError::Locked));
+            assert_eq!(*lock(&platform.0), [uri; 4]);
+            Ok(())
+        }
+
+        #[test]
+        fn a_place_is_read_strictly() {
+            for wrong in [
+                "",
+                "{}",
+                r#"{"root":"ws","path":["a"]}"#,
+                r#"{"root":"/ws","path":[]}"#,
+                r#"{"root":"/ws","path":[""]}"#,
+                r#"{"root":"/ws","path":[".."]}"#,
+                r#"{"root":"/ws","path":["a/b"]}"#,
+                r#"{"root":"/ws","path":["a\u0000"]}"#,
+                r#"{"root":"/ws","path":["a"],"more":1}"#,
+            ] {
+                let place = Place::parse(&format!("{PREFIX}{wrong}"));
+                assert!(
+                    matches!(place, Some(Err(TransferFileError::Failed))),
+                    "{wrong}"
+                );
+            }
+            assert!(Place::text(Path::new("/ws"), Path::new("../a")).is_none());
+            assert!(Place::text(Path::new("ws"), Path::new("a")).is_none());
+        }
+
+        #[test]
+        fn a_link_that_was_swapped_in_leads_nowhere() -> TestResult {
+            let dir = tempfile::tempdir()?;
+            let (root, outside) = (dir.path().join("ws"), dir.path().join("outside"));
+            fs::create_dir(&root)?;
+            fs::create_dir(&outside)?;
+            fs::write(outside.join("secret"), "secret")?;
+            symlink(&outside, root.join("folder"))?;
+            symlink(outside.join("secret"), root.join("file"))?;
+            let files = files();
+            for path in ["folder/secret", "file"] {
+                assert!(files.open_source(place(&root, path)?).is_err(), "{path}");
+            }
+            assert!(save(&root, "folder/new", MobileLocalRule::NewOnly, "x").is_err());
+            assert!(save(&root, "file", MobileLocalRule::Replace, "x").is_err());
+            assert!(files.create_folder(place(&root, "folder/new")?).is_err());
+            assert_eq!(fs::read_to_string(outside.join("secret"))?, "secret");
+            assert_eq!(fs::read_dir(&outside)?.count(), 1);
+            Ok(())
+        }
+
+        #[test]
+        fn protected_places_are_refused() -> TestResult {
+            let dir = tempfile::tempdir()?;
+            let files = files();
+            for path in [".git/config", "a/.harw/state"] {
+                let place = place(dir.path(), path)?;
+                let rule = MobileLocalRule::Replace;
+                assert!(files.check(place.clone(), rule, None).is_err());
+                assert!(files.create_folder(place.clone()).is_err());
+                assert!(files.open_sink(place, rule).is_err());
+            }
+            assert_eq!(fs::read_dir(dir.path())?.count(), 0);
+            Ok(())
+        }
+
+        #[test]
+        fn a_file_is_replaced_only_when_the_rule_says_so() -> TestResult {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            let read = |name: &str| fs::read_to_string(root.join("sub").join(name));
+            let files = files();
+            files.check(place(root, "sub/a.txt")?, MobileLocalRule::NewOnly, None)?;
+            save(root, "sub/a.txt", MobileLocalRule::NewOnly, "one")?;
+            for rule in [MobileLocalRule::NewOnly, MobileLocalRule::Skip] {
+                let checked = files.check(place(root, "sub/a.txt")?, rule, None);
+                assert_eq!(checked, Err(TransferFileError::Exists));
+                assert!(save(root, "sub/a.txt", rule, "two").is_err());
+            }
+            assert_eq!(read("a.txt")?, "one");
+            save(root, "sub/a.txt", MobileLocalRule::KeepBoth, "two")?;
+            save(root, "sub/a.txt", MobileLocalRule::KeepBoth, "three")?;
+            assert_eq!(
+                (read("a (2).txt")?, read("a (3).txt")?),
+                ("two".into(), "three".into())
+            );
+            save(root, "sub/a.txt", MobileLocalRule::Replace, "four")?;
+            assert_eq!(read("a.txt")?, "four");
+            fs::create_dir(root.join("folder"))?;
+            assert!(save(root, "folder", MobileLocalRule::Replace, "x").is_err());
+            assert!(root.join("folder").is_dir());
+            Ok(())
+        }
+
+        #[test]
+        fn an_interrupted_download_starts_again_and_is_found_when_it_was_published() -> TestResult {
+            let dir = tempfile::tempdir()?;
+            let place = place(dir.path(), "a.txt")?;
+            let files = files();
+            let first = files.open_sink(place.clone(), MobileLocalRule::NewOnly)?;
+            first.restart()?;
+            first.write(b"half".to_vec())?;
+            drop(first);
+            assert!(!dir.path().join("a.txt").exists());
+
+            let second = files.open_sink(place.clone(), MobileLocalRule::NewOnly)?;
+            let digest = blake3::hash(b"whole").as_bytes().to_vec();
+            assert!(!second.holds(5, digest.clone())?);
+            assert_eq!(second.finish(), Err(TransferFileError::Failed));
+            second.restart()?;
+            second.write(b"whole".to_vec())?;
+            second.finish()?;
+            assert_eq!(fs::read(dir.path().join("a.txt"))?, b"whole");
+            assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+
+            let third = files.open_sink(place, MobileLocalRule::NewOnly)?;
+            assert!(third.holds(5, digest.clone())?);
+            assert!(!third.holds(5, vec![0; 32])?);
+            assert!(!third.holds(4, digest)?);
+            third.restart()?;
+            third.discard()?;
+            assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+            Ok(())
+        }
+
+        #[test]
+        fn a_source_that_changes_while_it_is_read_is_refused() -> TestResult {
+            let dir = tempfile::tempdir()?;
+            fs::write(dir.path().join("a"), "one")?;
+            let place = place(dir.path(), "a")?;
+            let source = files().open_source(place.clone())?;
+            assert_eq!(source.size()?, Some(3));
+            assert_eq!(source.read(2)?, b"on");
+            assert_eq!(source.read(2)?, b"e");
+            assert!(source.read(2)?.is_empty());
+
+            let source = files().open_source(place)?;
+            source.read(8)?;
+            fs::write(dir.path().join("a"), "longer")?;
+            source.read(8)?;
+            assert_eq!(source.read(8), Err(TransferFileError::Changed));
+            Ok(())
         }
     }
 }

@@ -25,9 +25,9 @@ use harw_protocol::{
         AssistantChatDisclosureKind, AssistantChatRoute, AssistantChatSettingsAction as Action,
         AssistantChatSettingsChange as Change, AssistantChatSettingsRefusal as Refusal,
         AssistantChatSettingsReply as Reply, AssistantChatSettingsRequest as Request,
-        AssistantChatSettingsResult as Outcome, AssistantInstanceRef, AssistantModelChoice,
-        AssistantPolicyStatus, AssistantPolicyUsage, AssistantTurnPurpose, AssistantWorkingContext,
-        MAX_ASSISTANT_MODEL_CHOICES,
+        AssistantChatSettingsResult as Outcome, AssistantChatTool, AssistantInstanceRef,
+        AssistantModelChoice, AssistantPolicyStatus, AssistantPolicyUsage, AssistantTurnPurpose,
+        AssistantWorkingContext, MAX_ASSISTANT_MODEL_CHOICES,
     },
 };
 use harw_runtime::{
@@ -48,7 +48,7 @@ use zeroize::Zeroizing;
 
 use super::{
     model_route,
-    storage::{self, Mark, Settings, Writer, supported},
+    storage::{self, Mark, Settings, TOOL_CLASSES, Writer, supported, tool_supported},
 };
 use crate::{
     personal_uia_context::StandingContext,
@@ -587,6 +587,14 @@ impl Desk<'_> {
                 )
                 .collect(),
             budget: self.budget().map(Box::new),
+            tools: Some(
+                TOOL_CLASSES
+                    .map(|class| AssistantChatTool {
+                        class,
+                        enabled: settings.allows_tool(class),
+                    })
+                    .to_vec(),
+            ),
         }
     }
 
@@ -711,6 +719,23 @@ impl Desk<'_> {
                 next.default_purpose = *purpose;
             }
             Change::Restriction { restriction } => next.restriction = *restriction,
+            // This enables the class only. The rights of the device still
+            // decide what its tools can reach.
+            Change::Tool { class, enabled } => {
+                if !tool_supported(*class) {
+                    return Ok(Err(refused(Refusal::NotSupported)));
+                }
+                next.tools = TOOL_CLASSES
+                    .into_iter()
+                    .filter(|tool| {
+                        if tool == class {
+                            *enabled
+                        } else {
+                            old.allows_tool(*tool)
+                        }
+                    })
+                    .collect();
+            }
             Change::WorkingContext { enabled } => {
                 // A pause needs no current binding. A resume does, and neither
                 // creates an approval.

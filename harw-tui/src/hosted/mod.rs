@@ -42,6 +42,8 @@ pub fn chat_features() -> Vec<String> {
         features::BACKGROUND_RESULTS_V1,
         features::CHILD_FRAMES,
         features::JOB_FRAMES,
+        features::OVERVIEW,
+        features::AGENT_GRAPH_V1,
         features::MANAGE,
         features::EXACT_TURN_INTERRUPT_V1,
         harw_protocol::device_access::FEATURE,

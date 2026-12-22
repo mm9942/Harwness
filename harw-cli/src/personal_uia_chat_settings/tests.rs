@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use harw_protocol::uia::{AssistantInstanceId, AssistantModelChoice};
+use harw_protocol::uia::{AssistantChatToolClass, AssistantInstanceId, AssistantModelChoice};
 use harw_types::ContentDigest;
 
 use super::{
@@ -146,6 +146,35 @@ fn settings_of_an_earlier_build_stay_readable() -> TestResult {
     writer.save(&pending, || true)?;
     assert!(writer.read()? == pending);
     assert_eq!(pending.restriction, settings.restriction);
+    Ok(())
+}
+
+#[test]
+fn tools_stay_enabled_until_withdrawn() -> TestResult {
+    use AssistantChatToolClass as T;
+    let fixture = fixture()?;
+    fixture.store(|_| {})?;
+    let earlier = current(&fixture.directory, &fixture.record)?;
+    // A file without the field is what an earlier build wrote.
+    let stored = serde_json::to_value(&earlier)?;
+    assert!(stored.get("tools").is_none());
+    for class in [T::Status, T::Sessions, T::Web, T::Work, T::Proposals] {
+        assert!(!earlier.allows_tool(class));
+    }
+
+    fixture.store(|next| next.tools = vec![T::Status, T::Web])?;
+    for _ in 0..2 {
+        let settings = current(&fixture.directory, &fixture.record)?;
+        assert!(settings.allows_tool(T::Web) && !settings.allows_tool(T::Work));
+        fixture.store(|_| {})?;
+    }
+    fixture.store(|next| next.tools.retain(|class| *class != T::Web))?;
+    let settings = current(&fixture.directory, &fixture.record)?;
+    assert!(settings.allows_tool(T::Status) && !settings.allows_tool(T::Web));
+
+    for wrong in [vec![T::Proposals], vec![T::Web, T::Web]] {
+        assert!(fixture.store(|next| next.tools = wrong).is_err());
+    }
     Ok(())
 }
 

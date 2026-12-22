@@ -107,6 +107,9 @@ const ATTACHMENT_HEALTHY: Duration = Duration::from_secs(30);
 const MAX_RECONNECT_ATTEMPTS: u32 = 8;
 /// Two additional bounded attempts after a transient initial Onion failure.
 const MAX_INITIAL_ONION_RETRIES: u32 = 2;
+/// Limit for reading what an approval would do on a host.
+#[cfg(all(unix, feature = "local-host"))]
+const HOST_QUESTION_TIMEOUT: Duration = Duration::from_secs(60);
 /// Polls of the previous on-device host while it stops (5 s in total).
 const LOCAL_STOP_POLLS: u32 = 100;
 const LOCAL_STOP_POLL: Duration = Duration::from_millis(50);
@@ -178,6 +181,8 @@ struct Shared {
     notifier: Notifier,
     /// Platform shell and file access for the on-device agent's device tools.
     device: Mutex<DeviceHandles>,
+    /// The owner's hosts for the on-device assistant's `hosts.*` tools.
+    host_tools: Arc<crate::host_tools::HostToolsHub>,
     /// Decisions about device requests whose answer is still open or was lost.
     device_decisions: device_access::Decisions,
     /// Upload progress by client message ID, only while its images upload.
@@ -2113,6 +2118,56 @@ impl MobileCore {
         handles.files = files;
     }
 
+    /// Gives the on-device assistant the owner's hosts; `None` takes them away. Every call ends
+    /// the open visits, so call it again whenever profiles, pins or the identity change.
+    /// `directory` is the private directory of the stored transfers.
+    pub fn set_host_sources(
+        &self,
+        sources: Option<Arc<dyn crate::HostSources>>,
+        directory: String,
+    ) {
+        self.shared
+            .host_tools
+            .set(sources, PathBuf::from(directory));
+    }
+
+    /// Whether this waiting approval is about the owner's hosts. Never blocks for long.
+    pub fn is_host_approval(&self, session_id: String, approval_id: String) -> bool {
+        self.host_approval(session_id, approval_id)
+            .is_ok_and(|call| call.is_some())
+    }
+
+    /// What this waiting approval would do on the owner's hosts, with the difference of a text
+    /// change. `None` for any other approval. It asks the host; call it off the main thread.
+    pub fn host_question(
+        &self,
+        session_id: String,
+        approval_id: String,
+    ) -> Result<Option<crate::MobileHostReview>, MobileError> {
+        let Some((tool, arguments)) = self.host_approval(session_id, approval_id)? else {
+            return Ok(None);
+        };
+        #[cfg(all(unix, feature = "local-host"))]
+        {
+            let hub = Arc::clone(&self.shared.host_tools);
+            self.run(async move {
+                let review = crate::host_tools::review(hub, tool, arguments);
+                Ok(tokio::time::timeout(HOST_QUESTION_TIMEOUT, review)
+                    .await
+                    .unwrap_or_else(|_| {
+                        Some(crate::MobileHostReview::Refused {
+                            detail: String::new(),
+                        })
+                    }))
+            })
+        }
+        #[cfg(not(all(unix, feature = "local-host")))]
+        {
+            drop((tool, arguments));
+            Ok(None)
+        }
+    }
+
     /// Registers the listener that hears pushed change signals.
     pub fn set_listener(&self, listener: Arc<dyn CoreListener>) {
         self.shared.notifier.set(listener);
@@ -2174,11 +2229,16 @@ impl MobileCore {
                 polls += 1;
                 tokio::time::sleep(LOCAL_STOP_POLL).await;
             }
+            #[cfg(all(unix, feature = "local-host"))]
+            shared
+                .host_tools
+                .set_chat_files(Arc::new(LocalChatFiles(Arc::downgrade(&shared))));
             let backend = match open_local(
                 PathBuf::from(files_dir),
                 keystore,
                 requested_features(),
                 shared.device_tools(),
+                Arc::clone(&shared.host_tools),
             )
             .await
             {
@@ -2669,6 +2729,26 @@ impl MobileCore {
         }
     }
 
+    /// Tool and arguments of a waiting approval about the owner's hosts.
+    fn host_approval(
+        &self,
+        session_id: String,
+        approval_id: String,
+    ) -> Result<Option<(String, serde_json::Value)>, MobileError> {
+        let session = parse_session_id(session_id)?;
+        let approval = parse_approval_id(approval_id)?;
+        let state = self.shared.state();
+        let request = state.session(&session)?.approval_request(&approval);
+        Ok(match request.map(|request| &request.kind) {
+            Some(harw_protocol::ApprovalKind::DynamicTool {
+                tool_name,
+                arguments,
+                ..
+            }) if tool_name.starts_with("hosts.") => Some((tool_name.clone(), arguments.clone())),
+            _ => None,
+        })
+    }
+
     fn run<T, F>(&self, operation: F) -> Result<T, MobileError>
     where
         T: Send + 'static,
@@ -2690,6 +2770,176 @@ impl MobileCore {
         receiver
             .recv()
             .map_err(|_| internal("Background task stopped"))?
+    }
+}
+
+/// The one file of this name that a person attached to a chat: item, index and file.
+/// `Err`: different files share the name.
+#[cfg(all(unix, feature = "local-host"))]
+fn attached_file(
+    rows: Vec<crate::TranscriptEntry>,
+    name: &str,
+) -> Result<Option<(String, usize, crate::MobileChatFile)>, ()> {
+    let mut found: Option<(String, usize, crate::MobileChatFile)> = None;
+    for row in rows {
+        if row.kind != crate::TranscriptKind::User {
+            continue;
+        }
+        for (index, file) in row.files.into_iter().enumerate() {
+            if file.name != name {
+                continue;
+            }
+            if found
+                .as_ref()
+                .is_some_and(|(_, _, other)| other.sha256 != file.sha256)
+            {
+                return Err(());
+            }
+            found = Some((row.id.clone(), index, file));
+        }
+    }
+    Ok(found)
+}
+
+/// Attachments of the open on-device chats, for `hosts.copy`.
+#[cfg(all(unix, feature = "local-host"))]
+struct LocalChatFiles(Weak<Shared>);
+
+#[cfg(all(unix, feature = "local-host"))]
+impl LocalChatFiles {
+    const NOT_FOUND: &str = "This chat has no attached file with exactly this name, or the chat \
+        is not open now. Nothing was started. The owner attaches the file to this chat with the \
+        picker.";
+    const AMBIGUOUS: &str = "Different files of this name are attached to this chat. Nothing was \
+        started. The owner attaches the wanted file again under another name.";
+    const UNREADABLE: &str = "The attached file cannot be read now. Nothing was started. Try \
+        again later.";
+    const BUSY_TRIES: u32 = 5;
+    const BUSY_PAUSE: Duration = Duration::from_millis(200);
+
+    async fn read(
+        &self,
+        session: SessionId,
+        name: String,
+        to: PathBuf,
+    ) -> Result<(), harw_tool_hosts::HostFail> {
+        use aws_lc_rs::digest::{Context, SHA256};
+        use base64::Engine as _;
+        use harw_protocol::session_wire::{
+            FileReadParams, MAX_SESSION_FILE_BYTES, SESSION_FILE_CHUNK_BYTES, SessionFileRef,
+        };
+        use tokio::io::AsyncWriteExt as _;
+
+        use crate::host_tools::notice;
+
+        let unreadable = || notice(Self::UNREADABLE);
+        let missing = || notice(Self::NOT_FOUND);
+        let shared = self.0.upgrade().ok_or_else(missing)?;
+        let (link, item_id, index, file) = {
+            let state = shared.state();
+            let link = state.active().map_err(|_| missing())?;
+            if link.backend.kind() != BackendKind::Local {
+                return Err(missing());
+            }
+            let chat = state.session(&session).map_err(|_| missing())?;
+            let rows = chat.snapshot(&session, true).transcript;
+            let (item, index, file) = attached_file(rows, &name)
+                .map_err(|()| notice(Self::AMBIGUOUS))?
+                .ok_or_else(missing)?;
+            let item = harw_types::ItemId::try_from_str(item).map_err(|_| missing())?;
+            (link, item, index, SessionFileRef::from(file))
+        };
+        let current = || {
+            let state = shared.state();
+            state.same_link(&link)
+                && state
+                    .session(&session)
+                    .is_ok_and(|chat| chat.contains_chat_file(&session, &item_id, index, &file))
+        };
+        if !current() {
+            return Err(missing());
+        }
+        let attachment_index = u32::try_from(index).map_err(|_| missing())?;
+        if file.size_bytes > MAX_SESSION_FILE_BYTES || file.file_id.is_empty() {
+            return Err(unreadable());
+        }
+        let mut output = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&to)
+            .await
+            .map_err(|_| unreadable())?;
+        let mut digest = Context::new(&SHA256);
+        let mut offset = 0_u64;
+        let mut busy = 0;
+        loop {
+            let part = link
+                .domain_request_with_timeout(
+                    chat_files::FILE_REQUEST_TIMEOUT,
+                    link.backend.port().file_read(FileReadParams {
+                        session_id: session.clone(),
+                        item_id: item_id.clone(),
+                        attachment_index,
+                        offset,
+                    }),
+                )
+                .await;
+            let part = match part {
+                Ok(part) => part,
+                // The running turn moved the chat on; reading has no effect.
+                Err(MobileError::Busy { .. }) if busy < Self::BUSY_TRIES => {
+                    busy += 1;
+                    tokio::time::sleep(Self::BUSY_PAUSE).await;
+                    continue;
+                }
+                Err(_) => return Err(unreadable()),
+            };
+            busy = 0;
+            let left = file.size_bytes - offset;
+            if part.offset != offset
+                || part.file != file
+                || part.data_b64.len() > SESSION_FILE_CHUNK_BYTES.div_ceil(3) * 4
+            {
+                return Err(unreadable());
+            }
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(part.data_b64)
+                .map_err(|_| unreadable())?;
+            if (bytes.is_empty() && left != 0)
+                || bytes.len() > SESSION_FILE_CHUNK_BYTES
+                || bytes.len() as u64 > left
+            {
+                return Err(unreadable());
+            }
+            output.write_all(&bytes).await.map_err(|_| unreadable())?;
+            digest.update(&bytes);
+            offset += bytes.len() as u64;
+            if offset == file.size_bytes {
+                break;
+            }
+        }
+        if hex::encode(digest.finish().as_ref()) != file.sha256 {
+            return Err(unreadable());
+        }
+        output.sync_all().await.map_err(|_| unreadable())?;
+        if !current() {
+            return Err(missing());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(unix, feature = "local-host"))]
+impl crate::host_tools::ChatFiles for LocalChatFiles {
+    fn fetch(
+        &self,
+        session: SessionId,
+        name: String,
+        to: PathBuf,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), harw_tool_hosts::HostFail>> + Send + '_>>
+    {
+        Box::pin(self.read(session, name, to))
     }
 }
 
@@ -3655,6 +3905,7 @@ fn requested_features() -> Vec<String> {
         features::SESSION_MEDIA_PREVIEW_V1,
         features::OVERVIEW,
         features::AGENT_SELECT_V1,
+        features::AGENT_GRAPH_V1,
         features::ARCHIVE_CHECKPOINT_V1,
         features::ARCHIVE_RETAINED_REWRITE_V1,
         features::EXACT_REWIND_V1,
@@ -6368,6 +6619,41 @@ mod projects_tests {
             updated_at: updated_at.into(),
             model: None,
         }
+    }
+
+    #[cfg(all(unix, feature = "local-host"))]
+    #[test]
+    fn an_attachment_is_found_by_its_name_unless_that_is_ambiguous() {
+        let row = |id: &str, kind, files: &[(&str, &str)]| crate::TranscriptEntry {
+            id: id.into(),
+            kind,
+            text: String::new(),
+            tool_state: None,
+            images: Vec::new(),
+            user_presentation: None,
+            files: files
+                .iter()
+                .map(|(name, sha256)| crate::MobileChatFile {
+                    name: (*name).into(),
+                    mime: "text/plain".into(),
+                    size_bytes: 1,
+                    sha256: (*sha256).into(),
+                    file_id: "file".into(),
+                })
+                .collect(),
+        };
+        let rows = || {
+            vec![
+                row("1", crate::TranscriptKind::User, &[("a", "x"), ("b", "y")]),
+                row("2", crate::TranscriptKind::Tool, &[("c", "z")]),
+                row("3", crate::TranscriptKind::User, &[("b", "y"), ("a", "z")]),
+            ]
+        };
+        let found = |name| attached_file(rows(), name).map(|it| it.map(|(id, at, _)| (id, at)));
+        assert_eq!(found("b"), Ok(Some(("3".to_owned(), 0))));
+        assert_eq!(found("a"), Err(()));
+        assert_eq!(found("c"), Ok(None), "not attached by a person");
+        assert_eq!(found("d"), Ok(None));
     }
 
     #[test]

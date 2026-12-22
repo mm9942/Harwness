@@ -968,19 +968,21 @@ impl AgentGraph {
 /// cycle counts as one without a known parent.
 fn split_orphans(nodes: Vec<AgentTreeNode>) -> (Vec<AgentTreeNode>, Vec<AgentTreeNode>) {
     let count = nodes.len();
-    let index: HashMap<&str, usize> = nodes
-        .iter()
-        .enumerate()
-        .map(|(at, node)| (node.id.as_str(), at))
-        .collect();
-    let parents: Vec<Option<usize>> = nodes
-        .iter()
-        .map(|node| {
-            node.parent
-                .as_deref()
-                .and_then(|parent| index.get(parent).copied())
-        })
-        .collect();
+    let parents: Vec<Option<usize>> = {
+        let index: HashMap<&str, usize> = nodes
+            .iter()
+            .enumerate()
+            .map(|(at, node)| (node.id.as_str(), at))
+            .collect();
+        nodes
+            .iter()
+            .map(|node| {
+                node.parent
+                    .as_deref()
+                    .and_then(|parent| index.get(parent).copied())
+            })
+            .collect()
+    };
     let in_cycle = |start: usize| {
         let mut current = parents[start];
         for _ in 0..count {
@@ -1824,7 +1826,10 @@ mod tests {
             None,
         )?;
         let tree = tree_of(&built)?;
-        assert_eq!(places(&tree.nodes), [("root", 0), ("child", 1), ("leaf", 2)]);
+        assert_eq!(
+            places(&tree.nodes),
+            [("root", 0), ("child", 1), ("leaf", 2)]
+        );
         assert!(!tree.truncated);
         assert_eq!(
             places(&built.orphans),

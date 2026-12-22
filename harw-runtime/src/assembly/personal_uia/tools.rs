@@ -26,6 +26,23 @@ pub trait PersonalToolAuthority: Send + Sync {
     /// Can block. Decides again from the current state. The caller never
     /// repeats a call by itself.
     fn call(&self, call: &ToolCall) -> ToolCallResult;
+
+    /// Checks of everything that the calls of this turn returned. None while
+    /// nothing needs one.
+    fn guard(&self) -> Option<PersonalToolGuard> {
+        None
+    }
+}
+
+/// Two blocking checks whether the results of a turn may still be used.
+#[derive(Clone)]
+pub struct PersonalToolGuard {
+    /// Runs around each later model call. It can take shared locks.
+    pub current: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Runs directly before the reply is stored. The writer already holds the
+    /// sender with its exact grant then, so this reads files only and must not
+    /// ask the grant store again.
+    pub commit: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 /// Answer one foreground request. `send` carries every admission check of the

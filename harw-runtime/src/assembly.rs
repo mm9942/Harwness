@@ -4610,7 +4610,7 @@ impl RuntimeAssemblyBuilder {
                 .tool_provider(Arc::clone(remote) as Arc<dyn harw_extension_api::ToolProvider>),
             None => registry_builder,
         };
-        let (registry_builder, scoped_tool_model) = if mixed_remote_tools.is_empty() {
+        let (registry_builder, mut scoped_tool_model) = if mixed_remote_tools.is_empty() {
             (registry_builder, None)
         } else {
             let configured_route = source_is_configured.then(|| {
@@ -4632,28 +4632,13 @@ impl RuntimeAssemblyBuilder {
         let registry = if let Some(mut remote) = mixed_workspace {
             use harw_extension_api::ToolProvider as _;
 
-            let model_id = model.pinned_model_id();
-            let provider_id = model
-                .pinned_provider_id()
-                .or_else(|| effective_root_provider_id(&config, uia_ir.is_some()));
-            let selected = model_id.as_deref().or(root_model_id.as_deref())
-                .zip(provider_id.as_deref())
-                .and_then(|(id, provider)| {
-                    let mut matches = config.models.iter().filter(|(alias, entry)| {
-                        entry.provider == provider
-                            && (alias.as_str() == id || entry.id == id
-                                || entry.aliases.iter().any(|alias| alias == id))
-                    });
-                    let (_, entry) = matches.next()?;
-                    matches.next().is_none().then_some(entry)
-                })
-                .filter(|entry| entry.capabilities.tool_calling == Some(true))
-                .and_then(|entry| entry.context_window)
-                .filter(|window| *window != 0)
-                .ok_or_else(|| RuntimeError::Provider {
-                    detail: "remote workspaces require an explicitly tool-capable model and context window".into(),
-                })?;
-            let schema_budget = usize::try_from(selected / 16).unwrap_or(4096).min(4096);
+            let configured_route = source_is_configured.then(|| {
+                (
+                    root_model_id.as_deref(),
+                    effective_root_provider_id(&config, uia_ir.is_some()),
+                )
+            });
+            let selection = mixed_tool_model(&config, model.as_ref(), configured_route)?;
             let allowed = registry_profile.tool_names_for(sandbox.permissions());
             let mode = spec.mode_override.unwrap_or_default();
             let mode_profile = SessionActivation::new(mode.tool_profile());
@@ -4693,7 +4678,7 @@ impl RuntimeAssemblyBuilder {
                     detail: error.to_string(),
                 })?
                 .len();
-            if schema_bytes > schema_budget {
+            if schema_bytes > selection.max_schema_bytes {
                 return Err(RuntimeError::Config {
                     detail: "remote workspace schemas exceed the selected model's budget".into(),
                 });
@@ -4723,6 +4708,8 @@ impl RuntimeAssemblyBuilder {
                     scope: RuleScope::Session,
                 });
             }
+            // The turn loop offers source-scoped aliases only to a pinned model.
+            scoped_tool_model = Some(selection);
             builder.tool_provider(Arc::new(remote)).build()
         } else {
             registry_builder.build()

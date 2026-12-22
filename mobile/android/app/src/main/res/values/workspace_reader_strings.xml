@@ -27,4 +27,9 @@
     <string name="workspace_reader_wait">Working…</string>
     <string name="workspace_reader_untrusted">Untrusted workspace data. This view is private and will close when you leave.</string>
     <string name="workspace_reader_truncated">Only the first 64 KiB are displayed.</string>
+    <string name="workspace_reader_agent_use">Use for the on-device assistant</string>
+    <string name="workspace_reader_agent_hint">The on-device assistant can then read this folder in every on-device chat, starting with the next message. What it reads goes to the model of that chat. The access ends when the Onion connection ends.</string>
+    <string name="workspace_reader_agent_active">The on-device assistant can read this folder:\nGateway %1$s\nFingerprint %2$s\nSession %3$s</string>
+    <string name="workspace_reader_agent_ended">The connection to this folder has ended. The on-device assistant can no longer read it.</string>
+    <string name="workspace_reader_agent_stop">Stop using this folder</string>
 </resources>

@@ -32,8 +32,8 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use harw_protocol::agent_tree::{
-    AgentGraph, AgentGraphParams, AgentRunKind, AgentTerminal, GraphAgent, MAX_GRAPH_REVISION_BYTES,
-    METHOD_AGENT_GRAPH,
+    AgentGraph, AgentGraphParams, AgentRunKind, AgentTerminal, GraphAgent,
+    MAX_GRAPH_REVISION_BYTES, METHOD_AGENT_GRAPH,
 };
 use harw_protocol::approvals::APPROVAL_REPLAY_INCOMPLETE_NOTICE;
 use harw_protocol::dod::ApplicationEvent;
@@ -298,8 +298,7 @@ const DENIED_NO_WORKDIR: &str = "Session hat keinen gültigen Arbeitsordner";
 const BUSY_PROJECT_CHANGE: &str =
     "the project cannot be changed while a turn runs or an approval waits";
 /// Busy: the loaded core of the session still has running child agents.
-const BUSY_PROJECT_AGENTS: &str =
-    "the project cannot be changed while agents of this session run";
+const BUSY_PROJECT_AGENTS: &str = "the project cannot be changed while agents of this session run";
 /// Denied: the metadata of a fork source is unreadable.
 const DENIED_FORK_PROJECT_UNKNOWN: &str =
     "the project of the source chat cannot be read; nothing was copied";
@@ -5988,7 +5987,9 @@ impl HostConnection {
         if let Some(fork) = &params.fork_from {
             // Before anything exists under the new id.
             let share = self.profile_target(&fork.session_id)?;
-            share.index.bind_fork(&fork.session_id, &record.session_id)?;
+            share
+                .index
+                .bind_fork(&fork.session_id, &record.session_id)?;
         }
         if let Some(admission) = self.host.execution_admission(&record)? {
             self.host
@@ -7154,9 +7155,10 @@ impl HostConnection {
         } else {
             None
         };
-        // A right withdrawn while the ledger was read wins.
+        // A right withdrawn or a project changed while the ledger was read wins.
         self.agent_graph_admit()?;
         let slot = self.observed_slot(id)?;
+        let jobs = jobs.filter(|_| self.host.is_ordinary_session(id));
         let summary = self.host.summary(&*slot.lock()?);
         let live = self
             .host
@@ -7166,9 +7168,9 @@ impl HostConnection {
             .filter(|agent| &agent.session_id == id)
             .collect();
         let (own_turn_active, terminal) = match summary.state {
-            HostedState::Running
-            | HostedState::WaitingForApproval
-            | HostedState::Queued { .. } => (true, None),
+            HostedState::Running | HostedState::WaitingForApproval | HostedState::Queued { .. } => {
+                (true, None)
+            }
             HostedState::Idle | HostedState::WaitingForChild | HostedState::Interrupted => {
                 (false, None)
             }
@@ -8522,26 +8524,28 @@ pub use persistent_uia::{
     AssistantLearningProvider, AssistantMemoryProvider, AssistantNotebookDeliveryGuard,
     AssistantNotebookWitness, AssistantOutreachProvider, AssistantPlanningProvider,
     AssistantPresentationProvider, AssistantSchedulingProvider, AssistantSendGate,
-    AssistantSetupProjection, AssistantSetupProvider, AssistantSetupStepsSource, AssistantSubmitHorizon,
-    AssistantSubmitStatus, AssistantTrust, AssistantTurnTarget, AssistantTurnWriter,
-    AssistantWorkDriverOrigin, AssistantWorkDriverStatusProvider, AssistantWorkbenchProjection,
-    AssistantWorkbenchProvider, CompletedPersonalUiaReceipt, MAX_ASSISTANT_HISTORY_MESSAGES,
-    PersonalUiaReceiptRequest, canonical_persistent_uia_user_message_id,
-    read_persistent_uia_completed_receipt,
+    AssistantSetupProjection, AssistantSetupProvider, AssistantSetupStepsSource,
+    AssistantSubmitHorizon, AssistantSubmitStatus, AssistantTrust, AssistantTurnTarget,
+    AssistantTurnWriter, AssistantWorkDriverOrigin, AssistantWorkDriverStatusProvider,
+    AssistantWorkbenchProjection, AssistantWorkbenchProvider, CompletedPersonalUiaReceipt,
+    MAX_ASSISTANT_HISTORY_MESSAGES, PersonalUiaReceiptRequest,
+    canonical_persistent_uia_user_message_id, read_persistent_uia_completed_receipt,
 };
 pub use persistent_uia::{
-    AssistantAttachmentRefused, AssistantAttachmentStore, AssistantAttachmentVault, AssistantDocumentText, AssistantStoredFiles, AssistantTurnFiles,
     AssistantApprovalsProvider, AssistantAttachmentCapabilityProvider,
-    AssistantAttachmentPutProvider, AssistantAttachmentReadProvider, AssistantAutomationProvider,
+    AssistantAttachmentPutProvider, AssistantAttachmentReadProvider, AssistantAttachmentRefused,
+    AssistantAttachmentStore, AssistantAttachmentVault, AssistantAutomationProvider,
     AssistantCapabilitiesProvider, AssistantChatSettingsProvider, AssistantContactProvider,
     AssistantConversationVisit, AssistantCooperationProvider, AssistantDefenseProvider,
-    AssistantDevicesProvider, AssistantHistoryV2Details, AssistantHistoryV2Provider,
-    AssistantHistoryV2Query, AssistantHistoryV2Read, AssistantIntentsProvider,
-    AssistantLearningControlProvider, AssistantNotebook2Provider, AssistantNoticesProvider,
-    AssistantPersonaEditorProvider, AssistantPolicyProvider, AssistantProvisioningProvider,
-    AssistantResultDecisionProvider, AssistantSessionControlProvider, AssistantSubmitV2Provider,
-    AssistantThreadsProvider, AssistantTopicsProvider, AssistantTurnLiveProvider,
-    AssistantWatchesProvider, AssistantWorkControlProvider, AssistantWorkListProvider,
+    AssistantDevicesProvider, AssistantDocumentText, AssistantHistoryV2Details,
+    AssistantHistoryV2Provider, AssistantHistoryV2Query, AssistantHistoryV2Read,
+    AssistantIntentsProvider, AssistantLearningControlProvider, AssistantNotebook2Provider,
+    AssistantNoticesProvider, AssistantPersonaEditorProvider, AssistantPolicyProvider,
+    AssistantProvisioningProvider, AssistantResultDecisionProvider,
+    AssistantSessionControlProvider, AssistantStoredFiles, AssistantSubmitV2Provider,
+    AssistantThreadsProvider, AssistantTopicsProvider, AssistantTurnFiles,
+    AssistantTurnLiveProvider, AssistantWatchesProvider, AssistantWorkControlProvider,
+    AssistantWorkListProvider,
 };
 mod archived_import;
 mod auto_title;

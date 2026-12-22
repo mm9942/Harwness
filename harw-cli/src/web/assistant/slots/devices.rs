@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use harw_tui::hosted::HostedConnector as _;
 use harw_types::DeviceId;
 use harwness_sdk::{
     ASSISTANT_DEVICES_PAGE, AssistantDeviceRow, AssistantDeviceState, AssistantDevicesAction,

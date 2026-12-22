@@ -27,4 +27,9 @@
     <string name="workspace_reader_wait">Bitte warten…</string>
     <string name="workspace_reader_untrusted">Ungeprüfte Daten aus dem Arbeitsbereich. Diese private Ansicht schließt sich beim Verlassen.</string>
     <string name="workspace_reader_truncated">Nur die ersten 64 KiB werden angezeigt.</string>
+    <string name="workspace_reader_agent_use">Für den Assistenten auf dem Gerät verwenden</string>
+    <string name="workspace_reader_agent_hint">Der Assistent auf dem Gerät kann diesen Ordner dann in allen Chats auf dem Gerät lesen, ab der nächsten Nachricht. Gelesene Inhalte gehen an das Modell des jeweiligen Chats. Der Zugriff endet mit der Onion-Verbindung.</string>
+    <string name="workspace_reader_agent_active">Der Assistent auf dem Gerät kann diesen Ordner lesen:\nGateway %1$s\nFingerabdruck %2$s\nSitzung %3$s</string>
+    <string name="workspace_reader_agent_ended">Die Verbindung zu diesem Ordner ist beendet. Der Assistent auf dem Gerät kann ihn nicht mehr lesen.</string>
+    <string name="workspace_reader_agent_stop">Ordner nicht mehr verwenden</string>
 </resources>

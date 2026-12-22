@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use harw_tui::hosted::HostedConnector as _;
 use harwness_sdk::{
     AssistantPersonaChange as Change, AssistantPersonaDifference as Difference,
     AssistantPersonaEditorAction as Call, AssistantPersonaEditorReply as Reply,

@@ -1453,7 +1453,7 @@ mod tests {
         let start = conversation.origin();
         let turn = begin(&conversation, "request-1")?;
         write(&turn, true, &["aü"]);
-        let at = |offset| AssistantLiveCursor {
+        let at = |offset: u64| AssistantLiveCursor {
             sequence: start.sequence.saturating_add(1 + offset),
             ..start
         };

@@ -4,6 +4,16 @@ use clap::Parser as _;
 use super::*;
 use crate::personal_uia_workbench::{fixture, setup_handoff, tick};
 
+/// A host without any session. Its epoch file is not the one of the owner.
+fn idle_host(owner: &OwnerFixture) -> TestResult<Arc<harw_session_host::SessionHost>> {
+    Ok(Arc::new(harw_session_host::SessionHost::open(
+        harw_session_host::HostConfig::new(owner.home.join("idle-host")),
+        Arc::new(crate::session_serve_remote::personal_uia::NoOrdinaryTurns),
+        Arc::new(harw_session_host::MemoryTranscripts::new()),
+        Arc::new(harw_session_host::MemoryApprovals::new()),
+    )?))
+}
+
 fn invoke(owner: &OwnerFixture, target: &Target, tail: &[&str], body: &[u8]) -> TestResult<Value> {
     let name = target.member().device.as_str();
     let base = [
@@ -209,9 +219,12 @@ fn explicit_notebook_membership_one_reminder_and_one_inbox_event_after_restart()
         .is_err()
     );
     let stale = instance(&owner.record, first);
-    owner
-        .authhub
-        .block_on(tick(&owner.home, &owner.remote, &[stale]))?;
+    owner.authhub.block_on(tick(
+        &owner.home,
+        &owner.remote,
+        &idle_host(&owner)?,
+        &[stale],
+    ))?;
     let history = ["history", "--id", "one"];
     assert_eq!(call(&history)?["runs"], json!([]));
     let current = instance(&owner.record, second);
@@ -219,6 +232,7 @@ fn explicit_notebook_membership_one_reminder_and_one_inbox_event_after_restart()
         owner.authhub.block_on(tick(
             &owner.home,
             &owner.remote,
+            &idle_host(&owner)?,
             std::slice::from_ref(&current),
         ))?;
     }
@@ -277,6 +291,7 @@ fn paused_new_work_holds_back_a_research_check_but_not_a_reminder() -> TestResul
         owner.authhub.block_on(tick(
             &owner.home,
             &owner.remote,
+            &idle_host(&owner)?,
             std::slice::from_ref(&current),
         ))?;
     }
@@ -483,6 +498,7 @@ fn one_recurring_reminder_runs_once_and_waits_for_its_next_occurrence() -> TestR
         owner.authhub.block_on(tick(
             &owner.home,
             &owner.remote,
+            &idle_host(&owner)?,
             std::slice::from_ref(&current),
         ))?;
     }

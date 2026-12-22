@@ -14,12 +14,16 @@ use harw_protocol::{
     uia::{AssistantCapability, AssistantInstanceId, AssistantInstanceRef},
 };
 use harw_session_store::{RecordKind, SessionStoreError, TranscriptReader, TranscriptRecord};
-use harw_types::{ItemId, SessionId};
+use harw_types::{ItemId, SessionId, ThreadId};
 use jiff::Timestamp;
 
 use super::super::{AssistantAdmission, HostConnection, unavailable};
 use super::{AssistantSubmitHorizon, AssistantTurnTarget, WriterMount};
-use crate::{HostError, membership::VerifiedUserMembership, uia_catalog::PersonalUiaRecord};
+use crate::{
+    HostError,
+    membership::VerifiedUserMembership,
+    uia_catalog::{PersonalUiaRecord, ThreadKey},
+};
 
 pub const MAX_ASSISTANT_HISTORY_MESSAGES: u16 = 32;
 /// Bounds the transcript file, not the model context: older turns of a long
@@ -110,6 +114,30 @@ pub struct AssistantHistoryMessage {
 pub(super) struct HistoryHorizon {
     pub(super) head: u64,
     digest: [u8; 32],
+    /// The named conversation of this prefix, None for the canonical one. Two
+    /// empty transcripts have the same digest.
+    thread: Option<ThreadKey>,
+}
+
+impl AssistantSubmitHorizon {
+    /// The transcript that this proof covers.
+    pub(super) fn session(&self) -> SessionId {
+        self.horizon.thread.map_or_else(
+            || self.binding.canonical_session.clone(),
+            ThreadKey::session,
+        )
+    }
+
+    /// Whether the proof belongs to exactly this conversation. None is the
+    /// canonical one.
+    #[must_use]
+    pub fn selects_thread(&self, thread: Option<&ThreadId>) -> bool {
+        match thread {
+            None => self.horizon.thread.is_none(),
+            Some(id) => ThreadKey::of(&self.binding, id)
+                .is_ok_and(|selected| self.horizon.thread == Some(selected)),
+        }
+    }
 }
 
 struct PageProjection {
@@ -121,11 +149,23 @@ struct PageProjection {
 }
 
 impl HostConnection {
-    /// Read one page under the current exact ReadConversation grant. This
-    /// opens a pinned read horizon without taking the session writer lease.
+    /// Read one page of the canonical conversation under the current exact
+    /// ReadConversation grant. This opens a pinned read horizon without taking
+    /// the session writer lease.
     pub async fn read_persistent_uia_history(
         &self,
         request: AssistantHistoryRequest,
+    ) -> Result<AssistantHistoryPage, HostError> {
+        self.read_persistent_uia_thread_history(request, None).await
+    }
+
+    /// Like [`Self::read_persistent_uia_history`] for a named conversation.
+    /// None is the canonical one. A thread without a reservation is not found
+    /// and never answered from another conversation.
+    pub async fn read_persistent_uia_thread_history(
+        &self,
+        request: AssistantHistoryRequest,
+        thread: Option<&ThreadId>,
     ) -> Result<AssistantHistoryPage, HostError> {
         let AssistantHistoryRequest {
             instance_id,
@@ -154,8 +194,9 @@ impl HostConnection {
         let instance = admission.instance.clone();
         let requested = before.map(|cursor| (cursor.horizon, cursor.before));
         let (binding, projection) = scan_page(
-            mount,
+            ThreadGuard::new(self, mount),
             instance,
+            thread.cloned(),
             config_revision,
             requested,
             usize::from(limit.get()),
@@ -261,6 +302,142 @@ impl HostConnection {
         visit_messages(session, snapshot.into_iter().flatten(), durable, visit)?;
         pin().map(|_| ())
     }
+
+    /// Reserve the transcript of a named conversation. Trusted composition may
+    /// call this only for a thread that the sealed store of this instance
+    /// lists. It also restores the ownership file after a restore or an import,
+    /// because a backup does not contain the session files of the catalog.
+    ///
+    /// # Errors
+    /// Refuses a changed grant and a session with another owner. `Busy` means
+    /// that nothing was reserved.
+    pub async fn ensure_persistent_uia_thread(
+        &self,
+        admission: &AssistantAdmission,
+        thread: &ThreadId,
+    ) -> Result<SessionId, HostError> {
+        self.revalidate_persistent_uia(admission).await?;
+        let mount = self
+            .persistent_uia_authority(admission.capability)?
+            .writer_for(admission.instance())
+            .cloned()
+            .ok_or_else(unavailable)?;
+        let (instance, thread) = (admission.instance.clone(), thread.clone());
+        let session = tokio::task::spawn_blocking(move || {
+            mount.confirm_directory()?;
+            mount.catalog.ensure_thread_session(&instance, &thread)
+        })
+        .await
+        .map_err(|_| history_unavailable())??;
+        self.revalidate_persistent_uia(admission).await?;
+        Ok(session)
+    }
+
+    /// Let the search of one admitted turn read another conversation of the
+    /// same instance, None for the canonical one. The owner must have asked for
+    /// it in this turn. `target` stays the conversation of the turn: it is the
+    /// authority and not what is searched. Blocking. The caller must discard
+    /// everything it collected after an error.
+    ///
+    /// # Errors
+    /// Refuses changed grants and a thread without a reservation. A transcript
+    /// that cannot be read is an error and never an empty conversation.
+    pub fn search_persistent_uia_thread(
+        &self,
+        admission: &AssistantAdmission,
+        target: &AssistantTurnTarget,
+        thread: Option<&ThreadId>,
+        mut visit: impl FnMut(AssistantHistoryMessage, Timestamp),
+    ) -> Result<(), HostError> {
+        let mount = self
+            .persistent_uia_authority(AssistantCapability::SendMessage)?
+            .writer_for(admission.instance())
+            .cloned()
+            .ok_or_else(unavailable)?;
+        let _permit = reader_permit()?;
+        let guard = ThreadGuard::new(self, Arc::clone(&mount));
+        let select = || {
+            let binding = mount
+                .catalog
+                .read_for_coordinator(admission.instance())?
+                .ok_or(HostError::NotFound)?;
+            guard.select(&binding, thread)
+        };
+        let (session, snapshot) = self.with_personal_send(admission, target, &mount, || {
+            let session = select()?;
+            let snapshot = snapshot(&mount, &session)?;
+            Ok((session, snapshot))
+        })?;
+        // Decode outside the gate, then confirm the same grants and session.
+        scan_horizon(&session, snapshot.into_iter().flatten(), None, |record| {
+            visit_record(record, &mut visit)
+        })?;
+        self.with_personal_send(admission, target, &mount, || {
+            if select()? == session {
+                Ok(())
+            } else {
+                Err(HostError::Revoked)
+            }
+        })
+    }
+}
+
+/// Resolves the conversations of one mount. The separation from the journals of
+/// the profile covers only the canonical session at the mount, so that of a
+/// thread is confirmed at each use.
+pub(super) struct ThreadGuard {
+    host: Arc<crate::host::HostInner>,
+    mount: Arc<WriterMount>,
+}
+
+impl ThreadGuard {
+    pub(super) fn new(connection: &HostConnection, mount: Arc<WriterMount>) -> Self {
+        Self {
+            host: Arc::clone(&connection.host),
+            mount,
+        }
+    }
+
+    fn select(
+        &self,
+        binding: &PersonalUiaRecord,
+        thread: Option<&ThreadId>,
+    ) -> Result<SessionId, HostError> {
+        let Some(thread) = thread else {
+            return Ok(binding.canonical_session.clone());
+        };
+        let session = self
+            .mount
+            .catalog
+            .thread_session(binding, thread)?
+            .ok_or(HostError::NotFound)?;
+        self.separate(&session)?;
+        Ok(session)
+    }
+
+    pub(super) fn separate(&self, session: &SessionId) -> Result<(), HostError> {
+        if ThreadKey::from_session(session).is_some()
+            && let Some(profile) = &self.host.profile_journals
+        {
+            profile.separate(self.host.driver.as_ref(), session, &self.mount.transcripts)?;
+        }
+        Ok(())
+    }
+}
+
+/// None is a conversation without any message yet.
+fn snapshot(
+    mount: &WriterMount,
+    session: &SessionId,
+) -> Result<Option<TranscriptReader>, HostError> {
+    match mount
+        .transcripts
+        .snapshot_reader(session, MAX_TRANSCRIPT_BYTES)
+    {
+        Ok(snapshot) => Ok(Some(snapshot)),
+        Err(SessionStoreError::NotFound { .. }) => Ok(None),
+        Err(_) => Err(history_unavailable()),
+    }
 }
 
 fn visit_messages(
@@ -270,12 +447,7 @@ fn visit_messages(
     mut visit: impl FnMut(AssistantHistoryMessage, Timestamp),
 ) -> Result<(), HostError> {
     let horizon = scan_horizon(session, records, None, |record| {
-        if record.kind == RecordKind::Item
-            && let Some(message) = whole_message(record.payload)?
-        {
-            visit(message, record.recorded_at);
-        }
-        Ok(())
+        visit_record(record, &mut visit)
     })?;
     if horizon.head != durable {
         return Err(history_unavailable());
@@ -283,9 +455,22 @@ fn visit_messages(
     Ok(())
 }
 
+fn visit_record(
+    record: TranscriptRecord,
+    visit: &mut impl FnMut(AssistantHistoryMessage, Timestamp),
+) -> Result<(), HostError> {
+    if record.kind == RecordKind::Item
+        && let Some(message) = whole_message(record.payload)?
+    {
+        visit(message, record.recorded_at);
+    }
+    Ok(())
+}
+
 async fn scan_page(
-    mount: Arc<WriterMount>,
+    guard: ThreadGuard,
     instance: AssistantInstanceRef,
+    thread: Option<ThreadId>,
     config_revision: NonZeroU64,
     requested: Option<(HistoryHorizon, u64)>,
     limit: usize,
@@ -294,6 +479,7 @@ async fn scan_page(
     tokio::task::spawn_blocking(move || {
         // Keep the bound even if the request future is cancelled.
         let _permit = permit;
+        let mount = &guard.mount;
         mount.confirm_directory()?;
         let binding = mount
             .catalog
@@ -302,16 +488,15 @@ async fn scan_page(
         if binding.config_revision != config_revision {
             return Err(HostError::Revoked);
         }
-        let session = &binding.canonical_session;
-        let snapshot = match mount
-            .transcripts
-            .snapshot_reader(session, MAX_TRANSCRIPT_BYTES)
+        let session = guard.select(&binding, thread.as_ref())?;
+        // A cursor never continues in another conversation.
+        if requested
+            .is_some_and(|(horizon, _)| horizon.thread != ThreadKey::from_session(&session))
         {
-            Ok(snapshot) => Some(snapshot),
-            Err(SessionStoreError::NotFound { .. }) => None,
-            Err(_) => return Err(history_unavailable()),
-        };
-        let page = project(session, snapshot.into_iter().flatten(), requested, limit)?;
+            return Err(HostError::Revoked);
+        }
+        let snapshot = snapshot(mount, &session)?;
+        let page = project(&session, snapshot.into_iter().flatten(), requested, limit)?;
         Ok((binding, page))
     })
     .await
@@ -383,7 +568,9 @@ fn scan_with_prefix(
     }
     let horizon = HistoryHorizon {
         head: next_record,
+        // The inbox stores this same digest, so it names no conversation.
         digest: *digest.finalize().as_bytes(),
+        thread: ThreadKey::from_session(session),
     };
     if expected.is_some_and(|previous| previous != horizon) {
         return Err(HostError::Revoked);
@@ -407,14 +594,7 @@ pub(super) fn inbox_scan(
     mount.confirm_directory()?;
     let previous = mount.catalog.read_position(binding)?;
     let session = &binding.canonical_session;
-    let snapshot = match mount
-        .transcripts
-        .snapshot_reader(session, MAX_TRANSCRIPT_BYTES)
-    {
-        Ok(snapshot) => Some(snapshot),
-        Err(SessionStoreError::NotFound { .. }) => None,
-        Err(_) => return Err(history_unavailable()),
-    };
+    let snapshot = snapshot(mount, session)?;
     scan_inbox(session, snapshot.into_iter().flatten(), previous, through)
 }
 
@@ -631,10 +811,24 @@ fn history_unavailable() -> HostError {
 
 #[cfg(test)]
 mod tests {
-    use harw_types::ThreadRef;
+    use std::{fs::DirBuilder, os::unix::fs::DirBuilderExt as _};
+
+    use harw_protocol::uia::{
+        AssistantInstanceKey, AssistantScope, CoordinatorRef, DefinitionRef,
+    };
+    use harw_types::{ContentDigest, NodeId, TenantId, ThreadRef};
     use serde_json::json;
 
     use super::*;
+    use crate::{
+        HostConfig, SessionHost,
+        approvals::MemoryApprovals,
+        driver::{
+            CancelSignal, DriverFuture, EventSink, Setting, TurnDriver, TurnInput, TurnOutcome,
+        },
+        replay::MemoryTranscripts,
+        uia_catalog::PersonalUiaCatalog,
+    };
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -660,6 +854,219 @@ mod tests {
             "content": [{"type": "text", "text": text}],
             "file_context": "private attachment text"
         })
+    }
+
+    /// Runs no turn. Only the conversations of one instance are read here.
+    struct NoTurns;
+
+    fn no_turns<T: Send + 'static>() -> DriverFuture<'static, T> {
+        Box::pin(async { Err(HostError::NotImplemented("test turn")) })
+    }
+
+    impl TurnDriver for NoTurns {
+        fn create_session(&self, _: &SessionId, _: Option<&str>) -> DriverFuture<'_, ()> {
+            no_turns()
+        }
+
+        fn run_turn(
+            &self,
+            _: TurnInput,
+            _: CancelSignal,
+            _: Arc<dyn EventSink>,
+        ) -> DriverFuture<'_, TurnOutcome> {
+            no_turns()
+        }
+
+        fn resume_after_approval(
+            &self,
+            _: &SessionId,
+            _: CancelSignal,
+            _: Arc<dyn EventSink>,
+        ) -> DriverFuture<'_, TurnOutcome> {
+            no_turns()
+        }
+
+        fn apply_setting(&self, _: &SessionId, _: Setting) -> DriverFuture<'_, ()> {
+            no_turns()
+        }
+
+        fn model_name(&self, _: &SessionId) -> Option<String> {
+            None
+        }
+    }
+
+    struct Fixture {
+        _root: tempfile::TempDir,
+        host: SessionHost,
+        mount: Arc<WriterMount>,
+        record: PersonalUiaRecord,
+    }
+
+    type Requested = Option<(HistoryHorizon, u64)>;
+
+    impl Fixture {
+        fn open() -> Result<Self, Box<dyn std::error::Error>> {
+            let root = tempfile::tempdir()?;
+            let path = |name: &str| root.path().join(name);
+            for name in ["state", "catalog", "transcripts"] {
+                DirBuilder::new().mode(0o700).create(path(name))?;
+            }
+            let host = SessionHost::open(
+                HostConfig::new(path("state")),
+                Arc::new(NoTurns),
+                Arc::new(MemoryTranscripts::new()),
+                Arc::new(MemoryApprovals::new()),
+            )?;
+            let record = PersonalUiaRecord {
+                created_at: None,
+                lifecycle: Default::default(),
+                profile_policy: None,
+                instance: AssistantInstanceKey {
+                    scope: AssistantScope {
+                        issuer: NodeId::try_from_str("issuer")?,
+                        issuer_key_fingerprint: [23; 32],
+                        tenant: TenantId::try_from_str("tenant")?,
+                        user_id: "owner".into(),
+                    },
+                    instance_id: AssistantInstanceId::parse("uia-threads")?,
+                },
+                coordinator_node: NodeId::try_from_str("coordinator")?,
+                coordinator_key: [29; 32],
+                canonical_session: SessionId::new(),
+                definition: DefinitionRef {
+                    id: "uia-threads".into(),
+                    revision: NonZeroU64::MIN,
+                    digest: ContentDigest::of(b"uia-threads"),
+                },
+                config_revision: NonZeroU64::MIN,
+                model_route: None,
+            };
+            let catalog = PersonalUiaCatalog::open(&path("catalog"))?;
+            catalog.compare_and_set(None, &record)?;
+            let transcripts = harw_session_store::TranscriptStore::new(&path("transcripts"));
+            let mount = WriterMount::new(Arc::new(catalog), Arc::new(transcripts))?;
+            Ok(Self {
+                _root: root,
+                host,
+                mount: Arc::new(mount),
+                record,
+            })
+        }
+
+        fn say(&self, session: &SessionId, sequence: u64, id: &str) -> TestResult {
+            let row = item(session, sequence, user(id, "hello"))?;
+            Ok(self.mount.transcripts.append(&row)?)
+        }
+
+        async fn page(
+            &self,
+            thread: Option<&ThreadId>,
+            requested: Requested,
+        ) -> Result<PageProjection, HostError> {
+            let instance = AssistantInstanceRef {
+                key: self.record.instance.clone(),
+                coordinator: CoordinatorRef {
+                    node: self.record.coordinator_node.clone(),
+                    key_fingerprint: self.record.coordinator_key,
+                    epoch: NonZeroU64::MIN,
+                },
+            };
+            // Other tests of this process may hold the few reader slots.
+            loop {
+                let page = scan_page(
+                    ThreadGuard {
+                        host: Arc::clone(&self.host.inner),
+                        mount: Arc::clone(&self.mount),
+                    },
+                    instance.clone(),
+                    thread.cloned(),
+                    self.record.config_revision,
+                    requested,
+                    1,
+                )
+                .await;
+                match page {
+                    Err(HostError::Busy(_)) => tokio::task::yield_now().await,
+                    page => return page.map(|(_, page)| page),
+                }
+            }
+        }
+    }
+
+    fn ids(page: &PageProjection) -> Vec<&str> {
+        page.messages
+            .iter()
+            .map(|message| message.id.as_str())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_thread_is_read_only_from_its_own_transcript() -> TestResult {
+        let fixture = Fixture::open()?;
+        let canonical = &fixture.record.canonical_session;
+        let thread = ThreadId::try_from_str("thread-1")?;
+        for (sequence, id) in (0..).zip(["main-1", "main-2"]) {
+            fixture.say(canonical, sequence, id)?;
+        }
+        // Unknown, so nothing of another conversation is shown.
+        assert!(matches!(
+            fixture.page(Some(&thread), None).await,
+            Err(HostError::NotFound)
+        ));
+        let session = fixture
+            .mount
+            .catalog
+            .reserve_thread_session(&fixture.record, &thread)?;
+        let empty = fixture.page(Some(&thread), None).await?;
+        assert!(empty.messages.is_empty() && empty.horizon.head == 0);
+        for (sequence, id) in (0..).zip(["side-1", "side-2"]) {
+            fixture.say(&session, sequence, id)?;
+        }
+        let main = fixture.page(None, None).await?;
+        let side = fixture.page(Some(&thread), None).await?;
+        assert_eq!(ids(&main), ["main-2"]);
+        assert_eq!(ids(&side), ["side-2"]);
+
+        // A cursor continues only in the conversation it was issued for.
+        let next = |page: &PageProjection| page.older_before.map(|at| (page.horizon, at));
+        assert!(next(&main).is_some() && next(&side).is_some());
+        let older = fixture.page(None, next(&main)).await?;
+        assert_eq!(ids(&older), ["main-1"]);
+        let older = fixture.page(Some(&thread), next(&side)).await?;
+        assert_eq!(ids(&older), ["side-1"]);
+        for (thread, foreign) in [(Some(&thread), next(&main)), (None, next(&side))] {
+            assert!(matches!(
+                fixture.page(thread, foreign).await,
+                Err(HostError::Revoked)
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_horizon_names_its_thread_and_keeps_the_stored_digest() -> TestResult {
+        let fixture = Fixture::open()?;
+        let canonical = fixture.record.canonical_session.clone();
+        let thread = ThreadId::try_from_str("thread-1")?;
+        let session = ThreadKey::of(&fixture.record, &thread)?.session();
+        let scan = |session: &SessionId, rows: &[TranscriptRecord]| {
+            scan_horizon(session, rows.iter().cloned().map(Ok), None, |_| Ok(()))
+        };
+        let (main, side) = (scan(&canonical, &[])?, scan(&session, &[])?);
+        // Both are empty, and neither proof fits the other conversation.
+        assert!(main.head == side.head && main.digest == side.digest);
+        assert!(main != side);
+        assert!(scan_horizon(&session, [], Some(main), |_| Ok(())).is_err());
+
+        // The read position of the inbox stores this digest.
+        let rows = [item(&canonical, 0, user("first", "hello"))?];
+        let mut expected = blake3::Hasher::new_derive_key("harw/personal-uia/history-horizon/v1");
+        expected.update(rows[0].to_jsonl_line()?.as_bytes());
+        assert_eq!(
+            &scan(&canonical, &rows)?.digest,
+            expected.finalize().as_bytes()
+        );
+        Ok(())
     }
 
     #[test]

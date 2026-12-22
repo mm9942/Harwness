@@ -425,8 +425,9 @@ impl Chat {
         // Only a view that can also withdraw lets a message wait.
         let queue = stage.is_some() && self.live.control;
         let chosen = choice != TurnChoice::default();
-        let visit = Visit::open(&self.client, &self.selection, queue, chosen).await?;
-        let Some(mut visit) = visit else {
+        let Some(mut visit) =
+            Visit::open(&self.client, &self.selection, queue, chosen).await?
+        else {
             return Ok(None);
         };
         self.verify().await?;
@@ -453,7 +454,10 @@ impl Chat {
                 if let Err(error) = shown {
                     // Nothing was dispatched, so no receipt can matter.
                     drop(visit);
-                    self.clear_pending()?;
+                    self.store.edit(|state| {
+                        state.current_mut()?.pending = None;
+                        Ok(())
+                    })?;
                     return Err(error);
                 }
                 let mut live = std::mem::take(&mut self.live);

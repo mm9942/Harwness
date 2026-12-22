@@ -735,6 +735,98 @@ impl Drop for MobileFileSource {
     }
 }
 
+/// For the assistant of the on-device host, which runs on the runtime of another core.
+#[cfg(all(unix, feature = "local-host"))]
+impl MobileFileSource {
+    /// One call over the sealed frames, on the runtime of this source. `stopped` is the answer
+    /// if the visit ends after the start; before it nothing was sent.
+    pub(crate) async fn host_call<T, W>(
+        self: &Arc<Self>,
+        stopped: HostError,
+        call: impl FnOnce(Arc<HostClient>) -> W + Send + 'static,
+    ) -> std::result::Result<T, HostError>
+    where
+        T: Send + 'static,
+        W: Future<Output = std::result::Result<T, HostError>> + Send + 'static,
+    {
+        if self.stop.is_cancelled() {
+            return Err(HostError::Offline);
+        }
+        let source = self.clone();
+        let task = self.runtime.spawn(async move {
+            let work = async {
+                let client = source
+                    .client
+                    .get_or_try_init(|| source.new_host_client())
+                    .await?
+                    .clone();
+                call(client).await
+            };
+            let result = tokio::select! { biased;
+                () = source.stop.cancelled() => Err(stopped),
+                result = work => result,
+            };
+            match result {
+                // The end of the visit itself broke the connection.
+                Err(HostError::Offline) if source.stop.is_cancelled() => Err(stopped),
+                result => result,
+            }
+        });
+        AbortOnDropHandle::new(task).await.unwrap_or(Err(stopped))
+    }
+
+    /// Runs inside the runtime. Reading the keys may take a moment.
+    async fn new_host_client(&self) -> std::result::Result<Arc<HostClient>, HostError> {
+        use harw_sealed_files::store::WrapError;
+
+        let home = self.home.clone().ok_or(HostError::Unsupported)?;
+        let end = |_| HostError::IdentityChanged;
+        let host = self.route.host_end().map_err(end)?;
+        let own = self.route.client_end().map_err(end)?;
+        let opening = home.clone();
+        let keys = tokio::task::spawn_blocking(move || opening.open_keys(true))
+            .await
+            .map_err(|_| HostError::Protocol)?
+            .map_err(|error| match error {
+                WrapError::Locked => HostError::Locked,
+                WrapError::Lost | WrapError::Failed => HostError::Protocol,
+            })?;
+        let known = home.known_host(host.clone(), own);
+        let carrier = Arc::new(FileCarrier::browsing(self, host, home));
+        Ok(Arc::new(HostClient::new(carrier, keys.files(), known)))
+    }
+
+    /// Whether the protected route can carry this source now. While the VPN of this app is held,
+    /// there is no other way.
+    pub(crate) fn protected_route_ready(&self) -> bool {
+        #[cfg(feature = "android-vpn")]
+        {
+            crate::android_vpn_jni::hub_route(&self.route.anchor).is_ok()
+        }
+        #[cfg(not(feature = "android-vpn"))]
+        {
+            true
+        }
+    }
+
+    /// Opens the records of started commands, sealed with the keys of this source. Blocks.
+    pub(crate) fn command_store(
+        &self,
+        dir: &std::path::Path,
+    ) -> std::result::Result<
+        harw_sealed_files::store::TransferStore,
+        harw_sealed_files::store::StoreError,
+    > {
+        use harw_sealed_files::store::{StoreError, TransferStore, WrapError};
+
+        let home = self
+            .home
+            .clone()
+            .ok_or(StoreError::Wrap(WrapError::Failed))?;
+        TransferStore::open(dir, home)
+    }
+}
+
 #[uniffi::export]
 impl MobileFileSource {
     pub fn invalidate(&self) {
@@ -1112,6 +1204,65 @@ mod tests {
         ] {
             assert_eq!(Browse::from(error), expected);
         }
+    }
+
+    /// The assistant is told what an end of the visit means for its call.
+    #[cfg(all(unix, feature = "local-host"))]
+    #[tokio::test]
+    async fn the_end_of_a_visit_leaves_the_outcome_of_a_started_call_open()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use harw_sealed_files::client::KnownHost;
+        use harw_sealed_files::keys::{FileKeys, FileRoute};
+
+        struct NoConnection;
+
+        impl FrameCarrier for NoConnection {
+            fn lane(&self, _: Lane) -> CarrierFuture<'_, Arc<dyn FrameLane>> {
+                Box::pin(async { Err(CarrierError::Offline) })
+            }
+
+            fn learned(&self, _: &str, _: &[u8; MESSAGE_PUBLIC_KEY_BYTES]) {}
+
+            fn retire(&self) {}
+        }
+
+        let core = MobileCore::new(vec![3; 32], "Phone".into())?;
+        for stopped in [HostError::Offline, HostError::Unanswered] {
+            let source = core.cloud_file_source(host_profile(false)?, host_profile(true)?)?;
+            let route = FileRoute {
+                host: source.route.host_end()?,
+                client: source.route.client_end()?,
+                tenant: None,
+            };
+            let known = KnownHost {
+                route,
+                issuer: None,
+            };
+            let keys = Arc::new(FileKeys::generate().map_err(|_| "no keys")?);
+            let client = HostClient::new(Arc::new(NoConnection), keys, known);
+            assert!(source.client.set(Arc::new(client)).is_ok());
+            let failed = source
+                .host_call(stopped, |client| async move { client.open().await })
+                .await;
+            assert_eq!(failed, Err(HostError::Offline), "nothing was sent");
+
+            let (started, wait) = tokio::sync::oneshot::channel();
+            let running = source.clone();
+            let call = tokio::spawn(async move {
+                running
+                    .host_call(stopped, |_| async move {
+                        let _ = started.send(());
+                        std::future::pending::<std::result::Result<(), HostError>>().await
+                    })
+                    .await
+            });
+            wait.await?;
+            source.invalidate();
+            assert_eq!(call.await?, Err(stopped));
+            let late = source.host_call(stopped, |_| async { Ok(()) }).await;
+            assert_eq!(late, Err(HostError::Offline));
+        }
+        Ok(())
     }
 
     fn block(offset: u64, bytes: &[u8], digest: Option<[u8; 32]>) -> FileChunk {

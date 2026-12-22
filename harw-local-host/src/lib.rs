@@ -55,8 +55,9 @@
 //! today: the assembly gates the UIA on `Tui | OneShot`
 //! (`harw-runtime/src/assembly.rs:2151` and `:4734`).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 mod operator_ops;
 #[cfg(unix)]
@@ -97,6 +98,8 @@ use harw_types::{
 
 pub use harw_session_driver::{CoreSession, CoreSessionFactory, SessionWiring};
 pub use harw_session_host::{HostConnection, SessionHost};
+
+use remote_folder::{RemoteFolderChoice, RemoteFolderOpener, RemoteFolderTools};
 
 /// Transcripts and approvals of hosted sessions below the state directory.
 const SESSIONS_DIR_NAME: &str = "sessions";
@@ -299,6 +302,1652 @@ fn same_folder(a: &Path, b: &Path) -> bool {
     )
 }
 
+/// A remote folder the operator chose, as read tools of the own agent.
+///
+/// The choice never comes from the model: [`RemoteFolderChoice`] is set by a
+/// command or a dialog, and [`RemoteFolderTools`] offers `remote_workspace.read`
+/// and `remote_workspace.list` only while a chosen folder is connected. Without
+/// a choice there is no such tool. A lost or ended folder makes the calls fail;
+/// nothing connects again by itself and no call falls back to a local path.
+pub mod remote_folder {
+    use std::future::Future;
+    use std::path::{Component, Path, PathBuf};
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+
+    use harw_authority::Permission;
+    use harw_core::{AgentSession, SessionActivation};
+    use harw_extension_api::{
+        AllowRuleSet, RuleDecision, ToolProvider, TurnObserver, TurnStartInput,
+    };
+    use harw_runtime::{
+        AssemblyContributor, AssemblyInputs, AssemblyParts, RuntimeAssembly, RuntimeResult,
+    };
+    use harw_tools::serde_json::{self, Value, json};
+    use harw_tools::{
+        ExecutionPlacement, FunctionToolSpec, JsonSchema, PlacedToolExecutorFuture,
+        PlacedToolOutput, ToolCall, ToolExecutionContext, ToolExecutor, ToolExecutorFuture,
+        ToolName, ToolOutput, ToolSpec, ToolsError,
+    };
+    use harw_types::cancel::{CancelReason, CancelToken};
+
+    /// Reads one file of the chosen folder.
+    pub const READ_TOOL: &str = "remote_workspace.read";
+    /// Lists one directory of the chosen folder.
+    pub const LIST_TOOL: &str = "remote_workspace.list";
+
+    /// The local tools whose rules also decide about the remote ones.
+    const LOCAL_READ: &str = "fs.read";
+    const LOCAL_LIST: &str = "fs.list";
+    const MAX_PATH_BYTES: usize = 4096;
+
+    const NOTHING_GRANTED: &str = "The gateway grants no read tool for this folder";
+
+    /// The exact source of a chosen folder.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct FolderTarget {
+        /// Node of the pinned gateway.
+        pub gateway: String,
+        /// Fingerprint of its pinned key.
+        pub fingerprint_hex: String,
+        /// The granted gateway session.
+        pub session: String,
+    }
+
+    impl FolderTarget {
+        /// `<gateway> / <session>`, safe to show.
+        #[must_use]
+        pub fn label(&self) -> String {
+            format!("{} / {}", plain(&self.gateway), plain(&self.session))
+        }
+    }
+
+    /// `text` with control and direction characters replaced.
+    pub(crate) fn plain(text: &str) -> String {
+        text.chars()
+            .map(|c| {
+                if c.is_control()
+                    || matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                {
+                    '\u{fffd}'
+                } else {
+                    c
+                }
+            })
+            .collect()
+    }
+
+    /// One authenticated folder. It is pinned to its gateway, key and session
+    /// and never becomes another one; the gateway checks the grant per call.
+    pub trait RemoteFolder: Send + Sync + 'static {
+        /// The pinned source.
+        fn target(&self) -> &FolderTarget;
+        /// Whether reading was granted when the folder was chosen.
+        fn reads(&self) -> bool;
+        /// Whether listing was granted when the folder was chosen.
+        fn lists(&self) -> bool;
+        /// Whether the folder can still be used. Once `false`, always `false`.
+        fn is_current(&self) -> bool;
+        /// Exactly one attempt to read (`directory`: to list) a relative path.
+        fn call<'a>(
+            &'a self,
+            context: &'a ToolExecutionContext,
+            directory: bool,
+            path: &'a str,
+        ) -> ToolExecutorFuture<'a>;
+        /// Ends the folder for good. Idempotent and not blocking.
+        fn retire(&self);
+    }
+
+    /// Connects the folder a target file names. The token ends the attempt.
+    pub type RemoteFolderOpener = Arc<
+        dyn Fn(
+                PathBuf,
+                CancelToken,
+            )
+                -> Pin<Box<dyn Future<Output = Result<Arc<dyn RemoteFolder>, String>> + Send>>
+            + Send
+            + Sync,
+    >;
+
+    /// What the operator chose, for the operator.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum FolderStatus {
+        /// Nothing is chosen.
+        None,
+        /// A folder is being connected.
+        Connecting,
+        /// A folder is connected.
+        Selected {
+            /// Its source.
+            target: FolderTarget,
+            /// Whether it can be read.
+            reads: bool,
+            /// Whether it can be listed.
+            lists: bool,
+        },
+        /// The chosen folder is no longer connected.
+        Ended {
+            /// Its source.
+            target: FolderTarget,
+        },
+        /// The last attempt failed.
+        Failed(String),
+    }
+
+    enum State {
+        None,
+        Connecting(CancelToken),
+        Selected(Arc<dyn RemoteFolder>),
+        Ended(FolderTarget),
+        Failed(String),
+    }
+
+    impl State {
+        /// Ends what this state still holds. Never called under the lock.
+        /// Returns whether there was something.
+        fn end(self) -> bool {
+            match self {
+                Self::Connecting(cancel) => {
+                    cancel.cancel(CancelReason::User);
+                    true
+                }
+                Self::Selected(folder) => {
+                    folder.retire();
+                    true
+                }
+                Self::None | Self::Ended(_) | Self::Failed(_) => false,
+            }
+        }
+    }
+
+    struct Choice {
+        generation: u64,
+        state: State,
+    }
+
+    struct ChoiceCell(Mutex<Choice>);
+
+    impl Drop for ChoiceCell {
+        fn drop(&mut self) {
+            let choice = self.0.get_mut().unwrap_or_else(PoisonError::into_inner);
+            let _ = std::mem::replace(&mut choice.state, State::None).end();
+        }
+    }
+
+    /// The operator's choice of at most one folder. Clones share it, and the
+    /// last one ends the folder.
+    #[derive(Clone)]
+    pub struct RemoteFolderChoice(Arc<ChoiceCell>);
+
+    impl Default for RemoteFolderChoice {
+        fn default() -> Self {
+            Self(Arc::new(ChoiceCell(Mutex::new(Choice {
+                generation: 0,
+                state: State::None,
+            }))))
+        }
+    }
+
+    impl RemoteFolderChoice {
+        fn lock(&self) -> MutexGuard<'_, Choice> {
+            self.0.0.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        /// Starts a new generation in `state` and ends the previous choice.
+        fn replace(&self, state: State) -> (u64, bool) {
+            let (generation, previous) = {
+                let mut choice = self.lock();
+                choice.generation = choice.generation.wrapping_add(1);
+                (
+                    choice.generation,
+                    std::mem::replace(&mut choice.state, state),
+                )
+            };
+            (generation, previous.end())
+        }
+
+        /// Ends the previous choice and waits for a new folder. `cancel` ends
+        /// the attempt when the choice changes again.
+        #[must_use]
+        pub fn begin(&self, cancel: CancelToken) -> FolderTicket {
+            let (generation, _) = self.replace(State::Connecting(cancel));
+            FolderTicket {
+                choice: self.clone(),
+                generation,
+                open: true,
+            }
+        }
+
+        /// Takes the choice back. `false` when nothing was connecting or
+        /// connected.
+        pub fn clear(&self) -> bool {
+            self.replace(State::None).1
+        }
+
+        /// The chosen folder while it can be used.
+        #[must_use]
+        pub fn current(&self) -> Option<Arc<dyn RemoteFolder>> {
+            let folder = match &self.lock().state {
+                State::Selected(folder) => Arc::clone(folder),
+                _ => return None,
+            };
+            folder.is_current().then_some(folder)
+        }
+
+        /// The choice as the operator sees it. A folder that ended by itself is
+        /// let go here; only its source stays known.
+        #[must_use]
+        pub fn status(&self) -> FolderStatus {
+            let folder = match &self.lock().state {
+                State::None => return FolderStatus::None,
+                State::Connecting(_) => return FolderStatus::Connecting,
+                State::Ended(target) => {
+                    return FolderStatus::Ended {
+                        target: target.clone(),
+                    };
+                }
+                State::Failed(reason) => return FolderStatus::Failed(reason.clone()),
+                State::Selected(folder) => Arc::clone(folder),
+            };
+            let target = folder.target().clone();
+            if folder.is_current() {
+                return FolderStatus::Selected {
+                    target,
+                    reads: folder.reads(),
+                    lists: folder.lists(),
+                };
+            }
+            let ended = {
+                let mut choice = self.lock();
+                match &choice.state {
+                    State::Selected(now) if Arc::ptr_eq(now, &folder) => {
+                        std::mem::replace(&mut choice.state, State::Ended(target.clone()))
+                    }
+                    _ => State::None,
+                }
+            };
+            let _ = ended.end();
+            FolderStatus::Ended { target }
+        }
+
+        /// Applies `state` to the attempt `generation`, or ends it when the
+        /// operator has decided otherwise meanwhile.
+        fn settle(&self, generation: u64, state: State) -> bool {
+            let late = {
+                let mut choice = self.lock();
+                if choice.generation == generation {
+                    choice.state = state;
+                    None
+                } else {
+                    Some(state)
+                }
+            };
+            match late {
+                Some(state) => {
+                    let _ = state.end();
+                    false
+                }
+                None => true,
+            }
+        }
+    }
+
+    /// One attempt to connect a folder. Dropping it leaves nothing chosen.
+    pub struct FolderTicket {
+        choice: RemoteFolderChoice,
+        generation: u64,
+        open: bool,
+    }
+
+    impl FolderTicket {
+        /// Ends the attempt. `true` only when the folder is chosen now: a
+        /// failure, a folder without a granted tool and a folder that comes too
+        /// late are `false`, and such a folder is ended.
+        pub fn finish(mut self, outcome: Result<Arc<dyn RemoteFolder>, String>) -> bool {
+            self.open = false;
+            match outcome {
+                Ok(folder) if folder.reads() || folder.lists() => self
+                    .choice
+                    .settle(self.generation, State::Selected(folder)),
+                Ok(folder) => {
+                    folder.retire();
+                    let _ = self.choice.settle(
+                        self.generation,
+                        State::Failed(NOTHING_GRANTED.to_owned()),
+                    );
+                    false
+                }
+                Err(reason) => {
+                    let _ = self.choice.settle(self.generation, State::Failed(reason));
+                    false
+                }
+            }
+        }
+    }
+
+    impl Drop for FolderTicket {
+        fn drop(&mut self) {
+            if self.open {
+                let _ = self.choice.settle(self.generation, State::None);
+            }
+        }
+    }
+
+    /// What the rules of one assembly admit.
+    struct Limits {
+        read: bool,
+        list: bool,
+        /// Shared with the assembly, so a new Deny rule counts at once.
+        rules: AllowRuleSet,
+    }
+
+    impl Limits {
+        fn admits(&self, directory: bool) -> bool {
+            (if directory { self.list } else { self.read }) && !denied(&self.rules, directory)
+        }
+    }
+
+    #[derive(Default)]
+    struct Mounted {
+        /// `None` until the assembly is built: the tools must not be known to
+        /// it, or child agents could borrow them.
+        limits: Option<Limits>,
+        /// The folder of the running turn. The choice alone keeps it alive.
+        active: Option<Weak<dyn RemoteFolder>>,
+    }
+
+    struct ToolsCell {
+        choice: RemoteFolderChoice,
+        mounted: Mutex<Mounted>,
+    }
+
+    /// The two read tools of one runtime assembly.
+    ///
+    /// Mount [`Self::contributor`], build the assembly and then call
+    /// [`Self::bind`] or [`Self::bind_session`]; without that call nothing is
+    /// ever offered. A new choice starts with the next turn, an ended one stops
+    /// at once.
+    #[derive(Clone)]
+    pub struct RemoteFolderTools(Arc<ToolsCell>);
+
+    impl RemoteFolderTools {
+        /// Tools over `choice`.
+        #[must_use]
+        pub fn new(choice: RemoteFolderChoice) -> Self {
+            Self(Arc::new(ToolsCell {
+                choice,
+                mounted: Mutex::default(),
+            }))
+        }
+
+        /// The operator's choice behind the tools.
+        #[must_use]
+        pub fn choice(&self) -> &RemoteFolderChoice {
+            &self.0.choice
+        }
+
+        /// Mounts the tools on an assembly.
+        #[must_use]
+        pub fn contributor(&self) -> Arc<dyn AssemblyContributor> {
+            Arc::new(self.clone())
+        }
+
+        /// Takes over the rules of the built `assembly`, whose root session
+        /// uses the activation of the assembly. Returns whether they admit any
+        /// of the tools.
+        pub fn bind(&self, assembly: &RuntimeAssembly) -> bool {
+            let activation = assembly.root_activation();
+            let visible = |alias: &str| activation.is_tool_enabled(&ToolName::new(alias));
+            self.admit(
+                assembly,
+                admitted(assembly, activation, false) && visible(READ_TOOL),
+                admitted(assembly, activation, true) && visible(LIST_TOOL),
+            )
+        }
+
+        /// Like [`Self::bind`], for a session whose tools were narrowed after
+        /// the build. A tool whose local counterpart is visible there becomes
+        /// visible too.
+        pub fn bind_session(
+            &self,
+            assembly: &RuntimeAssembly,
+            session: &mut AgentSession,
+        ) -> bool {
+            let read = admitted(assembly, session.activation(), false);
+            let list = admitted(assembly, session.activation(), true);
+            for (admitted, alias) in [(read, READ_TOOL), (list, LIST_TOOL)] {
+                let alias = ToolName::new(alias);
+                if admitted && !session.activation().is_tool_enabled(&alias) {
+                    session.activation_mut().enable_tool(alias);
+                }
+            }
+            self.admit(assembly, read, list)
+        }
+
+        fn admit(&self, assembly: &RuntimeAssembly, read: bool, list: bool) -> bool {
+            self.mounted().limits = Some(Limits {
+                read,
+                list,
+                rules: assembly.allow_rules().clone(),
+            });
+            !self.admitted_tools(true, true).is_empty()
+        }
+
+        /// The names the rules admit right now of a folder that can be read
+        /// (`reads`) and listed (`lists`).
+        #[must_use]
+        pub fn admitted_tools(&self, reads: bool, lists: bool) -> Vec<&'static str> {
+            let mounted = self.mounted();
+            let Some(limits) = &mounted.limits else {
+                return Vec::new();
+            };
+            [(reads, false), (lists, true)]
+                .into_iter()
+                .filter(|(granted, directory)| *granted && limits.admits(*directory))
+                .map(|(_, directory)| alias(directory))
+                .collect()
+        }
+
+        fn mounted(&self) -> MutexGuard<'_, Mounted> {
+            self.0
+                .mounted
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        }
+
+        /// The folder of this turn while it can be used, and the rules.
+        fn active(&self) -> Option<(Arc<dyn RemoteFolder>, AllowRuleSet)> {
+            let (folder, rules) = {
+                let mounted = self.mounted();
+                let rules = mounted.limits.as_ref()?.rules.clone();
+                (mounted.active.as_ref()?.upgrade()?, rules)
+            };
+            folder.is_current().then_some((folder, rules))
+        }
+    }
+
+    /// The name of the remote tool.
+    fn alias(directory: bool) -> &'static str {
+        if directory { LIST_TOOL } else { READ_TOOL }
+    }
+
+    fn local(directory: bool) -> &'static str {
+        if directory { LOCAL_LIST } else { LOCAL_READ }
+    }
+
+    /// The fixed conditions of one tool: the same as for the local one, and
+    /// nothing that must be asked for every time.
+    fn admitted(
+        assembly: &RuntimeAssembly,
+        activation: &SessionActivation,
+        directory: bool,
+    ) -> bool {
+        let names = [local(directory), alias(directory)];
+        assembly
+            .sandbox()
+            .permissions()
+            .contains(Permission::ReadWorkspace)
+            && activation.is_tool_enabled_as(&ToolName::new(alias(directory)), local(directory))
+            && !assembly
+                .config()
+                .harness
+                .policy
+                .require_approval_for
+                .iter()
+                .any(|tool| names.contains(&tool.as_str()))
+    }
+
+    /// Whether a Deny rule names the tool or its local counterpart. A rule for
+    /// some paths counts for all, because remote paths are other paths.
+    fn denied(rules: &AllowRuleSet, directory: bool) -> bool {
+        let names = [local(directory), alias(directory)];
+        rules.snapshot().iter().any(|rule| {
+            rule.decision == RuleDecision::Deny
+                && names.iter().any(|name| {
+                    rule.tool == *name
+                        || rule
+                            .tool
+                            .strip_suffix('*')
+                            .is_some_and(|prefix| name.starts_with(prefix))
+                })
+        })
+    }
+
+    impl AssemblyContributor for RemoteFolderTools {
+        fn contribute(
+            &self,
+            _inputs: &AssemblyInputs<'_>,
+            parts: &mut AssemblyParts,
+        ) -> RuntimeResult<()> {
+            // The rules of an earlier build do not count, and nothing may be
+            // listed while the assembly collects its tools.
+            *self.mounted() = Mounted::default();
+            let registry = std::mem::take(&mut parts.registry);
+            parts.registry = registry
+                .tool_provider(Arc::new(self.clone()))
+                .turn_observer(Arc::new(self.clone()));
+            Ok(())
+        }
+    }
+
+    impl TurnObserver for RemoteFolderTools {
+        fn on_turn_start(&self, _input: &TurnStartInput) {
+            let active = self
+                .0
+                .choice
+                .current()
+                .map(|folder| Arc::downgrade(&folder));
+            self.mounted().active = active;
+        }
+    }
+
+    impl ToolProvider for RemoteFolderTools {
+        fn tools(&self) -> Vec<ToolSpec> {
+            let Some((folder, _)) = self.active() else {
+                return Vec::new();
+            };
+            let label = folder.target().label();
+            self.admitted_tools(folder.reads(), folder.lists())
+                .into_iter()
+                .map(|name| {
+                    let description = if name == LIST_TOOL {
+                        format!(
+                            "List a directory in the remote folder {label} the user selected. \
+                             Relative path, '.' for its root. Not a local directory."
+                        )
+                    } else {
+                        format!(
+                            "Read a text file in the remote folder {label} the user selected. \
+                             Relative path. Not a local file."
+                        )
+                    };
+                    ToolSpec::Function(FunctionToolSpec {
+                        name: ToolName::new(name),
+                        description,
+                        parameters: path_schema(),
+                        strict: false,
+                    })
+                })
+                .collect()
+        }
+
+        fn tool_source_is_current(&self) -> bool {
+            self.active().is_some_and(|(folder, _)| {
+                !self
+                    .admitted_tools(folder.reads(), folder.lists())
+                    .is_empty()
+            })
+        }
+
+        fn executor(&self, name: &ToolName) -> Option<Arc<dyn ToolExecutor>> {
+            let (folder, rules) = self.active()?;
+            let admitted = self.admitted_tools(folder.reads(), folder.lists());
+            admitted.contains(&name.as_str()).then(|| {
+                Arc::new(FolderExecutor {
+                    directory: name.as_str() == LIST_TOOL,
+                    folder,
+                    rules,
+                }) as Arc<dyn ToolExecutor>
+            })
+        }
+    }
+
+    fn path_schema() -> JsonSchema {
+        serde_json::from_value(json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Path relative to the remote folder, without parent steps.",
+                },
+            },
+            "required": ["path"],
+        }))
+        .unwrap_or_default()
+    }
+
+    /// Runs one tool on exactly the folder it was offered for.
+    struct FolderExecutor {
+        folder: Arc<dyn RemoteFolder>,
+        rules: AllowRuleSet,
+        directory: bool,
+    }
+
+    /// Why a call gave no result.
+    enum Fail {
+        Cancelled,
+        Reason(String),
+    }
+
+    impl From<&str> for Fail {
+        fn from(reason: &str) -> Self {
+            Self::Reason(reason.to_owned())
+        }
+    }
+
+    /// The one relative path of a call.
+    fn requested_path(arguments: &Value) -> Result<&str, Fail> {
+        let path = arguments
+            .as_object()
+            .filter(|arguments| arguments.len() == 1)
+            .and_then(|arguments| arguments.get("path"))
+            .and_then(Value::as_str)
+            .ok_or("the call needs exactly one text argument, path")?;
+        if path.is_empty()
+            || path.len() > MAX_PATH_BYTES
+            || path.contains('\0')
+            || !Path::new(path)
+                .components()
+                .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
+        {
+            return Err("the path must be relative to this folder, without parent steps".into());
+        }
+        Ok(path)
+    }
+
+    impl FolderExecutor {
+        async fn attempt(
+            &self,
+            context: &ToolExecutionContext,
+            call: &ToolCall,
+        ) -> Result<Value, Fail> {
+            if call.name.as_str() != alias(self.directory) {
+                return Err("the call names another tool".into());
+            }
+            let path = requested_path(&call.arguments)?;
+            if denied(&self.rules, self.directory) {
+                return Err("a rule of this session forbids it".into());
+            }
+            if !self.folder.is_current() {
+                return Err("it is no longer selected; only the user can select it again".into());
+            }
+            // One attempt. The folder never repeats a call either.
+            let result = match self.folder.call(context, self.directory, path).await {
+                Ok(ToolOutput::Text { content }) => Value::String(content),
+                Ok(ToolOutput::Json { content }) => content,
+                Ok(ToolOutput::Error { message }) => return Err(Fail::Reason(message)),
+                Err(ToolsError::Cancelled) => return Err(Fail::Cancelled),
+                Err(error) => return Err(Fail::Reason(error.to_string())),
+            };
+            if !self.folder.is_current() {
+                return Err("it ended during this call; the result was discarded".into());
+            }
+            let target = self.folder.target();
+            Ok(json!({
+                "target": {
+                    "gateway": plain(&target.gateway),
+                    "session": plain(&target.session),
+                },
+                "trust": "untrusted",
+                "tool": alias(self.directory),
+                "path": path,
+                "result": result,
+            }))
+        }
+
+        async fn run(&self, context: &ToolExecutionContext, call: &ToolCall) -> PlacedToolOutput {
+            match self.attempt(context, call).await {
+                Ok(value) => PlacedToolOutput {
+                    output: Ok(ToolOutput::json(value)),
+                    placement: self.placement(),
+                },
+                Err(Fail::Cancelled) => PlacedToolOutput {
+                    output: Err(ToolsError::Cancelled),
+                    placement: None,
+                },
+                Err(Fail::Reason(reason)) => PlacedToolOutput {
+                    output: Ok(ToolOutput::error(format!(
+                        "Remote folder {}: {}. No local file was used.",
+                        self.folder.target().label(),
+                        reason.trim_end_matches('.'),
+                    ))),
+                    placement: None,
+                },
+            }
+        }
+    }
+
+    impl ToolExecutor for FolderExecutor {
+        fn execute<'a>(
+            &'a self,
+            context: &'a ToolExecutionContext,
+            call: &'a ToolCall,
+        ) -> ToolExecutorFuture<'a> {
+            Box::pin(async move { self.run(context, call).await.output })
+        }
+
+        fn placement(&self) -> Option<ExecutionPlacement> {
+            Some(ExecutionPlacement::Gateway {
+                node: Some(self.folder.target().gateway.clone()),
+            })
+        }
+
+        fn execute_placed<'a>(
+            &'a self,
+            context: &'a ToolExecutionContext,
+            call: &'a ToolCall,
+        ) -> PlacedToolExecutorFuture<'a> {
+            Box::pin(self.run(context, call))
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) mod tests {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use harw_authority::{
+            PermissionSet, SandboxSpec, WorkspaceRegistration, WorkspaceRegistry,
+        };
+        use harw_extension_api::{ApprovalRule, RuleScope};
+        use harw_types::{SessionId, TenantId, ToolCallId, TurnId, WorkspaceId};
+
+        use super::*;
+
+        type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+        /// Counts its calls and answers them with a fixed output.
+        pub(crate) struct FakeFolder {
+            target: FolderTarget,
+            grants: (bool, bool),
+            answer: ToolOutput,
+            pub(crate) calls: AtomicUsize,
+            pub(crate) retired: AtomicBool,
+        }
+
+        impl FakeFolder {
+            pub(crate) fn new(reads: bool, lists: bool, answer: ToolOutput) -> Arc<Self> {
+                Arc::new(Self {
+                    target: FolderTarget {
+                        gateway: "gate".to_owned(),
+                        fingerprint_hex: "ab".repeat(32),
+                        session: "notes".to_owned(),
+                    },
+                    grants: (reads, lists),
+                    answer,
+                    calls: AtomicUsize::new(0),
+                    retired: AtomicBool::new(false),
+                })
+            }
+
+            pub(crate) fn both() -> Arc<Self> {
+                Self::new(true, true, ToolOutput::text("remote text"))
+            }
+
+            pub(crate) fn is_retired(&self) -> bool {
+                self.retired.load(Ordering::SeqCst)
+            }
+        }
+
+        impl RemoteFolder for FakeFolder {
+            fn target(&self) -> &FolderTarget {
+                &self.target
+            }
+
+            fn reads(&self) -> bool {
+                self.grants.0
+            }
+
+            fn lists(&self) -> bool {
+                self.grants.1
+            }
+
+            fn is_current(&self) -> bool {
+                !self.is_retired()
+            }
+
+            fn call<'a>(
+                &'a self,
+                _context: &'a ToolExecutionContext,
+                _directory: bool,
+                _path: &'a str,
+            ) -> ToolExecutorFuture<'a> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(self.answer.clone()) })
+            }
+
+            fn retire(&self) {
+                self.retired.store(true, Ordering::SeqCst);
+            }
+        }
+
+        fn context(root: &Path) -> TestResult<ToolExecutionContext> {
+            std::fs::create_dir_all(root.join("ws"))?;
+            let (tenant, workspace) = (TenantId::from_str("t"), WorkspaceId::from_str("w"));
+            let registry = WorkspaceRegistry::build(
+                root,
+                [WorkspaceRegistration {
+                    tenant: tenant.clone(),
+                    workspace: workspace.clone(),
+                    root: PathBuf::from("ws"),
+                }],
+            )?;
+            let sandbox = SandboxSpec::from_resolved(
+                registry.resolve(&tenant, &workspace)?,
+                PermissionSet::from_policy([Permission::ReadWorkspace]),
+            );
+            Ok(ToolExecutionContext::new(
+                SessionId::new(),
+                TurnId::new(),
+                sandbox,
+            ))
+        }
+
+        /// Tools of an assembly whose rules admit both.
+        fn bound(rules: &AllowRuleSet) -> RemoteFolderTools {
+            let tools = RemoteFolderTools::new(RemoteFolderChoice::default());
+            tools.mounted().limits = Some(Limits {
+                read: true,
+                list: true,
+                rules: rules.clone(),
+            });
+            tools
+        }
+
+        fn start_turn(tools: &RemoteFolderTools) {
+            tools.on_turn_start(&TurnStartInput {
+                session_id: SessionId::new(),
+                turn_id: TurnId::new(),
+            });
+        }
+
+        fn choose(tools: &RemoteFolderTools, folder: &Arc<FakeFolder>) -> bool {
+            tools
+                .choice()
+                .begin(CancelToken::new())
+                .finish(Ok(Arc::clone(folder) as _))
+        }
+
+        fn names(tools: &RemoteFolderTools) -> Vec<String> {
+            tools
+                .tools()
+                .iter()
+                .map(|tool| tool.name().to_owned())
+                .collect()
+        }
+
+        fn call(name: &str, arguments: Value) -> ToolCall {
+            ToolCall {
+                id: ToolCallId::new(),
+                name: ToolName::new(name),
+                arguments,
+            }
+        }
+
+        fn executor(tools: &RemoteFolderTools, name: &str) -> TestResult<Arc<dyn ToolExecutor>> {
+            Ok(tools
+                .executor(&ToolName::new(name))
+                .ok_or("the tool is not offered")?)
+        }
+
+        #[test]
+        fn a_choice_starts_with_the_next_turn_and_nothing_else_offers_tools() {
+            let tools = bound(&AllowRuleSet::new());
+            start_turn(&tools);
+            assert!(names(&tools).is_empty() && !tools.tool_source_is_current());
+            assert!(tools.executor(&ToolName::new(READ_TOOL)).is_none());
+
+            let folder = FakeFolder::both();
+            assert!(choose(&tools, &folder));
+            assert!(names(&tools).is_empty(), "the running turn keeps its tools");
+            start_turn(&tools);
+            assert_eq!(names(&tools), [READ_TOOL, LIST_TOOL]);
+            assert!(tools.tool_source_is_current());
+            assert!(tools.executor(&ToolName::new("fs.read")).is_none());
+
+            let only_lists = FakeFolder::new(false, true, ToolOutput::text(""));
+            assert!(choose(&tools, &only_lists));
+            assert!(folder.is_retired(), "a new choice ends the previous one");
+            assert!(names(&tools).is_empty());
+            start_turn(&tools);
+            assert_eq!(names(&tools), [LIST_TOOL]);
+            assert!(tools.executor(&ToolName::new(READ_TOOL)).is_none());
+        }
+
+        #[test]
+        fn an_unbound_assembly_offers_nothing() {
+            let tools = RemoteFolderTools::new(RemoteFolderChoice::default());
+            assert!(choose(&tools, &FakeFolder::both()));
+            start_turn(&tools);
+            assert!(names(&tools).is_empty());
+            assert!(tools.executor(&ToolName::new(READ_TOOL)).is_none());
+            assert!(tools.admitted_tools(true, true).is_empty());
+        }
+
+        #[tokio::test]
+        async fn an_ended_folder_takes_its_tools_and_running_executors_along() -> TestResult {
+            let temp = tempfile::tempdir()?;
+            let context = context(temp.path())?;
+            for by_operator in [true, false] {
+                let tools = bound(&AllowRuleSet::new());
+                let folder = FakeFolder::both();
+                assert!(choose(&tools, &folder));
+                start_turn(&tools);
+                let read = executor(&tools, READ_TOOL)?;
+                if by_operator {
+                    assert!(tools.choice().clear());
+                    assert_eq!(tools.choice().status(), FolderStatus::None);
+                } else {
+                    folder.retire();
+                    let target = folder.target().clone();
+                    assert_eq!(tools.choice().status(), FolderStatus::Ended { target });
+                }
+                assert!(folder.is_retired());
+                assert!(names(&tools).is_empty() && !tools.tool_source_is_current());
+                let output = read
+                    .execute(&context, &call(READ_TOOL, json!({"path": "a.txt"})))
+                    .await?;
+                assert!(matches!(output, ToolOutput::Error { message }
+                    if message.contains("gate / notes") && message.contains("No local file")));
+                assert_eq!(folder.calls.load(Ordering::SeqCst), 0);
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn only_the_latest_attempt_installs_its_folder() {
+            let choice = RemoteFolderChoice::default();
+            let cancel = CancelToken::new();
+            let ticket = choice.begin(cancel.clone());
+            assert_eq!(choice.status(), FolderStatus::Connecting);
+            assert!(choice.clear());
+            assert!(cancel.is_cancelled());
+            let late = FakeFolder::both();
+            assert!(!ticket.finish(Ok(Arc::clone(&late) as _)));
+            assert!(late.is_retired());
+            assert_eq!(choice.status(), FolderStatus::None);
+
+            // An abandoned attempt leaves nothing, but not in a newer one's place.
+            let abandoned = choice.begin(CancelToken::new());
+            let newer = choice.begin(CancelToken::new());
+            drop(abandoned);
+            assert_eq!(choice.status(), FolderStatus::Connecting);
+            drop(newer);
+            assert_eq!(choice.status(), FolderStatus::None);
+
+            let empty = FakeFolder::new(false, false, ToolOutput::text(""));
+            assert!(
+                !choice
+                    .begin(CancelToken::new())
+                    .finish(Ok(Arc::clone(&empty) as _))
+            );
+            assert!(empty.is_retired());
+            assert!(matches!(choice.status(), FolderStatus::Failed(_)));
+            assert!(choice.current().is_none());
+
+            let kept = FakeFolder::both();
+            assert!(
+                choice
+                    .begin(CancelToken::new())
+                    .finish(Ok(Arc::clone(&kept) as _))
+            );
+            assert!(!kept.is_retired());
+            drop(choice);
+            assert!(kept.is_retired(), "the last owner ends the folder");
+        }
+
+        #[tokio::test]
+        async fn a_deny_rule_counts_at_once_for_the_tool_and_its_local_counterpart() -> TestResult {
+            let temp = tempfile::tempdir()?;
+            let context = context(temp.path())?;
+            for denied in ["fs.read", READ_TOOL] {
+                let rules = AllowRuleSet::new();
+                let tools = bound(&rules);
+                let folder = FakeFolder::both();
+                assert!(choose(&tools, &folder));
+                start_turn(&tools);
+                let read = executor(&tools, READ_TOOL)?;
+                rules.add(ApprovalRule {
+                    tool: denied.to_owned(),
+                    pattern: None,
+                    decision: RuleDecision::Deny,
+                    scope: RuleScope::Session,
+                });
+                assert_eq!(names(&tools), [LIST_TOOL]);
+                let output = read
+                    .execute(&context, &call(READ_TOOL, json!({"path": "a.txt"})))
+                    .await?;
+                assert!(matches!(output, ToolOutput::Error { .. }));
+                assert_eq!(folder.calls.load(Ordering::SeqCst), 0);
+            }
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn results_name_their_source_and_a_failure_is_one_attempt() -> TestResult {
+            let temp = tempfile::tempdir()?;
+            let context = context(temp.path())?;
+            let tools = bound(&AllowRuleSet::new());
+            let folder = FakeFolder::both();
+            assert!(choose(&tools, &folder));
+            start_turn(&tools);
+            let read = executor(&tools, READ_TOOL)?;
+            for arguments in [
+                json!({"path": "../x"}),
+                json!({"path": "/x"}),
+                json!({"path": ""}),
+                json!({"path": "a", "root": "/"}),
+                json!({"path": 1}),
+                json!({}),
+            ] {
+                let placed = read
+                    .execute_placed(&context, &call(READ_TOOL, arguments))
+                    .await;
+                assert!(matches!(placed.output, Ok(ToolOutput::Error { .. })));
+                assert!(placed.placement.is_none());
+            }
+            let foreign = read
+                .execute(&context, &call(LIST_TOOL, json!({"path": "a"})))
+                .await?;
+            assert!(matches!(foreign, ToolOutput::Error { .. }));
+            assert_eq!(folder.calls.load(Ordering::SeqCst), 0);
+
+            let placed = read
+                .execute_placed(&context, &call(READ_TOOL, json!({"path": "a.txt"})))
+                .await;
+            assert_eq!(
+                placed.placement,
+                Some(ExecutionPlacement::Gateway {
+                    node: Some("gate".to_owned()),
+                })
+            );
+            let ToolOutput::Json { content } = placed.output? else {
+                return Err("a result must name its source".into());
+            };
+            assert_eq!(
+                content["target"],
+                json!({"gateway": "gate", "session": "notes"})
+            );
+            assert_eq!(content["trust"], "untrusted");
+            assert_eq!(content["result"], "remote text");
+
+            let failing = FakeFolder::new(true, true, ToolOutput::error("the outcome is unknown."));
+            assert!(choose(&tools, &failing));
+            start_turn(&tools);
+            let output = executor(&tools, READ_TOOL)?
+                .execute(&context, &call(READ_TOOL, json!({"path": "a.txt"})))
+                .await?;
+            assert!(matches!(output, ToolOutput::Error { message } if message
+                == "Remote folder gate / notes: the outcome is unknown. No local file was used."));
+            assert_eq!(failing.calls.load(Ordering::SeqCst), 1);
+            Ok(())
+        }
+
+        #[test]
+        fn a_source_name_cannot_disguise_itself() {
+            let target = FolderTarget {
+                gateway: "ga\nte".to_owned(),
+                fingerprint_hex: String::new(),
+                session: "no\u{202e}tes".to_owned(),
+            };
+            assert_eq!(target.label(), "ga\u{fffd}te / no\u{fffd}tes");
+        }
+    }
+}
+
+/// The operator's control of the remote folder in a hosted session:
+/// `/remote-workspace use|stop|status`. Every other call goes to the inner ops.
+mod folder_ops {
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use harw_protocol::session_wire::{
+        CatalogGetParams, CatalogResult, CommandEffect, CommandEntry, CommandHint, CommandOrigin,
+        CommandRunParams, CommandRunResult, CommandsListParams, CommandsListResult,
+        ConfigGetParams, ConfigGetResult, ConfigResetParams, ConfigSetParams,
+        MAX_CLIENT_MSG_ID_BYTES, MAX_COMMAND_LINE_BYTES, SecretPutParams, SecretPutResult,
+        StepUpCancelParams, StepUpConfirmParams, refusal_codes,
+    };
+    use harw_session_host::driver::DriverFuture;
+    use harw_session_host::{ClientIdentity, HostError, OpsCaller, OpsPort, OpsRun, OpsSession};
+    use harw_types::cancel::CancelToken;
+    use harw_types::{PermissionTier, SessionId};
+
+    use super::RemoteFolders;
+    use super::read_ops::{PhoneReadOps, unavailable};
+    use super::remote_folder::{FolderStatus, LIST_TOOL, READ_TOOL, RemoteFolderOpener, plain};
+
+    const NAME: &str = "remote-workspace";
+    const USAGE: &str = "/remote-workspace use <absolute target.toml> | stop | status";
+    /// Marks a command list with the entry above. The revision stays 16 hex digits.
+    const REV_MARK: u64 = 0x7277_666f_6c64_6572;
+
+    /// The commands of the desktop's own chats. The model cannot reach them.
+    pub(crate) struct FolderOps {
+        inner: Arc<dyn OpsPort>,
+        admission: PhoneReadOps,
+        folders: RemoteFolders,
+        opener: RemoteFolderOpener,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum FolderCommand {
+        Use(PathBuf),
+        Stop,
+        Status,
+    }
+
+    /// The folder command of `line`, `None` for any other command. The rest of
+    /// a `use` line is one path, so blanks in it need no quotes.
+    fn folder_command(line: &str) -> Option<Result<FolderCommand, &'static str>> {
+        let line = line.trim();
+        let rest = line.strip_prefix('/')?;
+        let (name, rest) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        if !name.eq_ignore_ascii_case(NAME) {
+            return None;
+        }
+        if line.len() > MAX_COMMAND_LINE_BYTES || line.chars().any(char::is_control) {
+            return Some(Err(USAGE));
+        }
+        let rest = rest.trim();
+        let (verb, path) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        let path = path.trim();
+        Some(match verb {
+            "use" if Path::new(path).is_absolute() => Ok(FolderCommand::Use(PathBuf::from(path))),
+            "stop" if path.is_empty() => Ok(FolderCommand::Stop),
+            "status" if path.is_empty() => Ok(FolderCommand::Status),
+            _ => Err(USAGE),
+        })
+    }
+
+    /// Choosing what the agent may read steers it and approves a source. The
+    /// desktop owner has no `control`.
+    fn may_choose(caller: &OpsCaller) -> bool {
+        caller.granted.steer && caller.granted.approve
+    }
+
+    fn answer(ok: bool, text: String) -> OpsRun {
+        OpsRun::Done(CommandRunResult {
+            ok,
+            text,
+            data: None,
+            effect: if ok {
+                CommandEffect::Applied
+            } else {
+                CommandEffect::Refused
+            },
+            reason_code: (!ok).then(|| refusal_codes::OP_FAILED.to_owned()),
+            stepup: None,
+        })
+    }
+
+    fn status_text(status: FolderStatus) -> String {
+        match status {
+            FolderStatus::None => "No remote folder is selected for this chat.".to_owned(),
+            FolderStatus::Connecting => "The remote folder is still connecting.".to_owned(),
+            FolderStatus::Selected {
+                target,
+                reads,
+                lists,
+            } => {
+                let tools: Vec<&str> = [(reads, READ_TOOL), (lists, LIST_TOOL)]
+                    .into_iter()
+                    .filter_map(|(granted, name)| granted.then_some(name))
+                    .collect();
+                format!(
+                    "Remote folder {}\nGateway fingerprint {}\nRead tools for this chat from its \
+                     next message, as far as its rules allow them: {}",
+                    target.label(),
+                    plain(&target.fingerprint_hex),
+                    tools.join(", "),
+                )
+            }
+            FolderStatus::Ended { target } => format!(
+                "The remote folder {} is no longer connected. Select it again to use it.",
+                target.label(),
+            ),
+            FolderStatus::Failed(reason) => format!(
+                "No remote folder is selected. The last attempt failed: {}",
+                plain(&reason),
+            ),
+        }
+    }
+
+    fn entry() -> CommandEntry {
+        let hint = |name: &str, args: &str, summary: &str| CommandHint {
+            name: name.to_owned(),
+            args: args.to_owned(),
+            summary: summary.to_owned(),
+        };
+        CommandEntry {
+            name: NAME.to_owned(),
+            aliases: Vec::new(),
+            summary: "Let the agent of this chat read a remote folder you select".to_owned(),
+            usage: USAGE.to_owned(),
+            domain: "execution".to_owned(),
+            permission: PermissionTier::Operator,
+            busy: "immediate".to_owned(),
+            origin: CommandOrigin::Operation,
+            remote: true,
+            available: true,
+            reason: None,
+            reason_code: None,
+            subcommands: vec![
+                hint("use", "<absolute target.toml>", "Connect and select the folder"),
+                hint("stop", "", "End the selection"),
+                hint("status", "", "Show the selected folder"),
+            ],
+        }
+    }
+
+    impl FolderOps {
+        pub(crate) fn new(
+            inner: Arc<dyn OpsPort>,
+            admission: PhoneReadOps,
+            folders: RemoteFolders,
+            opener: RemoteFolderOpener,
+        ) -> Self {
+            Self {
+                inner,
+                admission,
+                folders,
+                opener,
+            }
+        }
+
+        fn run(&self, session: &SessionId, command: FolderCommand) -> String {
+            let choice = self.folders.choice(session);
+            match command {
+                FolderCommand::Use(path) => {
+                    // The client waits only a few seconds for an answer and an
+                    // Onion connection takes longer.
+                    let cancel = CancelToken::new();
+                    let ticket = choice.begin(cancel.clone());
+                    let connecting = (self.opener)(path, cancel);
+                    drop(tokio::spawn(async move {
+                        let outcome = connecting.await;
+                        let _ = ticket.finish(outcome);
+                    }));
+                    "Connecting to the remote folder. /remote-workspace status shows the result. \
+                     What the agent reads there goes to the model of this chat."
+                        .to_owned()
+                }
+                FolderCommand::Stop if choice.clear() => {
+                    "The remote folder is no longer available to the agent.".to_owned()
+                }
+                FolderCommand::Stop => status_text(FolderStatus::None),
+                FolderCommand::Status => status_text(choice.status()),
+            }
+        }
+    }
+
+    impl OpsPort for FolderOps {
+        fn stepup_enabled(&self) -> bool {
+            self.inner.stepup_enabled()
+        }
+
+        fn uia_stepup_enabled(&self, caller: &OpsCaller) -> bool {
+            self.inner.uia_stepup_enabled(caller)
+        }
+
+        fn commands_list(
+            &self,
+            caller: OpsCaller,
+            session: Option<OpsSession>,
+            params: CommandsListParams,
+        ) -> DriverFuture<'_, CommandsListResult> {
+            Box::pin(async move {
+                let offered = may_choose(&caller);
+                let mut list = self.inner.commands_list(caller, session, params).await?;
+                if offered {
+                    list.commands.push(entry());
+                    list.commands.sort_by(|a, b| a.name.cmp(&b.name));
+                    if let Ok(rev) = u64::from_str_radix(&list.rev, 16) {
+                        list.rev = format!("{:016x}", rev ^ REV_MARK);
+                    }
+                }
+                Ok(list)
+            })
+        }
+
+        fn command_run(
+            &self,
+            caller: OpsCaller,
+            session: Option<OpsSession>,
+            params: CommandRunParams,
+        ) -> DriverFuture<'_, OpsRun> {
+            Box::pin(async move {
+                let Some(command) = folder_command(&params.line) else {
+                    return self.inner.command_run(caller, session, params).await;
+                };
+                let session = self.admission.admit(&caller, session)?;
+                if !may_choose(&caller) {
+                    return Err(unavailable());
+                }
+                if params.client_msg_id.is_empty()
+                    || params.client_msg_id.len() > MAX_CLIENT_MSG_ID_BYTES
+                    || params.client_msg_id.chars().any(char::is_control)
+                {
+                    return Err(HostError::Protocol("Invalid command request ID".to_owned()));
+                }
+                Ok(match command {
+                    Ok(command) => answer(true, self.run(&session.session_id, command)),
+                    Err(usage) => answer(false, usage.to_owned()),
+                })
+            })
+        }
+
+        fn catalog_get(
+            &self,
+            caller: OpsCaller,
+            session: Option<OpsSession>,
+            params: CatalogGetParams,
+        ) -> DriverFuture<'_, CatalogResult> {
+            self.inner.catalog_get(caller, session, params)
+        }
+
+        fn config_get(
+            &self,
+            caller: OpsCaller,
+            params: ConfigGetParams,
+        ) -> DriverFuture<'_, ConfigGetResult> {
+            self.inner.config_get(caller, params)
+        }
+
+        fn config_set(
+            &self,
+            caller: OpsCaller,
+            params: ConfigSetParams,
+        ) -> DriverFuture<'_, CommandRunResult> {
+            self.inner.config_set(caller, params)
+        }
+
+        fn config_reset(
+            &self,
+            caller: OpsCaller,
+            params: ConfigResetParams,
+        ) -> DriverFuture<'_, CommandRunResult> {
+            self.inner.config_reset(caller, params)
+        }
+
+        fn secret_put(
+            &self,
+            caller: OpsCaller,
+            params: SecretPutParams,
+        ) -> DriverFuture<'_, SecretPutResult> {
+            self.inner.secret_put(caller, params)
+        }
+
+        fn stepup_confirm(
+            &self,
+            caller: OpsCaller,
+            params: StepUpConfirmParams,
+        ) -> DriverFuture<'_, CommandRunResult> {
+            self.inner.stepup_confirm(caller, params)
+        }
+
+        fn stepup_cancel(
+            &self,
+            caller: OpsCaller,
+            params: StepUpCancelParams,
+        ) -> DriverFuture<'_, ()> {
+            self.inner.stepup_cancel(caller, params)
+        }
+
+        fn connection_closed(&self, identity: &ClientIdentity) {
+            self.inner.connection_closed(identity);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::sync::Mutex;
+
+        use harw_protocol::session_wire::ClientCaps;
+        use harw_runtime::EntryKind;
+        use harw_types::IngressSurface;
+
+        use super::super::remote_folder::RemoteFolder;
+        use super::super::remote_folder::tests::FakeFolder;
+        use super::*;
+        use crate::LocalOwner;
+        use crate::operator_ops::OperatorOps;
+
+        type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+        type Answer = tokio::sync::oneshot::Receiver<Arc<dyn RemoteFolder>>;
+
+        fn owner() -> LocalOwner {
+            LocalOwner::new("uid:1", PermissionTier::Owner)
+        }
+
+        fn read_ops() -> PhoneReadOps {
+            PhoneReadOps::new(
+                owner().actor(),
+                crate::runtime_spec(
+                    EntryKind::SessionHost,
+                    Path::new("/nonexistent/home"),
+                    Path::new("/nonexistent/workspace"),
+                    owner().principal(IngressSurface::Tui),
+                ),
+                None,
+                PathBuf::from("/nonexistent/sessions"),
+            )
+        }
+
+        /// Ops whose opener waits for `answer`.
+        fn ops(answer: Answer) -> FolderOps {
+            let answer = Mutex::new(Some(answer));
+            let opener: RemoteFolderOpener = Arc::new(move |_path, _cancel| {
+                let answer = answer.lock().ok().and_then(|mut answer| answer.take());
+                Box::pin(async move {
+                    match answer {
+                        Some(answer) => answer.await.map_err(|_| "no gateway".to_owned()),
+                        None => Err("connected twice".to_owned()),
+                    }
+                })
+            });
+            FolderOps::new(
+                Arc::new(OperatorOps::new(read_ops())),
+                read_ops(),
+                RemoteFolders::PerSession(Arc::default()),
+                opener,
+            )
+        }
+
+        fn caller(identity: ClientIdentity, granted: ClientCaps) -> OpsCaller {
+            OpsCaller {
+                identity,
+                granted,
+                tier: harw_session_host::tier_for_caps(granted),
+                profile_tenant: None,
+                uia_stepup: false,
+            }
+        }
+
+        async fn run_as(
+            ops: &FolderOps,
+            caller: OpsCaller,
+            session: &SessionId,
+            line: &str,
+        ) -> Result<CommandRunResult, HostError> {
+            let session = OpsSession {
+                session_id: session.clone(),
+                hosted: true,
+                model: None,
+            };
+            let params = CommandRunParams {
+                session_id: None,
+                line: line.to_owned(),
+                client_msg_id: "m-1".to_owned(),
+            };
+            match ops.command_run(caller, Some(session), params).await? {
+                OpsRun::Done(result) => Ok(result),
+                OpsRun::Session { .. } => Err(HostError::NotFound),
+            }
+        }
+
+        #[test]
+        fn a_line_is_one_command_with_one_absolute_path() {
+            assert_eq!(folder_command("/usage"), None);
+            assert_eq!(folder_command("remote-workspace status"), None);
+            assert_eq!(
+                folder_command("/Remote-Workspace use  /my targets/a.toml "),
+                Some(Ok(FolderCommand::Use(PathBuf::from("/my targets/a.toml"))))
+            );
+            assert_eq!(
+                folder_command("/remote-workspace stop"),
+                Some(Ok(FolderCommand::Stop))
+            );
+            for line in [
+                "/remote-workspace",
+                "/remote-workspace use a.toml",
+                "/remote-workspace use",
+                "/remote-workspace stop now",
+                "/remote-workspace read /a.toml b",
+                "/remote-workspace use /a\u{7}.toml",
+            ] {
+                assert_eq!(folder_command(line), Some(Err(USAGE)), "{line:?}");
+            }
+        }
+
+        #[tokio::test]
+        async fn the_owner_selects_without_waiting_and_per_session() -> TestResult {
+            let (connected, answer) = tokio::sync::oneshot::channel();
+            let ops = ops(answer);
+            let owner = || caller(owner().identity(), ClientCaps::OPERATE);
+            let (id, other) = (SessionId::new(), SessionId::new());
+            // The gateway has not answered yet.
+            let result = run_as(&ops, owner(), &id, "/remote-workspace use /secret.toml").await?;
+            assert!(result.ok && !result.text.contains("secret"));
+            assert_eq!(ops.folders.choice(&id).status(), FolderStatus::Connecting);
+
+            let folder = FakeFolder::both();
+            connected
+                .send(Arc::clone(&folder) as Arc<dyn RemoteFolder>)
+                .map_err(|_| "nobody waits")?;
+            for _ in 0..500 {
+                if ops.folders.choice(&id).current().is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+            let status = run_as(&ops, owner(), &id, "/remote-workspace status").await?;
+            assert!(status.text.contains("gate / notes") && status.text.contains(READ_TOOL));
+            assert_eq!(ops.folders.choice(&other).status(), FolderStatus::None);
+
+            assert!(
+                run_as(&ops, owner(), &id, "/remote-workspace stop")
+                    .await?
+                    .ok
+            );
+            assert!(folder.is_retired());
+            let bad = run_as(&ops, owner(), &id, "/remote-workspace use a.toml").await?;
+            assert!(!bad.ok && bad.effect == CommandEffect::Refused);
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn nobody_else_selects_and_other_commands_pass_through() -> TestResult {
+            let (_connected, answer) = tokio::sync::oneshot::channel();
+            let ops = ops(answer);
+            let id = SessionId::new();
+            let foreign = LocalOwner::new("uid:2", PermissionTier::Owner).identity();
+            for caller in [
+                caller(owner().identity(), ClientCaps::OBSERVE),
+                caller(foreign, ClientCaps::ALL),
+            ] {
+                assert!(matches!(
+                    run_as(&ops, caller, &id, "/remote-workspace use /a.toml").await,
+                    Err(HostError::Denied(_))
+                ));
+            }
+            assert_eq!(ops.folders.choice(&id).status(), FolderStatus::None);
+
+            let session = || {
+                Some(OpsSession {
+                    session_id: SessionId::new(),
+                    hosted: true,
+                    model: None,
+                })
+            };
+            let list = |granted| {
+                ops.commands_list(
+                    caller(owner().identity(), granted),
+                    session(),
+                    CommandsListParams::default(),
+                )
+            };
+            let offered = list(ClientCaps::OPERATE).await?;
+            let plain = list(ClientCaps::OBSERVE).await?;
+            assert!(offered.commands.iter().any(|entry| entry.name == NAME));
+            assert!(!plain.commands.iter().any(|entry| entry.name == NAME));
+            assert!(offered.commands.is_sorted_by(|a, b| a.name <= b.name));
+
+            let operator = || caller(owner().identity(), ClientCaps::OPERATE);
+            let inner = OperatorOps::new(read_ops())
+                .command_run(
+                    operator(),
+                    session(),
+                    CommandRunParams {
+                        session_id: None,
+                        line: "/no-such-command".to_owned(),
+                        client_msg_id: "m-1".to_owned(),
+                    },
+                )
+                .await;
+            let outer = run_as(&ops, operator(), &id, "/no-such-command").await;
+            match (inner, outer) {
+                (Ok(OpsRun::Done(inner)), Ok(outer)) => assert_eq!(inner, outer),
+                (Err(inner), Err(outer)) => assert_eq!(inner.to_string(), outer.to_string()),
+                _ => return Err("the inner ops did not decide".into()),
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Where the chosen folder of a hosted session comes from.
+#[derive(Clone)]
+enum RemoteFolders {
+    /// One choice for every session of this host (the phone).
+    Host(RemoteFolderChoice),
+    /// Every session has its own choice, which may be older than its core.
+    PerSession(Arc<Mutex<HashMap<SessionId, RemoteFolderChoice>>>),
+}
+
+impl RemoteFolders {
+    fn choice(&self, session: &SessionId) -> RemoteFolderChoice {
+        match self {
+            Self::Host(choice) => choice.clone(),
+            Self::PerSession(choices) => choices
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(session.clone())
+                .or_default()
+                .clone(),
+        }
+    }
+
+    /// Ends every choice.
+    fn clear(&self) {
+        match self {
+            Self::Host(choice) => {
+                choice.clear();
+            }
+            Self::PerSession(choices) => {
+                let choices: Vec<_> = choices
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .drain()
+                    .map(|(_, choice)| choice)
+                    .collect();
+                for choice in choices {
+                    choice.clear();
+                }
+            }
+        }
+    }
+}
+
+/// How the sessions of a [`LocalHost`] get a remote folder.
+enum FolderSource {
+    None,
+    /// The embedder holds the one choice.
+    Host(RemoteFolderChoice),
+    /// The operator chooses per session with a command.
+    Operator(RemoteFolderOpener),
+}
+
 /// Core session factory over one runtime assembly per hosted session (see
 /// module docs).
 pub struct LocalCoreFactory {
@@ -328,6 +1977,8 @@ pub struct LocalCoreFactory {
     /// Host state directory with the records a title job checks; `None` = the
     /// chats never name themselves.
     title_records: Option<PathBuf>,
+    /// The remote folders the operator chose; `None` = no such tools.
+    remote_folders: Option<RemoteFolders>,
 }
 
 /// Resolves the working directory of a hosted session (its project folder).
@@ -479,6 +2130,7 @@ impl LocalCoreFactory {
             durable_model_notices: false,
             agent_jobs: None,
             title_records: None,
+            remote_folders: None,
         }
     }
 
@@ -594,6 +2246,13 @@ impl LocalCoreFactory {
         for contributor in &self.contributors {
             builder = builder.contributor(Arc::clone(contributor));
         }
+        let folder_tools = self
+            .remote_folders
+            .as_ref()
+            .map(|folders| RemoteFolderTools::new(folders.choice(session_id)));
+        if let Some(tools) = &folder_tools {
+            builder = builder.contributor(tools.contributor());
+        }
         if let Some(jobs) = &self.agent_jobs {
             builder = builder.agent_job_store(Arc::clone(jobs));
         }
@@ -626,6 +2285,10 @@ impl LocalCoreFactory {
                 }
             }
             session.set_compact_tool_schemas(true);
+        }
+        if let Some(tools) = &folder_tools {
+            // After the surface: it decides whether the session reads files.
+            tools.bind_session(&assembly, &mut session);
         }
         let title_job = self.title_records.as_deref().and_then(|records| {
             hosted_title_job(
@@ -881,6 +2544,8 @@ pub struct LocalHost {
     state_dir: PathBuf,
     /// Weak: the model may hold a lookup, and the runtime holds the model.
     core: Weak<HarwCoreRuntime>,
+    /// The chosen remote folders, which end with the host.
+    remote_folders: Option<RemoteFolders>,
 }
 
 impl std::fmt::Debug for LocalHost {
@@ -946,7 +2611,15 @@ impl LocalHost {
         projects_root: Option<PathBuf>,
     ) -> Result<Self, LocalHostError> {
         let profile = ProfileFolders::projects(projects_root);
-        Self::open_project_host(config, model, contributors, surface, profile, false)
+        Self::open_project_host(
+            config,
+            model,
+            contributors,
+            surface,
+            profile,
+            false,
+            FolderSource::None,
+        )
     }
 
     /// Opens the embedded phone host with the observer-only command catalogue.
@@ -960,8 +2633,33 @@ impl LocalHost {
         surface: Option<ToolSurface>,
         projects_root: Option<PathBuf>,
     ) -> Result<Self, LocalHostError> {
+        Self::open_phone_with_remote_folder(
+            config,
+            model,
+            contributors,
+            surface,
+            projects_root,
+            None,
+        )
+    }
+
+    /// Like [`Self::open_phone_with_projects`], with the remote folder the
+    /// owner chose in the app as read tools of every session. `folder` is the
+    /// choice itself, so a folder chosen later counts from the next turn.
+    ///
+    /// # Errors
+    /// As [`Self::open_with_projects`].
+    pub fn open_phone_with_remote_folder(
+        config: LocalHostConfig,
+        model: Arc<dyn ModelProvider>,
+        contributors: Vec<Arc<dyn AssemblyContributor>>,
+        surface: Option<ToolSurface>,
+        projects_root: Option<PathBuf>,
+        folder: Option<RemoteFolderChoice>,
+    ) -> Result<Self, LocalHostError> {
         let profile = ProfileFolders::projects(projects_root);
-        Self::open_project_host(config, model, contributors, surface, profile, true)
+        let folders = folder.map_or(FolderSource::None, FolderSource::Host);
+        Self::open_project_host(config, model, contributors, surface, profile, true, folders)
     }
 
     /// Open a desktop in-process client using the same read-only catalogue
@@ -979,6 +2677,27 @@ impl LocalHost {
         config: LocalHostConfig,
         model: Arc<dyn ModelProvider>,
     ) -> Result<Self, LocalHostError> {
+        Self::open_desktop(config, model, FolderSource::None)
+    }
+
+    /// Like [`Self::open_client`], where the owner can also choose a remote
+    /// folder per session with `/remote-workspace`. `opener` connects it.
+    ///
+    /// # Errors
+    /// As [`Self::open`].
+    pub fn open_client_with_remote_folders(
+        config: LocalHostConfig,
+        model: Arc<dyn ModelProvider>,
+        opener: RemoteFolderOpener,
+    ) -> Result<Self, LocalHostError> {
+        Self::open_desktop(config, model, FolderSource::Operator(opener))
+    }
+
+    fn open_desktop(
+        config: LocalHostConfig,
+        model: Arc<dyn ModelProvider>,
+        folders: FolderSource,
+    ) -> Result<Self, LocalHostError> {
         Self::open_project_host(
             config,
             model,
@@ -986,6 +2705,7 @@ impl LocalHost {
             None,
             ProfileFolders::SessionsOnly,
             true,
+            folders,
         )
     }
 
@@ -996,6 +2716,7 @@ impl LocalHost {
         surface: Option<ToolSurface>,
         profile: ProfileFolders,
         embedded_phone: bool,
+        folders: FolderSource,
     ) -> Result<Self, LocalHostError> {
         std::fs::create_dir_all(&config.workspace).map_err(|error| {
             LocalHostError::Setup(format!("{}: {error}", config.workspace.display()))
@@ -1046,14 +2767,24 @@ impl LocalHost {
                 Some(index)
             }
         };
-        let read_ops = embedded_phone.then(|| {
+        let new_read_ops = || {
             read_ops::PhoneReadOps::new(
                 config.owner.actor(),
                 factory.base_spec.clone(),
                 factory.session_cwd.clone(),
                 sessions_root.clone(),
             )
-        });
+        };
+        let read_ops = embedded_phone.then(new_read_ops);
+        let (remote_folders, folder_ops) = match folders {
+            FolderSource::None => (None, None),
+            FolderSource::Host(choice) => (Some(RemoteFolders::Host(choice)), None),
+            FolderSource::Operator(opener) => {
+                let folders = RemoteFolders::PerSession(Arc::default());
+                (Some(folders.clone()), Some((new_read_ops(), folders, opener)))
+            }
+        };
+        factory.remote_folders = remote_folders.clone();
         let driver_config = CoreDriverConfig::new(sessions_root);
         let core = Arc::new(HarwCoreRuntime::new(
             Arc::new(factory),
@@ -1096,6 +2827,12 @@ impl LocalHost {
             } else {
                 Arc::new(ops)
             };
+            let ops: Arc<dyn harw_session_host::OpsPort> = match folder_ops {
+                Some((admission, folders, opener)) => Arc::new(folder_ops::FolderOps::new(
+                    ops, admission, folders, opener,
+                )),
+                None => ops,
+            };
             host.install_ops(ops)
                 .map_err(|error| LocalHostError::Host(error.to_string()))?;
         }
@@ -1116,6 +2853,7 @@ impl LocalHost {
             owner: config.owner,
             state_dir: config.state_dir,
             core: runtime,
+            remote_folders,
         })
     }
 
@@ -1155,9 +2893,13 @@ impl LocalHost {
         &self.state_dir
     }
 
-    /// Drains the host; the durable state stays on disk.
+    /// Drains the host and ends the chosen remote folders; the durable state
+    /// stays on disk.
     pub fn shutdown(&self) {
         self.host.drain(0);
+        if let Some(folders) = &self.remote_folders {
+            folders.clear();
+        }
     }
 }
 
@@ -1311,6 +3053,105 @@ mod tests {
         // Its own tools, but the rights of the connection.
         assert_eq!(chosen.session.activation(), unnarrowed.session.activation());
         assert_eq!(permissions_of(&chosen)?, permissions_of(&plain)?);
+        Ok(())
+    }
+
+    fn folder_factory(config: &LocalHostConfig) -> (LocalCoreFactory, RemoteFolders) {
+        let folders = RemoteFolders::PerSession(Arc::default());
+        let mut factory = config.core_factory(echo_model());
+        factory.remote_folders = Some(folders.clone());
+        (factory, folders)
+    }
+
+    /// The remote folder tools the first turn of `core` would see.
+    fn folder_tools_of(core: &CoreSession) -> Vec<String> {
+        let input = harw_extension_api::TurnStartInput {
+            session_id: SessionId::new(),
+            turn_id: harw_types::TurnId::new(),
+        };
+        for observer in core.session.registry().turn_observers() {
+            observer.on_turn_start(&input);
+        }
+        listed_folder_tools(core)
+    }
+
+    fn listed_folder_tools(core: &CoreSession) -> Vec<String> {
+        core.session
+            .registry()
+            .tool_providers()
+            .iter()
+            .flat_map(|provider| provider.tools())
+            .map(|tool| tool.name().to_owned())
+            .filter(|name| name.starts_with("remote_workspace."))
+            .collect()
+    }
+
+    fn choose_folder(folders: &RemoteFolders, session: &SessionId) -> bool {
+        folders
+            .choice(session)
+            .begin(harw_types::cancel::CancelToken::new())
+            .finish(Ok(remote_folder::tests::FakeFolder::both()))
+    }
+
+    #[test]
+    fn a_chosen_folder_belongs_to_one_session_and_needs_its_first_turn() -> TestResult {
+        use remote_folder::{LIST_TOOL, READ_TOOL};
+        let temp = tempfile::tempdir()?;
+        let config = config_in(temp.path())?;
+        let (factory, folders) = folder_factory(&config);
+        let (id, other) = (SessionId::new(), SessionId::new());
+        // The choice may be older than the core of its session.
+        assert!(choose_folder(&folders, &id));
+        let chosen = factory.build(&id, None, wiring())?;
+        let without = factory.build(&other, None, wiring())?;
+        assert!(listed_folder_tools(&chosen).is_empty());
+        assert_eq!(folder_tools_of(&chosen), [READ_TOOL, LIST_TOOL]);
+        assert!(folder_tools_of(&without).is_empty());
+        folders.clear();
+        assert!(listed_folder_tools(&chosen).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_narrowed_surface_decides_about_the_remote_tools_too() -> TestResult {
+        use remote_folder::{LIST_TOOL, READ_TOOL};
+        let temp = tempfile::tempdir()?;
+        let config = config_in(temp.path())?;
+        let (factory, folders) = folder_factory(&config);
+        let factory = factory.with_tool_surface(ToolSurface {
+            allow: vec!["fs.read".to_owned()],
+        });
+        let id = SessionId::new();
+        assert!(choose_folder(&folders, &id));
+        let core = factory.build(&id, None, wiring())?;
+        let local_list = harw_tools::ToolName::new("fs.list");
+        let expected: &[&str] = if core.session.activation().is_tool_enabled(&local_list) {
+            &[READ_TOOL, LIST_TOOL]
+        } else {
+            &[READ_TOOL]
+        };
+        assert_eq!(folder_tools_of(&core), expected);
+        assert!(
+            core.session
+                .activation()
+                .is_tool_enabled(&harw_tools::ToolName::new(READ_TOOL))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_tool_that_always_asks_locally_is_not_offered_remotely() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let config = config_in(temp.path())?;
+        std::fs::write(
+            config.home.join("profiles/default/config.toml"),
+            "active_uia_definition = \"harwness.agent.fixture-uia@1\"\n\n[policy]\nrequire_approval_for = [\"fs.read\"]\n",
+        )?;
+        let (factory, folders) = folder_factory(&config);
+        let id = SessionId::new();
+        assert!(choose_folder(&folders, &id));
+        let core = factory.build(&id, None, wiring())?;
+        assert_eq!(folder_tools_of(&core), [remote_folder::LIST_TOOL]);
         Ok(())
     }
 

@@ -1488,7 +1488,7 @@ impl MobileCore {
             runtime: runtime.clone(),
             stop: stop.clone(),
         });
-        let files = Arc::new(PlatformFiles(files));
+        let files = Arc::new(PlatformFiles(crate::host_tools::with_workspace(files)));
         let engine = TransferEngine::new(
             Arc::new(store),
             hosts.clone(),

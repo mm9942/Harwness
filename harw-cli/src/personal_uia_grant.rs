@@ -51,7 +51,8 @@ use crate::{
     session_serve_remote::personal_uia::{StoreSlot, load_profile},
 };
 
-const OWNER_WITHOUT_END: &str = "Owner-Geräte behalten ihre Freigabe bis zum Widerruf. Lass --expires-at oder --for weg.";
+const OWNER_WITHOUT_END: &str =
+    "Owner-Geräte behalten ihre Freigabe bis zum Widerruf. Lass --expires-at oder --for weg.";
 
 const DISCOVER: &[AssistantCapability] = &[AssistantCapability::Discover];
 const READ_CONVERSATION: &[AssistantCapability] = &[
@@ -118,9 +119,7 @@ impl<'a> Action<'a> {
     fn expiry(self) -> Option<Timestamp> {
         match self {
             Self::Grant { expires_at, .. } => Some(expires_at),
-            Self::OwnerUntilRevoked { .. } | Self::DeviceUntilRevoked { .. } => {
-                Some(UNTIL_REVOKED)
-            }
+            Self::OwnerUntilRevoked { .. } | Self::DeviceUntilRevoked { .. } => Some(UNTIL_REVOKED),
             Self::Revoke => None,
         }
     }
@@ -177,8 +176,7 @@ impl<'a> Action<'a> {
     }
 
     fn requires_catalog_review(self) -> bool {
-        !matches!(self, Self::Revoke)
-            && (self.capabilities() != DISCOVER || self.controls_work())
+        !matches!(self, Self::Revoke) && (self.capabilities() != DISCOVER || self.controls_work())
     }
 
     fn check_lifetime(self, now: Timestamp) -> Result<(), HostError> {
@@ -221,10 +219,11 @@ enum ChosenTerm {
 impl RequestedTerm<'_> {
     fn choose(self) -> Result<ChosenTerm, String> {
         match (self.expires_at, self.duration, self.until_revoked) {
-            (Some(value), None, false) => value
-                .parse::<Timestamp>()
-                .map(ChosenTerm::At)
-                .map_err(|_| "Gib einen absoluten RFC-3339-Ablaufzeitpunkt mit Zeitzone an.".into()),
+            (Some(value), None, false) => {
+                value.parse::<Timestamp>().map(ChosenTerm::At).map_err(|_| {
+                    "Gib einen absoluten RFC-3339-Ablaufzeitpunkt mit Zeitzone an.".into()
+                })
+            }
             (None, Some(seconds), false) => {
                 if !(MIN_TERM_SECS..=MAX_TERM_SECS).contains(&seconds) {
                     return Err("Die Dauer muss zwischen 1 Stunde und 366 Tagen liegen.".into());
@@ -706,9 +705,14 @@ fn run(
         confirmation: confirm.is_none().then_some(token.as_str()),
         role: action.bound_role(),
         confirm_command: match request {
-            Request::Grant { permissions, .. } if confirm.is_none() => {
-                confirm_command(global, &device, instance, permissions, action, token.as_str())
-            }
+            Request::Grant { permissions, .. } if confirm.is_none() => confirm_command(
+                global,
+                &device,
+                instance,
+                permissions,
+                action,
+                token.as_str(),
+            ),
             Request::Grant { .. } | Request::Revoke => None,
         },
     };
@@ -913,9 +917,9 @@ pub(crate) async fn revoke_reviewed(
     let target = Target::open_for_lifecycle(home, &reviewed.device, instance)
         .await
         .map_err(HostError::Busy)?;
-    let current = target.reviewed().map_err(|_| {
-        HostError::Busy("the stored access cannot be read completely".into())
-    })?;
+    let current = target
+        .reviewed()
+        .map_err(|_| HostError::Busy("the stored access cannot be read completely".into()))?;
     if reviewed.revoked || current != *reviewed {
         return Err(HostError::Busy(device_access::CHANGED.into()));
     }
@@ -1135,6 +1139,8 @@ impl Target {
             fingerprint,
             registry.clone(),
         )
+        .map_err(|_| STORAGE_ERROR)?
+        .with_floor(open_child(&state, "catalog").map_err(|_| STORAGE_ERROR)?)
         .map_err(|_| STORAGE_ERROR)?;
         let target = Self {
             home: home.to_path_buf(),
@@ -1386,7 +1392,8 @@ impl Target {
             self.grants.try_clone()?,
             instance.clone(),
             self.registry.clone(),
-        )?;
+        )?
+        .with_floor(open_child(&self.state, "catalog")?)?;
         Ok((instance, store))
     }
 
@@ -2038,14 +2045,12 @@ fn chosen_action<'a>(
     if tier == PermissionTier::Owner {
         return match term {
             ChosenTerm::At(_) | ChosenTerm::For(_) => Err(OWNER_WITHOUT_END.into()),
-            ChosenTerm::UntilRevoked | ChosenTerm::RoleDefault => {
-                Ok(Action::OwnerUntilRevoked {
-                    capabilities,
-                    start: rights.start,
-                    answer: rights.answer,
-                    sessions: rights.sessions,
-                })
-            }
+            ChosenTerm::UntilRevoked | ChosenTerm::RoleDefault => Ok(Action::OwnerUntilRevoked {
+                capabilities,
+                start: rights.start,
+                answer: rights.answer,
+                sessions: rights.sessions,
+            }),
         };
     }
     if !rights.start.is_empty() || rights.answer || rights.sessions.is_some() {
@@ -2133,12 +2138,8 @@ fn review_token(
         return Ok(review);
     };
     // The same rights until revocation mean something else for another role.
-    let bound = serde_json::to_vec(&(
-        "harw.personal-uia.device-permanent-review/v1",
-        review,
-        role,
-    ))
-    .map_err(|_| "Personal-UIA-Bestätigung konnte nicht erzeugt werden.")?;
+    let bound = serde_json::to_vec(&("harw.personal-uia.device-permanent-review/v1", review, role))
+        .map_err(|_| "Personal-UIA-Bestätigung konnte nicht erzeugt werden.")?;
     Ok(ContentDigest::of(&bound))
 }
 
@@ -3033,8 +3034,10 @@ mod tests {
         );
         assert!(exact_delegate_capabilities(&capabilities));
         assert!(capability_labels(added).contains("stoppen"));
-        for (cancel_tasks, flag) in [(true, "--allow-cancel-tasks"), (false, "--allow-steer-tasks")]
-        {
+        for (cancel_tasks, flag) in [
+            (true, "--allow-cancel-tasks"),
+            (false, "--allow-steer-tasks"),
+        ] {
             let incomplete = GrantPermissions {
                 read_conversation: true,
                 send_messages: true,
@@ -3043,10 +3046,9 @@ mod tests {
                 ..GrantPermissions::default()
             };
             assert!(
-                incomplete
-                    .capabilities()
-                    .is_err_and(|error| error.contains(flag)
-                        && error.contains("--observe-activity"))
+                incomplete.capabilities().is_err_and(
+                    |error| error.contains(flag) && error.contains("--observe-activity")
+                )
             );
         }
         Ok(())
@@ -3069,9 +3071,8 @@ mod tests {
         assert!(work_starts(&vec![notes; MAX_WORK_STARTS + 1]).is_err());
 
         // Without a list every earlier confirmation stays the same.
-        let bind = |start: &[WorkStart]| {
-            bind_start(b"exact".to_vec(), start).map_err(ctx("confirmation"))
-        };
+        let bind =
+            |start: &[WorkStart]| bind_start(b"exact".to_vec(), start).map_err(ctx("confirmation"));
         assert_eq!(bind(&[])?, b"exact");
         assert_ne!(bind(&start)?, b"exact");
 
@@ -3219,7 +3220,11 @@ mod tests {
         assert!(choose(&[Follow], &long, false).is_err());
 
         // The order and repetitions of the options do not matter.
-        let access = some(choose(&[ReadHistory, ObserveMetadata], &["s1", "s2"], false))?;
+        let access = some(choose(
+            &[ReadHistory, ObserveMetadata],
+            &["s1", "s2"],
+            false,
+        ))?;
         let again = some(choose(
             &[ObserveMetadata, ReadHistory, ObserveMetadata],
             &["s2", "s1", "s2"],
@@ -3280,8 +3285,8 @@ mod tests {
                 &token,
             )
             .ok_or(crate::test_support::TestError::Missing("confirm command"))?;
-            let cli = crate::cli::Cli::try_parse_from(shown.split(' '))
-                .map_err(ctx("shown command"))?;
+            let cli =
+                crate::cli::Cli::try_parse_from(shown.split(' ')).map_err(ctx("shown command"))?;
             let Some(crate::cli::Command::Uia {
                 action:
                     crate::cli::UiaAction::GrantPersonal {
@@ -3422,9 +3427,9 @@ mod tests {
 
         for term in [ChosenTerm::At(now), ChosenTerm::For(HOUR)] {
             assert!(
-                choose(term, owner, None, false)
-                    .is_err_and(|error| error.contains("bis zum Widerruf")
-                        && error.contains("--for"))
+                choose(term, owner, None, false).is_err_and(|error| error
+                    .contains("bis zum Widerruf")
+                    && error.contains("--for"))
             );
         }
         for term in [ChosenTerm::UntilRevoked, ChosenTerm::RoleDefault] {

@@ -67,6 +67,7 @@ fn restart(owner: &OwnerFixture) -> TestResult<NonZeroU64> {
     owner.authhub.block_on(tick(
         &owner.home,
         &owner.remote,
+        &idle_host(owner)?,
         &[instance(&owner.record, epoch)],
     ))?;
     Ok(epoch)
@@ -93,7 +94,12 @@ fn corrupt_notebook_reports_failure_but_other_instance_delivers_once() -> TestRe
         assert!(
             owner
                 .authhub
-                .block_on(tick(&owner.home, &owner.remote, &mounted))
+                .block_on(tick(
+                    &owner.home,
+                    &owner.remote,
+                    &idle_host(&owner)?,
+                    &mounted
+                ))
                 .is_err()
         );
         let inbox = contact(&owner, ORIGIN, INBOX)?;
@@ -314,6 +320,7 @@ fn interrupted_reminder_delivery_can_be_withdrawn_before_retry() -> TestResult {
         owner.authhub.block_on(tick(
             &owner.home,
             &owner.remote,
+            &idle_host(&owner)?,
             &[instance(&owner.record, epoch)],
         ))?;
         let history = invoke(&owner, &origin, HISTORY, b"")?;

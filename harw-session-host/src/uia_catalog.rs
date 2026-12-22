@@ -37,6 +37,9 @@ pub use policy::{PersonalUiaPolicy, PolicyScope};
 mod settings;
 pub use settings::PersonalUiaDeviceChoices;
 
+mod threads;
+pub use threads::ThreadKey;
+
 mod work_intake;
 pub use work_intake::PersonalUiaWorkIntake;
 
@@ -147,10 +150,14 @@ struct SessionOwner {
 
 impl SessionOwner {
     fn for_record(record: &PersonalUiaRecord) -> Self {
+        Self::of(record.canonical_session.clone(), &record.instance)
+    }
+
+    fn of(session: SessionId, instance: &AssistantInstanceKey) -> Self {
         Self {
             version: VERSION,
-            session: record.canonical_session.clone(),
-            instance: record.instance.clone(),
+            session,
+            instance: instance.clone(),
         }
     }
 
@@ -379,8 +386,9 @@ impl PersonalUiaCatalog {
     }
 
     /// Keep the exact coordinator and configuration binding stable for one
-    /// short canonical transcript operation. The operation must not mutate
-    /// this catalog or invoke another call holding its lock.
+    /// short operation on the canonical transcript or on that of a reserved
+    /// thread of this instance. The operation must not mutate this catalog or
+    /// invoke another call holding its lock.
     pub(crate) fn with_current_turn<T>(
         &self,
         instance: &AssistantInstanceRef,
@@ -395,7 +403,7 @@ impl PersonalUiaCatalog {
             .read_for_coordinator(instance)?
             .ok_or(HostError::NotFound)?;
         if current.config_revision != expected
-            || &current.canonical_session != session
+            || !self.holds_session(&current, session)?
             || &current.definition != definition
             || current.model_route.as_ref() != Some(model_route)
             || !self.current_turn_route(&current)

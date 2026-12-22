@@ -1580,6 +1580,7 @@ mod tests {
                 current_tool: None,
                 started_ms: 0,
                 tool_calls: 0,
+                tokens: None,
             });
         {
             let slot = fx.host.inner.slot(&id)?;

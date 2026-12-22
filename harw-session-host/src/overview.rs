@@ -406,9 +406,8 @@ fn agent_of(record: &StoredJob, session: &str) -> Option<JobAgent> {
         .filter(|snapshot| {
             snapshot.get("child").and_then(serde_json::Value::as_str) == Some(child)
         });
-    let text = |value: Option<&serde_json::Value>| {
-        value.and_then(|value| text_of(value, MAX_TEXT_CHARS))
-    };
+    let text =
+        |value: Option<&serde_json::Value>| value.and_then(|value| text_of(value, MAX_TEXT_CHARS));
     Some(JobAgent {
         child: child.to_owned(),
         parent: snapshot
@@ -468,7 +467,7 @@ pub(crate) fn graph_agents(live: Vec<LiveAgent>, jobs: Option<&SessionJobs>) -> 
                 started_at: known_time(agent.started_ms),
                 job_work_id: job.map(|(_, row)| row.work_id.clone()),
                 last_milestone: agent.current_tool,
-                tokens: None,
+                tokens: agent.tokens,
                 tool_calls: Some(agent.tool_calls),
                 model: agent.model,
                 id: agent.agent_id,
@@ -482,7 +481,10 @@ pub(crate) fn graph_agents(live: Vec<LiveAgent>, jobs: Option<&SessionJobs>) -> 
         agents.push(GraphAgent {
             id: run.child.clone(),
             parent: run.parent.clone(),
-            role: run.role.clone().unwrap_or_else(|| AGENT_JOB_KIND.to_owned()),
+            role: run
+                .role
+                .clone()
+                .unwrap_or_else(|| AGENT_JOB_KIND.to_owned()),
             kind: AgentRunKind::Durable,
             own_turn_active: row.state == "running",
             terminal: None,
@@ -990,12 +992,42 @@ pub(crate) mod tests {
         let tenant = TenantId::from_str("fixture");
         let other = TenantId::from_str("other");
         for (tenant, id, kind, input) in [
-            (&tenant, "child", agent_kind(), child_input(Some("chat"), "c1", "chat")),
-            (&tenant, "named", JobKind::Worker, json!({"session_id": "chat"})),
-            (&tenant, "elsewhere", agent_kind(), child_input(Some("chat-2"), "c2", "chat")),
-            (&tenant, "old", agent_kind(), child_input(None, "c3", "chat")),
-            (&tenant, "claims", JobKind::Worker, json!({"root_session_id": "chat"})),
-            (&other, "foreign", agent_kind(), child_input(Some("chat"), "c4", "chat")),
+            (
+                &tenant,
+                "child",
+                agent_kind(),
+                child_input(Some("chat"), "c1", "chat"),
+            ),
+            (
+                &tenant,
+                "named",
+                JobKind::Worker,
+                json!({"session_id": "chat"}),
+            ),
+            (
+                &tenant,
+                "elsewhere",
+                agent_kind(),
+                child_input(Some("chat-2"), "c2", "chat"),
+            ),
+            (
+                &tenant,
+                "old",
+                agent_kind(),
+                child_input(None, "c3", "chat"),
+            ),
+            (
+                &tenant,
+                "claims",
+                JobKind::Worker,
+                json!({"root_session_id": "chat"}),
+            ),
+            (
+                &other,
+                "foreign",
+                agent_kind(),
+                child_input(Some("chat"), "c4", "chat"),
+            ),
             (
                 &tenant,
                 "personal",
@@ -1012,7 +1044,11 @@ pub(crate) mod tests {
             .await?
             .ok_or("missing ledger")?;
         assert!(!found.truncated);
-        let ids: Vec<&str> = found.jobs.iter().map(|job| job.row.work_id.as_str()).collect();
+        let ids: Vec<&str> = found
+            .jobs
+            .iter()
+            .map(|job| job.row.work_id.as_str())
+            .collect();
         assert_eq!(ids, ["child", "named"]);
         assert!(
             found
@@ -1069,6 +1105,7 @@ pub(crate) mod tests {
             current_tool: None,
             started_ms: 0,
             tool_calls: 2,
+            tokens: None,
         };
         let mut finished = job("job-finished", "gone")?;
         finished.row.state = "succeeded".into();
@@ -1077,7 +1114,11 @@ pub(crate) mod tests {
             truncated: false,
         };
         let agents = graph_agents(
-            vec![live("live", "running"), live("plain", "failed"), live("new", "paused")],
+            vec![
+                live("live", "running"),
+                live("plain", "failed"),
+                live("new", "paused"),
+            ],
             Some(&jobs),
         );
         let shown: Vec<_> = agents

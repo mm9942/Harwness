@@ -10,6 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use harw_tui::hosted::HostedConnector as _;
 use harw_types::ItemId;
 use harwness_sdk::{
     AssistantContactAction as Call, AssistantContactChange as Change, AssistantContactMode as Mode,
@@ -579,7 +580,10 @@ mod tests {
             planned(json!({"op":"why","message":id})),
             Ok(Plan::Message { item, wish: None }) if item.as_str() == id
         ));
-        for (name, wish) in [("mute", Feedback::Mute), ("less_often", Feedback::LessOften)] {
+        for (name, wish) in [
+            ("mute", Feedback::Mute),
+            ("less_often", Feedback::LessOften),
+        ] {
             assert!(matches!(
                 planned(json!({"op":"feedback","message":id,"wish":name})),
                 Ok(Plan::Message { item, wish: Some(found) })
@@ -604,9 +608,7 @@ mod tests {
     #[test]
     fn an_unmute_is_only_previewed() {
         let change = json!({"kind":"unmute","topic":"cd".repeat(32)});
-        let send = |op: &str| {
-            parse(json!({"op":op,"sharing":"3","expected":"4","change":change}))
-        };
+        let send = |op: &str| parse(json!({"op":op,"sharing":"3","expected":"4","change":change}));
         assert!(matches!(
             send("preview"),
             Ok(Step {
@@ -636,21 +638,35 @@ mod tests {
     fn only_the_known_settings_and_exact_revisions_are_accepted() {
         assert!(matches!(
             parse(json!({"op":"inspect","sharing":null,"after":null})),
-            Ok(Step { sharing: None, call: Call::Inspect { after: None }, .. })
+            Ok(Step {
+                sharing: None,
+                call: Call::Inspect { after: None },
+                ..
+            })
         ));
         assert!(matches!(
-            parse(json!({"op":"reduce","sharing":"3","expected":"0","change":{"kind":"mode","mode":"off"}})),
+            parse(
+                json!({"op":"reduce","sharing":"3","expected":"0","change":{"kind":"mode","mode":"off"}})
+            ),
             Ok(Step {
                 sharing: Some(_),
-                call: Call::Reduce { expected: 0, change: Change::SetMode { mode: Mode::Off } },
+                call: Call::Reduce {
+                    expected: 0,
+                    change: Change::SetMode { mode: Mode::Off }
+                },
                 confirmed: None,
                 ..
             })
         ));
         assert!(matches!(
-            parse(json!({"op":"preview","sharing":"3","expected":"4","change":{"kind":"research","enabled":true}})),
+            parse(
+                json!({"op":"preview","sharing":"3","expected":"4","change":{"kind":"research","enabled":true}})
+            ),
             Ok(Step {
-                call: Call::Preview { expected: 4, change: Change::SetResearch { enabled: true } },
+                call: Call::Preview {
+                    expected: 4,
+                    change: Change::SetResearch { enabled: true }
+                },
                 wish: Some(Wish::Research { enabled: true }),
                 ..
             })
@@ -701,7 +717,10 @@ mod tests {
         for reason in [Failure::Offline, Failure::Denied, Failure::Busy] {
             assert!(matches!(failed(true, true, reason), Ok("uncertain")));
         }
-        assert!(matches!(failed(false, true, Failure::Denied), Ok("conflict")));
+        assert!(matches!(
+            failed(false, true, Failure::Denied),
+            Ok("conflict")
+        ));
         for reason in [Failure::Denied, Failure::Unsupported, Failure::Invalid] {
             assert!(matches!(failed(false, false, reason), Ok("unavailable")));
         }

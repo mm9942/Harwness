@@ -335,7 +335,8 @@ fn read_slots(
             owner.issuer.clone(),
             owner.issuer_key_fingerprint,
             registry.clone(),
-        )?;
+        )?
+        .with_floor(open_dir_at(state.as_fd(), Path::new("catalog"))?)?;
         inventory
             .slots
             .push((record, store.administrative_state(device)?));

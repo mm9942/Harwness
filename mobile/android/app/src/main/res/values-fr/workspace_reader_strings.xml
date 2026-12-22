@@ -27,4 +27,9 @@
     <string name="workspace_reader_wait">Traitement en cours…</string>
     <string name="workspace_reader_untrusted">Données non fiables. Cette vue privée se fermera à votre départ.</string>
     <string name="workspace_reader_truncated">Seuls les 64 premiers Kio sont affichés.</string>
+    <string name="workspace_reader_agent_use">Utiliser avec l’assistant de l’appareil</string>
+    <string name="workspace_reader_agent_hint">L’assistant de l’appareil pourra lire ce dossier dans toutes les discussions de l’appareil, dès le prochain message. Ce qu’il lit est envoyé au modèle de la discussion. L’accès prend fin avec la connexion Onion.</string>
+    <string name="workspace_reader_agent_active">L’assistant de l’appareil peut lire ce dossier :\nPasserelle %1$s\nEmpreinte %2$s\nSession %3$s</string>
+    <string name="workspace_reader_agent_ended">La connexion à ce dossier est terminée. L’assistant de l’appareil ne peut plus le lire.</string>
+    <string name="workspace_reader_agent_stop">Ne plus utiliser ce dossier</string>
 </resources>

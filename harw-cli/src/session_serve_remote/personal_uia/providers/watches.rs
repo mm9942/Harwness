@@ -14,12 +14,19 @@ use crate::personal_uia_workbench::setup::Source;
 pub(super) fn install(mount: &Mount<'_>) -> Result<(), HostError> {
     let mut instances = Vec::with_capacity(mount.instances.len());
     for mounted in mount.instances {
-        let grants: Arc<dyn AssistantGrantAuthority> =
-            Arc::new(PersonalUiaGrantStore::from_directory(
+        let grants: Arc<dyn AssistantGrantAuthority> = Arc::new(
+            PersonalUiaGrantStore::from_directory(
                 open_dir_at(mounted.instance_state.as_fd(), Path::new("grants"))?,
                 mounted.instance.clone(),
                 mount.membership.clone(),
-            )?);
+            )?
+            .with_floor(crate::personal_uia_provision::open_private(
+                &mount
+                    .remote_dir
+                    .join(crate::personal_uia_provision::STORE)
+                    .join("catalog"),
+            )?)?,
+        );
         instances.push((
             mounted.instance.clone(),
             Arc::clone(&mounted.instance_state),

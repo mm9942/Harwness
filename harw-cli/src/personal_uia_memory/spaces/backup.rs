@@ -42,10 +42,13 @@ const DAMAGED: &str =
 const MISSING: &str = "Diese Sicherung gibt es nicht.";
 const PLACE: &str = "Gib einen absoluten Pfad in einem vorhandenen eigenen Ordner an, in den sonst niemand schreiben kann.";
 const TAKEN: &str = "Diese Datei gibt es schon. Sie wird nicht überschrieben.";
-const INSIDE_HOME: &str = "Der Wiederherstellungsschlüssel muss außerhalb des Harwness-Verzeichnisses liegen.";
-const TOGETHER: &str = "Sicherung und Wiederherstellungsschlüssel müssen in getrennten Ordnern liegen.";
+const INSIDE_HOME: &str =
+    "Der Wiederherstellungsschlüssel muss außerhalb des Harwness-Verzeichnisses liegen.";
+const TOGETHER: &str =
+    "Sicherung und Wiederherstellungsschlüssel müssen in getrennten Ordnern liegen.";
 const PRIVATE: &str = "Der private Speicher wird nur mit --include-private gesichert.";
-const DIFFERENT: &str = "Ein gleichnamiger Speicher ist hier anders eingerichtet. Es wurde nichts geändert.";
+const DIFFERENT: &str =
+    "Ein gleichnamiger Speicher ist hier anders eingerichtet. Es wurde nichts geändert.";
 const TOO_MUCH: &str = "Sicherung und vorhandener Speicher überschreiten zusammen die Grenzen. Es wurde nichts geändert.";
 const TOO_LARGE: &str = "Der Speicher ist für eine Sicherung zu groß.";
 const NOT_WRITTEN: &str = "Die Sicherung konnte nicht geschrieben und geprüft werden.";
@@ -215,7 +218,10 @@ pub(super) struct Counts {
 
 impl Counts {
     fn of(state: &State) -> Self {
-        let records = state.spaces.values().flat_map(|space| space.records.values());
+        let records = state
+            .spaces
+            .values()
+            .flat_map(|space| space.records.values());
         let (live, forgotten): (Vec<_>, Vec<_>) = records.partition(|row| row.value.is_some());
         Self {
             spaces: state.spaces.len(),
@@ -290,8 +296,13 @@ pub(super) fn import_section(
     if bytes.len() > store::MAX_FRAME {
         return Err(denied(DAMAGED));
     }
-    let Document { header, sealed } = serde_json::from_slice(bytes)
-        .map_err(|error| denied(if error.is_data() { OTHER_VERSION } else { DAMAGED }))?;
+    let Document { header, sealed } = serde_json::from_slice(bytes).map_err(|error| {
+        denied(if error.is_data() {
+            OTHER_VERSION
+        } else {
+            DAMAGED
+        })
+    })?;
     if header.format != FORMAT {
         return Err(denied(OTHER_VERSION));
     }
@@ -591,7 +602,11 @@ pub(super) fn create(
     custody::write_new(&target.directory, target.name(), &bytes)
         .map_err(|_| HostError::Storage(NOT_WRITTEN.into()))?;
     let checked = store::read_file(&target.directory, &target.name, store::MAX_FRAME)
-        .and_then(|found| found.filter(|found| *found == bytes).ok_or_else(unavailable))
+        .and_then(|found| {
+            found
+                .filter(|found| *found == bytes)
+                .ok_or_else(unavailable)
+        })
         .and_then(|found| import_section(namespace, &found, &key));
     if checked.is_err() {
         // Only the file that was written just now. It is no usable backup.
@@ -840,6 +855,122 @@ pub(super) fn merge(
     Ok((state, outcome))
 }
 
+/// What a backup of the whole assistant must know about its own hosted store.
+pub(crate) struct WholeMemory {
+    pub(crate) revision: u64,
+    /// Opaque commitment of each forgotten fact and its revision.
+    pub(crate) forgotten: BTreeMap<ContentDigest, NonZeroU64>,
+}
+
+fn commitment(namespace: &Namespace, space: &str, fact: &str) -> Result<ContentDigest, HostError> {
+    digest(&("uia-space-forgotten/v1", namespace, space, fact))
+}
+
+/// The own hosted store under a shared lock. None = nothing was ever stored.
+fn hosted_state(instance: &File, namespace: &Namespace) -> Result<Option<State>, HostError> {
+    let mut store = store::Store::open(instance, namespace, false)?;
+    let state = store.read()?;
+    store.current()?;
+    Ok((state.revision > 0).then_some(state))
+}
+
+/// Reads only. The caller holds the guards of the backup or restore.
+pub(crate) fn whole_memory(
+    instance: &File,
+    record: &PersonalUiaRecord,
+) -> Result<Option<WholeMemory>, HostError> {
+    let namespace = Namespace::hosted(record)?;
+    let Some(state) = hosted_state(instance, &namespace)? else {
+        return Ok(None);
+    };
+    let mut forgotten = BTreeMap::new();
+    for (space, row) in &state.spaces {
+        for (fact, record) in &row.records {
+            if record.value.is_none() {
+                forgotten.insert(commitment(&namespace, space, fact)?, record.revision);
+            }
+        }
+    }
+    Ok(Some(WholeMemory {
+        revision: state.revision,
+        forgotten,
+    }))
+}
+
+/// The own hosted store as a section without any right, and its revision.
+pub(crate) fn export_whole_memory(
+    instance: &File,
+    record: &PersonalUiaRecord,
+    key: &RecoveryKey,
+    now: Timestamp,
+) -> Result<Option<(Vec<u8>, u64)>, HostError> {
+    let namespace = Namespace::hosted(record)?;
+    let Some(state) = hosted_state(instance, &namespace)? else {
+        return Ok(None);
+    };
+    let revision = state.revision;
+    let (bytes, _) = export_section(instance, &namespace, state, false, key, now)?;
+    Ok(Some((bytes, revision)))
+}
+
+/// Check a section of exactly this assistant and return its revision.
+pub(crate) fn check_whole_memory(
+    record: &PersonalUiaRecord,
+    bytes: &[u8],
+    key: &RecoveryKey,
+) -> Result<u64, HostError> {
+    Ok(import_section(&Namespace::hosted(record)?, bytes, key)?.revision)
+}
+
+/// Write a section into an empty staged instance directory. It gets a key of
+/// its own and a revision above the live store. Facts that are known as
+/// forgotten stay forgotten.
+pub(crate) fn restore_whole_memory(
+    staged: &File,
+    live: Option<&File>,
+    record: &PersonalUiaRecord,
+    bytes: &[u8],
+    key: &RecoveryKey,
+    known: &BTreeMap<ContentDigest, NonZeroU64>,
+    now: Timestamp,
+) -> Result<(), HostError> {
+    let namespace = Namespace::hosted(record)?;
+    let section = import_section(&namespace, bytes, key)?;
+    let replaced = match live {
+        Some(live) => hosted_state(live, &namespace)?.map_or(0, |state| state.revision),
+        None => 0,
+    };
+    let purpose = namespace.purpose();
+    let (mut state, _) = store::reseal(&section.state, &mut |sealed| {
+        custody::import(staged, &purpose, &sealed, key)
+    })?;
+    for (space, row) in &mut state.spaces {
+        for (fact, record) in &mut row.records {
+            if let Some(revision) = known.get(&commitment(&namespace, space, fact)?)
+                && *revision >= record.revision
+            {
+                record.value = None;
+                record.author = None;
+                record.revision = *revision;
+                record.updated = now;
+            }
+        }
+    }
+    state.revision = section
+        .revision
+        .max(replaced)
+        .checked_add(1)
+        .ok_or_else(unavailable)?;
+    state.retired = state.revision;
+    state.previous = None;
+    state.follows = Some(0);
+    store::Store::open(staged, &namespace, true)?.install_restored(
+        &state,
+        Timestamp::MAX,
+        || Ok(()),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -1001,7 +1132,11 @@ mod tests {
             let value = row.value.as_ref().ok_or("value")?;
             assert_eq!(value.sealed.key_generation, Some(1));
             assert_eq!(text(&f, "a")?, TEXT);
-            f.change("save-again", write("a", 1, None), Some("The heating is on."))?;
+            f.change(
+                "save-again",
+                write("a", 1, None),
+                Some("The heating is on."),
+            )?;
             let status = Action::Custody(CustodyCommand::Status {
                 shared_store: false,
             });
@@ -1110,6 +1245,7 @@ mod tests {
             select: false,
             revoke: false,
             manage_shared: false,
+            grant: false,
         };
         f.change("share-a", Action::Clients(share), None)?;
         let pin = profile::Command::Pin {
@@ -1497,7 +1633,11 @@ mod tests {
             assert_eq!(action.on_shared_store(), shared);
             assert!(!action.uses_device_grant() && !action.discloses());
         }
-        let missing = [base.as_slice(), &["backup", "verify", "--file", "/a/backup"]].concat();
+        let missing = [
+            base.as_slice(),
+            &["backup", "verify", "--file", "/a/backup"],
+        ]
+        .concat();
         assert!(Cli::try_parse_from(missing).is_err());
         Ok(())
     }

@@ -85,8 +85,8 @@ pub use project_memory::{
     ProjectNameV1, ProjectSourcePinV1,
 };
 pub use views::{
-    AgentGraphV1, AgentNodeV1, ObservationCursorV1, ObservationPageV1, ProjectMemoryStateV1,
-    SessionRowV1, WorkspaceV1,
+    AgentGraphV1, AgentJobV1, AgentNodeV1, ObservationCursorV1, ObservationPageV1,
+    ProjectMemoryStateV1, SessionRowV1, WorkspaceV1,
 };
 
 /// Eine Sitzung des Hosts, wie `sessions` sie auflistet.
@@ -353,9 +353,11 @@ impl RemoteBuilder {
         }
         if self.session_views {
             use harw_protocol::session_wire::features;
-            options
-                .features
-                .extend([features::PROJECTS.to_owned(), features::OVERVIEW.to_owned()]);
+            options.features.extend([
+                features::PROJECTS.to_owned(),
+                features::OVERVIEW.to_owned(),
+                features::AGENT_GRAPH_V1.to_owned(),
+            ]);
         }
         if self.session_management {
             use harw_protocol::session_wire::features;

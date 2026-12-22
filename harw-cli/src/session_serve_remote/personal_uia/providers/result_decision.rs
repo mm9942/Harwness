@@ -82,7 +82,13 @@ pub(super) fn install(mount: &Mount<'_>) -> Result<(), HostError> {
             open_dir_at(mounted.instance_state.as_fd(), Path::new("grants"))?,
             mounted.instance.clone(),
             mount.membership.clone(),
-        )?;
+        )?
+        .with_floor(crate::personal_uia_provision::open_private(
+            &mount
+                .remote_dir
+                .join(crate::personal_uia_provision::STORE)
+                .join("catalog"),
+        )?)?;
         let entry = Mounted {
             instance: mounted.clone(),
             source,

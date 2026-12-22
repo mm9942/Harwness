@@ -823,6 +823,8 @@ pub struct LiveAgent {
     pub started_ms: u64,
     /// Tool calls made so far.
     pub tool_calls: u32,
+    /// Tokens used so far, when known.
+    pub tokens: Option<u64>,
 }
 
 #[cfg(test)]

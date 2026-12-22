@@ -328,6 +328,8 @@ async fn compose_message(
         .await
 }
 
+/// `binding.canonical_session` is the thread session for the composer of a named
+/// thread. The host refuses a horizon that covers another conversation.
 struct HostTurnAuthority {
     connection: Arc<HostConnection>,
     horizon: Option<AssistantSubmitHorizon>,

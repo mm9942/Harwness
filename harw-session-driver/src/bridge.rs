@@ -3125,6 +3125,7 @@ impl CoreRuntime for HarwCoreRuntime {
                     current_tool: None,
                     started_ms: u64::try_from(record.admitted_at.as_millisecond()).unwrap_or(0),
                     tool_calls: record.live.tool_calls,
+                    tokens: Some(record.live.usage.total()),
                 });
             }
         }

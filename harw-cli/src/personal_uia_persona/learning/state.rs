@@ -58,9 +58,7 @@ pub(super) enum Evidence {
     },
     /// A reviewed correction by an owner device. It names its request and has
     /// no place in the order of the messages.
-    OwnerCorrection {
-        request: ContentDigest,
-    },
+    OwnerCorrection { request: ContentDigest },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,6 +149,14 @@ pub(in crate::personal_uia_persona) struct State {
 }
 
 impl State {
+    /// Approvals that have not expired. Reads no content.
+    pub(in crate::personal_uia_persona) fn live_policies(&self, now: Timestamp) -> usize {
+        self.policies
+            .iter()
+            .filter(|policy| now < policy.expires_at)
+            .count()
+    }
+
     pub(in crate::personal_uia_persona) fn is_empty(&self) -> bool {
         self == &Self::default()
     }

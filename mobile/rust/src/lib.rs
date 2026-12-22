@@ -20,6 +20,7 @@ mod fleet_hub_custody;
 mod fleet_hub_publisher;
 mod handoff;
 mod home;
+mod host_tools;
 mod hybrid;
 mod identity;
 #[cfg(feature = "local-host")]
@@ -144,11 +145,12 @@ pub use core::personal_uia::{
     MobileLearningNoteState, MobileLearningPage, MobileLearningPolicy, MobileLearningProposal,
     MobileLearningReader, MobileLearningRefusal, MobileLearningResult, MobileLearningReview,
     MobileLearningRow, MobileLearningScope, MobileLearningSource, MobileLearningValue,
-    MobileMemoryAccess, MobileMemoryDisclosure, MobileMemoryMessage, MobileMemoryPick,
-    MobileMemoryPickStatus, MobileMemoryPicks, MobileMemoryPreset, MobileMemoryProcessor,
-    MobileMemoryProfile, MobileMemoryProfileChoice, MobileMemoryProfileScope,
-    MobileMemoryProfileSource, MobileMemoryRetention, MobileMemoryRight, MobileMemoryRow,
-    MobileMemorySource, MobileMemorySourceKind, MobileMemorySourceResidence,
+    MobileMemoryAccess, MobileMemoryDisclosure, MobileMemoryGrantProposal, MobileMemoryGrantRight,
+    MobileMemoryGrantRow, MobileMemoryGrantState, MobileMemoryHeldRight, MobileMemoryMessage,
+    MobileMemoryPick, MobileMemoryPickStatus, MobileMemoryPicks, MobileMemoryPreset,
+    MobileMemoryProcessor, MobileMemoryProfile, MobileMemoryProfileChoice,
+    MobileMemoryProfileScope, MobileMemoryProfileSource, MobileMemoryRetention, MobileMemoryRight,
+    MobileMemoryRow, MobileMemorySource, MobileMemorySourceKind, MobileMemorySourceResidence,
     MobileMemoryTranscriptResidence, MobileOpenWork, MobileOpenWorkState, MobileOutreachChange,
     MobileOutreachContact, MobilePersonaAge, MobilePersonaAnniversary, MobilePersonaCommand,
     MobilePersonaDifference, MobilePersonaDocument, MobilePersonaEdit, MobilePersonaField,
@@ -169,7 +171,8 @@ pub use core::personal_uia::{
     MobilePersonalUiaLiveEvent, MobilePersonalUiaLiveStatus, MobilePersonalUiaLiveStop,
     MobilePersonalUiaLiveUpdate, MobilePersonalUiaMessage, MobilePersonalUiaMessageRole,
     MobilePersonalUiaModelChoice, MobilePersonalUiaNote, MobilePersonalUiaNoteChange,
-    MobilePersonalUiaNoteContent, MobilePersonalUiaNoteLink, MobilePersonalUiaNoteLinkKind, MobilePersonalUiaNoteLinkState, MobilePersonalUiaNoteRelation, MobilePersonalUiaNoteSchedule,
+    MobilePersonalUiaNoteContent, MobilePersonalUiaNoteLink, MobilePersonalUiaNoteLinkKind,
+    MobilePersonalUiaNoteLinkState, MobilePersonalUiaNoteRelation, MobilePersonalUiaNoteSchedule,
     MobilePersonalUiaNoteScheduleChoice, MobilePersonalUiaNoteScheduleKind,
     MobilePersonalUiaNoteScheduleStatus, MobilePersonalUiaNotice, MobilePersonalUiaNoticeAlert,
     MobilePersonalUiaNoticeAnswer, MobilePersonalUiaNoticeKind, MobilePersonalUiaNoticeResult,
@@ -336,6 +339,11 @@ pub use fleet_hub_publisher::{
     MobileFleetWorkerProof, validate_fleet_hub_origin, validate_fleet_worker_session_profile,
 };
 pub use handoff::{HandOffReceipt, HandOffRequest, HandOffStage};
+pub use host_tools::{
+    HostSourceError, HostSources, MobileAssistantHost, MobileHostAction, MobileHostLine,
+    MobileHostLineAnswer, MobileHostPlace, MobileHostPlaceKind, MobileHostQuestion,
+    MobileHostReview, MobileHostToolsMode, host_tools_mode, set_host_tools_mode,
+};
 pub use hybrid::{
     ApiVisionChoice, ApiVisionObservation, ApiVisionStatus, HybridVisionChoice,
     HybridVisionProgress,

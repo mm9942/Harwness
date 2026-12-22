@@ -78,7 +78,13 @@ pub(super) fn install(mount: &Mount<'_>) -> Result<(), HostError> {
             open_dir_at(mounted.instance_state.as_fd(), Path::new("grants"))?,
             mounted.instance.clone(),
             mount.membership.clone(),
-        )?;
+        )?
+        .with_floor(crate::personal_uia_provision::open_private(
+            &mount
+                .remote_dir
+                .join(crate::personal_uia_provision::STORE)
+                .join("catalog"),
+        )?)?;
         let entry = Mounted {
             instance: mounted.clone(),
             source,
@@ -297,12 +303,9 @@ impl Visit<'_> {
         if require_delegate_owner(&self.mounted.source.remote, self.member).is_err() {
             return Ok(None);
         }
-        self.mounted.grants.session_access(
-            self.member,
-            self.revision,
-            self.expires_at,
-            self.record,
-        )
+        self.mounted
+            .grants
+            .session_access(self.member, self.revision, self.expires_at, self.record)
     }
 
     fn answer(&self, request: &Request) -> Result<Projection, HostError> {

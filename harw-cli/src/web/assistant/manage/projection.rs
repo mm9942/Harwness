@@ -387,9 +387,10 @@ impl Visit {
             })
             .collect::<Result<Vec<_>>>()?;
         let more = self.next_page(next_offset.map(Read::Rights))?;
+        let can_revoke = self.access.is_some_and(|access| access.revoke);
         Ok(
-            json!({"status":"rights","can_grant":can_grant,"rows":rows,"devices":devices,
-            "proposals":proposals,"more":more}),
+            json!({"status":"rights","can_grant":can_grant,"can_revoke":can_revoke,"rows":rows,
+            "devices":devices,"proposals":proposals,"more":more}),
         )
     }
 

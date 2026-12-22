@@ -16,10 +16,10 @@ use crate::frame_requester::FrameRequester;
 use crate::{Invocation, classify_input};
 
 const NAME: &str = "remote-workspace";
-const USAGE: &str = "/remote-workspace list <target.toml> | read <target.toml> <path> | list-dir <target.toml> <path> | cancel";
+const USAGE: &str = "/remote-workspace list <target.toml> | read <target.toml> <path> | list-dir <target.toml> <path> | use <target.toml> | stop | status | cancel";
 const MAX_DISPLAY_CHARS: usize = 16_384;
 
-/// A direct read-only operation available to the local workspace operator.
+/// A direct operation available to the local workspace operator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteWorkspaceAction {
     /// Discover the exact grant's permitted operations.
@@ -28,12 +28,20 @@ pub enum RemoteWorkspaceAction {
     Read(String),
     /// List one workspace-relative directory.
     ListDir(String),
+    /// Offer the folder to the own agent as read tools.
+    Use,
+    /// End that offer.
+    Stop,
+    /// Show which folder the agent can read.
+    Status,
 }
 
 /// One operator-selected private target file and one read-only operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteWorkspaceRequest {
-    /// The explicitly selected owner-private target file.
+    /// The explicitly selected owner-private target file. Empty for
+    /// [`RemoteWorkspaceAction::Stop`] and [`RemoteWorkspaceAction::Status`],
+    /// which concern the current choice.
     pub target: PathBuf,
     /// The selected operation and its optional remote path.
     pub action: RemoteWorkspaceAction,
@@ -70,11 +78,19 @@ fn parse(raw: &str) -> Option<Result<Command, String>> {
         }
         _ => return None,
     };
+    let no_target = String::new();
     let (target, action) = match args.as_slice() {
-        [verb] if verb == "cancel" => return Some(Ok(Command::Cancel)),
-        [verb, target] if verb == "list" && !target.is_empty() => {
-            (target, RemoteWorkspaceAction::List)
-        }
+        [verb] => match verb.as_str() {
+            "cancel" => return Some(Ok(Command::Cancel)),
+            "stop" => (&no_target, RemoteWorkspaceAction::Stop),
+            "status" => (&no_target, RemoteWorkspaceAction::Status),
+            _ => return Some(Err(USAGE.to_owned())),
+        },
+        [verb, target] if !target.is_empty() => match verb.as_str() {
+            "list" => (target, RemoteWorkspaceAction::List),
+            "use" => (target, RemoteWorkspaceAction::Use),
+            _ => return Some(Err(USAGE.to_owned())),
+        },
         [verb, target, path] if !target.is_empty() && !path.is_empty() => match verb.as_str() {
             "read" => (target, RemoteWorkspaceAction::Read(path.clone())),
             "list-dir" => (target, RemoteWorkspaceAction::ListDir(path.clone())),
@@ -126,7 +142,7 @@ impl ChatApp {
         ) {
             self.interaction.command_registry =
                 std::mem::take(&mut self.interaction.command_registry).with_local_specs(vec![
-                    spec.with_help("Read an explicitly selected remote workspace", USAGE, &[])
+                    spec.with_help("Read an explicitly selected remote workspace, or let the agent read it", USAGE, &[])
                         .local(),
                 ]);
         }
@@ -164,6 +180,11 @@ pub(super) fn intercept(app: &mut ChatApp, raw: &str) -> bool {
         );
         return true;
     };
+    if matches!(&command, Ok(Command::Run(request)) if request.action == RemoteWorkspaceAction::Stop)
+    {
+        // Dropping the request cancels it: stopping must not wait for it.
+        app.remote_workspace.pending = None;
+    }
     match command {
         Err(error) => show(app, &error),
         Ok(Command::Cancel) => {
@@ -179,6 +200,19 @@ pub(super) fn intercept(app: &mut ChatApp, raw: &str) -> bool {
         }
         Ok(Command::Run(request)) => {
             let cancel = CancelToken::new();
+            let started = match request.action {
+                RemoteWorkspaceAction::List
+                | RemoteWorkspaceAction::Read(_)
+                | RemoteWorkspaceAction::ListDir(_) => {
+                    Some("Reading the selected remote workspace…")
+                }
+                RemoteWorkspaceAction::Use => Some(crate::i18n::tr_for(
+                    app.interface_language(),
+                    "remote_folder.connecting",
+                    "Connecting the remote folder. Until it is selected, the agent cannot read it.",
+                )),
+                RemoteWorkspaceAction::Stop | RemoteWorkspaceAction::Status => None,
+            };
             let operation = runner(request, cancel.clone());
             let (send, response) = oneshot::channel();
             tokio::spawn(async move {
@@ -186,7 +220,9 @@ pub(super) fn intercept(app: &mut ChatApp, raw: &str) -> bool {
                 waker.schedule_frame();
             });
             app.remote_workspace.pending = Some(Pending { cancel, response });
-            show(app, "Reading the selected remote workspace…");
+            if let Some(started) = started {
+                show(app, started);
+            }
         }
     }
     true
@@ -271,6 +307,91 @@ mod tests {
             parse("/remote-workspace write target.toml a"),
             Some(Err(_))
         ));
+    }
+
+    #[test]
+    fn choosing_a_folder_names_one_target_and_ending_it_names_none() {
+        let run = |target: &str, action| {
+            Some(Ok(Command::Run(RemoteWorkspaceRequest {
+                target: PathBuf::from(target),
+                action,
+            })))
+        };
+        assert_eq!(
+            parse("/remote-workspace use '/private/My Target.toml'"),
+            run("/private/My Target.toml", RemoteWorkspaceAction::Use),
+        );
+        assert_eq!(
+            parse("/remote-workspace stop"),
+            run("", RemoteWorkspaceAction::Stop)
+        );
+        assert_eq!(
+            parse("/remote-workspace status"),
+            run("", RemoteWorkspaceAction::Status)
+        );
+        for line in [
+            "/remote-workspace use",
+            "/remote-workspace use ''",
+            "/remote-workspace use a.toml b",
+            "/remote-workspace stop a.toml",
+            "/remote-workspace status a.toml",
+        ] {
+            assert!(matches!(parse(line), Some(Err(_))), "{line}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_ends_a_folder_that_is_still_connecting() -> TestResult {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        use crate::frame_requester::frame_channel;
+        use crate::runtime_root::tests::runtime_backed_app;
+        use crate::test_support::ctx;
+
+        let mut fixture = runtime_backed_app()?;
+        let app = &mut fixture.app;
+        let (waker, mut frames) = frame_channel();
+        app.remote_workspace.set_waker(waker);
+        let started: Arc<Mutex<Vec<(RemoteWorkspaceAction, CancelToken)>>> = Arc::default();
+        let seen = Arc::clone(&started);
+        app.install_remote_workspace(Some(Arc::new(move |request, cancel| {
+            let waits = request.action == RemoteWorkspaceAction::Use;
+            if let Ok(mut seen) = seen.lock() {
+                seen.push((request.action, cancel));
+            }
+            Box::pin(async move {
+                if waits {
+                    std::future::pending::<()>().await;
+                }
+                Ok("done".to_owned())
+            })
+        })));
+        let exported = app.session_ui.export_entries.len();
+        assert!(super::intercept(app, "/remote-workspace use target.toml"));
+        // Everything but stopping waits for the running request.
+        assert!(super::intercept(app, "/remote-workspace status"));
+        assert!(super::intercept(app, "/remote-workspace stop"));
+        {
+            let started = started.lock().map_err(ctx("runner calls"))?;
+            let actions: Vec<_> = started.iter().map(|(action, _)| action.clone()).collect();
+            assert_eq!(
+                actions,
+                [RemoteWorkspaceAction::Use, RemoteWorkspaceAction::Stop]
+            );
+            assert!(started[0].1.is_cancelled());
+            assert!(!started[1].1.is_cancelled());
+        }
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), frames.recv())
+                .await
+                .map_err(ctx("workspace response frame"))?,
+            Some(()),
+        );
+        assert!(super::poll(app));
+        assert!(app.remote_workspace.pending.is_none());
+        assert_eq!(app.session_ui.export_entries.len(), exported);
+        Ok(())
     }
 
     #[test]

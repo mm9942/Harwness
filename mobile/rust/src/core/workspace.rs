@@ -25,6 +25,11 @@ use super::{
 };
 use crate::{DeviceEnrollment, identity::restore_identity};
 
+#[cfg(feature = "local-host")]
+mod agent;
+#[cfg(feature = "local-host")]
+pub(crate) use agent::local_agent_folder;
+
 const MAX_TARGET: usize = 12 * 1024;
 const MAX_DISPLAY: usize = 64 * 1024;
 
@@ -89,6 +94,16 @@ pub struct MobileWorkspaceSource {
 pub struct MobileWorkspaceTools {
     pub read: bool,
     pub list_directory: bool,
+}
+
+/// The folder the owner offers to the on-device assistant as read tools.
+#[derive(Clone, uniffi::Record)]
+pub struct MobileAgentWorkspace {
+    pub source: MobileWorkspaceSource,
+    /// What the grant allowed at the selection; nothing once it has ended.
+    pub tools: MobileWorkspaceTools,
+    /// Whether the assistant can still use it.
+    pub current: bool,
 }
 
 #[derive(uniffi::Record)]
@@ -237,6 +252,65 @@ impl Owner {
         self.check()?;
         result
     }
+
+    /// One visit at a time. A busy workspace is an error, never a wait.
+    fn visit_permit(&self) -> Result<OwnedSemaphorePermit> {
+        Arc::clone(
+            self.shared
+                .workspace_visits
+                .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(1))),
+        )
+        .try_acquire_owned()
+        .map_err(|_| Error::Unavailable)
+    }
+
+    /// Dials the exact target once and learns what the grant allows.
+    async fn dial(
+        &self,
+        target: &WorkspaceAgentTarget,
+    ) -> Result<(WorkspaceAgentConnection, MobileWorkspaceTools)> {
+        let scope = harw_session_remote::agent_tool_isolation().map_err(|_| Error::Unavailable)?;
+        let stream = self
+            .shared
+            .dialer
+            .dial_isolated(&self.route, target.locator(), scope, &self.stop)
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        self.check()?;
+        let connection =
+            WorkspaceAgentConnection::connect_over(target, &self.local, stream, &self.stop)
+                .await
+                .map_err(connect_failure)?;
+        let tools = MobileWorkspaceTools {
+            read: connection.tools().contains(&WorkspaceAgentTool::Read),
+            list_directory: connection
+                .tools()
+                .contains(&WorkspaceAgentTool::ListDirectory),
+        };
+        Ok((connection, tools))
+    }
+}
+
+/// The SDK consumes the authenticated connection on every attempt.
+async fn read_once(
+    connection: WorkspaceAgentConnection,
+    path: &str,
+    directory: bool,
+    limit: usize,
+) -> Result<MobileWorkspaceRead> {
+    let response = if directory {
+        connection.list_dir(path).await
+    } else {
+        connection.read(path).await
+    }
+    .map_err(|error| match error {
+        WorkspaceAgentError::NotGranted => Error::Denied,
+        WorkspaceAgentError::InvalidPath => Error::InvalidPath,
+        WorkspaceAgentError::OperationFailed => Error::Failed,
+        WorkspaceAgentError::Remote(kind) => remote_failure(kind),
+        _ => Error::Unavailable,
+    })?;
+    display_result(response.value(), limit)
 }
 
 #[derive(uniffi::Object)]
@@ -357,39 +431,10 @@ impl MobileWorkspaceTarget {
     pub async fn connect(&self) -> Result<Arc<MobileWorkspaceVisit>> {
         let owner = Arc::clone(&self.owner);
         let target = self.target.clone();
-        let permit = Arc::clone(
-            owner
-                .shared
-                .workspace_visits
-                .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(1))),
-        )
-        .try_acquire_owned()
-        .map_err(|_| Error::Unavailable)?;
+        let permit = owner.visit_permit()?;
         self.owner
             .run(async move {
-                let scope =
-                    harw_session_remote::agent_tool_isolation().map_err(|_| Error::Unavailable)?;
-                let stream = owner
-                    .shared
-                    .dialer
-                    .dial_isolated(&owner.route, target.locator(), scope, &owner.stop)
-                    .await
-                    .map_err(|_| Error::Unavailable)?;
-                owner.check()?;
-                let connection = WorkspaceAgentConnection::connect_over(
-                    &target,
-                    &owner.local,
-                    stream,
-                    &owner.stop,
-                )
-                .await
-                .map_err(connect_failure)?;
-                let tools = MobileWorkspaceTools {
-                    read: connection.tools().contains(&WorkspaceAgentTool::Read),
-                    list_directory: connection
-                        .tools()
-                        .contains(&WorkspaceAgentTool::ListDirectory),
-                };
+                let (connection, tools) = owner.dial(&target).await?;
                 Ok(Arc::new(MobileWorkspaceVisit {
                     owner,
                     connection: Mutex::new(Some((connection, permit))),
@@ -398,6 +443,41 @@ impl MobileWorkspaceTarget {
             })
             .await
     }
+
+    /// Offers this exact folder to the assistant of the on-device chats, from
+    /// their next message on. Only the owner calls this, never a model. The
+    /// choice outlives this view and ends with the Onion connection.
+    pub async fn use_for_local_agent(&self) -> Result<MobileAgentWorkspace> {
+        #[cfg(feature = "local-host")]
+        {
+            agent::select(&self.owner, &self.target, &self.source).await
+        }
+        #[cfg(not(feature = "local-host"))]
+        {
+            Err(Error::Unavailable)
+        }
+    }
+}
+
+/// The folder offered to the on-device assistant, also after it has ended.
+#[uniffi::export]
+pub fn local_agent_workspace() -> Option<MobileAgentWorkspace> {
+    #[cfg(feature = "local-host")]
+    {
+        agent::selected()
+    }
+    #[cfg(not(feature = "local-host"))]
+    {
+        None
+    }
+}
+
+/// Takes the folder away from the on-device assistant, or ends the attempt to
+/// offer one.
+#[uniffi::export]
+pub fn stop_local_agent_workspace() {
+    #[cfg(feature = "local-host")]
+    local_agent_folder().clear();
 }
 
 #[uniffi::export]
@@ -407,7 +487,6 @@ impl MobileWorkspaceVisit {
         Ok(self.tools.clone())
     }
 
-    /// The SDK consumes the authenticated connection on every attempt.
     pub async fn read(&self, path: String, directory: bool) -> Result<MobileWorkspaceRead> {
         let (connection, permit) = self
             .connection
@@ -421,25 +500,13 @@ impl MobileWorkspaceVisit {
         self.owner
             .run(async move {
                 let _permit = permit;
-                let response = if directory {
-                    connection.list_dir(&path).await
-                } else {
-                    connection.read(&path).await
-                }
-                .map_err(|error| match error {
-                    WorkspaceAgentError::NotGranted => Error::Denied,
-                    WorkspaceAgentError::InvalidPath => Error::InvalidPath,
-                    WorkspaceAgentError::OperationFailed => Error::Failed,
-                    WorkspaceAgentError::Remote(kind) => remote_failure(kind),
-                    _ => Error::Unavailable,
-                })?;
-                display_result(response.value())
+                read_once(connection, &path, directory, MAX_DISPLAY).await
             })
             .await
     }
 }
 
-fn display_result(value: &serde_json::Value) -> Result<MobileWorkspaceRead> {
+fn display_result(value: &serde_json::Value, limit: usize) -> Result<MobileWorkspaceRead> {
     let source = serde_json::to_string_pretty(value).map_err(|_| Error::Failed)?;
     let mut text = String::new();
     for c in source.chars() {
@@ -448,7 +515,7 @@ fn display_result(value: &serde_json::Value) -> Result<MobileWorkspaceRead> {
         } else {
             '\u{fffd}'
         };
-        if text.len() + c.len_utf8() > MAX_DISPLAY {
+        if text.len() + c.len_utf8() > limit {
             return Ok(MobileWorkspaceRead {
                 text,
                 truncated: true,
@@ -541,10 +608,21 @@ mod tests {
     fn display_drops_direction_overrides_and_never_splits_a_codepoint() -> Result<()> {
         let result = display_result(
             &serde_json::json!({"line":format!("x\u{202e}{}", "ä".repeat(MAX_DISPLAY))}),
+            MAX_DISPLAY,
         )?;
         assert!(result.truncated && result.text.len() <= MAX_DISPLAY);
         assert!(!result.text.contains('\u{202e}'));
         assert!(result.text.contains('\u{fffd}'));
+        Ok(())
+    }
+
+    #[test]
+    fn each_reader_has_its_own_limit_and_says_when_it_cut() -> Result<()> {
+        let value = serde_json::json!("ä".repeat(100));
+        let cut = display_result(&value, 64)?;
+        assert!(cut.truncated && cut.text.len() <= 64 && !cut.text.is_empty());
+        let whole = display_result(&value, 1024)?;
+        assert!(!whole.truncated && whole.text == format!("\"{}\"", "ä".repeat(100)));
         Ok(())
     }
 }

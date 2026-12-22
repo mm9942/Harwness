@@ -91,6 +91,8 @@ pub type AssistantSendGate =
 /// No client-provided path, identity or transcript store is accepted.
 pub struct AssistantTurnTarget {
     pub instance: AssistantInstanceRef,
+    /// The canonical session, or the session of a named thread of this
+    /// instance.
     pub canonical_session: SessionId,
     pub definition: DefinitionRef,
     pub config_revision: NonZeroU64,
@@ -321,6 +323,7 @@ impl HostConnection {
             .cloned()
             .ok_or_else(unavailable)?;
         let session = &target.canonical_session;
+        history::ThreadGuard::new(self, Arc::clone(&mount)).separate(session)?;
         let (claim, session_lock) = self.with_personal_send(&admission, &target, &mount, || {
             let claim = mount.claim(session)?;
             match &horizon {

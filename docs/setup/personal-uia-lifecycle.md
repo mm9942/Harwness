@@ -104,6 +104,32 @@ no place in the queue, and `budget status` does not list it under `waiting`.
 Reminders, anniversaries and notices that are already due are delivered
 without a reservation. Without a configured budget nothing changes.
 
+## Back up and restore an assistant
+
+A backup is one encrypted file with the private state of one paused assistant. It uses the recovery key of the memory backup. Create that key once with the memory command `backup create-recovery-key` (see [personal memory spaces](../guides/personal-memory-spaces.md)). Keep the key and the backups outside the Harwness directory and in different folders.
+
+```sh
+harw uia lifecycle pause "${selection[@]}"
+harw uia lifecycle backup "${selection[@]}" --file /media/backup/assistant-1 --key-file /media/keys/memory.key
+```
+
+Check the preview and repeat the command with `--confirm "$REVIEW"`. An existing file is never replaced. Anyone who has both the backup and the key can read the assistant's data.
+
+The backup contains the conversation, the assistant's own memory, persona, notebook, reminders, settings and records of its work. It does not contain device rights, standing consents, provider credentials or local keys. It also leaves out the daily look back, chat attachments, jobs of the profile, teams, peers, shared spaces and device-local memory. `not_included` lists what was left out of the instance directory.
+
+```sh
+harw uia lifecycle restore "${selection[@]}" --file /media/backup/assistant-1 --key-file /media/keys/memory.key
+```
+
+The preview checks the whole file and changes nothing. Repeat it with `--confirm "$REVIEW"` to restore.
+
+- **Afterwards:** the assistant is paused and has no device rights. Restart the gateway, grant access to your devices again and then use `resume`. A gateway that is running during the restore loses its authority until you restart it.
+- **Work and messages:** nothing is sent or run again. Work that had started is listed as `outcome_unknown`. Check its result yourself.
+- **Newer state:** a restore is refused if the assistant was resumed, changed or retired after the backup. A gateway restart alone does not block it. Facts that are known here as forgotten stay forgotten.
+- **Replaced data:** it stays in `.before-restore-<id>` in the instance directory. Delete it yourself when you no longer need it. It still contains private data.
+- **New machine:** the owner, the coordinator name and the coordinator key must be the same. If the coordinator key is lost, the backup cannot be restored. Make sure that no other gateway still runs the assistant and add `--previous-coordinator-retired`.
+- **Interruption:** repeat the same command with the same confirmation. It finishes the restore or returns the previous state. If the previous state was returned, start again with a new preview. `status` shows `restore_pending` until then.
+
 ## Hand over one authoritative volume
 
 This procedure preserves the logical coordinator, issuer, instance and
@@ -131,7 +157,7 @@ requires its own writer procedure. Do not remove writer markers.
    authoritative profile, including its durable epoch, catalog, transcripts,
    grant store and dependent state. Preserve private ownership, stable
    identifiers and the independently managed issuer. Keep the source offline.
-   Never boot a backup as a second writer.
+   Never boot a copied volume as a second writer. Use `restore` for a backup.
 5. Start the destination gateway so it acquires a later host epoch. Inspect
    `status` and review `harw uia lifecycle accept "${selection[@]}"`. Repeat
    with `--confirm "$ACCEPT_REVIEW"`. A changed transcript, different

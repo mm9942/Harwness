@@ -222,6 +222,7 @@ mod tests {
             select: false,
             revoke: false,
             manage_shared: false,
+            grant: false,
         };
         f.change("share-a", Action::Clients(share), None)?;
         Ok(f)

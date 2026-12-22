@@ -7,14 +7,22 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use harw_authority::{PermissionSet, SandboxSpec, WorkspaceRegistration, WorkspaceRegistry};
+use harw_config::UiLanguage;
 use harw_extension_api::ToolProvider;
+use harw_local_host::remote_folder::{
+    FolderStatus, FolderTarget, RemoteFolder, RemoteFolderOpener, RemoteFolderTools,
+};
 use harw_onion::{OnionClient, OnionClientConfig};
 use harw_session_remote::{
     AgentToolConnection, AgentToolTarget, ConnectCancellation, OnionConnectBudgets,
     connect_agent_tools,
 };
 use harw_tool_remote::{RemoteToolProvider, RemoteWorkspaceProvider};
-use harw_tools::{ExecutionPlacement, ToolCall, ToolExecutionContext, ToolName, ToolOutput};
+use harw_tools::{
+    ExecutionPlacement, ToolCall, ToolExecutionContext, ToolExecutorFuture, ToolName, ToolOutput,
+    ToolsError,
+};
+use harw_tui::i18n::tr_args_for;
 use harw_tui::{RemoteWorkspaceAction, RemoteWorkspaceRequest, RemoteWorkspaceRunner};
 use harw_types::cancel::{CancelReason, CancelToken};
 use harw_types::{NodeId, SessionId, TenantId, ToolCallId, TurnId, WorkspaceId};
@@ -94,12 +102,39 @@ pub(super) fn run(g: &GlobalArgs, action: &RemoteToolAction) -> Result<(), Strin
 }
 
 /// Direct human requests use the same read-only path as `harw tool remote`.
-pub(crate) fn tui_runner(home: PathBuf) -> RemoteWorkspaceRunner {
+/// `folder` holds the read tools of the chat's own agent; without it no folder
+/// can be offered to the agent.
+pub(crate) fn tui_runner(
+    home: PathBuf,
+    folder: Option<RemoteFolderTools>,
+) -> RemoteWorkspaceRunner {
     let name = harw_home::active_profile_name(&home);
     Arc::new(move |request, tool_cancel| {
         let home = home.clone();
         let name = name.clone();
+        let folder = folder.clone();
         Box::pin(async move {
+            match request.action {
+                RemoteWorkspaceAction::Use => {
+                    return use_folder(home, name, folder, request.target, tool_cancel).await;
+                }
+                RemoteWorkspaceAction::Stop | RemoteWorkspaceAction::Status => {
+                    let language = language_of(&home);
+                    let folder = folder.ok_or_else(|| not_allowed(language))?;
+                    if request.action == RemoteWorkspaceAction::Stop && folder.choice().clear() {
+                        return Ok(tr_args_for(
+                            language,
+                            "remote_folder.stopped",
+                            "The agent can no longer read the remote folder.",
+                            &[],
+                        ));
+                    }
+                    return Ok(folder_status(language, &folder));
+                }
+                RemoteWorkspaceAction::List
+                | RemoteWorkspaceAction::Read(_)
+                | RemoteWorkspaceAction::ListDir(_) => {}
+            }
             tokio::task::spawn_blocking(move || {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -135,6 +170,275 @@ pub(crate) fn tui_runner(home: PathBuf) -> RemoteWorkspaceRunner {
     })
 }
 
+fn language_of(home: &Path) -> UiLanguage {
+    crate::onboarding::setup_language(home).unwrap_or(UiLanguage::English)
+}
+
+fn not_allowed(language: UiLanguage) -> String {
+    tr_args_for(
+        language,
+        "remote_folder.not_allowed",
+        "The rules of this session do not allow its agent to read a remote folder.",
+        &[],
+    )
+}
+
+/// The choice as the operator sees it, with the tools the rules admit.
+fn folder_status(language: UiLanguage, folder: &RemoteFolderTools) -> String {
+    let text = |key, english, args: &[(&str, &str)]| tr_args_for(language, key, english, args);
+    match folder.choice().status() {
+        FolderStatus::None => text(
+            "remote_folder.none",
+            "The agent cannot read any remote folder.",
+            &[],
+        ),
+        FolderStatus::Connecting => text(
+            "remote_folder.connecting",
+            "Connecting the remote folder. Until it is selected, the agent cannot read it.",
+            &[],
+        ),
+        FolderStatus::Selected {
+            target,
+            reads,
+            lists,
+        } => text(
+            "remote_folder.selected",
+            "The agent can read the remote folder {folder} from your next message on.\nGateway fingerprint: {fingerprint}\nTools: {tools}\nWhat it reads goes to the model of this chat. Plan and Explore mode hide these tools. The selection ends with the connection or with /remote-workspace stop.",
+            &[
+                ("folder", &target.label()),
+                ("fingerprint", &target.fingerprint_hex),
+                ("tools", &folder.admitted_tools(reads, lists).join(", ")),
+            ],
+        ),
+        FolderStatus::Ended { target } => text(
+            "remote_folder.ended",
+            "The connection to the remote folder {folder} has ended. Select it again to use it.",
+            &[("folder", &target.label())],
+        ),
+        FolderStatus::Failed(reason) => text(
+            "remote_folder.failed",
+            "The remote folder could not be selected: {reason}",
+            &[("reason", &reason)],
+        ),
+    }
+}
+
+/// Connects the folder of `path` and offers it to the agent behind `folder`.
+/// Nothing is connected when the rules of the session admit no such tool.
+async fn use_folder(
+    home: PathBuf,
+    profile: String,
+    folder: Option<RemoteFolderTools>,
+    path: PathBuf,
+    cancel: CancelToken,
+) -> Result<String, String> {
+    let language = language_of(&home);
+    let folder = folder
+        .filter(|folder| !folder.admitted_tools(true, true).is_empty())
+        .ok_or_else(|| not_allowed(language))?;
+    let ticket = folder.choice().begin(cancel.clone());
+    let opened = open_folder(home, profile, path, cancel.clone()).await;
+    if cancel.is_cancelled() {
+        // The ticket leaves nothing behind.
+        if let Ok(late) = opened {
+            late.retire();
+        }
+        return Err(cancelled());
+    }
+    if let Ok(granted) = &opened
+        && (granted.reads() || granted.lists())
+        && folder
+            .admitted_tools(granted.reads(), granted.lists())
+            .is_empty()
+    {
+        granted.retire();
+        return Err(not_allowed(language));
+    }
+    let selected = ticket.finish(opened);
+    let status = folder_status(language, &folder);
+    if selected { Ok(status) } else { Err(status) }
+}
+
+/// Selects the folder a chat was started with.
+pub(crate) fn use_folder_at_start(
+    home: PathBuf,
+    folder: RemoteFolderTools,
+    path: PathBuf,
+) -> Result<(), String> {
+    let profile = harw_home::active_profile_name(&home);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?
+        .block_on(use_folder(
+            home,
+            profile,
+            Some(folder),
+            path,
+            CancelToken::new(),
+        ))
+        .map(|_| ())
+}
+
+/// One authenticated workspace connection for as long as the operator offers
+/// it to the agent. It never connects again.
+struct ConnectedFolder {
+    /// Runs the connection. The calls come from the runtime of the chat.
+    runtime: Option<tokio::runtime::Runtime>,
+    connection: Arc<AgentToolConnection>,
+    provider: RemoteToolProvider,
+    target: FolderTarget,
+    reads: bool,
+    lists: bool,
+}
+
+impl RemoteFolder for ConnectedFolder {
+    fn target(&self) -> &FolderTarget {
+        &self.target
+    }
+
+    fn reads(&self) -> bool {
+        self.reads
+    }
+
+    fn lists(&self) -> bool {
+        self.lists
+    }
+
+    fn is_current(&self) -> bool {
+        self.connection.is_live()
+    }
+
+    fn call<'a>(
+        &'a self,
+        context: &'a ToolExecutionContext,
+        directory: bool,
+        path: &'a str,
+    ) -> ToolExecutorFuture<'a> {
+        Box::pin(async move {
+            let name = ToolName::new(if directory { "fs.list" } else { "fs.read" });
+            let executor = self
+                .provider
+                .executor(&name)
+                .ok_or_else(|| ToolsError::NotFound {
+                    name: name.as_str().to_owned(),
+                })?;
+            let call = ToolCall {
+                id: ToolCallId::new(),
+                name,
+                arguments: json!({"path": path}),
+            };
+            let placed = executor.execute_placed(context, &call).await;
+            let output = placed.output?;
+            let from_target = matches!(
+                &placed.placement,
+                Some(ExecutionPlacement::Gateway { node })
+                    if node.as_ref().is_none_or(|node| *node == self.target.gateway)
+            );
+            if matches!(output, ToolOutput::Error { .. }) || from_target {
+                Ok(output)
+            } else {
+                Err(ToolsError::ExecutionFailed(
+                    "the answer does not name the selected gateway".to_owned(),
+                ))
+            }
+        })
+    }
+
+    fn retire(&self) {
+        self.connection.retire();
+    }
+}
+
+impl Drop for ConnectedFolder {
+    fn drop(&mut self) {
+        self.connection.retire();
+        if let Some(runtime) = self.runtime.take() {
+            // The last owner may be an async task, which must not block.
+            runtime.shutdown_background();
+        }
+    }
+}
+
+/// Opens the folder of the private target file `path`, over the same pinned
+/// connection the direct commands use. `cancel` ends the attempt.
+pub(crate) async fn open_folder(
+    home: PathBuf,
+    profile: String,
+    path: PathBuf,
+    cancel: CancelToken,
+) -> Result<Arc<dyn RemoteFolder>, String> {
+    tokio::task::spawn_blocking(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .map_err(|error| error.to_string())?;
+        let connected = runtime.block_on(async {
+            let connection_cancel = ConnectCancellation::new();
+            let connecting = async {
+                let (target, agent_node, fingerprint, client_state) =
+                    load_target(&home, &profile, &path)?;
+                let (connection, provider) = connect_target(
+                    &home,
+                    &profile,
+                    &client_state,
+                    &target,
+                    agent_node,
+                    fingerprint,
+                    &connection_cancel,
+                )
+                .await?;
+                Ok::<_, String>((target, connection, provider))
+            };
+            tokio::pin!(connecting);
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    connection_cancel.cancel();
+                    let _ = connecting.await;
+                    Err(cancelled())
+                },
+                connected = &mut connecting => connected,
+            }
+        });
+        let (target, connection, provider) = match connected {
+            Ok(connected) => connected,
+            Err(error) => {
+                runtime.shutdown_background();
+                return Err(error);
+            }
+        };
+        let (reads, lists) = {
+            let granted = provider.tool_names();
+            (granted.contains(&"fs.read"), granted.contains(&"fs.list"))
+        };
+        Ok(Arc::new(ConnectedFolder {
+            runtime: Some(runtime),
+            connection,
+            provider,
+            target: FolderTarget {
+                gateway: target.node().as_str().to_owned(),
+                fingerprint_hex: target
+                    .fingerprint()
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect(),
+                session: target.session().as_str().to_owned(),
+            },
+            reads,
+            lists,
+        }) as Arc<dyn RemoteFolder>)
+    })
+    .await
+    .map_err(|_| "Remote workspace task stopped".to_owned())?
+}
+
+/// [`open_folder`] for the sessions of a local host.
+pub(crate) fn folder_opener(home: PathBuf, profile: String) -> RemoteFolderOpener {
+    Arc::new(move |path, cancel| Box::pin(open_folder(home.clone(), profile.clone(), path, cancel)))
+}
+
 struct WorkspaceResult {
     node: NodeId,
     session: SessionId,
@@ -153,6 +457,9 @@ async fn request_workspace(
         RemoteWorkspaceAction::List => None,
         RemoteWorkspaceAction::Read(path) => Some(("fs.read", workspace_path(path)?)),
         RemoteWorkspaceAction::ListDir(path) => Some(("fs.list", workspace_path(path)?)),
+        RemoteWorkspaceAction::Use | RemoteWorkspaceAction::Stop | RemoteWorkspaceAction::Status => {
+            return Err("Diese Aktion gibt es nur im interaktiven Chat".into());
+        }
     };
     let (target, agent_node, fingerprint, client_state) = load_target(home, name, &request.target)?;
     let (_connection, provider) = connect_target(

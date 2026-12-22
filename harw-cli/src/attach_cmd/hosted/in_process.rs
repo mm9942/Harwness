@@ -116,7 +116,11 @@ impl Source {
             pin: pin.clone(),
             model,
         });
-        let host = LocalHost::open_client(config, model).map_err(|error| error.to_string())?;
+        #[cfg(all(unix, feature = "onion-agent-tools-client"))]
+        let host = LocalHost::open_client_with_remote_folders(config, model, folder_opener(&pin));
+        #[cfg(not(all(unix, feature = "onion-agent-tools-client")))]
+        let host = LocalHost::open_client(config, model);
+        let host = host.map_err(|error| error.to_string())?;
         pin.current().map_err(|error| error.to_string())?;
         let node = format!("local-{}", &pin.fingerprint[..16]);
         Ok(Self {
@@ -134,6 +138,28 @@ impl Source {
         self.verify()?;
         Ok(journal)
     }
+}
+
+/// Connects the remote folders the owner selects, only while this workspace
+/// and profile are the ones the host was opened for.
+#[cfg(all(unix, feature = "onion-agent-tools-client"))]
+fn folder_opener(pin: &Arc<Pin>) -> harw_local_host::remote_folder::RemoteFolderOpener {
+    let open = crate::tool_cmd::remote::folder_opener(pin.home.clone(), pin.profile.clone());
+    let pin = Arc::clone(pin);
+    Arc::new(move |path, cancel| {
+        let open = Arc::clone(&open);
+        let pin = Arc::clone(&pin);
+        Box::pin(async move {
+            let changed = |_| "local session binding changed".to_owned();
+            pin.current().map_err(changed)?;
+            let folder = open(path, cancel).await?;
+            if let Err(error) = pin.current() {
+                folder.retire();
+                return Err(changed(error));
+            }
+            Ok(folder)
+        })
+    })
 }
 
 impl HostedConnector for Source {

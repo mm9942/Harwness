@@ -16,7 +16,8 @@ use harw_fsutil::{
     ensure_private_regular, entry_type_at, open_beneath, same_file_at, write_atomic_at_checked,
 };
 use harw_protocol::uia::{
-    AssistantChatRoute, AssistantInstanceKey, AssistantTurnPurpose, AssistantTurnRestriction,
+    AssistantChatRoute, AssistantChatToolClass, AssistantInstanceKey, AssistantTurnPurpose,
+    AssistantTurnRestriction,
 };
 use harw_session_host::HostError;
 use harw_types::ContentDigest;
@@ -62,6 +63,10 @@ pub(crate) struct Settings {
     pub(super) restriction: Option<AssistantTurnRestriction>,
     pub(super) worker: AssistantChatRoute,
     pub(super) reflection: AssistantChatRoute,
+    /// The tools that the assistant may use in the conversation. Each class is
+    /// enabled until withdrawn. A file of an earlier build enables none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) tools: Vec<AssistantChatToolClass>,
     /// Confirmed revocations which may have ended only their disclosure. The
     /// same request finishes its own one, also after a restart and after
     /// other changes.
@@ -94,6 +99,7 @@ impl Default for Settings {
             restriction: None,
             worker: AssistantChatRoute::FollowAssistant {},
             reflection: AssistantChatRoute::FollowAssistant {},
+            tools: Vec::new(),
             withdrawals: Vec::new(),
             marks: Vec::new(),
         }
@@ -109,7 +115,26 @@ pub(super) fn supported(purpose: AssistantTurnPurpose) -> bool {
     )
 }
 
+/// The classes that have tools today, in the order of the settings page. A
+/// package that adds the first tool of another class adds it here.
+pub(super) const TOOL_CLASSES: [AssistantChatToolClass; 4] = [
+    AssistantChatToolClass::Status,
+    AssistantChatToolClass::Sessions,
+    AssistantChatToolClass::Web,
+    AssistantChatToolClass::Work,
+];
+
+pub(super) fn tool_supported(class: AssistantChatToolClass) -> bool {
+    TOOL_CLASSES.contains(&class)
+}
+
 impl Settings {
+    /// Whether the owner enabled this class. It replaces no right of a device,
+    /// and no such right replaces it.
+    pub(crate) fn allows_tool(&self, class: AssistantChatToolClass) -> bool {
+        self.tools.contains(&class)
+    }
+
     fn valid(&self) -> bool {
         let route = |route: &AssistantChatRoute| match route {
             AssistantChatRoute::FollowAssistant {} => true,
@@ -123,6 +148,11 @@ impl Settings {
             && self.default_purpose.is_none_or(supported)
             && route(&self.worker)
             && route(&self.reflection)
+            && self
+                .tools
+                .iter()
+                .enumerate()
+                .all(|(i, class)| tool_supported(*class) && !self.tools[..i].contains(class))
             && self.withdrawals.len() <= MAX_WITHDRAWALS
             && self.withdrawals.iter().enumerate().all(|(i, mark)| {
                 (1..=self.revision.saturating_add(1)).contains(&mark.revision)
@@ -175,6 +205,7 @@ impl Settings {
             self.restriction,
             &self.worker,
             &self.reflection,
+            &self.tools,
         )
     }
 }

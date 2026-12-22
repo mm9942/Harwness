@@ -4,6 +4,9 @@
 //! Memory for several assistants of the owner is a further store of its own.
 
 mod backup;
+pub(crate) use backup::{
+    WholeMemory, check_whole_memory, export_whole_memory, restore_whole_memory, whole_memory,
+};
 mod clients;
 pub(crate) use clients::install_memory;
 pub(crate) mod ending;
@@ -19,9 +22,12 @@ mod remote;
 pub(crate) use remote::MemorySource;
 mod retention;
 mod shared;
-pub(crate) use shared::{SharedAuthor, SharedChange, SharedLessons, SharedRecord, SharedWithdrawal, shared_lesson_receipt, shared_lessons, shared_withdraw, shared_write};
 #[cfg(test)]
 pub(crate) use shared::{LessonCopy, LessonDestination};
+pub(crate) use shared::{
+    SharedAuthor, SharedChange, SharedLessons, SharedRecord, SharedWithdrawal,
+    shared_lesson_receipt, shared_lessons, shared_withdraw, shared_write,
+};
 mod store;
 mod temporary;
 
@@ -836,7 +842,9 @@ fn execute(
                     Action::Revoke(_)
                         | Action::Forget { .. }
                         | Action::ForgetTurn { .. }
-                        | Action::Clients(clients::Command::Revoke | clients::Command::Unproject(_))
+                        | Action::Clients(
+                            clients::Command::Revoke | clients::Command::Unproject(_)
+                        )
                 ),
         )
     {

@@ -215,6 +215,8 @@ fn mount_with_key(
         }
         if !record.lifecycle.visible_at(coordinator.epoch)
             || !crate::personal_uia_lifecycle::hosted_here(home, &record)
+            // An unfinished restore can have moved part of the data.
+            || catalog.restore_pending(key).unwrap_or(true)
         {
             continue;
         }
@@ -224,7 +226,8 @@ fn mount_with_key(
             open_dir_at(instance_state.as_fd(), Path::new("grants"))?,
             instance.clone(),
             membership.clone(),
-        )?;
+        )?
+        .with_floor(open_dir_at(state.as_fd(), Path::new("catalog"))?)?;
         if grants.insert(instance.clone(), grant).is_some() {
             return Err(unavailable());
         }
@@ -1438,7 +1441,7 @@ fn valid_outcome(
 }
 
 /// A direct client hosts no ordinary session, so this driver runs nothing.
-struct NoOrdinaryTurns;
+pub(crate) struct NoOrdinaryTurns;
 
 impl NoOrdinaryTurns {
     fn refused<T: Send + 'static>() -> DriverFuture<'static, T> {

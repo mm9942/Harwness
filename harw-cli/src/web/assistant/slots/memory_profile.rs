@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use harw_tui::hosted::HostedConnector as _;
 use harwness_sdk::{
     AssistantMemoryAction as Call, AssistantMemoryNarrowing as Narrowing,
     AssistantMemoryPreset as Preset, AssistantMemoryProfileAction as ProfileCall,
@@ -51,7 +52,10 @@ enum Choice {
     /// Follows the device's selection, also when that changes.
     Follow {},
     /// Handles of the sources to keep, and whether the target stays.
-    Only { read: Vec<String>, write: bool },
+    Only {
+        read: Vec<String>,
+        write: bool,
+    },
     None {},
 }
 
@@ -240,7 +244,9 @@ async fn read(session: &mut Session, home: &Path, grant: NonZeroU64) -> Result<R
     };
     if !known {
         let left = lease(session, &overview, start)?;
-        return older(&overview, left).map(Read::Older).ok_or(Failure::Changed);
+        return older(&overview, left)
+            .map(Read::Older)
+            .ok_or(Failure::Changed);
     }
     let sharing = overview.sharing_revision;
     let start = Instant::now();
@@ -359,12 +365,7 @@ fn older(reply: &Reply, left: Duration) -> Option<Value> {
 }
 
 /// Names one source of exactly this state without carrying its space.
-fn handle(
-    scope: &impl Serialize,
-    sharing: NonZeroU64,
-    view: &View,
-    space: &str,
-) -> Result<String> {
+fn handle(scope: &impl Serialize, sharing: NonZeroU64, view: &View, space: &str) -> Result<String> {
     let bytes = serde_json::to_vec(&(
         "web/memory-profile-source/v1",
         scope,

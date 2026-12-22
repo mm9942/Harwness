@@ -183,7 +183,7 @@ impl IssuerRecord {
             record.scope(),
             &record.issuer,
             record.issuer_version,
-            &directory.seed(ISSUER_SEED)?,
+            &*directory.seed(ISSUER_SEED)?,
         )
         .map_err(|_| ISSUER_INVALID)?;
         let public = directory.read(ISSUER_PUBLIC, MESSAGE_PUBLIC_KEY_BYTES)?;
@@ -516,12 +516,12 @@ impl Plan {
             }
             let signer = SealedMessageSigner::from_seed(
                 endpoint.signing_version,
-                &directory.seed(&signing_seed(role))?,
+                &*directory.seed(&signing_seed(role))?,
             )
             .map_err(|_| INVALID)?;
             let encryption = SealedRecipientKey::from_seed(
                 endpoint.recipient_version,
-                &directory.seed(&encryption_seed(role))?,
+                &*directory.seed(&encryption_seed(role))?,
             )
             .map_err(|_| INVALID)?;
             if ContentDigest::of(signer.public_key()) != own.signing_key

@@ -1019,14 +1019,15 @@ fn launch_lock_id(work_id: &WorkId) -> String {
 /// A job that was never launched here has no proof and answers false.
 #[cfg(all(target_os = "linux", feature = "onion"))]
 pub(crate) fn worker_gone(jobs: &JobStore, work_id: &WorkId) -> Result<bool, String> {
-    if jobs
+    let metadata = launch_store(jobs)?;
+    if metadata
         .read_sidecar(LAUNCHES, work_id.as_str())
         .map_err(|error| error.to_string())?
         .is_none()
     {
         return Ok(false);
     }
-    match launch_store(jobs)?.lock(&launch_lock_id(work_id)) {
+    match metadata.lock(&launch_lock_id(work_id)) {
         Ok(probe) => {
             drop(probe);
             Ok(true)

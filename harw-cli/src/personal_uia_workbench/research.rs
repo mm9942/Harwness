@@ -14,12 +14,16 @@ use std::{
 use harw_egress::{EgressPolicy, EgressUrl, build_client};
 use harw_memory::facts::redact;
 use harw_ops::workbench::agenda::{
-    Gap, MAX_WEB_BYTES, Measurement, Observation, WEB_TIMEOUT_SECS, measure,
+    Gap, MAX_PASSAGE_BYTES, MAX_WEB_BYTES, Measurement, Observation, WEB_TIMEOUT_SECS, measure,
+    passages,
 };
 use harw_tool_web::fetch::{OutputFormat, check_content_type, render};
 use harw_types::ContentDigest;
 use jiff::Timestamp;
 use reqwest::{Response, StatusCode, header};
+
+/// Research of one topic over several sources.
+pub(super) mod pipeline;
 
 fn approved_url(role: &EgressPolicy, raw: &str) -> Result<EgressUrl, Gap> {
     let checked = role.check_url(raw).map_err(|_| Gap::Refused)?;
@@ -42,12 +46,16 @@ fn approved_url(role: &EgressPolicy, raw: &str) -> Result<EgressUrl, Gap> {
     Ok(checked)
 }
 
+/// Trusted profile layers only.
+fn trusted_config(home: &Path, profile_name: &str) -> Result<harw_config::ResolvedConfig, Gap> {
+    let profile = harw_home::profile_dir(home, profile_name).map_err(|_| Gap::Refused)?;
+    harw_config::discover_config(&[home.to_path_buf(), profile]).map_err(|_| Gap::Refused)
+}
+
 /// Trusted profile layers only. Never infer unattended egress from a general
 /// allow-list, a model approval mode, session approvals or user note contents.
 pub(super) fn authorize(home: &Path, profile_name: &str, raw: &str) -> Result<EgressUrl, Gap> {
-    let profile = harw_home::profile_dir(home, profile_name).map_err(|_| Gap::Refused)?;
-    let config =
-        harw_config::discover_config(&[home.to_path_buf(), profile]).map_err(|_| Gap::Refused)?;
+    let config = trusted_config(home, profile_name)?;
     let role =
         harw_registry_defaults::researcher_web_policy(&config.network).map_err(|_| Gap::Refused)?;
     approved_url(&role, raw)
@@ -103,14 +111,25 @@ pub(super) fn begin(home: &Path, profile: &str, url: &str, term: &str) -> Result
 
 impl Started {
     pub(super) async fn observe(self) -> Observation {
-        match tokio::time::timeout(Duration::from_secs(WEB_TIMEOUT_SECS), self.read()).await {
-            Ok(Ok(evidence)) => Observation::Measured(evidence),
-            Ok(Err(reason)) => Observation::Unavailable(reason),
-            Err(_) => Observation::Unavailable(Gap::Timeout),
+        match self.bounded(false).await {
+            Ok((evidence, _)) => Observation::Measured(evidence),
+            Err(reason) => Observation::Unavailable(reason),
         }
     }
 
-    async fn read(self) -> Result<Measurement, Gap> {
+    /// The same measurement, and the untrusted sentences around its matches
+    /// for the synthesis of a topic research.
+    async fn observe_with_passages(self) -> Result<(Measurement, Vec<String>), Gap> {
+        self.bounded(true).await
+    }
+
+    async fn bounded(self, quote: bool) -> Result<(Measurement, Vec<String>), Gap> {
+        tokio::time::timeout(Duration::from_secs(WEB_TIMEOUT_SECS), self.read(quote))
+            .await
+            .map_err(|_| Gap::Timeout)?
+    }
+
+    async fn read(self, quote: bool) -> Result<(Measurement, Vec<String>), Gap> {
         let mut response = self.response.await.map_err(request_error)?;
         if response.url().as_str() != self.url {
             return Err(Gap::Redirect);
@@ -135,7 +154,7 @@ impl Started {
             // Neither the links nor any text in the result are executed.
             let rendered =
                 render(text, &media, OutputFormat::Markdown).map_err(|_| Gap::Unsupported)?;
-            measure(
+            let evidence = measure(
                 &self.url,
                 &self.term,
                 observed_at,
@@ -143,7 +162,13 @@ impl Started {
                 last_modified.as_deref(),
                 ContentDigest::of(&bytes),
                 &rendered,
-            )
+            )?;
+            let quoted = if quote {
+                passages(&self.term, &rendered, MAX_PASSAGE_BYTES)
+            } else {
+                Vec::new()
+            };
+            Ok((evidence, quoted))
         })
         .await
         .map_err(|_| Gap::Interrupted)?

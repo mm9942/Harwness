@@ -568,6 +568,15 @@ internal class HarwConnection(private val context: Context, private val localBac
     /** Only for the cloud connection. */
     val cloudTransfers by lazy { CloudTransfers(context, scope, CloudTransferLink()) }
 
+    /** The complete set of hosts for the on-device assistant. Null: there is no enrolment to use. */
+    internal suspend fun assistantHosts(): CloudHostSet? {
+        if (localBackend) return null
+        return CloudTransferLink().run {
+            settled()
+            core()?.let { hosts(it) }
+        }
+    }
+
     val endpointAccess = EndpointAccess(scope, state) { anchor ->
         val native = core
         if (native == null || localBackend || state.value.endpointAnchor() != anchor) null
@@ -705,6 +714,8 @@ internal class HarwConnection(private val context: Context, private val localBac
     private val detaching = mutableSetOf<String>()
     private val attachmentReadEpochs = AttachmentReadEpochs()
     private val events = CoreEvents()
+    /** Only for the on-device host. */
+    private val hostReviews by lazy { HostReviews(context, scope) { events.statusChanged() } }
     /** Never reset, so an old list can not look newer than an accepted message. */
     private var summaryRequests = 0L
     val followUps: FollowUps = FollowUps(scope, FollowUpLink())
@@ -719,7 +730,12 @@ internal class HarwConnection(private val context: Context, private val localBac
             scope.launch {
                 state.map(::dodAlertScope).distinctUntilChanged().collectLatest { dodAnswers.activate(it) }
             }
-            scope.launch { cloudFilePins.changes.drop(1).collect { cloudTransfers.hostsChanged() } }
+            scope.launch {
+                cloudFilePins.changes.drop(1).collect {
+                    cloudTransfers.hostsChanged()
+                    HostTools.changed()
+                }
+            }
         }
     }
 
@@ -1198,10 +1214,13 @@ internal class HarwConnection(private val context: Context, private val localBac
         // disconnected source. The Fleet role may still hold it during JNI
         // startup, so let its last reference close it after native cleanup.
         if (!localBackend) endpointAccess.standing.detach().join()
+        // The on-device assistant's open visits also use the runtime of this core.
+        if (!localBackend) HostTools.withdraw()
         // The transfers use the runtime of this core.
         if (!localBackend) cloudTransfers.release()
         val retired = coreLock.withLock { core.also { core = null } }
         withContext(Dispatchers.IO) { retired?.clearListener() }
+        if (!localBackend) HostTools.changed()
     }
 
     private val adminPrefs by lazy { context.getSharedPreferences(AdminPrefsName, Context.MODE_PRIVATE) }
@@ -1486,6 +1505,7 @@ internal class HarwConnection(private val context: Context, private val localBac
                 if (request != lifecycle) return@launch
                 val status = withContext(Dispatchers.IO) {
                     DeviceTools.register(context, native)
+                    HostTools.register(context, native)
                     native.connectLocal(context.filesDir.path, AndroidPlatformKeystore(context))
                     native.status()
                 }
@@ -4823,7 +4843,7 @@ internal class HarwConnection(private val context: Context, private val localBac
                     Triple(id, ticket, try {
                         Result.success(
                             (if (attached) native.snapshot(id) else native.openSession(id)).let { snap ->
-                                snap to runCatching { native.sessionHolder(id) }.getOrNull()
+                                (if (localBackend) hostReviews.decorate(native, id, snap) else snap) to runCatching { native.sessionHolder(id) }.getOrNull()
                             },
                         )
                     } catch (error: Exception) {
@@ -4907,6 +4927,7 @@ internal class HarwConnection(private val context: Context, private val localBac
                 else R.string.connection_status_server_not_authorized,
             ))
         }
+        if (!localBackend) HostTools.changed()
     }
 
     private fun beginForgetSetup() {
@@ -4916,6 +4937,7 @@ internal class HarwConnection(private val context: Context, private val localBac
             dodWake.retire()
             CloudFileHandoff.withdrawAll(context)
             FleetRoleSession.stop()
+            HostTools.withdraw()
             cloudTransfers.stop()
         }
         clearSessionActions()
@@ -4938,6 +4960,7 @@ internal class HarwConnection(private val context: Context, private val localBac
         opened.clear()
         readers.clear()
         openedAt.clear()
+        if (localBackend) hostReviews.clear()
         detachJobs.values.forEach(Job::cancel)
         detachJobs.clear()
     }
@@ -4992,6 +5015,8 @@ internal class HarwConnection(private val context: Context, private val localBac
                         detail = statusText(R.string.connection_status_setup_removed),
                     )
                 }
+                // The assistant now hears that there is no host.
+                if (!localBackend) HostTools.changed()
             }
         }
     }
@@ -5082,7 +5107,10 @@ internal class HarwConnection(private val context: Context, private val localBac
             } finally {
                 change { it.copy(setupPending = false) }
                 // Also after an error: a profile can be saved or removed already.
-                if (!localBackend) cloudTransfers.hostsChanged()
+                if (!localBackend) {
+                    cloudTransfers.hostsChanged()
+                    HostTools.changed()
+                }
             }
             if (succeeded) onSuccess?.invoke()
         }

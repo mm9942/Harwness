@@ -137,7 +137,7 @@ pub(super) async fn execute(
     if domain == Domain::Memory
         && matches!(
             params.pointer("/action/kind").and_then(Value::as_str),
-            Some("shared" | "profile")
+            Some("shared" | "profile" | "rights")
         )
         && !carrier
             .features
@@ -339,8 +339,7 @@ mod tests {
 
     fn open() -> (Ports, Arc<Reader>) {
         let reader = Arc::new(Reader::default());
-        let ports =
-            Ports::assistant_with_carrier_gate(Arc::new(Session), reader.clone(), |_| {});
+        let ports = Ports::assistant_with_carrier_gate(Arc::new(Session), reader.clone(), |_| {});
         (ports, reader)
     }
 

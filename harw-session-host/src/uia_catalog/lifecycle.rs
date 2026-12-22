@@ -228,7 +228,7 @@ impl PersonalUiaCatalog {
         {
             return Err(HostError::Revoked);
         }
-        self.write_entry(&name, &bytes)?;
+        self.publish(&name, &bytes, Some(expected), &next, Some(epoch))?;
         Ok(next)
     }
 }

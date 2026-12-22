@@ -2,7 +2,7 @@
 <resources>
     <string name="uia_memory_grant_title">Droits sur les mémoires</string>
     <string name="uia_memory_grant_intro">Les droits de cet appareil durent jusqu’à ce que vous les retiriez. L’assistant ne peut jamais se donner un droit à lui-même.</string>
-    <string name="uia_memory_grant_only_host">Cet appareil peut seulement voir et retirer des droits. Les nouveaux droits s’accordent sur l’hôte.</string>
+    <string name="uia_memory_grant_only_host">Les nouveaux droits s’accordent sur l’hôte.</string>
     <string name="uia_memory_grant_none">Aucun droit pour l’instant</string>
     <string name="uia_memory_grant_ended">Terminé, car l’entrée ou un droit dont il dépend a changé</string>
     <string name="uia_memory_grant_allow">Autoriser %1$s</string>

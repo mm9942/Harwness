@@ -441,6 +441,11 @@ impl Visit {
                     summary,
                 ))
             }
+            // The host refuses it for a device without this permission. A
+            // refused write would look uncertain here.
+            Change::WithdrawRight { .. } if !self.access.is_some_and(|access| access.revoke) => {
+                Err(Failure::Review)
+            }
             Change::WithdrawRight { handle } => {
                 // Also for an expired or ended right.
                 let Target::Held { space, fact, row } = target(handle)? else {
@@ -783,6 +788,10 @@ mod tests {
         };
         let mut visit = Visit::new(NonZeroU64::MIN, Instant::now() + BUDGET);
         visit.shared = true;
+        visit.access = Some(Access {
+            revoke: true,
+            ..Access::default()
+        });
         let page = visit.rights_projection(
             Read::Rights(0),
             RightsView::List {
@@ -818,7 +827,8 @@ mod tests {
 
     #[test]
     fn a_right_needs_an_offered_row_and_an_end_only_for_another_device() -> Result<()> {
-        let (visit, page) = rights(at(100)?)?;
+        let (mut visit, page) = rights(at(100)?)?;
+        assert_eq!(page["can_revoke"], true);
         assert_eq!(page["rows"][0]["held"][0]["state"], "expired");
         assert_eq!(page["rows"][1]["renew"][0], "inference");
         let phone = handle(&page["devices"][0])?;
@@ -853,17 +863,28 @@ mod tests {
         ] {
             assert!(visit.right_change(&refused).is_err());
         }
+        let withdraw = Change::WithdrawRight {
+            handle: handle(&page["rows"][0]["held"][0])?,
+        };
         assert!(matches!(
-            visit.right_change(&Change::WithdrawRight {
-                handle: handle(&page["rows"][0]["held"][0])?,
-            }),
+            visit.right_change(&withdraw),
             Ok((
                 Memory::Rights {
-                    action: Rights::Withdraw { fact: None, right: DeviceRight::Write, expected: 6, .. }
+                    action: Rights::Withdraw {
+                        fact: None,
+                        right: DeviceRight::Write,
+                        expected: 6,
+                        ..
+                    }
                 },
                 _
             ))
         ));
+        // Without the permission to withdraw nothing is sent to the host.
+        for access in [Some(Access::default()), None] {
+            visit.access = access;
+            assert!(visit.right_change(&withdraw).is_err());
+        }
         // No shared space can be made from the page of the rights.
         let create = Change::ShareCreate {
             space: "garden".into(),
@@ -907,7 +928,12 @@ mod tests {
         let (effect, summary) = visit.right_effect(proposal(Some("local")))?;
         assert!(!effect.to_string().contains(&proof.to_string()));
         assert_eq!(effect["replaces"], "5");
-        for part in ["house/heating", "local/small", "Hauptgespräch", "bis du es entziehst"] {
+        for part in [
+            "house/heating",
+            "local/small",
+            "Hauptgespräch",
+            "bis du es entziehst",
+        ] {
             assert!(summary.contains(part));
         }
         let expected = Memory::Rights {

@@ -354,7 +354,8 @@ function RightsView({ view, busy, invoke }: Controls & { view: MemoryRights }) {
   return <>
     <h3>Rechte auf deine Gedächtnisse</h3>
     <p>Rechte für dieses Gerät gelten, bis du sie entziehst. Dein Assistent kann sich selbst keine Rechte geben.</p>
-    {!view.can_grant && <p>Dieses Gerät kann Rechte nur ansehen und entziehen. Neue Rechte gibst du am Host.</p>}
+    {!view.can_grant && <p>Neue Rechte gibst du am Host.</p>}
+    {!view.can_revoke && <p>Dieses Gerät kann keine Rechte entziehen. Das geht am Host.</p>}
     {view.proposals.map(row => <p key={[row.space, row.fact, row.right, row.device].join("/")}>
       <bdi>{rightName(row)}</bdi> · {deviceRights[row.right]} für Gerät <bdi>{row.device}</bdi> ·
       Wartet bis {sharedTime(row.valid_until)} auf die Bestätigung am Host
@@ -366,9 +367,9 @@ function RightsView({ view, busy, invoke }: Controls & { view: MemoryRights }) {
       {row.held.map(held => <div key={held.handle}>
         <p>{deviceRights[held.right]} · {rightStates[held.state]} · <RightEnd end={held.expires_at} /> · Revision {held.revision}
           {held.provider && <> · <bdi>{held.provider}</bdi> / <bdi>{held.model}</bdi></>}</p>
-        <button disabled={busy} onClick={() => invoke({
+        {view.can_revoke && <button disabled={busy} onClick={() => invoke({
           op: "preview", change: { kind: "withdraw_right", handle: held.handle },
-        })}>{deviceRights[held.right]} entziehen…</button>
+        })}>{deviceRights[held.right]} entziehen…</button>}
       </div>)}
       {!row.selected && row.held.some(held => held.state === "active")
         && <p>Dieses Gedächtnis ist auf diesem Gerät nicht ausgewählt. Das Recht wirkt erst danach.</p>}

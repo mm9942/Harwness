@@ -446,7 +446,13 @@ pub(super) fn authorized_writers(
         record.coordinator_node.clone(),
         record.coordinator_key,
         registry.clone(),
-    )?;
+    )?
+    .with_floor(crate::personal_uia_provision::open_private(
+        &source
+            .remote
+            .join(crate::personal_uia_provision::STORE)
+            .join("catalog"),
+    )?)?;
     let scope = &record.instance.scope;
     let now = Timestamp::now();
     let mut writers = Vec::new();

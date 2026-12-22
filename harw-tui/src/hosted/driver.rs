@@ -10,18 +10,19 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use harw_protocol::agent_tree::AgentGraphParams;
 use harw_protocol::device_access;
 use harw_protocol::items::{ContentPart, TurnItem};
 use harw_protocol::session_wire::{
-    ApprovalRespondParams, AttachAck, AttachParams, CatalogGetParams, CatalogLive, ClientCaps,
-    CommandEffect, CommandEntry, CommandRunParams, CommandRunResult, CommandsListParams,
-    ConfigEntry, ConfigGetParams, ConfigResetParams, ConfigSetParams, CreateParams,
-    DEFAULT_TAIL_ITEMS, DISPLAYED_FORK_MAX_ROWS, DisplayedForkRoleV1, DisplayedForkRowV1,
-    DisplayedForkV1, ForkFrom, HelloAck, HelloParams, HistoryParams, HostedState, InterruptParams,
-    MAX_COMMAND_LINE_BYTES, ProjectsParams, RenameParams, RespondResult, SESSION_WIRE_MINOR,
-    SessionSummary, SetEffortParams, SetModeParams, SetModelParams, ShareMode, StepUpCancelParams,
-    StepUpChallenge, StepUpConfirmParams, SubmitImage, SubmitParams, SubmitResult,
-    displayed_fork_body_with_files_v1, features,
+    AgentsListParams, ApprovalRespondParams, AttachAck, AttachParams, CatalogGetParams,
+    CatalogLive, ClientCaps, CommandEffect, CommandEntry, CommandRunParams, CommandRunResult,
+    CommandsListParams, ConfigEntry, ConfigGetParams, ConfigResetParams, ConfigSetParams,
+    CreateParams, DEFAULT_TAIL_ITEMS, DISPLAYED_FORK_MAX_ROWS, DisplayedForkRoleV1,
+    DisplayedForkRowV1, DisplayedForkV1, ForkFrom, HelloAck, HelloParams, HistoryParams,
+    HostedState, InterruptParams, MAX_COMMAND_LINE_BYTES, ProjectsParams, RenameParams,
+    RespondResult, SESSION_WIRE_MINOR, SessionSummary, SetEffortParams, SetModeParams,
+    SetModelParams, ShareMode, StepUpCancelParams, StepUpChallenge, StepUpConfirmParams,
+    SubmitImage, SubmitParams, SubmitResult, displayed_fork_body_with_files_v1, features,
 };
 use harw_protocol::{
     ApprovalRequest, Cursor, FrameEnvelope, FrameSource, PortError, SessionEvent, SessionFrame,
@@ -34,6 +35,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::replay::Replay;
 use super::{ConnectionRenewal, HostedConnection, HostedConnector};
 use crate::app::access_prompt::AccessSource;
+use crate::app::hosted::agents::AgentsAnswer;
 use crate::app::hosted::attachments::{
     Outcome, SaveTarget, ShownAttachment, StepResult, Transfer, TransferNote,
 };
@@ -127,6 +129,9 @@ pub(crate) enum Action {
     Effort(AttachmentRef, String),
     Resume(AttachmentRef),
     PlanStatus(AttachmentRef, Cursor, std::sync::Weak<()>),
+    /// Read the agents and jobs of the chat, unless this revision still holds.
+    /// Replaces an unanswered read.
+    AgentGraph(AttachmentRef, Option<String>, std::sync::Weak<()>),
     Commands(AttachmentRef),
     Command(AttachmentRef, String),
     /// Read or change settings; `None` is a line this client cannot read. The
@@ -165,6 +170,9 @@ pub(crate) enum DriverEvent {
     Connection(&'static str),
     Catalog(SessionRef, CatalogLive),
     PlanStatus(std::sync::Weak<()>, Option<Box<PlanSnapshot>>),
+    /// The answer to [`Action::AgentGraph`]. None comes when the connection or
+    /// the selection ends first.
+    AgentGraph(std::sync::Weak<()>, AgentsAnswer),
     ApprovalDone(AttachmentRef, ApprovalId),
     ApprovalRefused(AttachmentRef, ApprovalId),
     /// The host definitely did not take this draft (the complete original
@@ -351,6 +359,63 @@ impl Reading {
     }
 }
 
+type AgentsRead = std::pin::Pin<Box<dyn Future<Output = AgentsAnswer> + Send>>;
+
+/// The one unanswered read of the agents of a chat. Bound to the session like
+/// [`Reading`]; it has no effect, so it can be asked again.
+struct Watch {
+    session: SessionRef,
+    after: Option<String>,
+    /// Held by the open view. Without it nobody waits for the answer.
+    ticket: std::sync::Weak<()>,
+    step: AgentsRead,
+}
+
+/// Asks in the form the host granted at hello. A refusal or an error is an
+/// answer, never a reason to ask in the other form.
+fn ask_agents(connection: &Connected, session: &SessionId, after: Option<String>) -> AgentsRead {
+    let granted = |name: &str| {
+        connection
+            .hello
+            .features
+            .iter()
+            .any(|feature| feature == name)
+    };
+    let port = Arc::clone(&connection.port);
+    let session_id = session.clone();
+    if granted(features::AGENT_GRAPH_V1) {
+        let params = AgentGraphParams { session_id, after };
+        Box::pin(async move {
+            match call(port.agent_graph(params.clone())).await {
+                Ok(graph) if graph.validate(&params).is_ok() => {
+                    AgentsAnswer::Graph(Box::new(graph))
+                }
+                Ok(_) => AgentsAnswer::Failed,
+                Err(error) => unread_agents(&error),
+            }
+        })
+    } else if granted(features::OVERVIEW) {
+        Box::pin(async move {
+            match call(port.agents_list(AgentsListParams {})).await {
+                Ok(mut list) => {
+                    list.running.retain(|agent| agent.session_id == session_id);
+                    AgentsAnswer::Flat(list.running)
+                }
+                Err(error) => unread_agents(&error),
+            }
+        })
+    } else {
+        Box::pin(std::future::ready(AgentsAnswer::Unsupported))
+    }
+}
+
+fn unread_agents(error: &PortError) -> AgentsAnswer {
+    match error {
+        PortError::Denied(_) | PortError::NotFound | PortError::Revoked => AgentsAnswer::Refused,
+        _ => AgentsAnswer::Failed,
+    }
+}
+
 impl Purpose {
     fn refused(&self, session: SessionRef, note: SessionNote) -> DriverEvent {
         match self {
@@ -431,6 +496,7 @@ struct RemoteSessionOps {
     selected: Option<Selection>,
     transfer: Option<Running>,
     reading: Option<Reading>,
+    watching: Option<Watch>,
     stepup: Option<ParkedStepUp>,
     access: Arc<AccessPort>,
     /// What the View was told last about [`Self::access`].
@@ -466,6 +532,7 @@ impl RemoteSessionOps {
             selected: None,
             transfer: None,
             reading: None,
+            watching: None,
             stepup: None,
             keys: IdempotencyKeys::new("harw-tui"),
             initial: None,
@@ -561,6 +628,12 @@ impl RemoteSessionOps {
                     None => std::future::pending().await,
                 }
             };
+            let watch = async {
+                match self.watching.as_mut() {
+                    Some(watch) => (&mut watch.step).await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 biased;
                 _ = &mut quit => break,
@@ -600,10 +673,12 @@ impl RemoteSessionOps {
                     Err(error) => self.on_stream_error(error).await,
                 },
                 page = read => self.on_page(page).await,
+                answer = watch => self.on_agents(answer).await,
             }
         }
         self.transfer = None;
         self.reading = None;
+        self.watching = None;
         self.detach_selected().await;
     }
 
@@ -637,6 +712,7 @@ impl RemoteSessionOps {
 
     async fn detach_selected(&mut self) {
         self.stepup = None;
+        self.watching = None;
         if let (Some(connection), Some(mut session)) = (&self.connection, self.selected.take()) {
             session.frames = None;
             let _ = call(connection.port.detach(session.reference.session.id)).await;
@@ -647,6 +723,7 @@ impl RemoteSessionOps {
     /// parked change belongs to the connection and goes with it.
     fn disconnect(&mut self) {
         self.stepup = None;
+        self.watching = None;
         self.connection = None;
         self.successor = None;
         self.access.set(None);
@@ -851,6 +928,9 @@ impl RemoteSessionOps {
             .map(|connection| Arc::clone(&connection.port));
         if let Some((reading, port)) = self.reading.as_mut().zip(port.clone()) {
             reading.ask(port);
+        }
+        if let Some((watch, connection)) = self.watching.as_mut().zip(self.connection.as_ref()) {
+            watch.step = ask_agents(connection, &watch.session.id, watch.after.clone());
         }
         let outcome = self
             .transfer
@@ -1129,6 +1209,10 @@ impl RemoteSessionOps {
                     self.emit(DriverEvent::PlanStatus(ticket, result.ok()))
                         .await;
                 }
+                return;
+            }
+            Action::AgentGraph(reference, after, ticket) => {
+                self.watch_agents(&reference, after, ticket).await;
                 return;
             }
             Action::Switch(source) => {
@@ -1453,6 +1537,57 @@ impl RemoteSessionOps {
         reading.ask(port);
         self.reading = Some(reading);
         self.emit(DriverEvent::Session(SessionNote::Reading)).await;
+    }
+
+    /// Starts a read of the agents of the chat. Like a plan status it has no
+    /// bearing on the chat: it never ends the connection or leaves a notice.
+    async fn watch_agents(
+        &mut self,
+        reference: &AttachmentRef,
+        after: Option<String>,
+        ticket: std::sync::Weak<()>,
+    ) {
+        if ticket.strong_count() == 0 {
+            return;
+        }
+        self.watching = None;
+        let open = self.current(reference).is_ok() && self.port().is_ok();
+        let step = self
+            .connection
+            .as_ref()
+            .filter(|_| open)
+            .map(|connection| ask_agents(connection, &reference.session.id, after.clone()));
+        match step {
+            Some(step) => {
+                self.watching = Some(Watch {
+                    session: reference.session.clone(),
+                    after,
+                    ticket,
+                    step,
+                });
+            }
+            None => {
+                self.emit(DriverEvent::AgentGraph(ticket, AgentsAnswer::Failed))
+                    .await;
+            }
+        }
+    }
+
+    async fn on_agents(&mut self, answer: AgentsAnswer) {
+        let watch = self.watching.take();
+        if self.source.verify().is_err() {
+            self.revoke().await;
+            return;
+        }
+        let Some(watch) = watch.filter(|watch| watch.ticket.strong_count() > 0) else {
+            return;
+        };
+        let shown = self.selected.as_ref().is_some_and(|selected| {
+            selected.reference.session == watch.session && selected.frames.is_some()
+        });
+        let answer = if shown { answer } else { AgentsAnswer::Failed };
+        self.emit(DriverEvent::AgentGraph(watch.ticket, answer))
+            .await;
     }
 
     /// One page of the transcript arrived. The enrollment is checked again
@@ -1926,6 +2061,7 @@ impl RemoteSessionOps {
             Action::Reconnect
             | Action::ReadTranscript(_)
             | Action::PlanStatus(..)
+            | Action::AgentGraph(..)
             | Action::Workers
             | Action::Switch(_)
             | Action::Receipts
@@ -2265,6 +2401,12 @@ async fn connect(source: Arc<dyn HostedConnector>) -> Result<Connected, PortErro
     if plan_status_offered {
         features.push(features::PLAN_STATUS_V1.to_owned());
     }
+    // For the view of the agents and jobs of the chat.
+    for name in [features::OVERVIEW, features::AGENT_GRAPH_V1] {
+        if !features.iter().any(|feature| feature == name) {
+            features.push(name.to_owned());
+        }
+    }
     // Only this client can show a challenge and confirm it.
     features.push(features::STEPUP.to_owned());
     let hello = call(port.hello(HelloParams {
@@ -2476,11 +2618,12 @@ mod renewal_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use harw_protocol::PortFuture;
+    use harw_protocol::agent_tree::AgentGraph;
     use harw_protocol::items::{AssistantMessageItem, UserMessageItem};
     use harw_protocol::session_wire::{
-        FileBeginParams, FileChunkParams, FileFinishParams, FileUploadState, ProjectsResult,
-        RowOrigin, SESSION_FILE_CHUNK_BYTES, SessionFileRef, SessionRow, SessionRowPurpose,
-        ShareInfo,
+        AgentsListResult, FileBeginParams, FileChunkParams, FileFinishParams, FileUploadState,
+        ProjectsResult, RowOrigin, RunningAgent, SESSION_FILE_CHUNK_BYTES, SessionFileRef,
+        SessionRow, SessionRowPurpose, ShareInfo,
     };
     use tokio::sync::Notify;
 
@@ -2557,6 +2700,8 @@ mod renewal_tests {
         loses_confirm: bool,
         /// Calls about device access.
         access: AtomicUsize,
+        /// Refuses a graph of the agents; without it one is never answered.
+        graph_refusal: Option<PortError>,
     }
 
     fn bare(epoch: u64, refuses_attach: bool) -> Port {
@@ -2582,6 +2727,7 @@ mod renewal_tests {
             challenge: None,
             loses_confirm: false,
             access: AtomicUsize::new(0),
+            graph_refusal: None,
         }
     }
 
@@ -2943,6 +3089,35 @@ mod renewal_tests {
             self.access.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { Err(PortError::NotFound) })
         }
+        fn agents_list(&self, _: AgentsListParams) -> PortFuture<'_, AgentsListResult> {
+            let running = [SESSION, FORK].map(|session| RunningAgent {
+                agent_id: format!("agent-of-{session}"),
+                session_id: SessionId::from_str(session),
+                parent: None,
+                role: "worker".into(),
+                model: None,
+                state: "running".into(),
+                current_tool: None,
+                started_ms: 0,
+                tool_calls: 0,
+                can_stop: true,
+            });
+            Box::pin(std::future::ready(Ok(AgentsListResult {
+                running: running.into(),
+                library: Vec::new(),
+                startable: Vec::new(),
+                selected: Vec::new(),
+            })))
+        }
+        fn agent_graph(&self, _: AgentGraphParams) -> PortFuture<'_, AgentGraph> {
+            let refusal = self.graph_refusal.clone();
+            Box::pin(async move {
+                match refusal {
+                    Some(error) => Err(error),
+                    None => std::future::pending().await,
+                }
+            })
+        }
         refused! {
             detach: SessionId => (),
             interrupt: InterruptParams => (),
@@ -3257,6 +3432,147 @@ mod renewal_tests {
         let mut rig = rig(&first).await?;
         rig.ops.redial(Ok(connected(&first, &schedule(1)))).await;
         assert!(announced(&mut rig).is_empty());
+        Ok(())
+    }
+
+    fn graph_port(features: &[&str], graph_refusal: Option<PortError>) -> Arc<Port> {
+        Arc::new(Port {
+            features: features.iter().map(|name| (*name).to_owned()).collect(),
+            graph_refusal,
+            ..bare(EPOCH, false)
+        })
+    }
+
+    #[tokio::test]
+    async fn agents_are_read_in_the_granted_form_only() -> TestResult {
+        const NONE: &[&str] = &[];
+        const LIST: &[&str] = &[features::OVERVIEW];
+        const GRAPH: &[&str] = &[features::OVERVIEW, features::AGENT_GRAPH_V1];
+        let denied = || Some(PortError::Denied("refused".into()));
+        let lost = || Some(PortError::Transport("lost".into()));
+        for (features, refusal, expected) in [
+            (NONE, None, "unsupported"),
+            (LIST, denied(), "agent-of-s-renewal"),
+            (GRAPH, denied(), "refused"),
+            (GRAPH, lost(), "failed"),
+        ] {
+            let port = graph_port(features, refusal);
+            let mut rig = rig(&port).await?;
+            let view = Arc::new(());
+            let ticket = Arc::downgrade(&view);
+            rig.ops
+                .on_action(Action::AgentGraph(
+                    rig.reference.clone(),
+                    None,
+                    ticket.clone(),
+                ))
+                .await;
+            let watch = rig
+                .ops
+                .watching
+                .as_mut()
+                .ok_or(TestError::Missing("agents read"))?;
+            let answer = (&mut watch.step).await;
+            rig.ops.on_agents(answer).await;
+            let Ok(DriverEvent::AgentGraph(answered, answer)) = rig.events.try_recv() else {
+                return Err(TestError::Missing("agents answer"));
+            };
+            assert!(answered.ptr_eq(&ticket));
+            let shown = match answer {
+                AgentsAnswer::Flat(agents) => agents
+                    .iter()
+                    .map(|agent| agent.agent_id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(","),
+                AgentsAnswer::Unsupported => "unsupported".into(),
+                AgentsAnswer::Refused => "refused".into(),
+                AgentsAnswer::Failed => "failed".into(),
+                AgentsAnswer::Graph(_) => "graph".into(),
+            };
+            assert_eq!(shown, expected);
+            // Nothing of it touches the chat.
+            assert_eq!(rig.connection(), Some(1));
+            assert!(!rig.ops.revoked && rig.ops.recover_at.is_none());
+            assert!(rig.events.try_recv().is_err());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_read_of_the_agents_ends_with_its_view_or_connection() -> TestResult {
+        let first = graph_port(&[features::OVERVIEW, features::AGENT_GRAPH_V1], None);
+        let mut rig = rig(&first).await?;
+        let view = Arc::new(());
+        let ask = |rig: &Rig, view: &Arc<()>| {
+            Action::AgentGraph(rig.reference.clone(), None, Arc::downgrade(view))
+        };
+        let closed = ask(&rig, &Arc::new(()));
+        rig.ops.on_action(closed).await;
+        assert!(rig.ops.watching.is_none());
+
+        // A renewal asks the new connection, which grants less here.
+        let action = ask(&rig, &view);
+        rig.ops.on_action(action).await;
+        let second = graph_port(&[], None);
+        rig.ops.renewed(Ok(connected(&second, &schedule(2)))).await;
+        let watch = rig
+            .ops
+            .watching
+            .as_mut()
+            .ok_or(TestError::Missing("agents read"))?;
+        assert!(matches!((&mut watch.step).await, AgentsAnswer::Unsupported));
+        rig.ops.disconnect();
+        assert!(rig.ops.watching.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_frame_arrives_while_the_agents_are_read() -> TestResult {
+        let (frames, incoming) = mpsc::unbounded_channel();
+        let port = Arc::new(Port {
+            features: vec![
+                features::OVERVIEW.to_owned(),
+                features::AGENT_GRAPH_V1.to_owned(),
+            ],
+            frames: Mutex::new(Some(incoming)),
+            ..bare(EPOCH, false)
+        });
+        let connection = HostedConnection {
+            port,
+            renewal: None,
+        };
+        let source = Source(Mutex::new([connection].into()), Arc::default());
+        let mut driver = Driver::start(Arc::new(source), Some(SESSION.into()));
+        let attachment = attached(&mut driver).await?;
+        let view = Arc::new(());
+        driver
+            .send(
+                &driver.initial_visit,
+                Action::AgentGraph(attachment.reference, None, Arc::downgrade(&view)),
+            )
+            .map_err(|_| TestError::Missing("hosted request queue"))?;
+        frames
+            .send(FrameEnvelope {
+                session_id: SessionId::from_str(SESSION),
+                cursor: Cursor {
+                    durable: 1,
+                    ..Cursor::start(0)
+                },
+                frame: SessionFrame::Turn(TurnEvent::PlanUpdated {
+                    plan_id: "release".into(),
+                    revision: 6,
+                    summary: "prepare".into(),
+                }),
+            })
+            .map_err(ctx("frame"))?;
+        loop {
+            match event(&mut driver).await? {
+                DriverEvent::Frame(..) => break,
+                DriverEvent::AgentGraph(..) => return Err(TestError::Missing("pending read")),
+                _ => {}
+            }
+        }
+        driver.finish().await;
         Ok(())
     }
 

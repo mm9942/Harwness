@@ -496,7 +496,6 @@ impl Dialer {
     /// `AssistantAttachmentConnection::is_unavailable` is true keeps the text
     /// conversation.
     #[cfg(feature = "onion")]
-    #[allow(dead_code)] // The exported file calls are not connected yet.
     pub(super) async fn connect_assistant_attachments(
         &self,
         route: &OptionalOnionRoute,

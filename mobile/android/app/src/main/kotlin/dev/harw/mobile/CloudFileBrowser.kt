@@ -163,7 +163,7 @@ internal fun CloudFolder.at(path: String?): CloudFolder {
     })
 }
 
-private fun parentPath(path: String): String? = path.substringBeforeLast('/', "").ifEmpty { null }
+internal fun cloudParentPath(path: String): String? = path.substringBeforeLast('/', "").ifEmpty { null }
 
 /** The same folder after the access to its export changed. References of the two versions differ. */
 internal fun CloudFolder.on(now: CloudFileExport): CloudFolder = when {
@@ -175,7 +175,7 @@ internal fun CloudFolder.on(now: CloudFileExport): CloudFolder = when {
 
 /** Whether all [entries] can go into the folder [to] of the same export. */
 internal fun cloudMoveFits(entries: List<CloudFileEntry>, to: String?): Boolean = entries.none { entry ->
-    parentPath(entry.reference) == to || to == entry.reference || to?.startsWith(entry.reference + "/") == true
+    cloudParentPath(entry.reference) == to || to == entry.reference || to?.startsWith(entry.reference + "/") == true
 }
 
 /** The name of a transfer in the list. */
@@ -247,7 +247,7 @@ internal fun cloudUploadPlan(
         } else {
             // Two providers can hand over the same name. One transfer needs different ones.
             val last = path.substringAfterLast('/')
-            val parent = parentPath(path)
+            val parent = cloudParentPath(path)
             var free = path
             var number = 2
             while (!taken.add(free)) free = cloudPath(parent, cloudNumberedName(last, number++))
@@ -266,7 +266,7 @@ internal fun cloudCopyPlan(
     val folders = mutableListOf<MobileFilePath>()
     val files = mutableListOf<MobileCopyFile>()
     for (entry in entries) {
-        val parent = parentPath(entry.reference)
+        val parent = cloudParentPath(entry.reference)
         fun place(path: String) =
             MobileFilePath(to.second, cloudPath(target, if (parent == null) path else path.removePrefix("$parent/")))
         fun file(path: String, revision: String, size: ULong?) {
@@ -407,11 +407,24 @@ internal class CloudFileBrowser(
     data class TreeRequest(val folder: CloudFolder, val entries: List<CloudFileEntry>, val target: Uri? = null)
     var treeRequest by mutableStateOf<TreeRequest?>(null)
         private set
+    /** [uris] is null while the picker is open. With [tree] it is one folder. */
+    data class UploadRequest(val folder: CloudFolder, val tree: Boolean, val uris: List<Uri>? = null)
+    var uploadRequest by mutableStateOf<UploadRequest?>(null)
+        private set
+    data class UploadReview(val upload: MobileUpload, val unusable: Int)
+    /** Some names cannot be used on the host. Nothing starts before the person knows that. */
+    var uploadReview by mutableStateOf<UploadReview?>(null)
+        private set
+    /** Files at the positions [files] of a transfer need a new place. */
+    data class PlaceRequest(
+        val id: String, val files: List<Int>, val kind: MobileTransferKind, val name: String, val launched: Boolean = false,
+    )
+    var placeRequest by mutableStateOf<PlaceRequest?>(null)
+        private set
 
-    fun beginDownload(): Boolean {
+    fun beginDownload(entries: List<CloudFileEntry>): Boolean {
         val location = folder ?: return false
-        val entries = selectedEntries
-        if (!ownerCurrent() || busy || entries.isEmpty() || treeRequest != null) return false
+        if (!ownerCurrent() || busy || entries.isEmpty() || treeRequest != null || !entries.all(::known)) return false
         treeRequest = TreeRequest(location, entries)
         return true
     }
@@ -425,29 +438,51 @@ internal class CloudFileBrowser(
     }
 
     private fun validDownload(request: TreeRequest): Boolean =
-        ownerCurrent() && folder == request.folder && page?.entries?.containsAll(request.entries) == true
+        ownerCurrent() && folder == request.folder && request.entries.all(::known)
+
+    /** Whether the person can see [entry] now, in the folder or among the results of a search. */
+    private fun known(entry: CloudFileEntry): Boolean = page?.entries?.contains(entry) == true ||
+        (pane as? CloudPane.Search)?.let { it.folder.source == folder?.source && entry in it.entries } == true
+
+    /** What the request for a destination compares [CloudFileSave.entry] with. */
+    private fun visiblePage(): CloudFilePage? =
+        (pane as? CloudPane.Search)?.let { CloudFilePage(it.entries, null) } ?: page
 
     fun beginSave(entry: CloudFileEntry): Boolean {
         val selected = folder ?: return false
-        if (saveRequest != null || entry.isDirectory || !ownerCurrent() || page?.entries?.contains(entry) != true) return false
+        if (busy || saveRequest != null || entry.isDirectory || !ownerCurrent() || !known(entry)) return false
         saveRequest = CloudFileSave(selected, entry)
         return true
     }
 
     fun receiveDestination(uri: Uri?) {
-        saveRequest = saveRequest?.receive(uri, ownerCurrent(), folder, page)
+        saveRequest = saveRequest?.receive(uri, ownerCurrent(), folder, visiblePage())
     }
 
     fun takeSave(request: CloudFileSave<Uri>): Boolean {
         if (saveRequest !== request || request.destination == null) return false
         saveRequest = null
-        return request.valid(ownerCurrent(), folder, page)
+        return request.valid(ownerCurrent(), folder, visiblePage())
     }
 
+    @Volatile private var closed = false
+
+    /** Nothing is sent afterwards. A text that was not saved is still written to this phone. */
     fun close() {
+        editor?.close()
+        closed = true
         cancel()
+        work?.cancel()
+        editor = null
+        pane = CloudPane.Files
+        question = null
+        writingQuestion = null
+        writingHelp = null
         saveRequest = null
         treeRequest = null
+        uploadRequest = null
+        uploadReview = null
+        placeRequest = null
         profileDocument = null
         awaitingProfile = false
         folder = null
@@ -455,6 +490,8 @@ internal class CloudFileBrowser(
         page = null
         prefetchedHome = null
         catalog = emptyList()
+        drafts = null
+        notices = emptyList()
         visitedCursors = emptySet()
         clearSelection()
         knownShared = emptySet()
@@ -472,40 +509,103 @@ internal class CloudFileBrowser(
     var page by mutableStateOf<CloudFilePage?>(null)
         private set
     private var visitedCursors = emptySet<String>()
+    /** The next page could not be loaded. The entries that are there stay usable. */
+    var pageFailed by mutableStateOf(false)
+        private set
+    /** One change below an open folder loads it again by itself, a second one waits for the person. */
+    private var reloaded = false
     var selection by mutableStateOf(emptySet<String>())
         private set
     val selectedEntries get() = page?.entries.orEmpty().filter { it.reference in selection }
     val hasParent: Boolean get() = parentFolder() != null
     var issue by mutableStateOf<CloudFileIssue?>(null)
-    var busy by mutableStateOf(false)
+    var notices by mutableStateOf(emptyList<CloudNotice>())
         private set
+    private var browsing by mutableStateOf(false)
+    private var working by mutableStateOf(false)
+    private var stoppable by mutableStateOf(false)
+    val busy: Boolean get() = browsing || working
+    /** A change that was sent cannot be called back. */
+    val canStop: Boolean get() = browsing || (working && stoppable)
     var progress by mutableStateOf<Pair<Long, Long>?>(null)
         private set
+    /** The file that is loaded to be opened. */
+    var opening by mutableStateOf<MobileTransfer?>(null)
+        private set
     private var job: Job? = null
+    /** Changes and the start of transfers. A pause or another folder does not end them. */
+    private var work: Job? = null
     @Volatile private var ticket: Any? = null
     private var stream: CloudFileStream? = null
     private val prefs = app.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE)
     var hidden by mutableStateOf(prefs.getBoolean("cloud_files_show_hidden", false))
         private set
 
-    private fun perform(block: suspend (Any) -> Unit) {
+    var pane by mutableStateOf<CloudPane>(CloudPane.Files)
+        private set
+    var editor by mutableStateOf<CloudFileEditor?>(null)
+        private set
+    var question by mutableStateOf<CloudQuestion?>(null)
+        private set
+    var writingQuestion by mutableStateOf<CloudWritingQuestion?>(null)
+        private set
+    var writingHelp by mutableStateOf<CloudWritingHelp?>(null)
+        private set
+    private val draftStore = CloudDraftStore(app)
+    /** Texts that were not saved yet. Null: not known yet. */
+    var drafts by mutableStateOf<List<CloudDraftItem>?>(null)
+        private set
+
+    /** Something waits for the person or for another app, so coming back must not load anything. */
+    val waiting: Boolean get() = busy || awaitingProfile || profileDocument != null || saveRequest != null ||
+        treeRequest != null || uploadRequest != null || uploadReview != null || placeRequest != null || question != null ||
+        writingQuestion != null || writingHelp != null || editor != null || pane != CloudPane.Files
+
+    private fun say(vararg said: CloudNotice) {
+        notices = said.toList()
+    }
+
+    fun dismissNotices() {
+        notices = emptyList()
+    }
+
+    /** The screen wrote a file itself. */
+    fun fileSaved() = say(CloudNotice(R.string.cloud_files_saved))
+
+    // ---- browsing ----
+
+    /**
+     * Reads something. The next read, a pause and [cancel] end it. [keep]: messages stay.
+     * [leaves]: a refusal concerns the whole source. [pane]: only the pane is affected.
+     */
+    private fun perform(
+        keep: Boolean = false, leaves: Boolean = true, pane: Boolean = false, block: suspend (Any) -> Unit,
+    ) {
         cancel()
         val token = Any()
         ticket = token
-        issue = null
-        busy = true
+        if (!keep) {
+            issue = null
+            notices = emptyList()
+        }
+        browsing = true
         job = scope.launch {
             try {
-                checkCurrent(token)
-                block(token)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Exception) {
-                if (ticket === token) record(failure.cloudIssue())
+                try {
+                    checkCurrent(token)
+                    block(token)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    if (ticket !== token) return@launch
+                    val reason = failure.cloudIssue()
+                    if (pane) issue = reason else recover(token, reason, leaves)
+                }
             } finally {
                 if (ticket === token) {
-                    busy = false
+                    browsing = false
                     progress = null
+                    opening = null
                     stream = null
                     ticket = null
                 }
@@ -513,13 +613,26 @@ internal class CloudFileBrowser(
         }
     }
 
+    /** Ends what only reads. Changes, open questions and unsaved texts stay. */
     fun cancel() {
         ticket = null
         job?.cancel()
         stream?.cancel()
         stream = null
         progress = null
-        busy = false
+        opening = null
+        browsing = false
+    }
+
+    fun pause() {
+        cancel()
+        editor?.keep()
+    }
+
+    fun stop() {
+        if (working && stoppable) work?.cancel()
+        cancel()
+        issue = CloudFileIssue.Cancelled
     }
 
     private suspend fun checkCurrent(token: Any) {
@@ -527,37 +640,86 @@ internal class CloudFileBrowser(
         if (ticket !== token || !ownerCurrent()) throw CloudFileException(CloudFileIssue.Revoked)
     }
 
-    private fun record(error: CloudFileIssue) {
+    private fun endsVisit(error: CloudFileIssue): Boolean =
+        error == CloudFileIssue.Revoked || error == CloudFileIssue.NotShared || error == CloudFileIssue.IdentityChanged ||
+            error == CloudFileIssue.OnionRequired || error == CloudFileIssue.Unsupported
+
+    private fun changedBelow(error: CloudFileIssue): Boolean =
+        error == CloudFileIssue.Changed || error == CloudFileIssue.Reload
+
+    /** Keeps the place wherever that is possible. */
+    private suspend fun recover(token: Any, error: CloudFileIssue, leaves: Boolean) {
         issue = error
-        val selection = folder ?: return
-        if (error == CloudFileIssue.Revoked || error == CloudFileIssue.NotShared ||
-            error == CloudFileIssue.IdentityChanged || error == CloudFileIssue.OnionRequired ||
-            error == CloudFileIssue.Offline || error == CloudFileIssue.Unsupported
-        ) {
-            CloudFileHandoff.withdraw(app, selection.source.id)
-            saveRequest = null
-            treeRequest = null
-            catalog = catalog.filterNot { it.source.id == selection.source.id }
-            folder = null
-            page = null
-            visitedCursors = emptySet()
-            clearSelection()
-            device = null
-            if (error != CloudFileIssue.Offline) knownShared -= selection.source.id
-        } else if (error == CloudFileIssue.Changed) {
-            folder = CloudFolder(selection.source, selection.export)
-            saveRequest = null
-            treeRequest = null
-            page = null
-            visitedCursors = emptySet()
-            clearSelection()
+        val location = folder ?: return
+        when {
+            endsVisit(error) && leaves -> leave(location.source.id)
+            endsVisit(error) || changedBelow(error) -> listAgain(token, location)
+            // What was opened before must not outlive a source that cannot be asked.
+            error == CloudFileIssue.Offline -> CloudFileHandoff.withdraw(app, location.source.id)
         }
+    }
+
+    private fun leave(source: String) {
+        CloudFileHandoff.withdraw(app, source)
+        saveRequest = null
+        treeRequest = null
+        uploadRequest = null
+        uploadReview = null
+        question = null
+        writingQuestion = null
+        writingHelp = null
+        if (pane != CloudPane.Transfers) pane = CloudPane.Files
+        catalog = catalog.filterNot { it.source.id == source }
+        folder = null
+        page = null
+        visitedCursors = emptySet()
+        clearSelection()
+        device = null
+        knownShared -= source
+    }
+
+    /** A folder that is gone leads to the nearest one above it, never out of the export. */
+    private suspend fun listAgain(token: Any, start: CloudFolder) {
+        var location = start
+        while (true) {
+            val error = try {
+                load(token, location)
+                return
+            } catch (failure: Exception) {
+                failure.cloudIssue()
+            }
+            if (ticket !== token) return
+            val above = location.ancestor(location.crumbs.lastIndex - 1)
+            if (changedBelow(error) && above != null) {
+                location = above
+                continue
+            }
+            issue = error
+            if (endsVisit(error)) leave(location.source.id)
+            else if (error == CloudFileIssue.Offline) CloudFileHandoff.withdraw(app, location.source.id)
+            return
+        }
+    }
+
+    private suspend fun load(token: Any, location: CloudFolder) {
+        val result = port.directory(location.source.id, location.export, location.crumbs.last().id, hidden, null)
+        checkCurrent(token)
+        show(location, result)
+    }
+
+    private fun show(location: CloudFolder, result: CloudFilePage) {
+        folder = location
+        page = result
+        visitedCursors = emptySet()
+        pageFailed = false
+        selection = selection.intersect(result.entries.mapTo(HashSet()) { it.reference })
     }
 
     private suspend fun loadCatalog(token: Any, warmHome: Boolean = false) {
         catalogLoaded = false
         prefetchedHome = null
         catalog = emptyList()
+        loadDrafts()
         val sources = port.sources()
         checkCurrent(token)
         val limiter = Semaphore(3)
@@ -586,7 +748,7 @@ internal class CloudFileBrowser(
                     homeExport(row)?.let { export ->
                         val showHidden = hidden
                         val result = try {
-                            port.directory(source.id, export.id, null, showHidden, null)
+                            port.directory(source.id, export, null, showHidden, null)
                         } catch (error: Exception) {
                             error.cloudIssue()
                             null
@@ -611,31 +773,60 @@ internal class CloudFileBrowser(
         }
     }
 
-    fun refresh() {
+    fun refresh() = reload(keep = false, renew = folder?.export?.access != CloudFileAccess.Writable)
+
+    /** [renew]: what this phone may do there can have changed, so it is asked first. */
+    private fun reload(keep: Boolean, renew: Boolean) {
         val location = folder
-        if (location == null) perform { loadCatalog(it) }
-        else list(location)
+        reloaded = false
+        if (location == null) {
+            perform(keep) { loadCatalog(it) }
+            return
+        }
+        perform(keep) { token ->
+            if (renew) {
+                val exports = port.exports(location.source.id)
+                checkCurrent(token)
+                takeExports(location.source, exports)
+            }
+            load(token, folder ?: location)
+        }
+    }
+
+    private fun takeExports(source: CloudFileSource, exports: List<CloudFileExport>) {
+        catalog = if (catalog.any { it.source.id == source.id }) {
+            catalog.map { if (it.source.id == source.id) CloudCatalogRow(it.source, exports) else it }
+        } else catalog + CloudCatalogRow(source, exports)
+        CloudFileHandoff.retain(app, source.id, exports.map { it.id }.toSet())
+        val location = folder?.takeIf { it.source.id == source.id } ?: return
+        // Without it the next listing says what happened to the share.
+        val now = exports.firstOrNull { it.id == location.export.id } ?: return
+        if (now.sealed != location.export.sealed) {
+            page = null
+            clearSelection()
+        }
+        folder = location.on(now)
     }
 
     private fun list(location: CloudFolder) {
+        if (folder != location) {
+            page = null
+            visitedCursors = emptySet()
+            clearSelection()
+        }
         folder = location
-        page = null
-        visitedCursors = emptySet()
-        clearSelection()
         treeRequest = null
+        reloaded = false
         val ready = prefetchedHome?.takeIf { it.folder == location && it.hidden == hidden && ownerCurrent() }
         prefetchedHome = null
         if (ready != null) {
             cancel()
             issue = null
-            page = ready.page
+            notices = emptyList()
+            show(location, ready.page)
             return
         }
-        perform { token ->
-            val result = port.directory(location.source.id, location.export.id, location.crumbs.last().id, hidden, null)
-            checkCurrent(token)
-            page = result
-        }
+        perform { load(it, location) }
     }
 
     fun enter(source: CloudFileSource, export: CloudFileExport) = list(CloudFolder(source, export))
@@ -648,20 +839,58 @@ internal class CloudFileBrowser(
     }
     fun descend(entry: CloudFileEntry) {
         val location = folder ?: return
-        if (page?.entries?.contains(entry) == true) location.child(entry)?.let { list(it) }
+        if (!entry.addressable || !known(entry)) return
+        if (pane is CloudPane.Search) {
+            pane = CloudPane.Files
+            if (entry.isDirectory) list(location.at(entry.reference))
+        } else location.child(entry)?.let { list(it) }
     }
+
+    /** The folder that holds a result of the search. */
+    fun showInFolder(entry: CloudFileEntry) {
+        val location = folder ?: return
+        if (pane !is CloudPane.Search || !known(entry)) return
+        pane = CloudPane.Files
+        list(location.at(cloudParentPath(entry.reference)))
+    }
+
+    fun copyPath(entry: CloudFileEntry): String? {
+        val location = folder ?: return null
+        val place = if (location.export.sealed && entry.addressable) location.at(cloudParentPath(entry.reference)) else location
+        return place.copyPath(entry)
+    }
+
     fun loadNextPage() {
-        if (busy || issue != null) return
+        if (busy || pageFailed) return
         val location = folder ?: return
         val listing = page ?: return
         val next = listing.nextCursor ?: return
-        perform { token ->
-            val result = port.directory(location.source.id, location.export.id, location.crumbs.last().id, hidden, next)
-            checkCurrent(token)
-            val requested = visitedCursors + next
-            page = listing.append(result, requested)
-            visitedCursors = requested
+        perform(keep = true) { token ->
+            try {
+                val result = port.directory(location.source.id, location.export, location.crumbs.last().id, hidden, next)
+                checkCurrent(token)
+                val requested = visitedCursors + next
+                page = listing.append(result, requested)
+                visitedCursors = requested
+            } catch (failure: Exception) {
+                val reason = failure.cloudIssue()
+                checkCurrent(token)
+                pageFailed = true
+                if (changedBelow(reason) && reloaded) {
+                    issue = reason
+                } else {
+                    reloaded = true
+                    throw failure
+                }
+            }
         }
+    }
+
+    fun retryNextPage() {
+        if (busy) return
+        pageFailed = false
+        issue = null
+        loadNextPage()
     }
 
     fun toggleSelection(entry: CloudFileEntry) {
@@ -686,18 +915,24 @@ internal class CloudFileBrowser(
         folder?.let { list(it) }
     }
     fun back(exit: () -> Unit) {
-        if (selection.isNotEmpty()) {
-            clearSelection()
-            return
-        }
-        cancel()
-        val location = folder
+        val open = editor
+        val shown = pane
         when {
-            location != null && hasParent -> up()
-            location != null -> { folder = null; page = null; treeRequest = null; refresh() }
-            device != null -> { device = null; refresh() }
-            tab == CloudFilesTab.Profiles -> { tab = CloudFilesTab.Devices; refresh() }
-            else -> exit()
+            open != null -> { if (!open.back()) closeEditor() }
+            shown is CloudPane.Pick && shown.folder != null -> pickUp()
+            shown != CloudPane.Files -> closePane()
+            selection.isNotEmpty() -> clearSelection()
+            else -> {
+                cancel()
+                val location = folder
+                when {
+                    location != null && hasParent -> up()
+                    location != null -> { folder = null; page = null; treeRequest = null; refresh() }
+                    device != null -> { device = null; refresh() }
+                    tab == CloudFilesTab.Profiles -> { tab = CloudFilesTab.Devices; refresh() }
+                    else -> exit()
+                }
+            }
         }
     }
 
@@ -712,29 +947,744 @@ internal class CloudFileBrowser(
         port.forget(source.id)
         CloudFileHandoff.withdraw(app, source.id)
         knownShared -= source.id
+        val owner = port.owner
+        draftStore.run { eraseSource(owner, source.id) }
         loadCatalog(token)
     }
 
+    // ---- search, trash and the list of transfers ----
+
+    fun closePane() {
+        if (pane == CloudPane.Files) return
+        cancel()
+        val stale = pane is CloudPane.Trash || (folder != null && page == null)
+        pane = CloudPane.Files
+        issue = null
+        if (stale) reload(keep = false, renew = false)
+    }
+
+    fun openTransfers() {
+        cancel()
+        issue = null
+        notices = emptyList()
+        pane = CloudPane.Transfers
+    }
+
+    fun openSearch() {
+        val location = folder?.takeIf { it.export.sealed } ?: return
+        cancel()
+        issue = null
+        clearSelection()
+        pane = CloudPane.Search(location)
+    }
+
+    fun search(query: String, names: Boolean, contents: Boolean) {
+        val shown = pane as? CloudPane.Search ?: return
+        val wanted = query.trim()
+        if (busy || wanted.isEmpty() || (!names && !contents)) return
+        val asked = shown.copy(query = wanted, names = names, contents = contents, found = null)
+        pane = asked
+        perform(pane = true) { token ->
+            val location = asked.folder
+            // One request with both would only find files that match in both ways.
+            val parts = buildList {
+                if (contents) add(port.search(location.source.id, location.export, location.crumbs.last().id, null, wanted))
+                if (names) add(port.search(location.source.id, location.export, location.crumbs.last().id, wanted, null))
+            }
+            checkCurrent(token)
+            pane = asked.copy(found = cloudFound(parts))
+        }
+    }
+
+    fun openTrash() {
+        val location = folder?.takeIf { it.export.access == CloudFileAccess.Writable } ?: return
+        clearSelection()
+        pane = CloudPane.Trash(location.source, location.export)
+        loadTrash(keep = false)
+    }
+
+    fun loadTrash(keep: Boolean = false) {
+        val shown = pane as? CloudPane.Trash ?: return
+        perform(keep, pane = true) { token ->
+            val result = port.trash(shown.source.id, shown.export, null)
+            checkCurrent(token)
+            pane = shown.copy(entries = result.entries, next = result.nextCursor)
+        }
+    }
+
+    fun loadMoreTrash() {
+        val shown = pane as? CloudPane.Trash ?: return
+        val next = shown.next ?: return
+        if (busy) return
+        perform(keep = true, pane = true) { token ->
+            val result = port.trash(shown.source.id, shown.export, next)
+            checkCurrent(token)
+            val known = shown.entries.orEmpty().mapTo(HashSet()) { it.trashId }
+            // A page that brings nothing new would never end.
+            val more = result.entries.filter { known.add(it.trashId) }
+            pane = shown.copy(
+                entries = shown.entries.orEmpty() + more, next = result.nextCursor?.takeIf { it != next && more.isNotEmpty() },
+            )
+        }
+    }
+
+    // ---- the right to change something ----
+
+    /** Asks once for everything on this device that may be allowed. */
+    fun requestWriting() {
+        val location = folder ?: return
+        if (busy) return
+        val exports = catalog.firstOrNull { it.source.id == location.source.id }?.exports.orEmpty()
+            .filter { it.access == CloudFileAccess.MayAllow }
+        if (exports.isEmpty()) return
+        perform(leaves = false) { token ->
+            val own = port.device()
+            checkCurrent(token)
+            writingQuestion = CloudWritingQuestion(location.source, exports, own)
+        }
+    }
+
+    fun showWritingHelp() {
+        val location = folder ?: return
+        if (busy) return
+        perform(leaves = false) { token ->
+            val own = port.device()
+            checkCurrent(token)
+            writingHelp = CloudWritingHelp(location.export, own)
+        }
+    }
+
+    fun dismissWriting() {
+        writingQuestion = null
+        writingHelp = null
+    }
+
+    /** Only after the person confirmed exactly [asked]. Each export is sent once and never again. */
+    fun allowWriting(asked: CloudWritingQuestion) {
+        if (writingQuestion !== asked || working) return
+        writingQuestion = null
+        startWork(after = { reload(keep = true, renew = true) }) {
+            for (export in asked.exports) {
+                try {
+                    port.allowWriting(asked.source.id, export)
+                } catch (failure: Exception) {
+                    val reason = failure.cloudIssue()
+                    issue = reason
+                    // Withdrawn on the host for this one. The others can still be allowed.
+                    if (reason != CloudFileIssue.NotWritable) break
+                }
+            }
+            val exports = port.exports(asked.source.id)
+            takeExports(asked.source, exports)
+            val allowed = asked.exports.all { export ->
+                exports.any { it.id == export.id && it.access == CloudFileAccess.Writable }
+            }
+            if (allowed) {
+                issue = null
+                say(CloudNotice(R.string.cloud_edit_allowed))
+            }
+        }
+    }
+
+    // ---- changes ----
+
+    private fun startWork(canStop: Boolean = false, after: () -> Unit = {}, block: suspend () -> Unit) {
+        if (working || closed || !ownerCurrent()) return
+        cancel()
+        issue = null
+        notices = emptyList()
+        working = true
+        stoppable = canStop
+        work = scope.launch {
+            try {
+                block()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                issue = failure.cloudIssue()
+            } finally {
+                working = false
+                stoppable = false
+            }
+            if (!closed) after()
+        }
+    }
+
+    private fun writableFolder(): CloudFolder? = folder?.takeIf { it.export.access == CloudFileAccess.Writable }
+
+    private fun target(location: CloudFolder, path: String) = MobileFilePath(location.export.id, path)
+
+    fun createFile(name: String) = create(name, MobileFileOperation.CreateFile(""))
+    fun createFolder(name: String) = create(name, MobileFileOperation.CreateFolder)
+
+    private fun create(name: String, operation: MobileFileOperation) {
+        val location = writableFolder() ?: return
+        val exact = cloudRemoteName(name)
+        if (exact == null) {
+            issue = CloudFileIssue.Invalid
+            return
+        }
+        val path = cloudPath(location.crumbs.last().id, exact)
+        carryOut(CloudBatch(location.source.id, listOf(CloudAct.Change(target(location, path), MobileExpectedFile.Absent, operation))))
+    }
+
+    private fun changeOf(location: CloudFolder, entry: CloudFileEntry, operation: MobileFileOperation) = CloudAct.Change(
+        target(location, entry.reference), MobileExpectedFile.Revision(entry.revision, null), operation,
+    )
+
+    fun rename(entry: CloudFileEntry, name: String) {
+        val location = writableFolder() ?: return
+        if (!entry.addressable || !known(entry) || name == entry.label) return
+        val exact = cloudRemoteName(name)
+        if (exact == null) {
+            issue = CloudFileIssue.Invalid
+            return
+        }
+        carryOut(CloudBatch(location.source.id, listOf(changeOf(location, entry, MobileFileOperation.Rename(exact)))))
+    }
+
+    fun delete(entries: List<CloudFileEntry>) {
+        val location = writableFolder() ?: return
+        if (entries.isEmpty() || entries.any { !it.addressable || !known(it) }) return
+        val delete = MobileFileOperation.Delete(permanent = false, includeHidden = false)
+        carryOut(CloudBatch(location.source.id, entries.map { changeOf(location, it, delete) }))
+    }
+
+    fun restore(entry: MobileTrashEntry) = trashAct(CloudAct.Restore(entry))
+    fun purge(entry: MobileTrashEntry) = trashAct(CloudAct.Purge(entry))
+
+    private fun trashAct(act: CloudAct) {
+        val shown = pane as? CloudPane.Trash ?: return
+        carryOut(CloudBatch(shown.source.id, listOf(act)))
+    }
+
+    /** [again] is sent unchanged in place of the first act. Every other act gets an ID of its own. */
+    private fun carryOut(batch: CloudBatch, again: CloudSend? = null) {
+        var renew = false
+        var created: MobileFilePath? = null
+        startWork(after = { afterChange(renew, created) }) {
+            var left = batch
+            var repeated = again
+            var result: MobileFileChangeResult? = null
+            while (left.acts.isNotEmpty()) {
+                val send = repeated ?: CloudSend(port.newChangeId(left.source), left.acts.first())
+                val asked = repeated != null
+                repeated = null
+                try {
+                    result = transmit(left.source, send)
+                } catch (failure: Exception) {
+                    renew = refused(left, send, asked, failure)
+                    return@startWork
+                }
+                forget(send.act)
+                left = left.copy(acts = left.acts.drop(1))
+            }
+            clearSelection()
+            val last = batch.acts.last()
+            val done = result ?: return@startWork
+            changed(last, done)?.let { say(CloudNotice(it)) }
+            if (last is CloudAct.Change && last.operation is MobileFileOperation.CreateFile) created = done.target ?: last.target
+        }
+    }
+
+    private suspend fun transmit(source: String, send: CloudSend): MobileFileChangeResult = when (val act = send.act) {
+        is CloudAct.Change -> port.change(source, MobileFileChange(send.id, act.target, act.expected, act.operation))
+        is CloudAct.Restore -> port.restore(source, send.id, act.entry, act.to)
+        is CloudAct.Purge -> port.purge(source, send.id, act.entry)
+    }
+
+    /** Returns whether the right to write has to be read again. */
+    private fun refused(batch: CloudBatch, send: CloudSend, again: Boolean, failure: Exception): Boolean {
+        val reason = failure.cloudIssue()
+        val next = if (again && !cloudAnswersRepeat(reason)) CloudChangeNext.AskAgain else cloudChangeNext(reason)
+        if (batch.total > 1) say(CloudNotice(R.string.cloud_edit_batch_stopped, listOf(batch.done, batch.total)))
+        val ask = when (next) {
+            CloudChangeNext.AskHidden -> batch.first { it }?.let { CloudQuestion.Hidden(it, (failure as? CloudFileException)?.count ?: 0) }
+            CloudChangeNext.AskPermanent -> batch.first { it }?.let { CloudQuestion.Permanent(it) }
+            CloudChangeNext.AskAgain -> CloudQuestion.Again(batch, send, reason)
+            CloudChangeNext.Reload, CloudChangeNext.LookOnly, CloudChangeNext.RefreshAccess, CloudChangeNext.Stop -> {
+                val taken = (send.act as? CloudAct.Restore)?.takeIf { reason == CloudFileIssue.Exists }
+                taken?.let { act ->
+                    val path = act.entry.origin.path
+                    val number = if (act.to == null) 2 else restoredNumber(path, act.to) + 1
+                    CloudQuestion.RestoreAs(batch, numberedPath(path, number))
+                }
+            }
+        }
+        question = ask
+        issue = if (ask == null) reason else null
+        return next == CloudChangeNext.RefreshAccess
+    }
+
+    private fun numberedPath(path: String, number: Int): String =
+        cloudPath(cloudParentPath(path), cloudNumberedName(path.substringAfterLast('/'), number))
+
+    private fun restoredNumber(path: String, tried: String): Int =
+        generateSequence(2) { it + 1 }.take(1000).firstOrNull { numberedPath(path, it) == tried } ?: 2
+
+    /** A result of the search that is gone or has another name must not be offered any more. */
+    private fun forget(act: CloudAct) {
+        val shown = pane as? CloudPane.Search ?: return
+        val found = shown.found ?: return
+        val path = act.path
+        pane = shown.copy(found = found.copy(matches = found.matches.filterNot { it.path == path || it.path.startsWith("$path/") }))
+    }
+
+    private fun changed(act: CloudAct, result: MobileFileChangeResult): Int? = when (act) {
+        is CloudAct.Restore -> R.string.cloud_edit_restored
+        is CloudAct.Purge -> R.string.cloud_edit_deleted
+        is CloudAct.Change -> when (act.operation) {
+            is MobileFileOperation.CreateFile, is MobileFileOperation.EditText -> null
+            is MobileFileOperation.CreateFolder -> R.string.cloud_edit_folder_created
+            is MobileFileOperation.Rename -> R.string.cloud_edit_renamed
+            is MobileFileOperation.Move -> R.string.cloud_edit_moved
+            is MobileFileOperation.Delete ->
+                if (result.trashId != null) R.string.cloud_edit_trashed else R.string.cloud_edit_deleted
+        }
+    }
+
+    private fun afterChange(renew: Boolean, created: MobileFilePath?) {
+        val location = folder
+        if (created != null && location?.export?.id == created.export) {
+            openEditor(location.source, location.export, created.path)
+            return
+        }
+        if (pane is CloudPane.Trash) loadTrash(keep = true)
+        else if (location != null) reload(keep = true, renew = renew)
+    }
+
+    fun dismissQuestion() {
+        val open = question ?: return
+        question = null
+        if (open is CloudQuestion.Again) issue = CloudFileIssue.OutcomeUnknown
+    }
+
+    /** The person agreed to [asked]. */
+    fun answer(asked: CloudQuestion) {
+        if (question !== asked || working) return
+        question = null
+        when (asked) {
+            is CloudQuestion.Hidden -> asked.batch.first { it.copy(includeHidden = true) }?.let { carryOut(it) }
+            is CloudQuestion.Permanent -> asked.batch.first { it.copy(permanent = true) }?.let { carryOut(it) }
+            is CloudQuestion.Again -> carryOut(asked.batch, asked.send)
+            is CloudQuestion.RestoreAs -> {
+                val act = asked.batch.acts.first() as? CloudAct.Restore ?: return
+                carryOut(asked.batch.copy(acts = listOf(act.copy(to = asked.to))))
+            }
+        }
+    }
+
+    // ---- choosing a folder ----
+
+    /** Whether another device is there at all. The picker says if none of them can be written to. */
+    val otherHosts: Boolean get() = folder?.let { at -> catalog.any { it.source.id != at.source.id } } == true
+    val copyTargets: List<CloudCatalogRow> get() = catalog.filter { it.source.id != (pane as? CloudPane.Pick)?.from?.source?.id }
+        .map { row -> row.copy(exports = row.exports.filter { it.access == CloudFileAccess.Writable }) }
+        .filter { it.exports.isNotEmpty() }
+
+    fun beginMove(entries: List<CloudFileEntry>) {
+        val location = writableFolder() ?: return
+        if (busy || entries.isEmpty() || entries.any { !it.addressable || !known(it) }) return
+        // Results of a search can lie anywhere, so their choice starts at the top.
+        val start = if (pane is CloudPane.Search) location.at(null) else location
+        pane = CloudPane.Pick(copy = false, from = location, entries = entries)
+        pick(start)
+    }
+
+    fun beginCopy(entries: List<CloudFileEntry>) {
+        val location = folder?.takeIf { it.export.sealed } ?: return
+        if (busy || entries.isEmpty() || entries.any { !it.addressable || !known(it) }) return
+        issue = null
+        pane = CloudPane.Pick(copy = true, from = location, entries = entries)
+    }
+
+    fun pick(source: CloudFileSource, export: CloudFileExport) = pick(CloudFolder(source, export))
+    fun pick(entry: CloudFileEntry) {
+        val shown = pane as? CloudPane.Pick ?: return
+        if (entry in shown.folders) shown.folder?.child(entry)?.let { pick(it) }
+    }
+
+    private fun pick(location: CloudFolder) {
+        val shown = pane as? CloudPane.Pick ?: return
+        if (location.export.access != CloudFileAccess.Writable) return
+        val asked = shown.copy(folder = location, page = null)
+        pane = asked
+        perform(pane = true) { token ->
+            val result = port.directory(location.source.id, location.export, location.crumbs.last().id, hidden, null)
+            checkCurrent(token)
+            pane = asked.copy(page = result)
+        }
+    }
+
+    fun pickMore() {
+        val shown = pane as? CloudPane.Pick ?: return
+        val location = shown.folder ?: return
+        val listing = shown.page ?: return
+        val next = listing.nextCursor ?: return
+        if (busy) return
+        perform(keep = true, pane = true) { token ->
+            val result = port.directory(location.source.id, location.export, location.crumbs.last().id, hidden, next)
+            checkCurrent(token)
+            pane = shown.copy(page = listing.append(result, setOf(next)))
+        }
+    }
+
+    fun pickAgain() {
+        (pane as? CloudPane.Pick)?.folder?.let { pick(it) }
+    }
+
+    private fun pickUp() {
+        val shown = pane as? CloudPane.Pick ?: return
+        val above = shown.folder?.let { it.ancestor(it.crumbs.lastIndex - 1) }
+        when {
+            above != null -> pick(above)
+            shown.copy -> {
+                cancel()
+                issue = null
+                pane = shown.copy(folder = null, page = null)
+            }
+            else -> closePane()
+        }
+    }
+
+    /** Whether the chosen folder can take the entries. */
+    fun pickFits(shown: CloudPane.Pick): Boolean {
+        val location = shown.folder ?: return false
+        return shown.copy || cloudMoveFits(shown.entries, location.crumbs.last().id)
+    }
+
+    fun finishPick() {
+        val shown = pane as? CloudPane.Pick ?: return
+        val location = shown.folder ?: return
+        if (busy || shown.page == null || !pickFits(shown)) return
+        val to = location.crumbs.last().id
+        if (!shown.copy) {
+            pane = CloudPane.Files
+            carryOut(CloudBatch(shown.from.source.id, shown.entries.map {
+                changeOf(shown.from, it, MobileFileOperation.Move(cloudPath(to, it.label)))
+            }))
+            return
+        }
+        startTransfer {
+            val trees = trees(shown.from, shown.entries)
+            transfers().copy(
+                cloudCopyPlan(
+                    shown.from.source.id to shown.from.export.id, location.source.id to location.export.id, to,
+                    cloudTransferName(shown.from, shown.entries), shown.entries, trees,
+                ),
+            )
+            pane = CloudPane.Files
+            trees
+        }
+    }
+
+    // ---- transfers that go on without this screen ----
+
+    val transferStatus get() = port.transfers.status
+    val wifiOnly get() = port.transfers.wifiOnly
+    fun setWifiOnly(value: Boolean) = port.transfers.setWifiOnly(value)
+
+    /** They do not belong to this visit, so its end has to be checked before each use. */
+    private fun transfers(): CloudTransfers {
+        if (closed || !ownerCurrent()) throw CloudFileException(CloudFileIssue.Revoked)
+        return port.transfers
+    }
+
+    private suspend fun trees(location: CloudFolder, entries: List<CloudFileEntry>): Map<String, MobileFolderFiles> =
+        entries.filter { it.isDirectory }.associate { it.reference to port.tree(location.source.id, target(location, it.reference)) }
+
+    /** [block] returns the folders it read, so that missing entries are not passed over in silence. */
+    private fun startTransfer(failed: suspend () -> Unit = {}, block: suspend () -> Map<String, MobileFolderFiles>) {
+        startWork(canStop = true) {
+            var started = false
+            try {
+                val trees = block()
+                started = true
+                clearSelection()
+                val left = trees.values.any { it.leftOut || it.unreachable > 0uL }
+                say(*listOfNotNull(
+                    CloudNotice(R.string.cloud_edit_transfer_started, toTransfers = true),
+                    if (left) CloudNotice(R.string.cloud_edit_transfer_incomplete) else null,
+                ).toTypedArray())
+            } finally {
+                if (!started) withContext(NonCancellable) { failed() }
+            }
+        }
+    }
+
+    fun download(request: TreeRequest) {
+        val target = request.target
+        if (treeRequest !== request || target == null) return
+        treeRequest = null
+        if (!validDownload(request)) return
+        val location = request.folder
+        if (location.export.sealed) {
+            startTransfer {
+                transfers().keep(target, true)
+                val trees = trees(location, request.entries)
+                transfers().download(
+                    cloudDownloadPlan(
+                        location.source.id, location.export.id, target.toString(),
+                        cloudTransferName(location, request.entries), request.entries, trees,
+                    ),
+                )
+                trees
+            }
+            return
+        }
+        val includeHidden = hidden
+        perform { token ->
+            val tree = CloudFileTreeTarget(app, target, ownerCurrent)
+            for (entry in request.entries) downloadEntry(location, entry, tree, tree.root, includeHidden, token)
+            checkCurrent(token)
+            clearSelection()
+            say(CloudNotice(R.string.cloud_files_saved))
+        }
+    }
+
+    /** Only for a sealed export. [failed] removes the new document if nothing was started. */
+    fun save(request: CloudFileSave<Uri>, failed: suspend () -> Unit) {
+        val uri = request.destination ?: return
+        val location = request.folder
+        if (!location.export.sealed || !known(request.entry)) return
+        startTransfer(failed) {
+            transfers().keep(uri, true)
+            val entry = request.entry
+            val place = transfers().document(uri)
+            transfers().download(
+                MobileDownload(
+                    location.source.id, cloudTransferName(location, listOf(entry)), emptyList(),
+                    listOf(
+                        MobileDownloadFile(
+                            target(location, entry.reference), entry.revision, entry.size?.toULong(), place, MobileLocalRule.KEEP_BOTH,
+                        ),
+                    ),
+                ),
+            )
+            emptyMap()
+        }
+    }
+
+    fun beginUpload(tree: Boolean): Boolean {
+        val location = writableFolder() ?: return false
+        if (busy || uploadRequest != null || !ownerCurrent()) return false
+        uploadRequest = UploadRequest(location, tree)
+        return true
+    }
+
+    fun receiveUpload(uris: List<Uri>) {
+        val request = uploadRequest ?: return
+        if (request.uris != null) return
+        val usable = uris.filter { it.scheme == "content" }
+        uploadRequest = if (usable.isEmpty() || !ownerCurrent() || folder != request.folder) null else request.copy(uris = usable)
+    }
+
+    fun upload(request: UploadRequest) {
+        val uris = request.uris
+        if (uploadRequest !== request || uris == null) return
+        uploadRequest = null
+        val location = request.folder
+        startWork(canStop = true) {
+            uris.forEach { transfers().keep(it, false) }
+            val items = withContext(Dispatchers.IO) { if (request.tree) folderItems(uris.first()) else fileItems(uris) }
+            val single = items.first().path.last()?.takeIf { request.tree || items.size == 1 }
+            val plan = cloudUploadPlan(
+                location.source.id, location.export.id, location.crumbs.last().id,
+                cloudDisplayName(single ?: location.crumbs.last().name), items,
+            )
+            val upload = plan.upload ?: throw CloudFileException(CloudFileIssue.Invalid)
+            if (plan.unusable > 0) uploadReview = UploadReview(upload, plan.unusable) else startUpload(upload)
+        }
+    }
+
+    private suspend fun startUpload(upload: MobileUpload) {
+        transfers().upload(upload)
+        say(CloudNotice(R.string.cloud_edit_transfer_started, toTransfers = true))
+    }
+
+    fun answerUpload(review: UploadReview, start: Boolean) {
+        if (uploadReview !== review) return
+        uploadReview = null
+        if (start) startWork(canStop = true) { startUpload(review.upload) }
+    }
+
+    /** Runs on IO. */
+    private fun fileItems(uris: List<Uri>): List<CloudUploadItem> {
+        val documents = AndroidCloudDocuments(app)
+        return uris.map { uri ->
+            val document = documents.find(uri.toString()) ?: throw TransferFileException.Gone()
+            CloudUploadItem(listOf(document.name), CloudPlace.Document(uri.toString()).encode())
+        }
+    }
+
+    /** Runs on IO. The chosen folder itself comes first. */
+    private suspend fun folderItems(tree: Uri): List<CloudUploadItem> {
+        val documents = AndroidCloudDocuments(app)
+        val root = documents.root(tree.toString())
+        val items = mutableListOf(CloudUploadItem(listOf(root.name)))
+        val waiting = ArrayDeque(listOf(root to listOf(root.name)))
+        while (waiting.isNotEmpty()) {
+            val (parent, path) = waiting.removeFirst()
+            if (path.size > MaxUploadDepth) throw CloudFileException(CloudFileIssue.TooMany)
+            for (child in documents.children(parent)) {
+                currentCoroutineContext().ensureActive()
+                if (items.size >= MaxUploadEntries) throw CloudFileException(CloudFileIssue.TooMany)
+                val names = path + child.name
+                items += CloudUploadItem(names, if (child.directory) null else CloudPlace.Document(child.uri).encode())
+                if (child.directory) waiting.addLast(child to names)
+            }
+        }
+        return items
+    }
+
+    /** One tap in the list. */
+    fun control(action: suspend (CloudTransfers) -> Unit) {
+        issue = null
+        scope.launch {
+            try {
+                action(transfers())
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                issue = failure.cloudIssue()
+            }
+        }
+    }
+
+    fun cancelTransfer(id: String) = control {
+        if (it.cancel(id) == MobileCancelEnd.MAY_EXIST) say(CloudNotice(R.plurals.cloud_transfer_may_exist, listOf(1), quantity = 1))
+    }
+
+    /** Null: they cannot be read now. */
+    suspend fun transferFiles(id: String): List<MobileTransferFile>? = try {
+        transfers().files(id)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        null
+    }
+
+    /** The place that was chosen for [transfer] is gone. The screen asks for another one. */
+    fun repairPlace(transfer: MobileTransfer) {
+        val kind = transfer.kind ?: return
+        if (placeRequest != null || kind == MobileTransferKind.COPY) return
+        control { transfers ->
+            val files = transfers.files(transfer.id) ?: throw CloudFileException(CloudFileIssue.NotPossible)
+            val gone = files.indices.filter {
+                (files[it].state as? MobileTransferState.Failed)?.reason == MobileTransferFailure.PLACE_GONE
+            }
+            if (gone.isEmpty()) throw CloudFileException(CloudFileIssue.NotPossible)
+            val name = files[gone.first()].name?.substringAfterLast('/') ?: transfer.name
+            placeRequest = PlaceRequest(transfer.id, gone, kind, cloudLocalName(name.orEmpty()))
+        }
+    }
+
+    fun placeLaunched(request: PlaceRequest) {
+        if (placeRequest === request) placeRequest = request.copy(launched = true)
+    }
+
+    fun receivePlace(uri: Uri?) {
+        val request = placeRequest ?: return
+        placeRequest = null
+        if (uri?.scheme != "content") return
+        control { transfers ->
+            transfers.keep(uri, request.kind == MobileTransferKind.DOWNLOAD)
+            if (request.asFolder) transfers.changeFolder(request.id, uri)
+            else transfers.changePlace(request.id, request.files.first(), transfers.document(uri))
+        }
+    }
+
+    // ---- unsaved texts and the editor ----
+
+    private suspend fun loadDrafts() {
+        val owner = port.owner
+        val found = try {
+            draftStore.run { list(owner) }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+        if (!closed) drafts = found
+    }
+
+    fun edit(entry: CloudFileEntry) {
+        val location = writableFolder() ?: return
+        if (busy || !known(entry) || !entry.canEdit()) return
+        clearSelection()
+        openEditor(location.source, location.export, entry.reference)
+    }
+
+    /** Also without a connection: the text is on this phone. */
+    fun continueDraft(item: CloudDraftItem) {
+        val saved = item.head ?: return
+        val row = catalog.firstOrNull { it.source.id == saved.key.source }
+        openEditor(
+            row?.source ?: CloudFileSource(saved.key.source, saved.sourceLabel, false),
+            row?.exports?.firstOrNull { it.id == saved.key.export }
+                ?: CloudFileExport(saved.key.export, "", null, CloudFileAccess.Writable),
+            saved.key.path,
+        )
+    }
+
+    fun discardDraft(item: CloudDraftItem) {
+        val owner = port.owner
+        scope.launch {
+            try {
+                draftStore.run { remove(owner, item) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                issue = CloudFileIssue.Storage
+            }
+            loadDrafts()
+        }
+    }
+
+    private fun openEditor(source: CloudFileSource, export: CloudFileExport, path: String) {
+        if (closed || !ownerCurrent() || editor != null) return
+        cancel()
+        issue = null
+        notices = emptyList()
+        editor = CloudFileEditor(
+            port, draftStore, scope, { !closed && ownerCurrent() }, { Uri.fromFile(it).toString() }, source, export, path,
+        ).also { it.open() }
+    }
+
+    private fun closeEditor() {
+        val open = editor ?: return
+        val kept = open.unsaved
+        editor = null
+        open.close()
+        scope.launch {
+            loadDrafts()
+            if (kept) say(CloudNotice(R.string.cloud_edit_draft_kept))
+        }
+        if (folder != null) reload(keep = true, renew = false)
+    }
+
+    // ---- one file for another app ----
+
     fun copyText(entry: CloudFileEntry, copy: (String) -> Unit) {
         if (!entry.canCopyText()) return
+        val location = folder ?: return
+        if (location.export.sealed) {
+            if (!entry.addressable || !known(entry)) return
+            perform(leaves = false) { token ->
+                val read = port.text(location.source.id, target(location, entry.reference))
+                checkCurrent(token)
+                // The file can have grown since it was listed.
+                val size = withContext(Dispatchers.Default) { read.text.encodeToByteArray().size }
+                if (!entry.copy(size = size.toLong()).canCopyText()) throw CloudFileException(CloudFileIssue.TooLarge)
+                checkCurrent(token)
+                copy(read.text)
+            }
+            return
+        }
         transfer(entry) { local ->
             val text = withContext(Dispatchers.IO) { readCloudClipboardText(local.ready) }
             if (!ownerCurrent() || !CloudFileHandoff.current(local)) throw CloudFileException(CloudFileIssue.Revoked)
             copy(text)
-        }
-    }
-
-    fun download(request: TreeRequest, complete: () -> Unit) {
-        if (treeRequest !== request || request.target == null) return
-        treeRequest = null
-        if (!validDownload(request)) return
-        val includeHidden = hidden
-        perform { token ->
-            val target = CloudFileTreeTarget(app, request.target, ownerCurrent)
-            for (entry in request.entries) downloadEntry(request.folder, entry, target, target.root, includeHidden, token)
-            checkCurrent(token)
-            clearSelection()
-            complete()
         }
     }
 
@@ -754,7 +1704,7 @@ internal class CloudFileBrowser(
         val entries = mutableSetOf<String>()
         var cursor: String? = null
         do {
-            val batch = port.directory(location.source.id, location.export.id, entry.reference, includeHidden, cursor)
+            val batch = port.directory(location.source.id, location.export, entry.reference, includeHidden, cursor)
             checkCurrent(token)
             for (child in batch.entries) {
                 if (!entries.add(child.reference)) throw CloudFileException(CloudFileIssue.Changed)
@@ -770,10 +1720,12 @@ internal class CloudFileBrowser(
         entry: CloudFileEntry, onFailure: suspend () -> Unit = {}, handoff: suspend (CloudFileHandoff.Reservation) -> Unit,
     ) {
         val location = folder ?: return
-        if (entry.isDirectory || page?.entries?.contains(entry) != true) return
-        perform { token ->
+        if (entry.isDirectory || !entry.addressable || !known(entry)) return
+        val sealed = location.export.sealed
+        perform(leaves = !sealed) { token ->
             try {
-                verifiedDownload(location, entry, token, handoff)
+                if (sealed) sealedDownload(location, entry, token, handoff)
+                else verifiedDownload(location, entry, token, handoff)
             } catch (error: Exception) {
                 onFailure()
                 throw error
@@ -818,4 +1770,87 @@ internal class CloudFileBrowser(
             }
         }
     }
+
+    /** Loads a file into a private place. Unlike other transfers it ends with this screen. */
+    private suspend fun sealedDownload(
+        location: CloudFolder, entry: CloudFileEntry, token: Any,
+        handoff: suspend (CloudFileHandoff.Reservation) -> Unit,
+    ) {
+        val origin = target(location, entry.reference)
+        var revision = entry.revision
+        val size = entry.size ?: port.stat(location.source.id, origin).let {
+            revision = it.revision
+            it.size?.toLong() ?: throw CloudFileException(CloudFileIssue.Unavailable)
+        }
+        checkCurrent(token)
+        val own = currentCoroutineContext()[Job]
+        // The handoff calls this while it holds its lock.
+        val withdraw: () -> Unit = { scope.launch(Dispatchers.Main) { own?.cancel() } }
+        var reservation: CloudFileHandoff.Reservation? = null
+        var id: String? = null
+        suspend fun drop() {
+            val stored = id ?: return
+            id = null
+            try {
+                port.transfers.cancel(stored)
+            } catch (_: MobileTransferException) {
+                // It is gone already, or the list still shows it.
+            }
+        }
+        try {
+            withContext(Dispatchers.IO) {
+                reservation = CloudFileHandoff.reserveSealed(app, size, location.source.id, location.export.id, withdraw)
+            }
+            val local = requireNotNull(reservation)
+            checkCurrent(token)
+            // A transfer whose ID is lost could not be removed any more.
+            withContext(NonCancellable) {
+                id = transfers().download(
+                    MobileDownload(
+                        location.source.id, cloudTransferName(location, listOf(entry)), emptyList(),
+                        listOf(
+                            MobileDownloadFile(
+                                origin, revision, size.toULong(), CloudPlace.View(local.ready.name).encode(), MobileLocalRule.NEW_ONLY,
+                            ),
+                        ),
+                    ),
+                )
+            }
+            checkCurrent(token)
+            val wanted = id
+            val last = port.transfers.status.first { status ->
+                val now = status.transfers.firstOrNull { it.id == wanted }
+                if (ticket === token) {
+                    opening = now
+                    val done = now?.bytesDone
+                    val total = now?.bytesTotal
+                    progress = if (done != null && total != null) done.toLong() to total.toLong() else null
+                }
+                // An unknown list says nothing about this file.
+                status.loaded && (now == null || now.ended())
+            }.transfers.firstOrNull { it.id == wanted }
+            checkCurrent(token)
+            when (val state = last?.state) {
+                MobileTransferState.Done -> Unit
+                is MobileTransferState.Failed -> throw CloudFileException(state.reason.issue())
+                else -> throw CloudFileException(CloudFileIssue.Cancelled)
+            }
+            withContext(Dispatchers.IO) { CloudFileHandoff.promote(local) }
+            withContext(NonCancellable) { drop() }
+            checkCurrent(token)
+            handoff(local)
+        } finally {
+            withContext(NonCancellable) {
+                drop()
+                reservation?.let { CloudFileHandoff.discard(it) }
+            }
+        }
+    }
 }
+
+private const val MaxUploadEntries = 10_000
+private const val MaxUploadDepth = 64
+
+/** Several files of a download get one folder instead of one place each. */
+internal val CloudFileBrowser.PlaceRequest.asFolder: Boolean
+    get() = kind == MobileTransferKind.DOWNLOAD && files.size > 1

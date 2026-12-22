@@ -60,8 +60,9 @@ pub(crate) async fn open_local(
     keystore: Arc<dyn PlatformKeystore>,
     features: Vec<String>,
     device: crate::device_tools::DeviceHandles,
+    hosts: Arc<crate::host_tools::HostToolsHub>,
 ) -> Result<Backend, MobileError> {
-    let _ = (files_dir, keystore, features, device);
+    let _ = (files_dir, keystore, features, device, hosts);
     Err(MobileError::Session {
         detail: LOCAL_HOST_UNAVAILABLE.into(),
     })
@@ -81,13 +82,14 @@ pub(crate) async fn open_local(
     keystore: Arc<dyn PlatformKeystore>,
     features: Vec<String>,
     device: crate::device_tools::DeviceHandles,
+    hosts: Arc<crate::host_tools::HostToolsHub>,
 ) -> Result<Backend, MobileError> {
     use crate::home::AppHome;
 
     let home = AppHome::open(&files_dir)?;
     crate::providers::migrate_guessed_windows(&home);
     home.install_process_home()?;
-    open_local_home(home, keystore, features, device).await
+    open_local_home(home, keystore, features, device, hosts).await
 }
 
 #[cfg(feature = "local-host")]
@@ -96,6 +98,7 @@ async fn open_local_home(
     keystore: Arc<dyn PlatformKeystore>,
     features: Vec<String>,
     device: crate::device_tools::DeviceHandles,
+    hosts: Arc<crate::host_tools::HostToolsHub>,
 ) -> Result<Backend, MobileError> {
     use crate::providers::ProviderStore;
 
@@ -143,6 +146,14 @@ async fn open_local_home(
             shell, files,
         )));
     }
+    // Always: while its switch is off, the reading tools say where it is.
+    #[cfg(unix)]
+    contributors.push(Arc::new(crate::host_tools::HostToolsContributor::new(
+        hosts,
+        home.clone(),
+    )));
+    #[cfg(not(unix))]
+    drop(hosts);
     remember_uia_runtime(&model);
     // A phone model has a small context window, so every chat sees a lean set.
     // The host decides this once for all chats, whatever model each one uses;
@@ -1383,8 +1394,9 @@ impl harw_core::ModelProvider for NoModel {
 }
 
 /// Tools a cloud route on the phone keeps visible: the phone UIA's set, reading
-/// and answering child agents, and the device tools (the latter only exist when
-/// device tools are mounted). The delegation tools are always offered.
+/// and answering child agents, the device tools (they only exist when they are
+/// mounted) and the owner's hosts (the changing ones only exist with the switch
+/// that allows them). The delegation tools are always offered.
 #[cfg(feature = "local-host")]
 const LEAN_TOOLS: &[&str] = &[
     "fs.read",
@@ -1405,6 +1417,16 @@ const LEAN_TOOLS: &[&str] = &[
     "device_write",
     "device_search",
     "termux_run",
+    "hosts.list",
+    "hosts.find",
+    "hosts.read",
+    "hosts.edit",
+    "hosts.write",
+    "hosts.manage",
+    "hosts.purge",
+    "hosts.copy",
+    "hosts.run",
+    "hosts.status",
 ];
 
 /// Validated model of the chat or its UIA, otherwise the current profile
@@ -1742,7 +1764,8 @@ mod tests {
         let chosen = uias.create_uia(setup("Selected phone identity"))?;
         let active = uias.create_uia(setup("Other phone identity"))?;
         uias.activate_uia(active.id.clone())?;
-        let backend = open_local_home(home, keystore, Vec::new(), (None, None)).await?;
+        let backend =
+            open_local_home(home, keystore, Vec::new(), (None, None), Arc::default()).await?;
 
         // Settings changed after host startup. Catalog order is independent
         // of the profile model, and the draft binds only a UIA by ID.
@@ -1795,7 +1818,8 @@ mod tests {
             vec!["grok-previous".into(), "grok-4.6".into()],
         )?;
         store.activate_route("xai".into(), "grok-previous".into())?;
-        let backend = open_local_home(home, keystore, Vec::new(), (None, None)).await?;
+        let backend =
+            open_local_home(home, keystore, Vec::new(), (None, None), Arc::default()).await?;
         let port = backend.port();
 
         // Chosen after host startup; it applies from the next reply.
@@ -2019,7 +2043,8 @@ mod tests {
         let store = ProviderStore::from_parts(home.clone(), keystore.clone());
         configure_fixture_xai(&home, &store, &listener, "")?;
         home.set_active_route(crate::home::LOCAL_ROUTE_ID, "removed-model")?;
-        let backend = open_local_home(home, keystore, Vec::new(), (None, None)).await?;
+        let backend =
+            open_local_home(home, keystore, Vec::new(), (None, None), Arc::default()).await?;
         let port = backend.port();
         let session = port.create(CreateParams::default()).await?.session_id;
         store.set_chat_model(session.as_str().into(), Some("xai/grok-4.6".into()))?;
@@ -2034,8 +2059,19 @@ mod tests {
             .filter_map(|tool| tool["function"]["name"].as_str())
             .map(plain)
             .collect();
-        for wanted in ["fs.read", "agent.result"] {
+        for wanted in ["fs.read", "agent.result", "hosts.list"] {
             assert!(names.contains(&plain(wanted)), "{wanted}: {names:?}");
+        }
+        // Without the owner's choice nothing that changes a host is offered.
+        assert!(!names.contains(&plain("hosts.edit")), "{names:?}");
+        #[cfg(unix)]
+        {
+            let hosts: Vec<_> = LEAN_TOOLS
+                .iter()
+                .copied()
+                .filter(|name| name.starts_with("hosts."))
+                .collect();
+            assert_eq!(hosts, harw_tool_hosts::HostToolProvider::TOOL_NAMES);
         }
         // A lean on-device provider sends no tool list, whatever the host offers.
         assert!(local_gguf_config().lean);
@@ -2071,7 +2107,7 @@ mod tests {
         })?;
         uias.activate_uia(uia.id)?;
         let manage = vec![features::MANAGE.into()];
-        let backend = open_local_home(home, keystore, manage, (None, None)).await?;
+        let backend = open_local_home(home, keystore, manage, (None, None), Arc::default()).await?;
         let port = backend.port();
         let session = port.create(CreateParams::default()).await?.session_id;
         store.set_chat_model(session.as_str().into(), Some("xai/grok-previous".into()))?;
@@ -2134,7 +2170,7 @@ mod tests {
         let memory =
             DeviceMemoryStore::new(dir.path().to_string_lossy().into_owned(), keystore.clone())?;
         let manage = vec![features::MANAGE.into()];
-        let backend = open_local_home(home, keystore, manage, (None, None)).await?;
+        let backend = open_local_home(home, keystore, manage, (None, None), Arc::default()).await?;
         let port = backend.port();
         let session = port.create(CreateParams::default()).await?.session_id;
 
@@ -2246,8 +2282,14 @@ mod tests {
         home.set_active_route(crate::home::LOCAL_ROUTE_ID, "removed-model")?;
 
         let keystore = MemoryKeystore::new();
-        let backend =
-            open_local_home(home.clone(), keystore.clone(), Vec::new(), (None, None)).await?;
+        let backend = open_local_home(
+            home.clone(),
+            keystore.clone(),
+            Vec::new(),
+            (None, None),
+            Arc::default(),
+        )
+        .await?;
         assert_eq!(backend.kind(), BackendKind::Local);
         assert!(backend.granted().steer);
         let port = backend.port();
@@ -2330,8 +2372,14 @@ mod tests {
         // A new local host must be able to explain a prompt with no visible
         // reply even when the original error event was lost with the process.
         drop(backend);
-        let backend =
-            open_local_home(home.clone(), keystore.clone(), Vec::new(), (None, None)).await?;
+        let backend = open_local_home(
+            home.clone(),
+            keystore.clone(),
+            Vec::new(),
+            (None, None),
+            Arc::default(),
+        )
+        .await?;
         let port = backend.port();
         assert_local_failure_notices(port, &selected).await?;
         assert!(
@@ -2355,7 +2403,8 @@ mod tests {
         wait_for_fixture_idle(port, &selected).await?;
         assert_fixture_reply_saved(port, &selected, completed).await?;
         drop(backend);
-        let reopened = open_local_home(home, keystore, Vec::new(), (None, None)).await?;
+        let reopened =
+            open_local_home(home, keystore, Vec::new(), (None, None), Arc::default()).await?;
         assert_fixture_reply_saved(reopened.port(), &selected, completed).await?;
         assert!(
             reopened
@@ -2586,7 +2635,8 @@ mod tests {
         )?;
         home.set_active_route("xai", "grok-4.6")?;
         let features = vec![features::COMPACT.into(), features::COMPACT_REASONING.into()];
-        let backend = open_local_home(home, keystore, features, (None, None)).await?;
+        let backend =
+            open_local_home(home, keystore, features, (None, None), Arc::default()).await?;
         let port = backend.port();
         let session = port.create(CreateParams::default()).await?.session_id;
         let prompt = "Heartbeat only prompt";
@@ -2687,8 +2737,14 @@ mod tests {
         assert!(config.models.values().any(|model| {
             model.id == "grok-4.6" && model.provider == "xai" && model.stream == Some(true)
         }));
-        let backend =
-            open_local_home(home.clone(), keystore.clone(), Vec::new(), (None, None)).await?;
+        let backend = open_local_home(
+            home.clone(),
+            keystore.clone(),
+            Vec::new(),
+            (None, None),
+            Arc::default(),
+        )
+        .await?;
         let port = backend.port();
         let session = port.create(CreateParams::default()).await?.session_id;
         let (request, (reply, _)) = tokio::time::timeout(Duration::from_secs(10), async {
@@ -2734,7 +2790,8 @@ mod tests {
         drop(backend);
         drop(listener);
         let features = vec![features::COMPACT.into(), features::COMPACT_REASONING.into()];
-        let reopened = open_local_home(home, keystore, features, (None, None)).await?;
+        let reopened =
+            open_local_home(home, keystore, features, (None, None), Arc::default()).await?;
         let port = reopened.port();
         let (ack, mut replay) = port
             .attach(AttachParams {
@@ -3015,6 +3072,7 @@ mod tests {
             MemoryKeystore::new(),
             Vec::new(),
             (None, None),
+            Arc::default(),
         )
         .await;
         assert!(matches!(

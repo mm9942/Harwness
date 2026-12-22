@@ -15,9 +15,19 @@ use serde::{Deserialize, Serialize};
 
 mod evidence;
 mod recurrence;
-pub use evidence::{Delta, Gap, Measurement, Observation, SetupHealth, measure};
+mod survey;
+pub use evidence::{
+    Delta, Gap, MAX_FETCHES, MAX_FINDINGS, MAX_HIT_BYTES, MAX_HITS, MAX_OPEN_POINTS,
+    MAX_PASSAGE_BYTES, MAX_QUERIES, MAX_UPDATES, Measurement, Observation, ResearchAnswer,
+    ResearchFinding, ResearchGap, ResearchQuery, ResearchRun, ResearchSource, ResearchState,
+    ResearchStep, ResearchUpdate, SetupHealth, measure, passages,
+};
 pub use recurrence::{
     MAX_JITTER_SECS, MAX_OCCURRENCES, QuietHours, Recurrence, RecurrenceEnd, RecurrenceRule,
+};
+pub use survey::{
+    CandidateState, DomainDecision, MAX_ASKED, MAX_CANDIDATES, Parked, ReadSource,
+    ResearchCandidate, ResearchProgress, StepCharge, StepKind, StepSlot,
 };
 
 pub const MAX_SCHEDULES: usize = 128;
@@ -31,10 +41,14 @@ pub const MAX_WAKES_PER_DAY: usize = 4;
 pub const MAX_WAKE_MEMORIES: usize = 8;
 /// Notebook space kept free for each remaining wake.
 pub const MAX_WAKE_BYTES: usize = 8192;
-/// Planned dates of one recurring wake.
+/// Notebook space kept free for each remaining run of a topic research.
+pub const MAX_SURVEY_BYTES: usize = 32 * 1024;
+/// Planned dates of one recurring wake or topic research.
 const MAX_WAKE_RUNS: usize = 64;
 const WAKE_CALENDAR: &str =
     "Ein wiederkehrender Überblick oder Denkauftrag benötigt 2 bis 64 Termine ohne Streuung.";
+const SURVEY_CALENDAR: &str =
+    "Eine wiederkehrende Themenrecherche benötigt 2 bis 64 Termine ohne Streuung.";
 const DAY: SignedDuration = SignedDuration::from_secs(86400);
 /// Bounded replay evidence. An older replay with a choice becomes a conflict.
 const MAX_LINK_RECEIPTS: usize = 64;
@@ -95,6 +109,17 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         memories: Vec<MemoryPick>,
         processor: ContentDigest,
+    },
+    /// Research of one topic over several sources. The note holds the reviewed
+    /// question. The model plans the searches and writes the findings, but it
+    /// has no tools, and only the owner admits a further website.
+    Survey {
+        topic: WorkId,
+        /// The one host that receives the search queries.
+        search_host: String,
+        processor: ContentDigest,
+        /// Notify only about a first or a changed result.
+        only_changes: bool,
     },
 }
 
@@ -319,6 +344,25 @@ impl Plan {
             Action::Briefing { .. } | Action::Reflect { .. } => {
                 self.validate_wake(notes, &source.text)?;
             }
+            Action::Survey {
+                topic, search_host, ..
+            } => {
+                if source.text.trim().is_empty() || source.text.len() > MAX_REMINDER_BYTES {
+                    return Err(
+                        "Die bestätigte Forschungsfrage darf nicht leer sein und höchstens 4096 Bytes enthalten.",
+                    );
+                }
+                if !notes
+                    .topics()
+                    .get(topic)
+                    .is_some_and(|topic| topic.state != TopicState::Closed)
+                {
+                    return Err("Das Forschungsthema fehlt oder ist geschlossen.");
+                }
+                if !canonical_host(search_host) {
+                    return Err("Der bestätigte Suchdienst ist ungültig.");
+                }
+            }
             Action::Reminder => {}
         }
         self.validate_calendar()
@@ -388,7 +432,10 @@ impl Plan {
             return Ok(());
         };
         let budget = match &self.action {
-            Action::Reminder | Action::Briefing { .. } | Action::Reflect { .. }
+            Action::Reminder
+            | Action::Briefing { .. }
+            | Action::Reflect { .. }
+            | Action::Survey { .. }
                 if recurrence.jitter_seconds == 0 =>
             {
                 None
@@ -400,6 +447,7 @@ impl Plan {
                 ..
             } if (2..=64).contains(max_runs) => Some(usize::from(*max_runs)),
             _ if self.thinks() => return Err(WAKE_CALENDAR),
+            _ if self.surveys() => return Err(SURVEY_CALENDAR),
             _ => {
                 return Err(
                     "Eine Kalenderregel gilt nur für Erinnerungen ohne Streuung und für Recherchen mit 2 bis 64 Prüfungen ohne festen Abstand.",
@@ -409,6 +457,9 @@ impl Plan {
         let planned = recurrence.occurrences(self.due_at)?;
         if self.thinks() && !(2..=MAX_WAKE_RUNS).contains(&planned.len()) {
             return Err(WAKE_CALENDAR);
+        }
+        if self.surveys() && !(2..=MAX_WAKE_RUNS).contains(&planned.len()) {
+            return Err(SURVEY_CALENDAR);
         }
         if recurrence.timezone != self.timezone
             || planned.first() != Some(&self.due_at)
@@ -445,6 +496,14 @@ impl Plan {
         )
     }
 
+    /// A research of one topic over several sources. It has web requests and
+    /// model calls, so neither [`Self::research`] nor [`Self::thinks`] covers
+    /// it.
+    #[must_use]
+    pub fn surveys(&self) -> bool {
+        matches!(self.action, Action::Survey { .. })
+    }
+
     /// The owner chose the exact time, so quiet hours never hold the notice.
     #[must_use]
     pub fn exact(&self) -> bool {
@@ -462,7 +521,10 @@ impl Plan {
                 *max_runs
             }
             (
-                Action::Reminder | Action::Briefing { .. } | Action::Reflect { .. },
+                Action::Reminder
+                | Action::Briefing { .. }
+                | Action::Reflect { .. }
+                | Action::Survey { .. },
                 Some(recurrence),
             ) => {
                 let planned = recurrence
@@ -474,7 +536,8 @@ impl Plan {
                 Action::Reminder
                 | Action::PersonaAnniversary { .. }
                 | Action::Briefing { .. }
-                | Action::Reflect { .. },
+                | Action::Reflect { .. }
+                | Action::Survey { .. },
                 _,
             ) => 1,
         }
@@ -814,8 +877,10 @@ impl Entry {
         self.release_source();
         if matches!(status, Status::SourceChanged | Status::Revoked) {
             for run in &mut self.runs {
-                if let Observation::Wake(wake) = &mut run.observation {
-                    wake.forget();
+                match &mut run.observation {
+                    Observation::Wake(wake) => wake.forget(),
+                    Observation::Research(research) => research.forget(),
+                    _ => {}
                 }
             }
         }
@@ -941,12 +1006,25 @@ impl Entry {
             {
                 (None, None, wake.message.is_some())
             }
+            (Action::Survey { only_changes, .. }, Observation::Research(run)) if run.valid() => {
+                let previous = self.last_research();
+                let change = run.delta(previous.map(|(_, value)| value));
+                (
+                    previous.map(|(run, _)| run.work_id.clone()),
+                    change,
+                    run.message.is_some()
+                        && (!*only_changes
+                            || change.is_none_or(|change| {
+                                change == Delta::Baseline || change.material()
+                            })),
+                )
+            }
             (_, Observation::Unavailable(_)) => (None, None, false),
             _ => return Err("Die Beobachtung gehört nicht zum genehmigten Termin."),
         };
         // The next wake covers the period of a failed one, so only a refusal
-        // needs the owner.
-        let pause = if self.plan.thinks() {
+        // needs the owner. The next research starts anew as well.
+        let pause = if self.plan.thinks() || self.plan.surveys() {
             matches!(observation, Observation::Unavailable(Gap::Refused))
         } else {
             matches!(
@@ -1026,6 +1104,24 @@ impl Entry {
     }
 }
 
+/// A lowercase name or an address, without scheme, port, path or spaces.
+fn canonical_host(host: &str) -> bool {
+    let address = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .is_some_and(|inner| inner.parse::<std::net::Ipv6Addr>().is_ok());
+    address
+        || (host.len() <= 253
+            && host.split('.').all(|label| {
+                !label.is_empty()
+                    && label.bytes().all(|byte| {
+                        byte.is_ascii_lowercase()
+                            || byte.is_ascii_digit()
+                            || matches!(byte, b'-' | b'_')
+                    })
+            }))
+}
+
 fn next_anchor(anchor: Timestamp, now: Timestamp, interval_seconds: u32) -> Option<Timestamp> {
     let interval = i64::from(interval_seconds);
     let elapsed = now.duration_since(anchor).as_secs();
@@ -1047,6 +1143,12 @@ pub struct Agenda {
     /// As for `web_reservations`, a cancelled wake keeps its charge.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     wake_reservations: Vec<Timestamp>,
+    /// At most one running topic research for each schedule.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    surveys: Vec<ResearchProgress>,
+    /// The owner's answers about websites outside the approved list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    domains: Vec<DomainDecision>,
 }
 
 impl Agenda {
@@ -1111,7 +1213,9 @@ impl Agenda {
                     row.detached = Some(Detached {
                         at: now,
                         text: reviewed
-                            .filter(|_| row.plan.exact() || row.plan.thinks())
+                            .filter(|_| {
+                                row.plan.exact() || row.plan.thinks() || row.plan.surveys()
+                            })
                             .map(|(_, text)| text.to_owned()),
                     });
                 }
@@ -1230,9 +1334,12 @@ impl Agenda {
             revision: row.revision,
         };
         let thinks = row.plan.thinks();
+        if row.plan.surveys() {
+            return Err("Eine Themenrecherche reserviert jeden Schritt einzeln.");
+        }
         if row.plan.research() {
             if self.entries.iter().any(|other| {
-                other.plan.research()
+                (other.plan.research() || other.plan.surveys())
                     && other.reservation.is_some_and(|active| {
                         now.duration_since(active.reserved_at) < SignedDuration::from_secs(60)
                     })

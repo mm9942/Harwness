@@ -751,6 +751,32 @@ impl RecordStore {
         }
     }
 
+    /// Raise the durable host epoch to at least `minimum`. It never goes down.
+    /// A gateway that runs under an older epoch loses its authority.
+    ///
+    /// # Errors
+    /// Returns storage errors for an unavailable or invalid counter.
+    pub fn advance_epoch_to(&self, minimum: NonZeroU64) -> Result<NonZeroU64, HostError> {
+        self.ensure_root()?;
+        let dir = self.epoch_directory()?;
+        let _lock = Self::lock_epoch(&dir, true, File::lock)?;
+        if let Some(current) = Self::epoch_at(&dir)?
+            .and_then(NonZeroU64::new)
+            .filter(|current| *current >= minimum)
+        {
+            return Ok(current);
+        }
+        match harw_fsutil::write_atomic_at_with_outcome(
+            dir.as_fd(),
+            std::ffi::OsStr::new(EPOCH_FILE),
+            format!("{minimum}\n").as_bytes(),
+            harw_fsutil::AtomicWriteOptions::private(),
+        )? {
+            harw_fsutil::AtomicWriteOutcome::Committed => Ok(minimum),
+            harw_fsutil::AtomicWriteOutcome::DurabilityUncertain(error) => Err(error.into()),
+        }
+    }
+
     /// Read the last durable host epoch under its existing lock. This counter
     /// is a reference for a subsequent authenticated handshake.
     ///
@@ -1368,6 +1394,17 @@ mod tests {
         assert_eq!(RecordStore::new(dir.path()).next_epoch()?, 1);
         assert_eq!(RecordStore::new(dir.path()).next_epoch()?, 2);
         assert_eq!(RecordStore::new(dir.path()).next_epoch()?, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn a_restored_epoch_only_rises() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = RecordStore::new(dir.path());
+        let seven = NonZeroU64::new(7).ok_or("epoch")?;
+        assert_eq!(store.advance_epoch_to(seven)?, seven);
+        assert_eq!(store.advance_epoch_to(NonZeroU64::MIN)?, seven);
+        assert_eq!(store.next_epoch()?, 8);
         Ok(())
     }
 

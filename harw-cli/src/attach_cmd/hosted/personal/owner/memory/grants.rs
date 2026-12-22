@@ -213,7 +213,7 @@ impl Chat {
                         report.view.rows.push(
                             self.label(
                                 "uia_memory_grants.host_only",
-                                "This device can only view and revoke rights. New rights are granted on the host.",
+                                "New rights are granted on the host.",
                             )
                             .to_owned(),
                         );
@@ -440,7 +440,12 @@ impl Chat {
             for row in rows {
                 let name = target(&row.space, row.fact.as_deref());
                 let held = row.held.iter().filter(|held| held.state == State::Active);
-                for right in row.available.iter().copied().chain(held.map(|row| row.right)) {
+                for right in row
+                    .available
+                    .iter()
+                    .copied()
+                    .chain(held.map(|row| row.right))
+                {
                     let ends = DAYS.into_iter().map(Some).chain([None]);
                     for days in ends {
                         let end = days.map(|days| {

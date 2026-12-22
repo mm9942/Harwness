@@ -825,7 +825,11 @@ impl Visit {
     }
 
     fn row_fields(row: &Row) -> String {
-        hidden("id", row.id.as_str()) + &hidden("revision", &row.revision.to_string())
+        format!(
+            "{}{}",
+            hidden("id", row.id.as_str()),
+            hidden("revision", &row.revision.to_string())
+        )
     }
 
     /// Everything the owner may change before a new review.
@@ -998,9 +1002,12 @@ impl Visit {
                     ));
                 }
                 body.push_str(&self.comparison(&row, before.as_ref(), &after));
-                let fields = Self::row_fields(&row)
-                    + &hidden("review", &review.to_string())
-                    + &hidden("choice", &exact);
+                let fields = format!(
+                    "{}{}{}",
+                    Self::row_fields(&row),
+                    hidden("review", &review.to_string()),
+                    hidden("choice", &exact)
+                );
                 body.push_str(&self.form("/access/decide", &fields, "admin_access.approve", false));
                 body.push_str(&self.refuse_form(&row));
                 body.push_str(&self.change_form(&row, Some(&after)));

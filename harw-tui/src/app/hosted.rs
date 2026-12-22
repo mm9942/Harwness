@@ -1,5 +1,6 @@
 //! Hosted session composition of the ordinary ChatApp viewport and editor.
 
+pub(crate) mod agents;
 pub(crate) mod attachments;
 mod plan;
 mod plan_status;
@@ -29,7 +30,7 @@ use crate::sanitize::sanitize_inline;
 
 use super::*;
 
-const HOSTED_HELP: &str = "Hosted chat: /workers, /sessions, /dod, /files, /fleet, /attachments [cancel|save <n>], /assistant [close], /new [title], /rename <title>, /fork [list|<n>], /export [--format md|json] [--datei <path>], /status, /usage, /plan-status (local grant required), /model [id], /mode <mode>, /effort <level>, /settings [show [key]|set <key> <value>|reset <key>], /commands, /interrupt, /continue, /reconnect, /receipts, /review <receipt>, /detach.";
+const HOSTED_HELP: &str = "Hosted chat: /workers, /sessions, /dod, /files, /fleet, /attachments [cancel|save <n>], /assistant [close], /new [title], /rename <title>, /fork [list|<n>], /export [--format md|json] [--datei <path>], /status, /usage, /agent, /plan-status (local grant required), /model [id], /mode <mode>, /effort <level>, /settings [show [key]|set <key> <value>|reset <key>], /commands, /interrupt, /continue, /reconnect, /receipts, /review <receipt>, /detach.";
 const SERVER_VISIBILITY: &str = "The server decrypts, processes and stores this session; the selected model provider receives what is sent to the model. Onion/TLS protects transport only, not against the server or provider.";
 
 fn source_label(source: &dyn HostedConnector) -> String {
@@ -132,6 +133,7 @@ pub(crate) async fn run(
                     };
                     if matches!(event, TuiEvent::Draw) {
                         view.dismiss_stale_status(&mut app);
+                        view.dismiss_stale_agents(&mut app);
                         draw_viewport(&mut guard, &app, &spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
                         view.did_draw(&mut app);
                     } else if view.handle_input(&mut app, event, input_time, &harw_tx, &driver) {
@@ -299,6 +301,7 @@ struct View {
     items: HashSet<(SessionId, ItemId)>,
     plans: plan::History,
     plan_status: std::rc::Weak<plan_status::Panel>,
+    agents: std::rc::Weak<agents::Panel>,
     completed_tools: HashSet<harw_types::ToolCallId>,
     usages: TranscriptUsage,
     approvals: PendingApprovalsV1,
@@ -356,6 +359,7 @@ impl View {
             items: HashSet::new(),
             plans: plan::History::default(),
             plan_status: std::rc::Weak::new(),
+            agents: std::rc::Weak::new(),
             completed_tools: HashSet::new(),
             usages: TranscriptUsage::default(),
             approvals: PendingApprovalsV1::default(),
@@ -450,6 +454,7 @@ impl View {
         match event {
             DriverEvent::Connection(state) => {
                 self.connection = state;
+                self.renew_agents(false);
                 if state == "access revoked" && auxiliary_pane_open(app) {
                     app.session_ui.overlay = None;
                 }
@@ -470,6 +475,7 @@ impl View {
             }
             DriverEvent::Notice(text) => Self::notice(app, &text),
             DriverEvent::PlanStatus(ticket, snapshot) => self.receive_status(&ticket, snapshot),
+            DriverEvent::AgentGraph(ticket, answer) => self.receive_agents(&ticket, answer),
             DriverEvent::Sources(sessions) if !self.switching => self.open_picker(app, sessions),
             DriverEvent::Workers(workers) if !self.switching && !auxiliary_pane_open(app) => {
                 self.open_workers(app, workers)
@@ -584,6 +590,7 @@ impl View {
             _ => {}
         }
         self.dismiss_stale_status(app);
+        self.dismiss_stale_agents(app);
         self.poll_access(app);
         self.refresh_title(app);
     }
@@ -612,6 +619,7 @@ impl View {
             app.clear_live_stream();
         }
         self.caps = attached.caps;
+        self.renew_agents(true);
         if attached.reset {
             // Another session or host epoch, or an explicit reopen: only the
             // host's roster counts. A resume keeps the known resolutions.
@@ -635,7 +643,7 @@ impl View {
             if same {
                 std::mem::swap(&mut next.interaction.input, &mut app.interaction.input);
             }
-            if auxiliary_pane_open(app) {
+            if auxiliary_pane_open(app) || (same && self.agents.strong_count() > 0) {
                 next.session_ui.overlay = app.session_ui.overlay.take();
             }
             #[cfg(all(unix, feature = "onion-terminal"))]
@@ -1140,7 +1148,9 @@ impl View {
                     && matches!(key.code, KeyCode::Char('c' | 'C'));
                 let ctrl_d = key.modifiers.contains(KeyModifiers::CONTROL)
                     && matches!(key.code, KeyCode::Char('d' | 'D'));
-                if (ctrl_c || ctrl_d) && self.plan_status.strong_count() > 0 {
+                if (ctrl_c || ctrl_d)
+                    && (self.plan_status.strong_count() > 0 || self.agents.strong_count() > 0)
+                {
                     app.session_ui.overlay = None;
                     app.session_ui.pending_quit = None;
                     return true;
@@ -1409,6 +1419,10 @@ impl View {
                 } else {
                     self.open_status(app, driver);
                 }
+                return false;
+            }
+            "/agent" if arg.is_none() => {
+                self.open_agents(app, driver);
                 return false;
             }
             command if command.starts_with('!') => {
@@ -1794,6 +1808,7 @@ impl View {
     fn tick(&mut self, app: &mut ChatApp, spinner: &mut Spinner, driver: &Driver) -> bool {
         let _ = driver;
         let mut redraw = self.dismiss_stale_status(app);
+        redraw |= self.poll_agents(app, driver);
         redraw |= self.stepup_tick(app);
         #[cfg(feature = "onion-dod")]
         if let Some(Overlay::HostedDod(view)) = app.session_ui.overlay.as_mut() {

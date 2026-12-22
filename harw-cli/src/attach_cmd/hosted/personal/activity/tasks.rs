@@ -303,14 +303,14 @@ impl Chat {
         report.view.rows.push(presence);
         match &reply.result {
             Outcome::Page { rows, next, gaps } => {
-                self.work_page(&mut report, rows, next.as_deref(), gaps, state);
+                self.show_work_page(&mut report, rows, next.as_deref(), gaps, state);
             }
             Outcome::Detail { detail } => self.work_detail(&mut report, detail),
         }
         Ok(report)
     }
 
-    fn work_page(
+    fn show_work_page(
         &self,
         report: &mut Report,
         rows: &[Row],

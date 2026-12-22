@@ -175,14 +175,28 @@ impl Visit {
                 open()?,
                 instance.clone(),
                 self.registry.clone(),
-            )?,
+            )?
+            .with_floor(crate::personal_uia_provision::open_private(
+                &self
+                    .source
+                    .remote
+                    .join(crate::personal_uia_provision::STORE)
+                    .join("catalog"),
+            )?)?,
             list: PersonalUiaGrantStore::from_maintenance_directory(
                 open()?,
                 instance.key.clone(),
                 instance.coordinator.node.clone(),
                 instance.coordinator.key_fingerprint,
                 self.registry.clone(),
-            )?,
+            )?
+            .with_floor(crate::personal_uia_provision::open_private(
+                &self
+                    .source
+                    .remote
+                    .join(crate::personal_uia_provision::STORE)
+                    .join("catalog"),
+            )?)?,
         })
     }
 

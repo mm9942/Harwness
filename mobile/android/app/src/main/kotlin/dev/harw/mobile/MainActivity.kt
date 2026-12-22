@@ -1529,6 +1529,7 @@ internal open class MainActivity : HarwLocaleActivity() {
         }
         BackHandler(enabled = monitorOpen && settingsRoute == null) { monitorOpen = false }
         DeviceApprovalHost()
+        HostLineApprovalHost()
         DeviceMemoryApprovalHost(window.deviceMemory)
         // Verwalten ist eine Server-Funktion: Hub, Modelle und Befehle sprechen immer mit der Cloud,
         // auch wenn gerade die Lokal-Ansicht offen ist (der On-Device-Host kennt keine Verwaltung).

@@ -2,7 +2,7 @@
 <resources>
     <string name="uia_memory_grant_title">Rechte auf Gedächtnisse</string>
     <string name="uia_memory_grant_intro">Rechte für dieses Gerät gelten, bis du sie entziehst. Der Assistent kann sich nie selbst ein Recht geben.</string>
-    <string name="uia_memory_grant_only_host">Dieses Gerät kann Rechte nur ansehen und entziehen. Neue Rechte gibst du am Host.</string>
+    <string name="uia_memory_grant_only_host">Neue Rechte gibst du am Host.</string>
     <string name="uia_memory_grant_none">Noch keine Rechte</string>
     <string name="uia_memory_grant_ended">Beendet, weil sich der Eintrag oder ein Recht darunter geändert hat</string>
     <string name="uia_memory_grant_allow">%1$s freigeben</string>

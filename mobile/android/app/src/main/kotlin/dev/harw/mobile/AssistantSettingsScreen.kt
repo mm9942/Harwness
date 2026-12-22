@@ -302,6 +302,8 @@ internal fun LocalAssistantSettingsScreen(
                 }
             }
 
+            HostToolsChoice()
+
             OutlinedButton(enabled = !busy, onClick = onManageUias) { Text(stringResource(R.string.assistant_settings_manage)) }
             OutlinedButton(enabled = !busy, onClick = onOpenProviders) { Text(stringResource(R.string.settings_hub_device_providers)) }
             OutlinedButton(enabled = !busy, onClick = onOpenLocalModels) { Text(stringResource(R.string.settings_hub_local_models)) }

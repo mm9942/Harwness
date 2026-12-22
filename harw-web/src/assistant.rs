@@ -3,7 +3,9 @@
 //! Pairing and the pinned SDK client live at the trusted composition root.
 
 mod manage;
-pub use manage::{ManagedChange, ManagementCommand, MemoryRight, SharedPurpose, SharedRight};
+pub use manage::{
+    GrantRight, ManagedChange, ManagementCommand, MemoryRight, SharedPurpose, SharedRight,
+};
 
 use std::sync::{Arc, OnceLock};
 

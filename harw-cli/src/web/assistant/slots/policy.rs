@@ -12,6 +12,7 @@ use std::{
 
 use harw_protocol::session_wire::{StepUpChallenge, StepUpConfirmParams};
 use harw_session_host::stepup::stepup_hash;
+use harw_tui::hosted::HostedConnector as _;
 use harw_types::SessionId;
 use harwness_sdk::{
     AssistantBackgroundMode as Mode, AssistantBudgetResource as Resource,
@@ -748,7 +749,7 @@ fn moved<T: PartialEq + Serialize>(old: &[T], new: &[T]) -> String {
         let names = serde_json::to_string(&rows).unwrap_or_default();
         format!("; {label} {names}")
     };
-    only("neu", new, old) + &only("entfernt", old, new)
+    format!("{}{}", only("neu", new, old), only("entfernt", old, new))
 }
 
 /// A count that was not made is no zero.

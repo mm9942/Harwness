@@ -50,8 +50,8 @@ use harw_protocol::methods::{
     METHOD_TURN_INTERRUPT, METHOD_TURN_SUBMIT, TOOL_METHODS,
 };
 use harw_protocol::methods::{
-    METHOD_AGENTS_LIST, METHOD_AGENTS_SELECT, METHOD_AGENTS_STOP, METHOD_JOBS_CANCEL, METHOD_JOBS_GET, METHOD_JOBS_LIST,
-    METHOD_JOBS_RETRY,
+    METHOD_AGENTS_LIST, METHOD_AGENTS_SELECT, METHOD_AGENTS_STOP, METHOD_JOBS_CANCEL,
+    METHOD_JOBS_GET, METHOD_JOBS_LIST, METHOD_JOBS_RETRY,
 };
 use harw_protocol::methods::{
     METHOD_ASSISTANT_CYCLE_PREVIEW, METHOD_ASSISTANT_CYCLE_START, METHOD_ASSISTANT_DISCOVERY,
@@ -2379,6 +2379,14 @@ async fn dispatch_with_background_results(
             decoded_call(id, null_to_object(params), |params: AgentsListParams| {
                 port.agents_list(params)
             })
+            .await
+        }
+        harw_protocol::agent_tree::METHOD_AGENT_GRAPH => {
+            decoded_call(
+                id,
+                params,
+                |params: harw_protocol::agent_tree::AgentGraphParams| port.agent_graph(params),
+            )
             .await
         }
         METHOD_AGENTS_STOP => {

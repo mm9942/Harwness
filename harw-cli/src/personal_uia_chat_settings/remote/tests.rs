@@ -7,7 +7,7 @@ use std::{
     os::unix::fs::{DirBuilderExt as _, PermissionsExt as _},
 };
 
-use harw_protocol::uia::{AssistantTurnRestriction, CoordinatorRef};
+use harw_protocol::uia::{AssistantChatToolClass, AssistantTurnRestriction, CoordinatorRef};
 use harw_session_host::{
     uia_catalog::PersonalUiaDeviceChoices, uia_grants::AssistantMembershipGate,
 };
@@ -312,6 +312,56 @@ fn a_reviewed_change_is_stored_once_and_found_again() -> TestResult {
         fixture.validated(&same, true)?,
         Outcome::Unchanged {}
     ));
+    Ok(())
+}
+
+#[test]
+fn a_tool_class_is_off_until_the_owner_enables_it() -> TestResult {
+    use AssistantChatToolClass as T;
+    let fixture = Fixture::new()?;
+    let shown = || -> TestResult<Vec<(T, bool)>> {
+        match fixture.validated(&Action::Inspect {}, false)? {
+            Outcome::View {
+                tools: Some(tools), ..
+            } => Ok(tools
+                .iter()
+                .map(|tool| (tool.class, tool.enabled))
+                .collect()),
+            _ => Err("expected the tools".into()),
+        }
+    };
+    let all = |on: &[T]| -> Vec<(T, bool)> {
+        [T::Status, T::Sessions, T::Web, T::Work]
+            .map(|class| (class, on.contains(&class)))
+            .to_vec()
+    };
+    assert_eq!(shown()?, all(&[]));
+    let switch = |class, enabled| Change::Tool { class, enabled };
+    let preview = |expected, change| Action::Preview { expected, change };
+    assert!(matches!(
+        fixture.validated(&preview(0, switch(T::Work, true)), false)?,
+        Outcome::Protected {}
+    ));
+    let (apply, invalidates) = fixture.reviewed(0, &switch(T::Work, true), "one")?;
+    assert_eq!(invalidates, 0);
+    fixture.validated(&apply, true)?;
+    let (apply, _) = fixture.reviewed(1, &switch(T::Sessions, true), "two")?;
+    fixture.validated(&apply, true)?;
+    assert_eq!(shown()?, all(&[T::Sessions, T::Work]));
+
+    for (class, enabled) in [(T::Work, true), (T::Web, false)] {
+        assert!(matches!(
+            fixture.validated(&preview(2, switch(class, enabled)), true)?,
+            Outcome::Unchanged {}
+        ));
+    }
+    for enabled in [true, false] {
+        let outcome = fixture.validated(&preview(2, switch(T::Proposals, enabled)), true)?;
+        assert_eq!(reason(&outcome), Some(Refusal::NotSupported));
+    }
+    let (apply, _) = fixture.reviewed(2, &switch(T::Sessions, false), "three")?;
+    fixture.validated(&apply, true)?;
+    assert_eq!(shown()?, all(&[T::Work]));
     Ok(())
 }
 

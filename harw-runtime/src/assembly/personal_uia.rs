@@ -922,7 +922,7 @@ impl PersonalUiaComposer {
             persona_provider_check,
             data_provider_check,
             live,
-            tools,
+            tools: tools.clone(),
             files,
             loaded: tokio::sync::OnceCell::new(),
             meter: &self.meter,
@@ -950,6 +950,7 @@ impl PersonalUiaComposer {
             message_digest,
             lease: lease.as_ref(),
             disclosure_commit_gate,
+            tools,
             view: self.view.checkpoint.as_ref(),
         };
         run_turn(
@@ -1182,6 +1183,8 @@ struct AdmittedState<'a> {
     message_digest: ContentDigest,
     lease: &'a dyn PersonalTurnLease,
     disclosure_commit_gate: Option<DisclosureCommit>,
+    /// Asked for its guard when the reply is stored, after all calls.
+    tools: Option<Arc<dyn PersonalToolAuthority>>,
     /// Replaces the covered start of the loaded history, never the stored one.
     view: Option<&'a PersonalCheckpoint>,
 }
@@ -1209,11 +1212,11 @@ impl StateStore for AdmittedState<'_> {
                 return Err(denied_transcript_operation().into());
             }
             if matches!(item, TurnItem::AssistantMessage(_))
-                && let Some((gate, expires_at)) = &self.disclosure_commit_gate
+                && let Some((gate, expires_at)) = self.reply_commit()
             {
                 return self
                     .lease
-                    .append_disclosed_reply_until(item, Arc::clone(gate), *expires_at)
+                    .append_disclosed_reply_until(item, gate, expires_at)
                     .await;
             }
             self.lease.append_turn(item).await
@@ -1246,6 +1249,28 @@ impl StateStore for AdmittedState<'_> {
 }
 
 impl AdmittedState<'_> {
+    /// The gate of the reply. What the tools returned is checked first, then
+    /// the held disclosures keep their own gate and deadline.
+    fn reply_commit(&self) -> Option<DisclosureCommit> {
+        let held = self.disclosure_commit_gate.clone();
+        let Some(guard) = self.tools.as_ref().and_then(|tools| tools.guard()) else {
+            return held;
+        };
+        let expires_at = held
+            .as_ref()
+            .map_or(jiff::Timestamp::MAX, |(_, expires_at)| *expires_at);
+        let gate: PersonalRecallCommitGate = Arc::new(move |append| {
+            if !(guard.commit)() {
+                return Err(recall_commit_denied());
+            }
+            match &held {
+                Some((gate, _)) => gate(append),
+                None => append(),
+            }
+        });
+        Some((gate, expires_at))
+    }
+
     fn check_session(&self, sid: &SessionId) -> StateStoreResult<()> {
         if self.session != sid {
             return Err(denied_transcript_operation().into());
@@ -1425,6 +1450,12 @@ impl AdmittedModel<'_> {
                 self.recall_provider_check.clone(),
                 self.persona_provider_check.clone(),
                 self.data_provider_check.clone(),
+                // A summary contains no tool results.
+                self.tools
+                    .as_ref()
+                    .filter(|_| foreground)
+                    .and_then(|tools| tools.guard())
+                    .map(|guard| guard.current),
             ];
             if foreground && let Some(open) = &self.live {
                 let (check, shown) = (Arc::clone(&check), disclosures.clone());
@@ -1749,6 +1780,141 @@ mod tests {
                 Ok(())
             })
         }
+
+        fn append_disclosed_reply<'a>(
+            &'a self,
+            item: &'a TurnItem,
+            gate: PersonalRecallCommitGate,
+        ) -> ExtFuture<'a, StateStoreResult<()>> {
+            Box::pin(async move {
+                gate(&mut || {
+                    lock(&self.rows).push(item.clone());
+                    Ok(())
+                })
+            })
+        }
+    }
+
+    /// Stands for tools which already returned something. Counts the checks
+    /// around the model calls and the ones before a reply is stored.
+    #[derive(Default)]
+    struct Used {
+        guarded: bool,
+        withdrawn: Arc<AtomicBool>,
+        sending: Arc<AtomicUsize>,
+        storing: Arc<AtomicUsize>,
+    }
+
+    impl PersonalToolAuthority for Used {
+        fn offered(&self) -> Vec<harw_tools::ToolSpec> {
+            Vec::new()
+        }
+
+        fn call(&self, _: &harw_tools::ToolCall) -> harw_protocol::ToolCallResult {
+            harw_protocol::ToolCallResult::error("not offered")
+        }
+
+        fn guard(&self) -> Option<tools::PersonalToolGuard> {
+            let check = |count: &Arc<AtomicUsize>| -> SendCheck {
+                let (withdrawn, count) = (Arc::clone(&self.withdrawn), Arc::clone(count));
+                Arc::new(move || {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    !withdrawn.load(Ordering::SeqCst)
+                })
+            };
+            self.guarded.then(|| tools::PersonalToolGuard {
+                current: check(&self.sending),
+                commit: check(&self.storing),
+            })
+        }
+    }
+
+    fn replies(rows: &[TurnItem]) -> usize {
+        rows.iter()
+            .filter(|item| matches!(item, TurnItem::AssistantMessage(_)))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn a_reply_without_a_tool_result_needs_no_guard() -> Result {
+        let mut fixture = Fixture::new(OnSummary::Answer)?;
+        let used = Arc::new(Used::default());
+        fixture.composer.tools_next_turn(Some(used.clone()));
+        assert!(matches!(
+            fixture.send("First new message").await?,
+            TurnOutcome::Completed
+        ));
+        assert_eq!(used.sending.load(Ordering::SeqCst), 0);
+        assert_eq!(used.storing.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_withdrawn_tool_result_ends_the_reply() -> Result {
+        let mut fixture = Fixture::new(OnSummary::Answer)?;
+        let before = replies(&lock(&fixture.transcript.rows));
+        let used = Arc::new(Used {
+            guarded: true,
+            ..Used::default()
+        });
+        fixture.composer.tools_next_turn(Some(used.clone()));
+        fixture.send("First new message").await?;
+        assert!(used.sending.load(Ordering::SeqCst) > 0);
+        assert_eq!(used.storing.load(Ordering::SeqCst), 1);
+        assert_eq!(replies(&lock(&fixture.transcript.rows)), before + 1);
+
+        used.withdrawn.store(true, Ordering::SeqCst);
+        fixture.composer.tools_next_turn(Some(used.clone()));
+        let outcome = fixture.send("Second new message").await;
+        assert!(!matches!(outcome, Ok(TurnOutcome::Completed)));
+        assert_eq!(replies(&lock(&fixture.transcript.rows)), before + 1);
+        // The owner's message stays.
+        let rows = serde_json::to_string(&*lock(&fixture.transcript.rows))?;
+        assert!(rows.contains("Second new message"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_guard_runs_before_the_held_gate() -> Result {
+        let fixture = Fixture::new(OnSummary::Answer)?;
+        let used = Arc::new(Used {
+            guarded: true,
+            ..Used::default()
+        });
+        let held = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&held);
+        let gate: PersonalRecallCommitGate = Arc::new(move |append| {
+            count.fetch_add(1, Ordering::SeqCst);
+            append()
+        });
+        let expires_at = jiff::Timestamp::now();
+        let message_id = ItemId::new();
+        let state = AdmittedState {
+            session: &fixture.composer.binding.canonical_session,
+            message_id: &message_id,
+            message_digest: ContentDigest::of(b"First new message"),
+            lease: &fixture.transcript,
+            disclosure_commit_gate: Some((gate, expires_at)),
+            tools: Some(used.clone()),
+            view: None,
+        };
+        let mut history = ConversationHistory::new();
+        history.push_assistant_text("Reply", None);
+        let reply = history.items().first().ok_or("missing reply")?;
+        assert_eq!(
+            state.reply_commit().map(|(_, expires_at)| expires_at),
+            Some(expires_at)
+        );
+        let before = fixture.transcript.stored()?.len();
+        state.save_turn(state.session, reply).await?;
+        assert_eq!(held.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.transcript.stored()?.len(), before + 1);
+
+        used.withdrawn.store(true, Ordering::SeqCst);
+        assert!(state.save_turn(state.session, reply).await.is_err());
+        assert_eq!(held.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.transcript.stored()?.len(), before + 1);
+        Ok(())
     }
 
     /// A place outside the composer that keeps its last checkpoint.
@@ -2347,6 +2513,7 @@ mod tests {
             message_digest: ContentDigest::of(b"First new message"),
             lease: &fixture.transcript,
             disclosure_commit_gate: None,
+            tools: None,
             view: fixture.composer.view.checkpoint.as_ref(),
         };
         let before = fixture.transcript.stored()?;

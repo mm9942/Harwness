@@ -33,7 +33,7 @@ impl JobWorkerOptions {
         }
         // config_layers() also includes the current trusted repository.
         // Capacity belongs to the entire profile across all repositories.
-        let config = harw_config::discover_config(&[home.to_path_buf(), profile])
+        let config = harw_config::discover_config(&[home.to_path_buf(), profile.clone()])
             .map_err(|_| "Profile job configuration is invalid.")?;
         config
             .validate()

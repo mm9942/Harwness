@@ -49,6 +49,8 @@ import uniffi.harw_mobile_ffi.MobileWorkspaceSource
 import uniffi.harw_mobile_ffi.MobileWorkspaceTarget
 import uniffi.harw_mobile_ffi.MobileWorkspaceTools
 import uniffi.harw_mobile_ffi.MobileWorkspaceVisit
+import uniffi.harw_mobile_ffi.localAgentWorkspace
+import uniffi.harw_mobile_ffi.stopLocalAgentWorkspace
 
 internal enum class WorkspaceDocument { Target, PublicPin }
 
@@ -146,6 +148,8 @@ internal fun WorkspaceReaderDialog(
     var error by remember { mutableStateOf<Int?>(null) }
     var saved by remember { mutableStateOf(false) }
     var retired by remember { mutableStateOf(false) }
+    // Belongs to the on-device assistant, not to this view: closing keeps it.
+    var inUse by remember { mutableStateOf(localAgentWorkspace()) }
 
     fun active() = !retired && lifecycle.currentState == Lifecycle.State.RESUMED &&
         anchor != null && connection.state.value.endpointAnchor() == anchor
@@ -270,6 +274,7 @@ internal fun WorkspaceReaderDialog(
                     visit = null
                     one.close()
                 }
+                inUse = localAgentWorkspace()
                 working = false
             }
         }
@@ -297,9 +302,35 @@ internal fun WorkspaceReaderDialog(
                 error = workspaceFailure(failure)
             } finally {
                 opened?.close()
+                inUse = localAgentWorkspace()
                 working = false
             }
         }
+    }
+
+    fun useForAgent() {
+        val exact = target ?: return
+        if (!active() || working || visit != null) return
+        working = true
+        error = null
+        result = null
+        scope.launch {
+            try {
+                exact.useForLocalAgent()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                error = workspaceFailure(failure)
+            } finally {
+                inUse = localAgentWorkspace()
+                working = false
+            }
+        }
+    }
+
+    fun stopAgentUse() {
+        stopLocalAgentWorkspace()
+        inUse = localAgentWorkspace()
     }
 
     AlertDialog(
@@ -314,6 +345,16 @@ internal fun WorkspaceReaderDialog(
                 Modifier.fillMaxWidth().heightIn(max = 540.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                inUse?.let {
+                    val label = if (it.current) R.string.workspace_reader_agent_active
+                        else R.string.workspace_reader_source
+                    Text(stringResource(label, it.source.gatewayNode, it.source.gatewayFingerprintHex, it.source.session),
+                        style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+                    if (!it.current) Text(stringResource(R.string.workspace_reader_agent_ended))
+                    OutlinedButton(onClick = ::stopAgentUse) {
+                        Text(stringResource(R.string.workspace_reader_agent_stop))
+                    }
+                }
                 if (anchor == null) Text(stringResource(R.string.workspace_reader_onion))
                 else Text(stringResource(R.string.workspace_reader_enrollment))
                 pin?.let {
@@ -336,6 +377,10 @@ internal fun WorkspaceReaderDialog(
                         Text(stringResource(R.string.workspace_reader_check))
                         OutlinedButton(enabled = !working, onClick = ::connect) {
                             Text(stringResource(R.string.workspace_reader_connect))
+                        }
+                        Text(stringResource(R.string.workspace_reader_agent_hint))
+                        OutlinedButton(enabled = !working, onClick = ::useForAgent) {
+                            Text(stringResource(R.string.workspace_reader_agent_use))
                         }
                     }
                 }

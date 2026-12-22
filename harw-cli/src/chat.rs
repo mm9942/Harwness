@@ -111,6 +111,7 @@ const RESUME_SELECTION_CANCELLED: &str =
 const PERSONAL_WORK_ISOLATED: &str = "Persönliche Assistenten-Arbeit ist in einem Projekt mit eigenem Gedächtnis noch nicht verfügbar";
 const GOAL_WITHOUT_MEMORY: &str =
     "`--goal` ist nicht möglich: Das Projekt-Gedächtnis ist zurzeit nicht benutzbar.";
+const REMOTE_WORKSPACE_NEEDS_SESSION: &str = "cannot combine --remote-workspace with a session picker; name the session after --resume, or select the folder later with /remote-workspace use.";
 // Die Fehler der Stores nennen den Pfad des Teils; diese Texte nicht.
 const PART_PLANNING_FAILED: &str =
     "Die Planung des isolierten Projekts konnte nicht geöffnet werden.";
@@ -363,7 +364,11 @@ pub fn run_chat(
                 Some(&local_memory),
             )?;
             let open_picker_at_start = bare_resume && existing_session_id.is_none();
-            let factory = ChatTuiFactory::new(inputs, configured_model_source, add_dirs);
+            if remote_workspace.is_some() && open_picker_at_start {
+                return Err(REMOTE_WORKSPACE_NEEDS_SESSION.to_owned());
+            }
+            let factory = ChatTuiFactory::new(inputs, configured_model_source, add_dirs)
+                .with_first_folder(remote_workspace);
             let (assembly, wiring) = factory.assemble(existing_session_id)?;
             let options = TuiRunOptions {
                 wiring,
@@ -876,6 +881,8 @@ struct ChatTuiFactory {
     // registriert [`Self::assemble`] sie bei jedem Aufruf erneut — sonst
     // gingen sie bei jedem `/resume` verloren.
     add_dirs: Vec<PathBuf>,
+    // Remote-Ordner aus `--remote-workspace`; nur die erste Montage nimmt ihn.
+    first_folder: std::sync::Mutex<Option<PathBuf>>,
 }
 
 impl ChatTuiFactory {
@@ -890,7 +897,21 @@ impl ChatTuiFactory {
             inputs,
             model,
             add_dirs,
+            first_folder: std::sync::Mutex::new(None),
         }
+    }
+
+    // Der Agent der ersten Montage darf diesen Remote-Ordner lesen.
+    fn with_first_folder(mut self, folder: Option<PathBuf>) -> Self {
+        self.first_folder = std::sync::Mutex::new(folder);
+        self
+    }
+
+    fn take_first_folder(&self) -> Option<PathBuf> {
+        self.first_folder
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     fn assemble_with(
@@ -905,6 +926,7 @@ impl ChatTuiFactory {
         #[cfg(all(unix, feature = "onion-agent-tools-client"))]
         let wiring = wiring.with_remote_workspace(crate::tool_cmd::remote::tui_runner(
             self.inputs.spec.home.clone(),
+            None,
         ));
         let mut builder = configure(wiring.install(chat_builder(&self.inputs, (self.model)())));
         if let Some(id) = root_session_id {
@@ -935,7 +957,35 @@ impl TuiAssemblyFactory for ChatTuiFactory {
         &self,
         root_session_id: Option<SessionId>,
     ) -> Result<(Arc<RuntimeAssembly>, TuiSessionWiring), String> {
-        self.assemble_with(root_session_id, |builder| builder)
+        let first_folder = self.take_first_folder();
+        #[cfg(all(unix, feature = "onion-agent-tools-client"))]
+        {
+            use harw_local_host::remote_folder::{RemoteFolderChoice, RemoteFolderTools};
+
+            use crate::tool_cmd::remote::{tui_runner, use_folder_at_start};
+
+            // Je Montage eine eigene Auswahl: ein Sitzungswechsel beendet sie.
+            let tools = RemoteFolderTools::new(RemoteFolderChoice::default());
+            let (assembly, wiring) = self.assemble_with(root_session_id, |builder| {
+                builder.contributor(tools.contributor())
+            })?;
+            tools.bind(&assembly);
+            let home = self.inputs.spec.home.clone();
+            if let Some(path) = first_folder {
+                use_folder_at_start(home.clone(), tools.clone(), path)?;
+            }
+            Ok((
+                assembly,
+                wiring.with_remote_workspace(tui_runner(home, Some(tools))),
+            ))
+        }
+        #[cfg(not(all(unix, feature = "onion-agent-tools-client")))]
+        {
+            if first_folder.is_some() {
+                return Err("this build cannot read remote workspaces".to_owned());
+            }
+            self.assemble_with(root_session_id, |builder| builder)
+        }
     }
 }
 

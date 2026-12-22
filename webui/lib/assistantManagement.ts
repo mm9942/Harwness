@@ -112,7 +112,7 @@ export type SharedMemory = Lease & {
 };
 export type SharedDetail = Lease & { status: "shared_space"; space: SharedCounts; grants: SharedGrant[]; records: SharedRecord[] };
 export type MemoryRights = Lease & {
-  status: "rights"; can_grant: boolean; rows: RightRow[]; devices: { handle: string; device: string }[];
+  status: "rights"; can_grant: boolean; can_revoke: boolean; rows: RightRow[]; devices: { handle: string; device: string }[];
   proposals: (RightTarget & { right: DeviceRight; device: string; expires_at: string | null; valid_until: string })[]; more: string | null;
 };
 export type Current = Memory | Facts | OpenFact | SharedMemory | SharedDetail | MemoryRights | Planning | Learning | (Lease & (Scheduling | Outreach | Automation));
@@ -370,7 +370,7 @@ function allowed(page: Current, change: Change) {
         && (change.days === null || Number.isInteger(change.days) && change.days >= 1 && change.days <= 90);
     }
     case "withdraw_right":
-      return page.status === "rights" && page.rows.some(row => row.held.some(held => held.handle === change.handle));
+      return page.status === "rights" && page.can_revoke && page.rows.some(row => row.held.some(held => held.handle === change.handle));
     default: return false;
   }
 }
@@ -488,7 +488,7 @@ export function readManagement(data: unknown, command: ManagementCommand, previo
       break;
     }
     case "rights":
-      if (!(command.op === "rights" && sharing(previous) || command.op === "more") || !flags(view.can_grant)
+      if (!(command.op === "rights" && sharing(previous) || command.op === "more") || !flags(view.can_grant, view.can_revoke)
         || !bounded(view.rows, 16) || !bounded(view.rows.flatMap(row => row.held), 64) || !bounded(view.devices, 32)
         || view.rows.some(row => !rightRow(row, view.can_grant)) || view.more && view.rows.length !== 16
         || new Set(view.rows.map(row => row.space + "/" + (row.fact ?? ""))).size !== view.rows.length
