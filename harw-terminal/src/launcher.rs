@@ -285,7 +285,13 @@ impl Launcher {
                 return Err(io::Error::other("invalid terminal lease"));
             }
             if opcode == [local::ACTIVITY] {
-                return local::send_descriptor(socket, &self.cgroups.activity_file(id)?);
+                let (activity, observation) = self.cgroups.activity_file(id)?;
+                let observation = observation.filter(|_| {
+                    self.leases
+                        .try_lock()
+                        .is_ok_and(|leases| leases.released(id))
+                });
+                return local::send_activity(socket, &activity, id, observation);
             }
             let active = self.leases.lock().map_err(other)?.cancel_active(id);
             let cleaned = !active && self.cgroups.retry_cleanup(id)?;

@@ -75,7 +75,7 @@
 //!
 //! # Nebenläufigkeit
 //! [`ListenerSensor`] ist `Send + Sync`; [`harw_dod_signals::Sensor::poll`]
-//! nimmt `&self` und hält keinen Zustand über einen Abruf hinaus.
+//! nimmt `&self` und hält höchstens einen Digest bis zum nächsten Abruf.
 //! Konkurrierende Aufrufe auf demselben Sensor sind sicher.
 //!
 //! # Fehler

@@ -10,8 +10,8 @@ use harw_node_transport::{owner_process_channel_binding_of, peer_of};
 use harw_protocol::dod::ApplicationEvent;
 use harw_protocol::terminal::{
     MAX_TERMINAL_BINARY_BYTES, MAX_TERMINAL_CONTROL_BYTES, TERMINAL_WS_PATH, TerminalBlock,
-    TerminalClientControl as Client, TerminalErrorCode as Refusal, TerminalServerControl as Server,
-    TerminalState, TerminalVersion,
+    TerminalClientControl as Client, TerminalErrorCode as Refusal, TerminalHandle,
+    TerminalServerControl as Server, TerminalSnapshot, TerminalState, TerminalVersion,
 };
 use harw_session_host::{ApplicationAudit, ConnectionId};
 use harw_session_ws::upgrade;
@@ -19,7 +19,7 @@ use harw_terminal::{
     TerminalAccess, TerminalAttachment, TerminalIdentity, TerminalOutput, TerminalOutputWatch,
     TerminalResizeOutcome, TerminalService, TerminalSocketPermit,
 };
-use harw_types::{AuthStrength, PermissionTier, PrincipalKind, TrustZone};
+use harw_types::{AuthStrength, ContentDigest, PermissionTier, PrincipalKind, TrustZone};
 use http::{Request, Response, StatusCode};
 use http_body_util::Full;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -124,7 +124,9 @@ impl TerminalRoute {
             return status(StatusCode::FORBIDDEN, "");
         };
         let host = Arc::clone(&handler.host);
-        let audit = host.application_audit(Some(&tenant));
+        let audit = host
+            .application_audit(Some(&tenant))
+            .for_identity(port.identity());
         let access_host = Arc::clone(&host);
         let mapper = Arc::clone(&handler.mapper);
         let revoked = closed.clone();
@@ -427,29 +429,16 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin>(
                                 &mut attached,
                                 control,
                                 version,
+                                audit,
                             )
                             .await
                             else {
                                 return;
                             };
-                            observe_terminal(audit, &result, false);
                             result
                         }
                         Ok(control) => {
-                            let lifecycle = matches!(
-                                &control,
-                                Client::Open { .. }
-                                    | Client::Close { .. }
-                                    | Client::Attach { .. }
-                                    | Client::Detach
-                            );
-                            let close = matches!(&control, Client::Close { .. });
-                            let result =
-                                dispatch(access.clone(), &mut attached, control, version).await;
-                            if lifecycle {
-                                observe_terminal(audit, &result, close);
-                            }
-                            result
+                            dispatch(access.clone(), &mut attached, control, version, audit).await
                         }
                         Err(_) => Err(Refusal::Invalid),
                     },
@@ -511,16 +500,9 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin>(
                         writer.drain = true;
                     }
                     Ok(TerminalOutput::State(session)) => {
-                        match session.state {
-                            TerminalState::Exited => audit.record(ApplicationEvent::TerminalExited),
-                            TerminalState::Revoked => {
-                                audit.record(ApplicationEvent::TerminalRevoked)
-                            }
-                            TerminalState::Lost => audit.record(ApplicationEvent::TerminalLost),
-                            TerminalState::Detached => {
-                                audit.record(ApplicationEvent::TerminalDetached)
-                            }
-                            TerminalState::Attached | TerminalState::Closing => {}
+                        if let Some(event) = output_event(session.state) {
+                            // The attachment checked the generation before releasing this state.
+                            record_terminal(audit, event, Some(&session.handle), None);
                         }
                         if !send_control(&mut socket, Server::Status { session }).await {
                             return;
@@ -537,9 +519,57 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-fn observe_terminal(audit: &ApplicationAudit, response: &Result<Server, Refusal>, close: bool) {
-    if let Some(event) = terminal_event(response, close) {
+fn output_event(state: TerminalState) -> Option<ApplicationEvent> {
+    Some(match state {
+        TerminalState::Exited => ApplicationEvent::TerminalExited,
+        TerminalState::Revoked => ApplicationEvent::TerminalRevoked,
+        TerminalState::Lost => ApplicationEvent::TerminalLost,
+        TerminalState::Detached => ApplicationEvent::TerminalDetached,
+        TerminalState::Attached | TerminalState::Closing => return None,
+    })
+}
+
+fn record_terminal(
+    audit: &ApplicationAudit,
+    event: ApplicationEvent,
+    handle: Option<&TerminalHandle>,
+    observation: Option<ContentDigest>,
+) {
+    if !audit.enabled() {
+        return;
+    }
+    if let Some(handle) = handle.filter(|handle| handle.is_valid()) {
+        audit.record_terminal(event, handle, observation);
+    } else {
         audit.record(event);
+    }
+}
+
+// Only broker responses carry confirmed handles. A replay returns a durable
+// snapshot, which need not refer to an active lease or current generation.
+fn confirmed_handle(response: &Result<Server, Refusal>, close: bool) -> Option<&TerminalHandle> {
+    let session = match response.as_ref().ok()? {
+        Server::Opened { session } | Server::Attached { session }
+            if session.state == TerminalState::Attached =>
+        {
+            session
+        }
+        Server::Detached { session } if session.state == TerminalState::Detached => session,
+        Server::Status { session } if close && session.state == TerminalState::Closing => session,
+        _ => return None,
+    };
+    session.handle.is_valid().then_some(&session.handle)
+}
+
+fn start_observation(
+    enabled: bool,
+    session: &TerminalSnapshot,
+    observe: impl FnOnce(&TerminalHandle) -> Option<ContentDigest>,
+) -> Option<ContentDigest> {
+    if enabled && session.state == TerminalState::Attached && session.handle.is_valid() {
+        observe(&session.handle)
+    } else {
+        None
     }
 }
 
@@ -562,9 +592,10 @@ async fn open_while_current<S: AsyncRead + AsyncWrite + Unpin>(
     attached: &mut Option<Attachment>,
     control: Client,
     version: TerminalVersion,
+    audit: &ApplicationAudit,
 ) -> Option<Result<Server, Refusal>> {
     // Keep observing the upgraded transport through the protected launch decision.
-    let opened = dispatch(access, attached, control, version);
+    let opened = dispatch(access, attached, control, version, audit);
     tokio::pin!(opened);
     loop {
         tokio::select! {
@@ -588,6 +619,36 @@ async fn dispatch(
     attached: &mut Option<Attachment>,
     control: Client,
     version: TerminalVersion,
+    audit: &ApplicationAudit,
+) -> Result<Server, Refusal> {
+    let lifecycle = matches!(
+        &control,
+        Client::Open { .. } | Client::Close { .. } | Client::Attach { .. } | Client::Detach
+    );
+    let close = matches!(&control, Client::Close { .. });
+    let mut observation = None;
+    let result = dispatch_control(
+        access,
+        attached,
+        control,
+        version,
+        lifecycle && audit.enabled(),
+        &mut observation,
+    )
+    .await;
+    if lifecycle && let Some(event) = terminal_event(&result, close) {
+        record_terminal(audit, event, confirmed_handle(&result, close), observation);
+    }
+    result
+}
+
+async fn dispatch_control(
+    access: TerminalAccess,
+    attached: &mut Option<Attachment>,
+    control: Client,
+    version: TerminalVersion,
+    observe: bool,
+    observation: &mut Option<ContentDigest>,
 ) -> Result<Server, Refusal> {
     match control {
         Client::Hello { .. } => Err(Refusal::Invalid),
@@ -602,12 +663,19 @@ async fn dispatch(
             if attached.is_some() {
                 return Err(Refusal::Busy);
             }
-            let (terminal, session) =
-                blocking(move || access.open(&request_id, &profile, size)).await?;
+            let (terminal, session, sample) = blocking(move || {
+                let (terminal, session) = access.open(&request_id, &profile, size)?;
+                let sample = start_observation(observe && terminal.is_some(), &session, |handle| {
+                    access.session_observation(handle)
+                });
+                Ok((terminal, session, sample))
+            })
+            .await?;
             let Some(terminal) = terminal else {
                 return Ok(Server::Status { session });
             };
             *attached = Some(Attachment::new(terminal, 0).await?);
+            *observation = sample;
             Ok(Server::Opened { session })
         }
         Client::Attach {
@@ -617,9 +685,16 @@ async fn dispatch(
             if attached.is_some() {
                 return Err(Refusal::Busy);
             }
-            let (terminal, session) =
-                blocking(move || access.attach(&handle, output_offset)).await?;
+            let (terminal, session, sample) = blocking(move || {
+                let (terminal, session) = access.attach(&handle, output_offset)?;
+                let sample = start_observation(observe, &session, |current| {
+                    access.session_observation(current)
+                });
+                Ok((terminal, session, sample))
+            })
+            .await?;
             *attached = Some(Attachment::new(terminal, output_offset).await?);
+            *observation = sample;
             Ok(Server::Attached { session })
         }
         Client::Resize { size } => {
@@ -682,10 +757,9 @@ mod tests {
     use super::*;
     use std::future::ready;
 
-    #[test]
-    fn lifecycle_observations_distinguish_retries_and_omit_io() {
-        use harw_protocol::terminal::{TerminalHandle, TerminalSize, TerminalSnapshot};
-        let session = TerminalSnapshot {
+    fn snapshot() -> TerminalSnapshot {
+        use harw_protocol::terminal::TerminalSize;
+        TerminalSnapshot {
             handle: TerminalHandle {
                 id: "ab".repeat(16),
                 epoch: 7,
@@ -699,7 +773,86 @@ mod tests {
             output_end: 55,
             exit_code: None,
             signal: None,
+        }
+    }
+
+    #[test]
+    fn startup_samples_only_the_newly_confirmed_generation_when_enabled() {
+        let mut session = snapshot();
+        let calls = std::cell::Cell::new(0);
+        let digest = ContentDigest::of(b"synthetic terminal observation");
+        let probe = |handle: &TerminalHandle| {
+            calls.set(calls.get() + 1);
+            assert_eq!(handle.epoch, 7);
+            Some(digest)
         };
+        assert_eq!(start_observation(false, &session, probe), None);
+        assert_eq!(start_observation(true, &session, probe), Some(digest));
+        assert_eq!(start_observation(true, &session, |_| None), None);
+        let confirmed = Ok(Server::Attached {
+            session: session.clone(),
+        });
+        assert_eq!(confirmed_handle(&confirmed, false), Some(&session.handle));
+        session.handle.epoch = 0;
+        assert_eq!(start_observation(true, &session, probe), None);
+        assert!(
+            confirmed_handle(
+                &Ok(Server::Opened {
+                    session: session.clone()
+                }),
+                false
+            )
+            .is_none()
+        );
+        session.handle.epoch = 7;
+        for state in [
+            TerminalState::Closing,
+            TerminalState::Detached,
+            TerminalState::Exited,
+            TerminalState::Lost,
+            TerminalState::Revoked,
+        ] {
+            session.state = state;
+            assert_eq!(start_observation(true, &session, probe), None);
+            assert!(
+                confirmed_handle(
+                    &Ok(Server::Attached {
+                        session: session.clone()
+                    }),
+                    false
+                )
+                .is_none()
+            );
+        }
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn only_confirmed_transitions_carry_handles_without_a_fresh_sample() {
+        let mut session = snapshot();
+        session.state = TerminalState::Detached;
+        let detached = Ok(Server::Detached {
+            session: session.clone(),
+        });
+        assert_eq!(confirmed_handle(&detached, false), Some(&session.handle));
+        session.state = TerminalState::Closing;
+        let status = Ok(Server::Status {
+            session: session.clone(),
+        });
+        assert_eq!(confirmed_handle(&status, true), Some(&session.handle));
+        assert!(confirmed_handle(&status, false).is_none());
+        assert!(confirmed_handle(&Err(Refusal::Stale), true).is_none());
+        assert_eq!(output_event(TerminalState::Closing), None);
+        assert_eq!(output_event(TerminalState::Attached), None);
+        assert_eq!(
+            output_event(TerminalState::Lost),
+            Some(ApplicationEvent::TerminalLost)
+        );
+    }
+
+    #[test]
+    fn lifecycle_observations_distinguish_retries_and_omit_io() {
+        let session = snapshot();
         assert_eq!(
             terminal_event(
                 &Ok(Server::Opened {
@@ -710,6 +863,8 @@ mod tests {
             Some(ApplicationEvent::TerminalOpened),
         );
         let status = Ok(Server::Status { session });
+        assert!(confirmed_handle(&status, false).is_none());
+        assert!(confirmed_handle(&status, true).is_none());
         assert_eq!(
             terminal_event(&status, false),
             Some(ApplicationEvent::TerminalOpenReplayed)

@@ -99,6 +99,26 @@ fn grants(service: &Arc<TerminalService>, access: &TerminalAccess) -> TestResult
     barrier("cancelled-before-commit")?;
 
     let (writer, opened) = open(access, REVOKE)?;
+    let observation = eventually(|| Ok(access.session_observation(&opened.handle)))?;
+    // Independent check in the disposable fixture's own delegated subtree.
+    // The launcher alone reads the controls below this private directory.
+    let path = format!(
+        "/sys/fs/cgroup/system.slice/harw-pr180-observe.service/terminal/terminal-{}",
+        opened.handle.id
+    );
+    let leaf = std::fs::symlink_metadata(&path)?;
+    assert!(leaf.is_dir());
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+    let expected = harw_types::dod_audit::observed_cgroup(
+        boot.trim(),
+        &path,
+        std::os::unix::fs::MetadataExt::ino(&leaf),
+    );
+    assert!(
+        Some(observation) == expected,
+        "terminal cgroup evidence mismatch"
+    );
+    assert!(wrong.session_observation(&opened.handle).is_none());
     let input = TerminalBlock {
         offset: 0,
         bytes: b"one\n".to_vec(),
@@ -110,6 +130,11 @@ fn grants(service: &Arc<TerminalService>, access: &TerminalAccess) -> TestResult
     let (next, attached) = access.attach(&detached.handle, detached.output_end)?;
     assert_eq!(attached.handle.id, opened.handle.id);
     assert_eq!(attached.handle.epoch, opened.handle.epoch + 1);
+    assert!(access.session_observation(&opened.handle).is_none());
+    assert_eq!(
+        eventually(|| Ok(access.session_observation(&attached.handle)))?,
+        observation
+    );
     assert_eq!(writer.resize(RESIZED), Err(Refusal::Stale));
     assert_eq!(next.resize(RESIZED)?, RESIZED);
     assert_eq!(
@@ -137,6 +162,7 @@ fn grants(service: &Arc<TerminalService>, access: &TerminalAccess) -> TestResult
     );
     let final_handle = next.detach()?.handle;
     barrier(&format!("revoke-detached {}", final_handle.id))?;
+    assert!(access.session_observation(&final_handle).is_none());
     assert!(matches!(access.ready(), Err(Refusal::Denied)));
     assert!(matches!(
         access.attach(&final_handle, retained.output_end),
@@ -170,6 +196,7 @@ fn interrupt(access: &TerminalAccess, requests: [&str; 2], launcher: bool) -> Te
     assert!(matches!(access.ready(), Err(Refusal::Unavailable)));
     for handle in [&first.handle, &second.handle] {
         eventually(|| Ok((access.status(handle)?.state == TerminalState::Closing).then_some(())))?;
+        assert!(access.session_observation(handle).is_none());
         assert!(access.attach(handle, 0).is_err());
     }
     Ok(())
@@ -184,6 +211,7 @@ fn recover(access: &TerminalAccess) -> TestResult {
             Ok((row.state == TerminalState::Lost).then_some(row))
         })?;
         assert_eq!(row.output_start, row.output_end);
+        assert!(access.session_observation(&row.handle).is_none());
         assert!(access.attach(&row.handle, row.output_end).is_err());
         barrier(&format!("lost {} {}", request, row.handle.id))?;
     }

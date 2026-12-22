@@ -192,6 +192,58 @@ fn exact_grant_differs_from_role_and_binds_all_identity_fields() -> Test {
 }
 
 #[test]
+fn observation_requires_live_lease_exact_generation_and_current_grant() -> Test {
+    let dir = tempfile::tempdir()?;
+    let (access, grants) = fixture(dir.path())?;
+    let original = TerminalHandle {
+        id: ID.into(),
+        epoch: 1,
+    };
+    let digest = ContentDigest::of(b"synthetic observation");
+    let (mut lease, _shell, launcher) = local::Lease::output_fixture()?;
+    lease.observation = Some(digest);
+    assert_eq!(access.session_observation(&original), None);
+    {
+        let mut sessions = access.broker.sessions.lock().expect("terminal sessions");
+        let session = sessions.get_mut(ID).ok_or(Refusal::NotFound)?;
+        session.lease = Some(lease);
+        session.current = Some(Arc::clone(&access.current));
+        session.activity_file = Some(tempfile::tempfile()?);
+        assert_eq!(access.session_observation(&original), None);
+    }
+    assert_eq!(access.session_observation(&original), Some(digest));
+    let (_writer, attached) = access.attach(&original, 0)?;
+    assert_eq!(access.session_observation(&original), None);
+    assert_eq!(access.session_observation(&attached.handle), Some(digest));
+    let mut stale = access.clone();
+    stale.current = Arc::new(|| false);
+    assert_eq!(stale.session_observation(&attached.handle), None);
+    local::send_outcome(&launcher, ExitOutcome::Exited(0))?;
+    assert_eq!(access.session_observation(&attached.handle), None);
+    let (next_lease, _peer, _launcher) = local::Lease::output_fixture()?;
+    {
+        let mut sessions = access.broker.sessions.lock().expect("terminal sessions");
+        let session = sessions.get_mut(ID).ok_or(Refusal::NotFound)?;
+        assert!(matches!(
+            session.lease.as_mut().expect("lease").outcome()?,
+            Some(ExitOutcome::Exited(0))
+        ));
+        session.lease = Some(next_lease);
+    }
+    // Replacing the whole lease cannot carry the previous observation.
+    assert_eq!(access.session_observation(&attached.handle), None);
+    {
+        let mut sessions = access.broker.sessions.lock().expect("terminal sessions");
+        let session = sessions.get_mut(ID).ok_or(Refusal::NotFound)?;
+        session.lease.as_mut().expect("new lease").observation = Some(digest);
+    }
+    assert_eq!(access.session_observation(&attached.handle), Some(digest));
+    grants.replace(2, vec![grant(&access.identity)])?;
+    assert_eq!(access.session_observation(&attached.handle), None);
+    Ok(())
+}
+
+#[test]
 fn detached_generation_has_one_writer_and_never_resets_input_offset() -> Test {
     let dir = tempfile::tempdir()?;
     let (access, grants) = fixture(dir.path())?;

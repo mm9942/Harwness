@@ -95,23 +95,6 @@ pub(super) fn snapshot(
         Some(_) => "observation source or durable owner unavailable",
         None => "dispatcher owner unavailable",
     };
-    let bounded = |raw: &str, max: usize| -> String {
-        let mut out = String::new();
-        for c in raw.chars() {
-            if out.len() + c.len_utf8() > max {
-                break;
-            }
-            out.push(
-                if c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-                {
-                    ' '
-                } else {
-                    c
-                },
-            );
-        }
-        out
-    };
     let state = |state: &ExportState| match state {
         ExportState::Readable => wire::ReadState::Readable,
         ExportState::Missing => wire::ReadState::Missing,
@@ -148,42 +131,12 @@ pub(super) fn snapshot(
         .then(super::containment::Collector::open)
         .flatten();
     let finding_row = |row: &harw_dod_client::FindingLine| {
-        let position = row.instance.as_ref().zip(row.seq);
-        let known = verified
-            && !source_unstable
-            && row
-                .schema_version
-                .is_some_and(|version| (3..=4).contains(&version));
-        wire::FindingRow {
-            id: bounded(row.finding_id.as_str(), wire::MAX_LABEL_BYTES),
-            rule: bounded(&row.rule_id, wire::MAX_LABEL_BYTES),
-            severity: row.severity.to_string(),
-            observed_unix: row.observed_at.unix_timestamp(),
-            summary: bounded(&row.summary, wire::MAX_SUMMARY_BYTES),
-            instance: position.map(|(instance, _)| instance.clone()),
-            sequence: position.map(|(_, seq)| seq),
-            scope_obfuscated: row.scope_obfuscated,
-            basis: row.hardness.filter(|_| known).map(|basis| match basis {
-                harw_dod_client::findings::FindingHardness::Observed => {
-                    wire::FindingBasis::Observed
-                }
-                harw_dod_client::findings::FindingHardness::Correlated => {
-                    wire::FindingBasis::Correlated
-                }
-                harw_dod_client::findings::FindingHardness::Inferred => {
-                    wire::FindingBasis::Inferred
-                }
-            }),
-            sensor: row
-                .dispatch
-                .as_ref()
-                .filter(|_| known && row.schema_version == Some(4))
-                .map(|source| source.sensor.clone()),
-            record_digest: row.record_digest.clone().filter(|_| known),
-            containment: live
-                .as_ref()
+        project_finding(
+            row,
+            verified && !source_unstable,
+            live.as_ref()
                 .and_then(|collector| collector.sample(row, now)),
-        }
+        )
     };
     let findings = snapshot
         .findings
@@ -399,6 +352,62 @@ pub(super) fn snapshot(
     result.validate_replay(request.feed.as_ref())?;
     result.validate_verdict_page(request.verdict_before.as_ref())?;
     Ok(result)
+}
+
+fn bounded(raw: &str, max: usize) -> String {
+    let mut out = String::new();
+    for c in raw.chars() {
+        if out.len() + c.len_utf8() > max {
+            break;
+        }
+        out.push(
+            if c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+                ' '
+            } else {
+                c
+            },
+        );
+    }
+    out
+}
+
+/// The same redacted projection is used to match a local observation to
+/// the exact rows already visible on the operator's bounded page.
+pub(super) fn project_finding(
+    row: &harw_dod_client::FindingLine,
+    verified: bool,
+    containment: Option<harw_protocol::dod::LiveContainment>,
+) -> harw_protocol::dod::FindingRow {
+    use harw_protocol::dod as wire;
+    let position = row.instance.as_ref().zip(row.seq);
+    let known = verified
+        && row
+            .schema_version
+            .is_some_and(|version| (3..=4).contains(&version));
+    wire::FindingRow {
+        id: bounded(row.finding_id.as_str(), wire::MAX_LABEL_BYTES),
+        rule: bounded(&row.rule_id, wire::MAX_LABEL_BYTES),
+        severity: row.severity.to_string(),
+        observed_unix: row.observed_at.unix_timestamp(),
+        summary: bounded(&row.summary, wire::MAX_SUMMARY_BYTES),
+        instance: position.map(|(instance, _)| instance.clone()),
+        sequence: position.map(|(_, seq)| seq),
+        scope_obfuscated: row.scope_obfuscated,
+        basis: row.hardness.filter(|_| known).map(|basis| match basis {
+            harw_dod_client::findings::FindingHardness::Observed => wire::FindingBasis::Observed,
+            harw_dod_client::findings::FindingHardness::Correlated => {
+                wire::FindingBasis::Correlated
+            }
+            harw_dod_client::findings::FindingHardness::Inferred => wire::FindingBasis::Inferred,
+        }),
+        sensor: row
+            .dispatch
+            .as_ref()
+            .filter(|_| known && row.schema_version == Some(4))
+            .map(|source| source.sensor.clone()),
+        record_digest: row.record_digest.clone().filter(|_| known),
+        containment,
+    }
 }
 
 fn health_coverage(

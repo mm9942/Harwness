@@ -1700,6 +1700,7 @@ fn insert_v3_fields(view: &mut Value, line: &FindingLine) {
         ("scope_digest", json!(line.scope_identity())),
         ("process_digest", json!(line.process_identity())),
         ("config_digest", json!(line.config_digest)),
+        ("listener_baseline", json!(line.listener_baseline)),
         (
             "listener_history_digest",
             json!(line.listener_history_digest),

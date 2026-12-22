@@ -172,7 +172,12 @@ impl SessionServeConfig {
             let read = Arc::new(move |request, options| {
                 crate::dod_session_view::snapshot(&home, request, options, Some(&owner))
             });
-            Some(Arc::new(LocalDodService::new(uid, tenant, read, answer)))
+            let observations = mount.owner.clone();
+            Some(Arc::new(
+                LocalDodService::new(uid, tenant, read, answer).with_workload_observations(
+                    Arc::new(move |snapshot| observations.observed_workloads(snapshot)),
+                ),
+            ))
         }
     }
 }

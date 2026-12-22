@@ -61,7 +61,7 @@
 //! der drei bekommt deshalb eine eigene Wurzel in [`SensorRoots`] statt
 //! einer gemeinsamen `/sys`-Wurzel mit den anderen.
 //!
-//! Jeder Eintrag der Vec in [`build_sensors`] ist genau eine Zeile — ein
+//! Jeder Eintrag der Vec in [`build_with_listener`] ist genau eine Zeile — ein
 //! neuer unprivilegierter Sensor braucht keine zweite Änderung an dieser
 //! Datei.
 //!
@@ -135,7 +135,7 @@
 //! künftigen Knotens, keine Auslassung aus Privilegiengründen.
 //!
 //! # Nebenläufigkeit
-//! [`build_sensors`] liest nur die übergebenen Pfade und die Systemuhr nie
+//! [`build_with_listener`] liest nur die übergebenen Pfade und die Systemuhr nie
 //! selbst; jeder zurückgegebene `Arc<dyn Sensor>` ist `Send + Sync`
 //! (Vertrag von `harw_dod_signals::Sensor`).
 
@@ -163,7 +163,7 @@ const SYSFS_ROOT: &str = "/sys";
 ///
 /// # Description
 /// Eine Zeile je Sensor-Quelle statt loser `PathBuf`-Parameter an
-/// [`build_sensors`] — siehe [`crate::cli::Cli`] für die zugehörigen
+/// [`build_with_listener`] — siehe [`crate::cli::Cli`] für die zugehörigen
 /// `--proc-root`/`--thermal-root`/`--workspace-root`/`--blockio-root`/
 /// `--gpu-root`/`--cgroup-root`-Flags.
 #[derive(Debug, Clone)]
@@ -394,8 +394,15 @@ fn workspace_sensor(root: &Path) -> Arc<dyn Sensor> {
 /// assert_eq!(sensors.len(), 9);
 /// ```
 #[must_use]
+#[cfg(test)]
 pub fn build_sensors(roots: &SensorRoots) -> Vec<Arc<dyn Sensor>> {
-    let listener: Arc<dyn Sensor> = Arc::new(harw_dod_listener::ListenerSensor::new(
+    build_with_listener(roots).0
+}
+
+pub(crate) fn build_with_listener(
+    roots: &SensorRoots,
+) -> (Vec<Arc<dyn Sensor>>, Arc<harw_dod_listener::ListenerSensor>) {
+    let listener = Arc::new(harw_dod_listener::ListenerSensor::new(
         SensorId::from_str("listener-0"),
         roots.proc_root.clone(),
     ));
@@ -455,7 +462,7 @@ pub fn build_sensors(roots: &SensorRoots) -> Vec<Arc<dyn Sensor>> {
         &roots.home,
     ));
 
-    let mut sensors = vec![listener, scanreport, cpu, thermal];
+    let mut sensors: Vec<Arc<dyn Sensor>> = vec![listener.clone(), scanreport, cpu, thermal];
     sensors.extend(workspace);
     sensors.extend([memory, blockio, netcounters, gpu, cgroup]);
     sensors.extend(
@@ -470,7 +477,7 @@ pub fn build_sensors(roots: &SensorRoots) -> Vec<Arc<dyn Sensor>> {
             config.clone(),
         )));
     }
-    sensors
+    (sensors, listener)
 }
 
 /// Meldet, ob jeder übergebene Sensor [`harw_dod_cap::CapabilityClass::Unprivileged`]
@@ -480,7 +487,7 @@ pub fn build_sensors(roots: &SensorRoots) -> Vec<Arc<dyn Sensor>> {
 /// Reine Prüffunktion ohne Seiteneffekt — Grundlage von
 /// `test_all_registered_sensors_are_unprivileged` und, falls ein
 /// künftiger Aufrufer das will, einer Laufzeitprüfung direkt nach
-/// [`build_sensors`].
+/// [`build_with_listener`].
 ///
 /// # Arguments
 /// - `sensors` (`&[Arc<dyn Sensor>]`): die zu prüfende Sensorliste.

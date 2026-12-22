@@ -15,7 +15,7 @@ use harw_protocol::terminal::{
     TerminalLimits, TerminalProfileInfo, TerminalSize, TerminalSnapshot, TerminalState,
     next_block_offset,
 };
-use harw_types::{DeviceId, NodeId, TenantId};
+use harw_types::{ContentDigest, DeviceId, NodeId, TenantId};
 use serde::{Deserialize, Serialize};
 use tokio::io::{Interest, unix::AsyncFd};
 use tokio::sync::watch;
@@ -1363,9 +1363,14 @@ impl TerminalAccess {
             .map_err(|_| Refusal::Unavailable)?;
         let session = sessions.get_mut(&id).ok_or(Refusal::Unavailable)?;
         session.opening = false;
-        session.activity_file = activity_file;
         match started {
-            Ok(lease) => session.lease = Some(lease),
+            Ok(mut lease) => {
+                if let Some((file, observation)) = activity_file {
+                    session.activity_file = Some(file);
+                    lease.observation = observation;
+                }
+                session.lease = Some(lease);
+            }
             Err(refusal) => {
                 session.recovery_pending = true;
                 session.close_state = if refusal == Refusal::Denied {
@@ -1506,6 +1511,58 @@ impl TerminalAccess {
             .take(MAX_LISTED)
             .map(|session| session.snapshot().clone())
             .collect())
+    }
+
+    /// Read the launcher's cgroup equality key for this exact live generation.
+    /// This grants no control and never reopens a cgroup, drains output,
+    /// refreshes the idle timer or recovers a persisted terminal receipt.
+    #[must_use]
+    pub fn session_observation(&self, handle: &TerminalHandle) -> Option<ContentDigest> {
+        if !handle.is_valid() {
+            return None;
+        }
+        let sample = || {
+            let sessions = self.broker.sessions.try_lock().ok()?;
+            let session = sessions.get(&handle.id)?;
+            let snapshot = session.snapshot();
+            let lease = session.lease.as_ref()?;
+            if snapshot.handle != *handle
+                || session.record.owner != self.identity
+                || session.record.boot != self.broker.boot
+                || !matches!(
+                    snapshot.state,
+                    TerminalState::Attached | TerminalState::Detached
+                )
+                || session.opening
+                || session.recovery_pending
+                || session.process_exit.is_some()
+                || session.activity_file.is_none()
+                || session.deadline_expired(Instant::now())
+                || !lease.awaiting_exit()
+            {
+                return None;
+            }
+            Some((
+                snapshot.profile.clone(),
+                session.record.revision,
+                Arc::clone(session.current.as_ref()?),
+                lease.observation?,
+            ))
+        };
+        // Enrollment and policy checks can consult disk. Never hold the
+        // sessions mutex while they run, and fence a concurrent reattach.
+        let (profile, revision, current, digest) = sample()?;
+        if (!Arc::ptr_eq(&current, &self.current) && !current())
+            || self.revision(&profile).ok()? != revision
+        {
+            return None;
+        }
+        let (next_profile, next_revision, next_current, next_digest) = sample()?;
+        (profile == next_profile
+            && revision == next_revision
+            && Arc::ptr_eq(&current, &next_current)
+            && digest == next_digest)
+            .then_some(digest)
     }
 
     pub fn status(&self, handle: &TerminalHandle) -> Result<TerminalSnapshot, Refusal> {

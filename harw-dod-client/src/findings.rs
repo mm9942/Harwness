@@ -351,6 +351,9 @@ pub struct FindingLine {
     /// Learned state before evaluating a new listener. Never a grant.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub listener_history_digest: Option<harw_types::ContentDigest>,
+    /// Local inventory comparison for this cycle. Verify custody separately.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub listener_baseline: Option<harw_types::dod_health::ListenerBaseline>,
     /// `true` when a scope existed but was withheld because it could not be
     /// rendered safely: set by the v3 writer, and by this reader whenever it
     /// drops a non-empty `scope` it does not accept (any version).
@@ -503,6 +506,8 @@ struct RawFindingLine {
     #[serde(default)]
     listener_history_digest: Option<serde_json::Value>,
     #[serde(default)]
+    listener_baseline: Option<serde_json::Value>,
+    #[serde(default)]
     scope_obfuscated: bool,
     #[serde(default)]
     evidence_card: Option<serde_json::Value>,
@@ -640,7 +645,15 @@ impl TryFrom<RawFindingLine> for FindingLine {
         let config_digest = revision(raw.config_digest);
         let listener_history_digest =
             revision(raw.listener_history_digest).filter(|_| raw.rule_id == "listener-new");
+        let listener_baseline = raw
+            .listener_baseline
+            .filter(|_| raw.rule_id == "listener-new" && matches!(raw.schema_version, Some(3 | 4)))
+            .and_then(|value| {
+                serde_json::from_value::<harw_types::dod_health::ListenerBaseline>(value).ok()
+            })
+            .filter(|row| row.consistent(config_digest.is_some()));
         Ok(Self {
+            listener_baseline,
             config_digest,
             listener_history_digest,
             schema_version: raw.schema_version,
@@ -2016,6 +2029,31 @@ mod tests {
             object.remove(key);
         }
         value
+    }
+
+    #[test]
+    fn listener_comparison_requires_matching_context_and_complete_fields() {
+        let report = json!({"observed": DIGEST, "approval_requested": true, "revision": DIGEST, "matches": false});
+        let read = |row: Value| {
+            parse_finding_line(&row.to_string()).and_then(|line| line.listener_baseline)
+        };
+        let row = with(v3_value(), "listener_baseline", report.clone());
+        assert!(read(with(row.clone(), "config_digest", json!(DIGEST))).is_none());
+        let listener = with(row, "rule_id", json!("listener-new"));
+        assert!(read(listener.clone()).is_none());
+        let configured = with(listener, "config_digest", json!(DIGEST));
+        assert_eq!(
+            read(configured.clone()).and_then(|row| row.matches),
+            Some(false)
+        );
+        assert!(
+            read(with(
+                configured,
+                "listener_baseline",
+                without(report, "revision")
+            ))
+            .is_none()
+        );
     }
 
     #[test]

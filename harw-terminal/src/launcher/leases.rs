@@ -81,6 +81,12 @@ impl Leases {
         Ok(result)
     }
 
+    pub(super) fn released(&self, id: &str) -> bool {
+        self.active
+            .get(id)
+            .is_some_and(|row| row.phase == Phase::Released)
+    }
+
     pub(super) fn cancel_active(&mut self, id: &str) -> bool {
         let Some(reserved) = self.active.get_mut(id) else {
             return false;
@@ -111,6 +117,24 @@ impl Reservation {
 mod tests {
     use super::*;
     use std::io::{Read as _, Write as _};
+
+    #[test]
+    fn observation_requires_the_exact_released_reservation() -> io::Result<()> {
+        let (_, socket) = UnixStream::pair()?;
+        let mut leases = Leases::new();
+        let id = leases.prepare(&socket)?;
+        assert!(!leases.released(&id));
+        leases.commit(&id)?;
+        assert!(!leases.released(&id));
+        leases.release(&id, || Ok(()))?;
+        assert!(leases.released(&id));
+        assert!(!leases.released("another"));
+        assert!(leases.cancel_active(&id));
+        assert!(!leases.released(&id));
+        leases.retire(&id);
+        assert!(!leases.released(&id));
+        Ok(())
+    }
 
     #[test]
     fn recovery_cancels_pending_commit_and_ids_cannot_be_reused() -> io::Result<()> {

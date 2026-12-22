@@ -42,6 +42,8 @@ use super::{
 };
 use harw_dod_dispatch::{DispatchConfig, Dispatcher};
 
+mod workloads;
+
 const VERSION: u32 = 1;
 const PREPARED: &str = "answer-prepare.v1";
 const DECISION: &str = "decision.json";
@@ -80,6 +82,20 @@ impl DodOwnerHandle {
             Self::Local(watch) => Some(watch),
             Self::Remote(_) => None,
         }
+    }
+
+    /// Exact record and boot-scoped cgroup digests for a local operator view.
+    /// This host-wide observation carries no tenant or job authority. The
+    /// caller must restrict the join to the authenticated tenant's own jobs.
+    /// Neither an IPC peer nor a caller-provided digest can supply evidence.
+    #[must_use]
+    pub fn observed_workloads(
+        &self,
+        snapshot: &wire::Snapshot,
+    ) -> Vec<(ContentDigest, ContentDigest)> {
+        self.as_local()
+            .and_then(|watch| workloads::observe(watch, snapshot))
+            .unwrap_or_default()
     }
 
     pub fn snapshot(

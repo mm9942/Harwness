@@ -46,6 +46,29 @@ authenticated identity and revocation on reads and answers, and requires
 the separate answer grant to resolve a question. Local Android device
 authentication is a UI gate, not remotely attested Warden approval.
 
+## Local service evidence
+
+On an explicitly enabled local read mount, `harw dod inbox` requests
+`dod_local_bindings_v1` on the kernel-authenticated Unix socket. The
+gateway may display a temporary alias for a verified device, session,
+terminal generation or started work item. Aliases change when the local
+mount is recreated. They cannot select a target or authorize an answer.
+JSON includes the full labels. Short labels in the terminal are for display.
+
+The host correlates only authenticated activity in its own tenant with an
+exact cgroup identity from the trusted launcher. A match refers to the latest
+eligible visible finding in the current export. It requires the same boot,
+absolute cgroup path and kernel ID, fresh health, stable evidence, a live
+cgroup and a current owner cursor. Ambiguous identities, missing evidence,
+old launchers and incomplete coverage leave the association unknown.
+A shared cgroup does not identify which instruction caused a finding.
+
+The volatile window holds at most 64 service events and reports loss. It
+contains no terminal data, command lines or raw identity values. The host
+keeps bindings out of ordinary, remote, assignment and model projections.
+The independent [listener baseline](09-listener-baseline.md) describes the
+reviewed socket inventory. It cannot identify a device or authorize traffic.
+
 ## Tool-free advisory and read-only triage
 
 The usual PL-100 triage worker has six read-only tools over its bounded

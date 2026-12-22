@@ -183,7 +183,10 @@ impl Cgroups {
         self.state.check_path()
     }
 
-    pub(super) fn activity_file(&self, id: &str) -> io::Result<OwnedFd> {
+    pub(super) fn activity_file(
+        &self,
+        id: &str,
+    ) -> io::Result<(OwnedFd, Option<harw_types::ContentDigest>)> {
         self.check_state_path()?;
         let record = self
             .state
@@ -196,9 +199,55 @@ impl Cgroups {
                     && !record.leaf_empty
             })
             .ok_or_else(|| io::Error::other("terminal cgroup unavailable"))?;
-        let group = verify_cgroup(&self.root, &group_name(id), &record, true)?
+        let name = group_name(id);
+        let group = verify_cgroup(&self.root, &name, &record, true)?
             .ok_or_else(|| io::Error::other("terminal cgroup unavailable"))?;
-        open_control(&group, "cpu.stat", OFlags::RDONLY)
+        let activity = open_control(&group, "cpu.stat", OFlags::RDONLY)?;
+        let observation = self.observe_group(&group, &name);
+        Ok((activity, observation))
+    }
+
+    /// Sample only the pinned directory already matched to the boot, root,
+    /// lease journal and leaf inode. Never open a path taken from a link.
+    fn observe_group(&self, group: &OwnedFd, name: &str) -> Option<harw_types::ContentDigest> {
+        use rustix::fs::{PROC_SUPER_MAGIC, fstatfs, readlinkat};
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        const CGROUP2_SUPER_MAGIC: i128 = 0x6367_7270;
+        if i128::from(fstatfs(group).ok()?.f_type) != CGROUP2_SUPER_MAGIC {
+            return None;
+        }
+        let expected = self.root_path.join(name);
+        let native = Path::new("/sys/fs/cgroup")
+            .join(self.root_proc_path.strip_prefix('/')?)
+            .join(name);
+        if expected.as_os_str() != native.as_os_str() {
+            return None;
+        }
+        let descriptors = open(
+            "/proc/self/fd",
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()?;
+        if fstatfs(&descriptors).ok()?.f_type != PROC_SUPER_MAGIC {
+            return None;
+        }
+        let alias = group.as_raw_fd().to_string();
+        let same_path = || {
+            readlinkat(&descriptors, &alias, Vec::new())
+                .is_ok_and(|path| path.as_bytes() == expected.as_os_str().as_bytes())
+        };
+        if !same_path() || !populated(group).ok()? {
+            return None;
+        }
+        let kernel_id = Identity::from_fd(group).ok()?.inode;
+        check_named(&self.root, name, group).ok()?;
+        if !same_path() {
+            return None;
+        }
+        harw_types::dod_audit::observed_cgroup(&self.boot, expected.to_str()?, kernel_id)
     }
 
     pub(super) fn check_available(&self) -> io::Result<()> {
@@ -853,6 +902,26 @@ fn recovery_record(groups: &Cgroups, id: &str, reap_pending: bool) -> io::Result
         _legacy_workspace_cleanup: false,
         complete: false,
     })
+}
+
+#[cfg(test)]
+#[test]
+fn matching_journal_name_and_activity_on_an_ordinary_directory_give_no_observation()
+-> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let groups = recovery_fixture(root.path())?;
+    let id = "0123456789abcdef0123456789abcdef";
+    let row = recovery_record(&groups, id, true)?;
+    groups.state.put(id, &row)?;
+    let group = groups.root_path.join(group_name(id));
+    std::fs::write(group.join("cpu.stat"), "usage_usec 1\n")?;
+    std::fs::write(group.join("cgroup.events"), "populated 1\n")?;
+    assert!(groups.activity_file(id)?.1.is_none());
+    std::fs::rename(&group, root.path().join("old"))?;
+    std::fs::create_dir(&group)?;
+    std::fs::write(group.join("cpu.stat"), "usage_usec 1\n")?;
+    assert!(groups.activity_file(id).is_err());
+    Ok(())
 }
 
 #[cfg(test)]

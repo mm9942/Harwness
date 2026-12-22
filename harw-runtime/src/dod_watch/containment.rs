@@ -25,6 +25,13 @@ pub(super) struct Collector {
 
 impl Collector {
     pub(super) fn open() -> Option<Self> {
+        let mut reader = Self::cgroups()?;
+        reader.network = NetworkReader::open();
+        Some(reader)
+    }
+
+    /// Workload correlation needs only the local mount and this boot.
+    pub(super) fn cgroups() -> Option<Self> {
         let root = File::from(open_dir_nofollow(Path::new(MOUNT)).ok()?);
         if i128::from(rustix::fs::fstatfs(&root).ok()?.f_type) != CGROUP2_MAGIC {
             return None;
@@ -39,11 +46,21 @@ impl Collector {
         is_uuid_v4(boot).then(|| Self {
             root,
             boot: boot.to_owned(),
-            network: NetworkReader::open(),
+            network: None,
         })
     }
 
-    pub(super) fn sample(&self, row: &FindingLine, now: OffsetDateTime) -> Option<LiveContainment> {
+    #[cfg(test)]
+    pub(super) fn fixture(root: File, boot: String) -> Self {
+        Self {
+            root,
+            boot,
+            network: None,
+        }
+    }
+
+    /// Anchor the kernel identity while a caller checks independent evidence.
+    pub(super) fn pin(&self, row: &FindingLine, now: OffsetDateTime) -> Option<File> {
         let scope = row.scope.as_deref()?;
         let kid = row.cgroup_kid?;
         if row.scope_boot.as_deref()? != self.boot
@@ -71,6 +88,13 @@ impl Collector {
         if !before.is_dir() || before.ino() != kid || before.dev() != device {
             return None;
         }
+        Some(target)
+    }
+
+    pub(super) fn sample(&self, row: &FindingLine, now: OffsetDateTime) -> Option<LiveContainment> {
+        let target = self.pin(row, now)?;
+        let scope = row.scope.as_deref()?;
+        let kid = row.cgroup_kid?;
         // Never derive one dimension from another. An inaccessible control
         // does not invalidate a verified observation of cgroup.events.
         let freeze_requested =
@@ -104,13 +128,7 @@ impl Collector {
             });
         // Reopening from the anchored mount catches a removed or replaced
         // ancestor as well as a target whose name was immediately recycled.
-        let current = open_beneath(self.root.as_fd(), relative, OpenMode::read_only())
-            .ok()?
-            .metadata()
-            .ok()?;
-        if !current.is_dir() || current.ino() != kid || current.dev() != device {
-            return None;
-        }
+        self.pin(row, now)?;
         Some(LiveContainment {
             target_digest: target_digest.to_string(),
             observed_unix: now.unix_timestamp(),

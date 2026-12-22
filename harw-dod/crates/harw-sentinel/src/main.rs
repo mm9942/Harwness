@@ -423,6 +423,7 @@ mod error;
 mod export;
 mod findings;
 mod health_export;
+mod listener_baseline;
 mod listener_state;
 mod peer_allow;
 mod rates;
@@ -1148,6 +1149,7 @@ fn run(cli: Cli, settings: DodSettings) -> SentinelBinResult<()> {
     // Optionaler Gesundheitsexport (`--health-export`, Vorgabe: `health.json`
     // neben dem Befundexport); sein Verzeichnis braucht dieselbe Regel.
     let mut health = build_health_exporter(&cli, &settings);
+    let approval = listener_baseline::Approval::open(&cli, &settings);
     if peer_users.iter().any(|entry| entry == AUDIT_PROBE_USER) {
         let probe_uid = peers
             .resolved
@@ -1220,7 +1222,7 @@ fn run(cli: Cli, settings: DodSettings) -> SentinelBinResult<()> {
     // Keiner der hier registrierten Sensoren hat heute ein Rückschaufenster
     // (`with_lookback`); sobald `harw-dod-authlog` o. Ä. hier gebaut wird,
     // erhält er `timing.lookback_for(<Vorgabe>)` — siehe `PollTiming`.
-    let sensor_list = sensors::build_sensors(&sensor_roots);
+    let (sensor_list, listener) = sensors::build_with_listener(&sensor_roots);
     if let Some(health) = health.as_mut() {
         health.register_sensors(
             sensor_list
@@ -1251,6 +1253,7 @@ fn run(cli: Cli, settings: DodSettings) -> SentinelBinResult<()> {
     let mut resolver = cgroup_resolve::CgroupResolver::new(cli.cgroup_root.clone());
 
     let mut rules = build_rule_cycle(&cli, &settings, &home, host_rule_config, spool);
+    rules.observe_listeners(listener, approval);
     if let Some(escalator_spool) = spool_writer::EscalatorSpoolWriter::open(&home) {
         rules = rules.with_escalator_spool(escalator_spool);
     }
@@ -1312,6 +1315,7 @@ fn source_coverage(
     };
     health_export::Coverage {
         filesystem: "unsupported",
+        listener_baseline: None,
         advisory_db,
         docker_cgroupfs,
         ipc_listener: if ipc_listener { "available" } else { "missing" },
@@ -1872,6 +1876,7 @@ fn poll_once(
         let after = sentinel.health_snapshot();
         // PL-100 WP1.6: Stand der Listener-Historie nach diesem Zyklus.
         health.note_listener_history(rules.listener_health());
+        health.note_listener_baseline(rules.listener_baseline());
         health.record_cycle(
             sink,
             &before,
@@ -4314,6 +4319,7 @@ egress_allow_cidrs = []
         assert_eq!(
             report(&watch, None, false)?,
             SourceCoverage {
+                listener_baseline: None,
                 filesystem: CoverageState::Unsupported,
                 advisory_db: CoverageState::Disabled,
                 docker_cgroupfs: CoverageState::NotDetected,
@@ -4338,6 +4344,7 @@ egress_allow_cidrs = []
         assert_eq!(
             report(&watch, Some(&advisory), true)?,
             SourceCoverage {
+                listener_baseline: None,
                 filesystem: CoverageState::Unsupported,
                 advisory_db: CoverageState::Stale,
                 docker_cgroupfs: CoverageState::Unsupported,

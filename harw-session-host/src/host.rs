@@ -177,6 +177,7 @@ const HOST_FEATURES: &[&str] = &[
     features::EXACT_TURN_INTERRUPT_V1,
     features::CLOUD_FILES_V1,
     features::DOD_READ_V1,
+    features::DOD_LOCAL_BINDINGS_V1,
     features::DOD_VERDICTS_V1,
     features::DOD_FEED_V1,
     features::DOD_INBOX_V1,
@@ -754,7 +755,10 @@ impl SessionHost {
         let audit = (identity.device.is_some()
             && identity.authenticated_node.is_some()
             && identity.authenticated_key_fingerprint.is_some())
-        .then(|| self.application_audit(identity.tenant.as_ref()));
+        .then(|| {
+            self.application_audit(identity.tenant.as_ref())
+                .for_identity(&identity)
+        });
         let result = self.connect_validated(identity, ordinary_presence);
         if let Some(audit) = audit {
             audit.record(if result.is_ok() {
@@ -834,6 +838,7 @@ impl SessionHost {
             files_session: None,
             cloud_files: AtomicBool::new(false),
             dod_read_negotiated: AtomicBool::new(false),
+            dod_local_bindings_negotiated: AtomicBool::new(false),
             dod_verdicts_negotiated: AtomicBool::new(false),
             dod_feed_negotiated: AtomicBool::new(false),
             dod_inbox_negotiated: AtomicBool::new(false),
@@ -2444,6 +2449,7 @@ pub struct HostConnection {
     files_session: Option<FilesSession>,
     cloud_files: AtomicBool,
     dod_read_negotiated: AtomicBool,
+    dod_local_bindings_negotiated: AtomicBool,
     dod_verdicts_negotiated: AtomicBool,
     dod_feed_negotiated: AtomicBool,
     dod_inbox_negotiated: AtomicBool,
@@ -2747,6 +2753,9 @@ impl HostConnection {
         }
         if !requested.iter().any(|name| name == features::DOD_READ_V1) {
             return false;
+        }
+        if feature == features::DOD_LOCAL_BINDINGS_V1 {
+            return matches!(service, crate::dod_read::AdmittedDodService::Unix(_));
         }
         if feature == features::DOD_OVERVIEW_V1 {
             return self.dod_projection_visit
@@ -3253,6 +3262,7 @@ impl HostConnection {
                         )
                 }
                 features::DOD_READ_V1
+                | features::DOD_LOCAL_BINDINGS_V1
                 | features::DOD_VERDICTS_V1
                 | features::DOD_FEED_V1
                 | features::DOD_INBOX_V1
@@ -3432,6 +3442,12 @@ impl HostConnection {
             granted_features
                 .iter()
                 .any(|feature| feature == features::DOD_INBOX_PAGES_V1),
+            Ordering::Release,
+        );
+        self.dod_local_bindings_negotiated.store(
+            granted_features
+                .iter()
+                .any(|feature| feature == features::DOD_LOCAL_BINDINGS_V1),
             Ordering::Release,
         );
         self.dod_assigned_negotiated.store(
@@ -5468,7 +5484,8 @@ impl HostConnection {
     ) -> Result<ToolCallResultFrame, HostError> {
         let audit = self
             .host
-            .scoped_application_audit(self.identity.tenant.as_ref());
+            .scoped_application_audit(self.identity.tenant.as_ref())
+            .for_identity(&self.identity);
         self.call_tool_audited(params, authority, &audit)
             .await
             .inspect_err(|error| {
@@ -5544,10 +5561,11 @@ impl HostConnection {
                 .run(call, None, Some(authority), audit)
                 .await);
         }
+        let audit = audit.for_session(&admission.slot.id);
         let events = SlotEvents {
             slot: admission.slot,
         };
-        Ok(self.host.tools.run(call, Some(&events), None, audit).await)
+        Ok(self.host.tools.run(call, Some(&events), None, &audit).await)
     }
 
     pub(crate) fn cancel_scoped_tool(&self, params: &ToolCancelParams) -> Result<(), HostError> {
@@ -6341,9 +6359,20 @@ impl SessionPort for HostConnection {
             };
             let expected_receipt = request.receipt_request_id.clone();
             let read = Arc::clone(service.read());
-            let mut snapshot = tokio::task::spawn_blocking(move || {
+            let bindings = self.dod_local_bindings_negotiated.load(Ordering::Acquire)
+                && matches!(service, crate::dod_read::AdmittedDodService::Unix(_))
+                && !assignments_only;
+            let evidence = self
+                .local_dod
+                .as_ref()
+                .filter(|_| bindings)
+                .and_then(|local| local.observations.clone());
+            let (mut snapshot, observed) = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                read(request, options)
+                let mut snapshot = read(request, options)?;
+                snapshot.application = None;
+                let observed = evidence.map_or_else(Vec::new, |source| source(&snapshot));
+                Ok::<_, PortError>((snapshot, observed))
             })
             .await
             .map_err(|_| PortError::Busy("DoD read failed".into()))??;
@@ -6371,9 +6400,11 @@ impl SessionPort for HostConnection {
                 if !Arc::ptr_eq(&active, local) {
                     return None;
                 }
-                local
-                    .application
-                    .snapshot(self.host.epoch, snapshot.as_of_unix)
+                local.application.window(
+                    self.host.epoch,
+                    snapshot.as_of_unix,
+                    bindings.then_some((&snapshot, observed.as_slice())),
+                )
             });
             snapshot.validate()?;
             if snapshot

@@ -19,7 +19,7 @@ const REQUEST: &str = "0000000000000000000000000000c101";
 
 #[test]
 fn receipt_replay_and_unknown_outcome_do_not_report_new_admission() {
-    let replay = Ok(OperatorCommandSubmission {
+    let mut replay = Ok(OperatorCommandSubmission {
         status: harw_protocol::operator_command::CommandStatus {
             receipt: Receipt {
                 request_id: REQUEST.into(),
@@ -38,6 +38,18 @@ fn receipt_replay_and_unknown_outcome_do_not_report_new_admission() {
         run: None,
     });
     assert_eq!(command_event(&replay), ApplicationEvent::CommandReceiptOnly);
+    // Even a current operator identity cannot turn a status receipt into
+    // evidence of another command admission.
+    for state in [
+        CommandState::Running,
+        CommandState::Refused,
+        CommandState::Revoked,
+    ] {
+        if let Ok(receipt) = &mut replay {
+            receipt.status.state = state;
+        }
+        assert_eq!(command_event(&replay), ApplicationEvent::CommandReceiptOnly);
+    }
     assert_eq!(
         command_event(&Err(Refusal::Denied)),
         ApplicationEvent::CommandRefused

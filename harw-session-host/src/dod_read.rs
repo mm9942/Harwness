@@ -241,9 +241,16 @@ pub(crate) struct DodReadService {
     pub answer: Option<DodAnswerService>,
 }
 
+/// Pairs of visible finding-record digests and freshly verified local
+/// workload keys. Empty when a source cannot establish exact custody.
+pub type WorkloadObservations = Arc<
+    dyn Fn(&Snapshot) -> Vec<(harw_types::ContentDigest, harw_types::ContentDigest)> + Send + Sync,
+>;
+
 /// Independent DoD admission installed only on a protected Unix listener.
 pub struct LocalDodService {
     pub(crate) application: crate::ApplicationAudit,
+    pub(crate) observations: Option<WorkloadObservations>,
     uid: u32,
     principal: String,
     tenant: Option<TenantId>,
@@ -273,10 +280,19 @@ impl LocalDodService {
             uid,
             principal: format!("uid:{uid}"),
             application: crate::ApplicationAudit::new(tenant.clone()),
+            observations: None,
             tenant,
             read,
             answer,
         }
+    }
+
+    /// Install only for the protected Unix read service. No network
+    /// peer or wire parameter selects the evidence source.
+    #[must_use]
+    pub fn with_workload_observations(mut self, source: WorkloadObservations) -> Self {
+        self.observations = Some(source);
+        self
     }
 
     pub(crate) fn admits(&self, id: &ClientIdentity) -> bool {

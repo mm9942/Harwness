@@ -215,6 +215,8 @@ struct ExportLine<'a> {
     config_digest: Option<ContentDigest>,
     #[serde(skip_serializing_if = "Option::is_none")]
     listener_history_digest: Option<ContentDigest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    listener_baseline: Option<harw_types::dod_health::ListenerBaseline>,
 }
 
 /// Alles, was eine Exportzeile über einen Befund trägt (Schema v3).
@@ -649,6 +651,9 @@ fn encode_attributed(
         config_digest: revisions.config,
         listener_history_digest: revisions
             .listener_history
+            .filter(|_| fields.rule_id == "listener-new"),
+        listener_baseline: revisions
+            .listener_baseline
             .filter(|_| fields.rule_id == "listener-new"),
         scope_boot: scope_boot.filter(|_| {
             fields.dispatch.is_some()
@@ -1170,6 +1175,7 @@ pub struct FindingsExporter {
 struct Revisions {
     config: Option<ContentDigest>,
     listener_history: Option<ContentDigest>,
+    listener_baseline: Option<harw_types::dod_health::ListenerBaseline>,
 }
 
 fn read_boot_id() -> Option<String> {
@@ -1235,6 +1241,13 @@ impl FindingsExporter {
 
     pub(crate) fn listener_history_revision(&mut self, digest: Option<ContentDigest>) {
         self.revisions.listener_history = digest;
+    }
+
+    pub(crate) fn listener_baseline(
+        &mut self,
+        baseline: Option<harw_types::dod_health::ListenerBaseline>,
+    ) {
+        self.revisions.listener_baseline = baseline;
     }
 
     /// Zielpfad der Exportdatei.
@@ -1745,6 +1758,35 @@ mod tests {
             dispatch: None,
         };
         encode_line(&fields, &host()?, INSTANCE, 7).map_err(ctx("encode"))
+    }
+
+    #[test]
+    fn listener_comparison_survives_history_loss_and_never_labels_other_rules() -> TestResult {
+        let baseline = harw_types::dod_health::ListenerBaseline {
+            observed: ContentDigest::of(b"socket set"),
+            approval_requested: true,
+            revision: Some(ContentDigest::of(b"document")),
+            matches: Some(false),
+        };
+        let revisions = Revisions {
+            config: Some(ContentDigest::of(b"config")),
+            listener_history: None,
+            listener_baseline: Some(baseline),
+        };
+        let id = finding_id()?;
+        for rule in ["listener-new", "egress-flow"] {
+            let record = fields(&id, rule, Severity::High, "s", Timestamp::UNIX_EPOCH, None);
+            let text = encode_attributed(&record, &host()?, INSTANCE, 1, None, revisions)
+                .map_err(ctx("encode listener"))?;
+            let row = harw_dod_client::parse_finding_line(&text)
+                .ok_or(TestError::Missing("listener row"))?;
+            assert_eq!(row.listener_history_digest, None);
+            assert_eq!(
+                row.listener_baseline,
+                (rule == "listener-new").then_some(baseline)
+            );
+        }
+        Ok(())
     }
 
     #[test]

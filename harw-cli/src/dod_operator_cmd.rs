@@ -190,7 +190,7 @@ fn query(args: &DodInboxArgs) -> Result<SnapshotRequest> {
     Ok(request)
 }
 
-async fn connect(source: &Source, answer: bool) -> Result<OperatorConnection> {
+async fn connect(source: &Source, answer: bool, bindings: bool) -> Result<OperatorConnection> {
     let mut options = ConnectOptions::new("Harw local DoD operator");
     options.requested_caps = Some(harw_protocol::ClientCaps::OBSERVE);
     options.features = [
@@ -204,6 +204,11 @@ async fn connect(source: &Source, answer: bool) -> Result<OperatorConnection> {
     .iter()
     .map(|feature| (*feature).to_owned())
     .collect();
+    if bindings {
+        options
+            .features
+            .push(features::DOD_LOCAL_BINDINGS_V1.to_owned());
+    }
     if answer {
         options.features.push(features::DOD_ANSWER_V1.to_owned());
     }
@@ -261,11 +266,12 @@ async fn read_inbox(
     global: &GlobalArgs,
     socket: Option<PathBuf>,
     request: SnapshotRequest,
+    bindings: bool,
 ) -> Result<dod::Snapshot> {
     let receipt_requested = request.receipt_request_id.is_some();
     let source = Source::select(global, socket)?;
     let snapshot = async {
-        let port = connect(&source, receipt_requested).await?;
+        let port = connect(&source, receipt_requested, bindings).await?;
         if (request.question_after.is_some() || receipt_requested)
             && !port
                 .connection()
@@ -304,7 +310,7 @@ pub(crate) async fn assigned_snapshot(
         receipt,
     })
     .map_err(|error| error.to_string())?;
-    read_inbox(global, None, request)
+    read_inbox(global, None, request, false)
         .await
         .map_err(|error| error.to_string())
 }
@@ -313,13 +319,36 @@ pub(crate) fn inbox(global: &GlobalArgs, args: DodInboxArgs) -> Outcome {
     finish((|| {
         let request = query(&args)?;
         let receipt_requested = request.receipt_request_id.is_some();
-        let snapshot = runtime()?.block_on(read_inbox(global, args.socket, request))?;
+        let snapshot = runtime()?.block_on(read_inbox(global, args.socket, request, true))?;
         Ok((
             inbox_text(&snapshot, receipt_requested),
             serde_json::to_value(snapshot)
                 .map_err(|_| Failure::unavailable("DoD-Ausgabe nicht darstellbar"))?,
         ))
     })())
+}
+
+fn link_text(binding: Option<dod::ApplicationBinding>) -> String {
+    use dod::ApplicationActivity as Activity;
+    let Some(link) = binding else {
+        return "Zuordnung unbekannt".to_owned();
+    };
+    let short =
+        |digest: harw_types::ContentDigest| digest.to_string().chars().take(12).collect::<String>();
+    let peer = format!("Gerät {}", short(link.peer));
+    let target = match link.activity {
+        Activity::Peer => return peer,
+        Activity::Session { session } => return format!("{peer} · Sitzung {}", short(session)),
+        Activity::Terminal {
+            terminal,
+            generation,
+        } => format!("Terminal {} · Generation {generation}", short(terminal)),
+        Activity::Work { session, work } => {
+            format!("Sitzung {} · Auftrag {}", short(session), short(work))
+        }
+    };
+    let evidence = link.record.map_or_else(|| "unbekannt".to_owned(), short);
+    format!("{peer} · {target} · Befund {evidence}")
 }
 
 fn inbox_text(snapshot: &dod::Snapshot, receipt_requested: bool) -> String {
@@ -349,8 +378,11 @@ fn inbox_text(snapshot: &dod::Snapshot, receipt_requested: bool) -> String {
         ));
         for row in window.rows.iter().rev().take(6) {
             lines.push(format!(
-                "  #{} · {} UTC (Unix) · {:?}",
-                row.sequence, row.observed_unix, row.event
+                "  #{} · {} UTC (Unix) · {:?} · {}",
+                row.sequence,
+                row.observed_unix,
+                row.event,
+                link_text(row.binding)
             ));
         }
     } else {
@@ -418,7 +450,7 @@ pub(crate) fn answer(global: &GlobalArgs, args: DodAnswerArgs) -> Outcome {
         let source = Source::select(global, args.socket)?;
         let receipt = runtime()?
             .block_on(async {
-                let port = connect(&source, true).await?;
+                let port = connect(&source, true, false).await?;
                 let result = tokio::time::timeout(DEADLINE, port.dod_answer(request.clone())).await;
                 match result {
                     Ok(result) => answer_response(&request, result),
@@ -685,7 +717,7 @@ if data: raise SystemExit(1)
         tokio::time::timeout(DEADLINE, output.read_line(&mut line)).await??;
         assert_eq!(line.trim(), "ready");
         let source = Source::from_path(path)?;
-        let result = connect(&source, true).await;
+        let result = connect(&source, true, false).await;
         assert!(matches!(
             result,
             Err(Failure {

@@ -87,6 +87,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
 use harw_dod_cap::{ReadScope, SensorError};
+use harw_types::ContentDigest;
 
 /// Obergrenze für die **Gesamtzahl an Bytes**, die aus einer einzelnen
 /// `/proc/net/{tcp,tcp6,udp,udp6}`-Tabelle gelesen werden (F-065). Deutlich
@@ -252,31 +253,50 @@ fn parse_local_port(local_address: &str) -> Result<u16, SensorError> {
 ///
 /// # Returns
 /// Die gelesenen Zeilen, ohne Zeilenumbrüche, in Dateireihenfolge, gekappt
-/// bei [`MAX_TABLE_LINES`] Zeilen bzw. [`MAX_TABLE_BYTES`] Bytes.
+/// bei [`MAX_TABLE_LINES`] Zeilen bzw. [`MAX_TABLE_BYTES`] Bytes. Der zweite
+/// Wert bestätigt eine vollständige Tabelle mit passender Kopfzeile.
 ///
 /// # Errors
 /// [`SensorError`], wenn das Öffnen (außer „nicht vorhanden") oder das
 /// zeilenweise Lesen selbst scheitert.
-fn read_table(scope: &ReadScope, path: &Path) -> Result<Vec<String>, SensorError> {
+fn read_table(scope: &ReadScope, path: &Path) -> Result<(Vec<String>, bool), SensorError> {
     let file = match scope.open(path) {
         Ok(file) => file,
         Err(SensorError::Io(io_err)) if io_err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
         Err(other) => return Err(other),
     };
 
     let limited = file.take(MAX_TABLE_BYTES);
-    let reader = BufReader::new(limited);
+    let mut reader = BufReader::new(limited);
 
     let mut lines = Vec::new();
-    for line in reader.lines() {
-        if lines.len() >= MAX_TABLE_LINES {
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).map_err(SensorError::from)? == 0 {
             break;
         }
-        lines.push(line.map_err(SensorError::from)?);
+        if lines.len() >= MAX_TABLE_LINES {
+            return Ok((lines, false));
+        }
+        let terminated = line.ends_with('\n');
+        if terminated {
+            let _ = line.pop();
+        }
+        lines.push(line);
+        if !terminated {
+            return Ok((lines, false));
+        }
     }
-    Ok(lines)
+    let complete = reader.get_ref().limit() > 0
+        && lines.first().is_some_and(|header| {
+            let mut words = header.split_whitespace();
+            words.next() == Some("sl")
+                && words.next() == Some("local_address")
+                && words.nth(1) == Some("st")
+        });
+    Ok((lines, complete))
 }
 
 /// Liest alle vier Listener-Tabellen unter `root` und liefert die Vereinigung
@@ -312,7 +332,42 @@ pub fn collect_listeners(
     scope: &ReadScope,
     root: &Path,
 ) -> Result<Vec<ListenerRecord>, SensorError> {
+    collect_inventory(scope, root).map(|(records, _)| records)
+}
+
+// Bound the extra inventory work independently of the sensor's table caps.
+// Only local columns enter the fingerprint. Preserve socket multiplicity.
+const MAX_INVENTORY: usize = 4096;
+
+fn endpoint(table: &str, line: &str, record: ListenerRecord) -> Option<ContentDigest> {
+    let mut fields = line.split_whitespace();
+    let local = fields.nth(1)?;
+    let uid = fields.nth(5)?.parse::<u32>().ok()?;
+    let (address, port) = local.split_once(':')?;
+    let width = if table.ends_with('6') { 32 } else { 8 };
+    if record.port == 0
+        || record.inode == 0
+        || port.len() != 4
+        || address.len() != width
+        || !address.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let row = format!(
+        "{table} {} {} {uid}",
+        address.to_ascii_uppercase(),
+        record.port
+    );
+    Some(ContentDigest::of(row.as_bytes()))
+}
+
+pub(crate) fn collect_inventory(
+    scope: &ReadScope,
+    root: &Path,
+) -> Result<(Vec<ListenerRecord>, Option<ContentDigest>), SensorError> {
     let mut records = Vec::new();
+    let mut keys = Vec::new();
+    let mut complete = true;
     for (relative, expected_state) in [
         ("net/tcp", TCP_LISTEN_STATE),
         ("net/tcp6", TCP_LISTEN_STATE),
@@ -320,14 +375,35 @@ pub fn collect_listeners(
         ("net/udp6", UDP_UNCONNECTED_STATE),
     ] {
         let path = root.join(relative);
-        let lines = read_table(scope, &path)?;
-        for line in &lines {
+        let (lines, intact) = read_table(scope, &path)?;
+        complete &= intact;
+        for (index, line) in lines.iter().enumerate() {
+            if complete && index > 0 {
+                complete = line.split_whitespace().nth(3).is_some_and(|state| {
+                    state.len() == 2 && state.bytes().all(|b| b.is_ascii_hexdigit())
+                });
+            }
             if let Some(record) = parse_listener_line(line, expected_state)? {
+                if complete && keys.len() < MAX_INVENTORY {
+                    if let Some(key) = endpoint(relative, line, record) {
+                        keys.push(key);
+                    } else {
+                        complete = false;
+                    }
+                }
                 records.push(record);
             }
         }
     }
-    Ok(records)
+    let revision = (complete && !keys.is_empty() && keys.len() == records.len()).then(|| {
+        keys.sort_unstable();
+        let mut bytes = b"harw:local-listeners:v1\0".to_vec();
+        for key in keys {
+            bytes.extend_from_slice(key.as_bytes());
+        }
+        ContentDigest::of(&bytes)
+    });
+    Ok((records, revision))
 }
 
 #[cfg(test)]
@@ -519,10 +595,11 @@ mod tests {
         std::fs::write(net_dir.join("tcp"), content).map_err(ctx("net/tcp schreiben"))?;
         let scope = ReadScope::from_roots([dir.path().to_path_buf()]);
 
-        let lines = read_table(&scope, &net_dir.join("tcp")).map_err(ctx(
+        let (lines, complete) = read_table(&scope, &net_dir.join("tcp")).map_err(ctx(
             "eine sehr lange Tabelle darf den Abruf nicht scheitern lassen",
         ))?;
 
+        assert!(!complete);
         assert_eq!(
             lines.len(),
             MAX_TABLE_LINES,
@@ -549,10 +626,11 @@ mod tests {
         std::fs::write(net_dir.join("tcp"), &content).map_err(ctx("net/tcp schreiben"))?;
         let scope = ReadScope::from_roots([dir.path().to_path_buf()]);
 
-        let lines = read_table(&scope, &net_dir.join("tcp")).map_err(ctx(
+        let (lines, complete) = read_table(&scope, &net_dir.join("tcp")).map_err(ctx(
             "eine sehr große Tabelle darf den Abruf nicht scheitern lassen",
         ))?;
 
+        assert!(!complete);
         let total_bytes: usize = lines.iter().map(String::len).sum();
         assert!(
             (total_bytes as u64) <= MAX_TABLE_BYTES,
@@ -570,8 +648,9 @@ mod tests {
         let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
         let scope = ReadScope::from_roots([dir.path().to_path_buf()]);
 
-        let lines = read_table(&scope, &dir.path().join("net").join("tcp6"))
+        let (lines, complete) = read_table(&scope, &dir.path().join("net").join("tcp6"))
             .map_err(ctx("eine fehlende Tabelle darf nicht scheitern"))?;
+        assert!(!complete);
         assert!(lines.is_empty());
         Ok(())
     }

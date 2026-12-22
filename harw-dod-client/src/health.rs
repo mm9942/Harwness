@@ -201,6 +201,9 @@ pub enum CoverageState {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SourceCoverage {
+    /// Independent local inventory observation. Require fresh verified health.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listener_baseline: Option<harw_types::dod_health::ListenerBaseline>,
     /// Filesystem metadata collection backend.
     pub filesystem: CoverageState,
     /// Freshness witness for the opt-in advisory database.
@@ -297,6 +300,15 @@ impl HealthReport {
                 .filter(|value| !value.is_empty())
         };
         self.config_digest = label(self.config_digest);
+        if let Some(coverage) = &mut self.coverage {
+            let configured = self
+                .config_digest
+                .as_deref()
+                .is_some_and(|text| text.parse::<harw_types::ContentDigest>().is_ok());
+            coverage.listener_baseline = coverage
+                .listener_baseline
+                .filter(|row| row.consistent(configured));
+        }
         self.profile = label(self.profile);
         self.sensors_truncated |= self.sensors.len() > MAX_SENSORS;
         self.sensors.truncate(MAX_SENSORS);

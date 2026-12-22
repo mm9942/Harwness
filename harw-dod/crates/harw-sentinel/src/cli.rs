@@ -163,6 +163,11 @@ pub struct Cli {
     #[arg(long, value_name = "PATH")]
     pub config: Option<PathBuf>,
 
+    /// Pin the BLAKE3 revision of /etc/harw-dod/listener-baseline.
+    /// Observation only. Without a pin no approval document is read.
+    #[arg(long, value_name = "HEX")]
+    pub listener_baseline_revision: Option<harw_types::ContentDigest>,
+
     /// Wurzel des `/proc`-Lesebereichs für [`harw_dod_listener::ListenerSensor`]
     /// und [`harw_dod_cpu::CpuSensor`]. Nur zum Testen gegen ein
     /// Fixture-Verzeichnis zu überschreiben — in Produktion bleibt es bei

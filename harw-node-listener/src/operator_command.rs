@@ -119,7 +119,9 @@ impl CommandRoute {
             return status(StatusCode::FORBIDDEN, "");
         };
         let host = Arc::clone(&handler.host);
-        let audit = host.application_audit(Some(&tenant));
+        let audit = host
+            .application_audit(Some(&tenant))
+            .for_identity(port.identity());
         let mapper = Arc::clone(&handler.mapper);
         let revoked = closed.clone();
         let carrier = scope.clone();

@@ -656,6 +656,8 @@ impl ListenerHistoryLine {
 /// Coverage of optional or independently managed observation sources.
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct Coverage {
+    /// None when the local poll was missing, incomplete or empty.
+    pub listener_baseline: Option<harw_types::dod_health::ListenerBaseline>,
     pub filesystem: &'static str,
     pub advisory_db: &'static str,
     pub docker_cgroupfs: &'static str,
@@ -1146,6 +1148,15 @@ impl HealthExporter {
     ///   `"listener_history": null`.
     pub fn note_listener_history(&mut self, health: Option<ListenerHistoryHealth>) {
         self.listener_history = health;
+    }
+
+    pub(crate) fn note_listener_baseline(
+        &mut self,
+        value: Option<harw_types::dod_health::ListenerBaseline>,
+    ) {
+        if let Some(coverage) = &mut self.coverage {
+            coverage.listener_baseline = value;
+        }
     }
 
     /// Record the current coverage independently of the finding export.

@@ -700,6 +700,21 @@ impl SessionPort for RemotePort {
                     Effect::None,
                 )
                 .await?;
+            if snapshot
+                .application
+                .as_ref()
+                .is_some_and(|window| window.rows.iter().any(|row| row.binding.is_some()))
+                && !self
+                    .connection
+                    .hello_ack()
+                    .features
+                    .iter()
+                    .any(|feature| feature == features::DOD_LOCAL_BINDINGS_V1)
+            {
+                return Err(harw_protocol::PortError::Protocol(
+                    "unsolicited local DoD binding".into(),
+                ));
+            }
             if !snapshot.assignments.is_empty()
                 && (!request.include_inbox
                     || !self

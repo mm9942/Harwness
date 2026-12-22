@@ -47,7 +47,13 @@ pub struct ApplicationObservation {
     pub sequence: u64,
     pub observed_unix: i64,
     pub event: ApplicationEvent,
+    /// Negotiated only for a local Unix operator. Older readers see no field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<ApplicationBinding>,
 }
+
+mod application;
+pub use application::{ApplicationActivity, ApplicationBinding};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -978,10 +984,9 @@ impl Snapshot {
     pub fn validate(&self) -> Result<(), crate::PortError> {
         if !assigned::valid(self)
             || (self.defense_audit_unreadable && self.defense_audit.is_some())
-            || self
-                .application
-                .as_ref()
-                .is_some_and(|window| !window.valid(self.as_of_unix))
+            || self.application.as_ref().is_some_and(|window| {
+                !window.valid(self.as_of_unix) || !application::valid_links(window, self)
+            })
             || self
                 .defense_audit
                 .as_ref()
@@ -1335,6 +1340,7 @@ mod tests {
             sequence,
             observed_unix: 1,
             event: ApplicationEvent::TerminalOpened,
+            binding: None,
         };
         let mut snapshot = empty();
         snapshot.application = Some(ApplicationWindow {

@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use harw_job_core::ExitOutcome;
 use harw_protocol::terminal::TerminalSize;
+use harw_types::ContentDigest;
 use rustix::net::{
     RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
     SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
@@ -117,7 +118,7 @@ pub(crate) fn activity_file(
     scope: ExecutionScope,
     authority: &LauncherIdentity,
     id: &str,
-) -> io::Result<File> {
+) -> io::Result<(File, Option<ContentDigest>)> {
     let mut socket = connect(path, uid, scope)?;
     socket.set_read_timeout(Some(Duration::from_millis(250)))?;
     let mut request = Vec::with_capacity(65);
@@ -125,7 +126,7 @@ pub(crate) fn activity_file(
     request.extend_from_slice(authority);
     request.extend_from_slice(id.as_bytes());
     socket.write_all(&request)?;
-    receive_descriptor(&socket).map(File::from)
+    receive_activity(&socket, id)
 }
 
 pub(crate) fn receive_ready(socket: &mut UnixStream) -> io::Result<()> {
@@ -139,6 +140,8 @@ pub(crate) fn receive_ready(socket: &mut UnixStream) -> io::Result<()> {
 
 pub(crate) struct Lease {
     pub(crate) master: File,
+    /// Ephemeral evidence from the activity handoff. Dropped with the lease.
+    pub(crate) observation: Option<ContentDigest>,
     socket: UnixStream,
     exit: [u8; 6],
     exit_read: usize,
@@ -214,6 +217,7 @@ impl StagedLease {
         self.socket.set_nonblocking(true)?;
         Ok(Lease {
             master: self.master.into(),
+            observation: None,
             socket: self.socket,
             exit: [0; 6],
             exit_read: 0,
@@ -255,6 +259,22 @@ pub(crate) fn send_prepared(mut socket: &UnixStream, id: &str) -> io::Result<()>
 }
 
 impl Lease {
+    /// The launcher sends nothing between STARTED and the exit receipt.
+    /// Leave all bytes for the normal nonblocking outcome reader.
+    pub(crate) fn awaiting_exit(&self) -> bool {
+        let mut byte = [0];
+        !self.closing
+            && self.exit_read == 0
+            && matches!(
+                rustix::net::recv(
+                    &self.socket,
+                    &mut byte,
+                    RecvFlags::DONTWAIT | RecvFlags::PEEK
+                ),
+                Err(rustix::io::Errno::AGAIN)
+            )
+    }
+
     #[cfg(test)]
     pub(crate) fn output_fixture() -> io::Result<(Self, UnixStream, UnixStream)> {
         let (master, shell) = UnixStream::pair()?;
@@ -265,6 +285,7 @@ impl Lease {
         Ok((
             Self {
                 master: fd.into(),
+                observation: None,
                 socket,
                 exit: [0; 6],
                 exit_read: 0,
@@ -338,17 +359,50 @@ pub(crate) fn send_marked_outcome(
     socket.write_all(&response)
 }
 
+/// The one-shot ACTIVITY response keeps its original READY byte and FD.
+/// A new gateway accepts an older launcher's single byte. An old gateway
+/// reads just that byte and closes the dedicated connection. Never wait for
+/// a second read if the optional lease-bound metadata was truncated.
+pub(crate) fn send_activity(
+    socket: &UnixStream,
+    descriptor: &OwnedFd,
+    id: &str,
+    observation: Option<ContentDigest>,
+) -> io::Result<()> {
+    let Some(digest) = observation else {
+        return send_descriptor(socket, descriptor);
+    };
+    let extra = format!("CG1{id}{digest}");
+    send_descriptor_with(socket, descriptor, extra.as_bytes())
+}
+
+fn receive_activity(socket: &UnixStream, id: &str) -> io::Result<(File, Option<ContentDigest>)> {
+    // Include a sentinel byte so an overlong response is never accepted.
+    let mut extra = [0; 3 + 32 + 64 + 1];
+    let (fd, count) = receive_descriptor_with(socket, &mut extra)?;
+    let observation = extra[..count]
+        .strip_prefix(b"CG1")
+        .and_then(|bytes| bytes.strip_prefix(id.as_bytes()))
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .and_then(|digest| digest.parse::<ContentDigest>().ok());
+    Ok((File::from(fd), observation))
+}
+
 pub(crate) fn send_descriptor(socket: &UnixStream, descriptor: &OwnedFd) -> io::Result<()> {
+    send_descriptor_with(socket, descriptor, &[])
+}
+
+fn send_descriptor_with(socket: &UnixStream, descriptor: &OwnedFd, extra: &[u8]) -> io::Result<()> {
     let mut storage = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut ancillary = SendAncillaryBuffer::new(&mut storage);
     let descriptors = [descriptor.as_fd()];
     if !ancillary.push(SendAncillaryMessage::ScmRights(&descriptors))
         || sendmsg(
             socket,
-            &[IoSlice::new(&[READY])],
+            &[IoSlice::new(&[READY]), IoSlice::new(extra)],
             &mut ancillary,
             SendFlags::NOSIGNAL,
-        )? != 1
+        )? != 1 + extra.len()
     {
         return Err(io::Error::other("could not hand off terminal descriptor"));
     }
@@ -356,16 +410,20 @@ pub(crate) fn send_descriptor(socket: &UnixStream, descriptor: &OwnedFd) -> io::
 }
 
 fn receive_descriptor(socket: &UnixStream) -> io::Result<OwnedFd> {
+    receive_descriptor_with(socket, &mut []).map(|(fd, _)| fd)
+}
+
+fn receive_descriptor_with(socket: &UnixStream, extra: &mut [u8]) -> io::Result<(OwnedFd, usize)> {
     let mut storage = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut ancillary = RecvAncillaryBuffer::new(&mut storage);
     let mut marker = [0];
     let result = recvmsg(
         socket,
-        &mut [IoSliceMut::new(&mut marker)],
+        &mut [IoSliceMut::new(&mut marker), IoSliceMut::new(extra)],
         &mut ancillary,
         RecvFlags::CMSG_CLOEXEC,
     )?;
-    if result.bytes != 1 || marker != [READY] || result.flags.contains(ReturnFlags::CTRUNC) {
+    if result.bytes == 0 || marker != [READY] || result.flags.contains(ReturnFlags::CTRUNC) {
         return Err(io::Error::other("terminal launcher refused descriptor"));
     }
     let mut messages = ancillary.drain();
@@ -378,7 +436,7 @@ fn receive_descriptor(socket: &UnixStream) -> io::Result<OwnedFd> {
     if fds.next().is_some() || messages.next().is_some() {
         return Err(io::Error::other("unexpected terminal descriptor count"));
     }
-    Ok(fd)
+    Ok((fd, result.bytes - 1))
 }
 
 fn receive_pty(socket: &UnixStream) -> io::Result<OwnedFd> {
@@ -392,4 +450,27 @@ fn receive_pty(socket: &UnixStream) -> io::Result<OwnedFd> {
         ));
     }
     Ok(fd)
+}
+
+#[cfg(test)]
+#[test]
+fn activity_observation_is_optional_and_bound_to_the_requested_lease() -> io::Result<()> {
+    let id = "0123456789abcdef0123456789abcdef";
+    let other = "abcdef0123456789abcdef0123456789";
+    let digest = ContentDigest::of(b"synthetic terminal observation");
+    let (a, b) = UnixStream::pair()?;
+    let (fd, _peer) = UnixStream::pair()?;
+    let fd: OwnedFd = fd.into();
+    send_descriptor(&a, &fd)?;
+    assert_eq!(receive_activity(&b, id)?.1, None);
+    send_activity(&a, &fd, id, Some(digest))?;
+    assert_eq!(receive_activity(&b, id)?.1, Some(digest));
+    send_activity(&a, &fd, id, Some(digest))?;
+    assert_eq!(receive_activity(&b, other)?.1, None);
+    send_descriptor_with(&a, &fd, format!("CG1{id}short").as_bytes())?;
+    assert_eq!(receive_activity(&b, id)?.1, None);
+    send_activity(&a, &fd, id, Some(digest))?;
+    // The pre-extension reader takes just READY and the original descriptor.
+    let _legacy = receive_descriptor(&b)?;
+    Ok(())
 }

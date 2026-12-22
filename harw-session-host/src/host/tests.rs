@@ -2728,6 +2728,92 @@ async fn unix_application_window_is_tenant_bound_and_records_authentication_with
     Ok(())
 }
 
+#[test]
+fn service_links_are_local_to_a_single_mount_and_never_derive_from_request_ids() -> TestResult {
+    use harw_protocol::{
+        dod::{ApplicationActivity as Activity, ApplicationEvent as Event, Snapshot},
+        terminal::TerminalHandle,
+    };
+    let identity = dod_phone_identity()?;
+    let audit = crate::ApplicationAudit::new(identity.tenant.clone());
+    let bound = audit.for_identity(&identity);
+    assert!(bound.enabled());
+    assert!(
+        !crate::ApplicationAudit::new(None)
+            .for_identity(&identity)
+            .enabled()
+    );
+    let mut invalid = identity.clone();
+    invalid.authenticated_key_fingerprint = None;
+    assert!(!audit.for_identity(&invalid).enabled());
+    bound.record(Event::DeviceAdmitted);
+    bound.record(Event::TerminalOpenReplayed);
+    let handle = TerminalHandle {
+        id: "f0".repeat(16),
+        epoch: 4,
+    };
+    let target = harw_types::ContentDigest::of(b"exact-launcher-target");
+    bound.record_terminal(Event::TerminalOpened, &handle, Some(target));
+    bound.record_terminal(
+        Event::TerminalAttached,
+        &TerminalHandle {
+            epoch: 5,
+            ..handle.clone()
+        },
+        Some(target),
+    );
+    let session = SessionId::new();
+    let worker = bound.for_session(&session);
+    worker.record(Event::ToolAdmitted);
+    worker.record_work("work-a", None);
+    let mut changed = identity.clone();
+    changed.authenticated_key_fingerprint = Some([0x1a; 32]);
+    audit.for_identity(&changed).record(Event::DeviceAdmitted);
+    let old = audit.snapshot(88, i64::MAX).ok_or("legacy")?;
+    assert!(old.rows.iter().all(|row| row.binding.is_none()));
+    let empty = Snapshot::no_assignments();
+    let window = audit
+        .window(88, i64::MAX, Some((&empty, &[])))
+        .ok_or("linked")?;
+    let rows = window
+        .rows
+        .iter()
+        .filter_map(|row| row.binding)
+        .collect::<Vec<_>>();
+    let [peer, replay, opened, attached, tool, work, rotated] = rows.as_slice() else {
+        return Err("wrong number of observations".into());
+    };
+    assert_eq!(peer.peer, replay.peer);
+    assert!(matches!(replay.activity, Activity::Peer));
+    assert_ne!(peer.peer, rotated.peer);
+    assert_eq!(peer.peer, work.peer);
+    assert!(matches!((opened.activity,attached.activity),
+        (Activity::Terminal{terminal:a,generation:4},Activity::Terminal{terminal:b,generation:5}) if a==b));
+    assert!(matches!((tool.activity,work.activity),
+        (Activity::Session{session:a},Activity::Work{session:b,..}) if a==b));
+    assert!(rows.iter().all(|binding| binding.record.is_none()));
+    let other = crate::ApplicationAudit::new(identity.tenant.clone());
+    other.for_identity(&identity).record(Event::DeviceAdmitted);
+    let new_peer = other
+        .window(89, i64::MAX, Some((&empty, &[])))
+        .and_then(|w| w.rows.first().and_then(|r| r.binding))
+        .ok_or("new mount")?;
+    assert_ne!(peer.peer, new_peer.peer);
+    let wire = serde_json::to_string(&window)?;
+    for value in [
+        "phone-a",
+        "tenant-a",
+        "node-a",
+        "work-a",
+        handle.id.as_str(),
+        session.as_str(),
+        &target.to_string(),
+    ] {
+        assert!(!wire.contains(value));
+    }
+    Ok(())
+}
+
 fn dod_routing_receipt(digest: harw_types::ContentDigest) -> harw_protocol::dod::AnswerReceipt {
     use harw_protocol::dod;
     use harw_types::FindingId;

@@ -577,6 +577,8 @@ pub struct RuleCycle {
     /// Persistierte Listener-Historie für `listener-new` (WP1.6); `None`:
     /// die Regel meldet nichts.
     listener: Option<ListenerState>,
+    observer: Option<crate::listener_baseline::Observer>,
+    baseline: Option<harw_types::dod_health::ListenerBaseline>,
     /// Regelkonfiguration des Hosts (WP1.6); `None` heißt Vorgaben.
     rule_config: Option<RuleConfig>,
 }
@@ -599,6 +601,8 @@ impl RuleCycle {
             spool: None,
             escalator_spool: None,
             listener: None,
+            observer: None,
+            baseline: None,
             rule_config: None,
         }
     }
@@ -656,6 +660,18 @@ impl RuleCycle {
     pub fn with_rule_config(mut self, rule_config: RuleConfig) -> Self {
         self.rule_config = Some(rule_config);
         self
+    }
+
+    pub(crate) fn observe_listeners(
+        &mut self,
+        sensor: std::sync::Arc<harw_dod_listener::ListenerSensor>,
+        approval: crate::listener_baseline::Approval,
+    ) {
+        self.observer = Some(crate::listener_baseline::Observer { sensor, approval });
+    }
+
+    pub(crate) fn listener_baseline(&self) -> Option<harw_types::dod_health::ListenerBaseline> {
+        self.baseline
     }
 
     /// Der Stand der Listener-Historie für `health.json`.
@@ -727,8 +743,14 @@ impl RuleCycle {
     ) -> usize {
         let since = self.since;
         self.since = buffer.mark();
+        self.baseline = None;
         let reported = match buffer.freeze_since(since, now) {
             Ok(delta) => {
+                if delta.events_lost == 0
+                    && let Some(observer) = &mut self.observer
+                {
+                    self.baseline = observer.observe(&delta.evidence.events, now);
+                }
                 self.overflow.overflow_samples_total = self
                     .overflow
                     .overflow_samples_total
@@ -786,6 +808,7 @@ impl RuleCycle {
                         .and_then(|listener| listener.history().to_json().ok())
                         .map(|bytes| harw_types::ContentDigest::of(&bytes));
                     exporter.listener_history_revision(revision);
+                    exporter.listener_baseline(self.baseline);
                 }
                 let inputs = RuleInputs {
                     listener_history: self.listener.as_ref().map(ListenerState::history),

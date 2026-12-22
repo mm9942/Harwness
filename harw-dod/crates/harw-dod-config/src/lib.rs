@@ -79,6 +79,18 @@ use serde::Deserialize;
 /// Der einzige implizite Produktionspfad fuer die DoD-Systemkonfiguration.
 pub const SYSTEM_CONFIG_PATH: &str = "/etc/harw-dod/config.toml";
 
+/// Separate operator approval. Sentinel additionally pins its exact bytes.
+pub const LISTENER_APPROVAL_PATH: &str = "/etc/harw-dod/listener-baseline";
+
+/// Open the fixed listener approval using the same protected, descriptor-
+/// relative walk as the observation configuration, before confinement.
+///
+/// # Errors
+/// Reject missing, untrusted, non-regular or symlinked paths.
+pub fn open_listener_approval() -> Result<File, ConfigError> {
+    open_explicit_config(Path::new(LISTENER_APPROVAL_PATH))
+}
+
 /// Obergrenze fuer eine Konfiguration, bevor TOML geparst wird.
 pub const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 

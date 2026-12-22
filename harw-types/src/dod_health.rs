@@ -6,6 +6,31 @@ pub const SCHEMA_V1: u32 = 1;
 /// Maximum age of a health publication, including delivery to an operator.
 pub const MAX_HEALTH_AGE_SECS: u64 = 120;
 
+/// Evidence for the complete, nonempty inventory of a single local poll.
+/// A comparison needs both the operating configuration and a separate
+/// approved revision. No field confers authority over the observed sockets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListenerBaseline {
+    /// Digest of the sorted local socket identities including duplicates.
+    pub observed: crate::ContentDigest,
+    /// A requested pin with no verified revision denotes a refusal.
+    pub approval_requested: bool,
+    /// Exact operator approval document, absent on rejection or opt-out.
+    pub revision: Option<crate::ContentDigest>,
+    /// True or false for a verified comparison, unknown otherwise.
+    pub matches: Option<bool>,
+}
+
+impl ListenerBaseline {
+    /// Validate the shape only. Consumers must verify source and freshness.
+    #[must_use]
+    pub fn consistent(self, configured: bool) -> bool {
+        self.revision.is_some() == self.matches.is_some()
+            && (self.revision.is_none() || (self.approval_requested && configured))
+    }
+}
+
 /// A producer must freeze the set before the first poll. Reject duplicates,
 /// ambiguous display names and partial inventories rather than normalizing
 /// arbitrary exported identifiers into trusted expectations.

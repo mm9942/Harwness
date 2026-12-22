@@ -26,9 +26,8 @@
 //!
 //! # Nebenläufigkeit
 //! [`ListenerSensor`] ist `Send + Sync` (alle Felder sind es); [`Sensor::poll`]
-//! nimmt `&self` und hält keinen Zustand über den Aufruf hinaus — konkurrierende
-//! Aufrufe auf demselben Sensor sind sicher, auch wenn sie sich gegenseitig
-//! verlangsamen (beide durchlaufen `/proc` unabhängig voneinander).
+//! nimmt `&self`. Ein einzelner, zeitgebundener Inventardigest kann bis zum
+//! nächsten Abruf abgeholt werden. Es werden keine Adressen gespeichert.
 //!
 //! # Fehler
 //! [`harw_dod_cap::SensorError`], ausschließlich aus
@@ -67,6 +66,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use harw_dod_cap::{Bound, Capability, ReadScope, SensorError, SensorHandle};
 use harw_dod_signals::{EventKind, SecurityEvent, Sensor, SensorReading};
@@ -85,6 +85,7 @@ use crate::procnet;
 #[derive(Debug)]
 pub struct ListenerSensor {
     handle: SensorHandle<Bound>,
+    inventory: Mutex<Option<(Timestamp, usize, harw_types::ContentDigest)>>,
     /// Die `/proc`-Wurzel, aus der Netz-Tabellen, Prozess-Deskriptoren und
     /// Prozess-Metadaten gelesen werden. In Produktion `/proc`; Tests setzen
     /// hier die Wurzel eines Fixture-Baums mit derselben Unterstruktur
@@ -126,7 +127,23 @@ impl ListenerSensor {
     pub fn new(id: SensorId, root: PathBuf) -> Self {
         let scope = ReadScope::from_roots([root.clone()]);
         let handle = SensorHandle::new(id, Capability::ReadProcNet).bind(scope);
-        Self { handle, root }
+        Self {
+            handle,
+            root,
+            inventory: Mutex::default(),
+        }
+    }
+
+    /// Consume the complete inventory from this poll only. Missing tables,
+    /// empty inventories and partial reads cannot witness a baseline.
+    #[must_use]
+    pub fn take_inventory(
+        &self,
+        now: Timestamp,
+        count: usize,
+    ) -> Option<harw_types::ContentDigest> {
+        let (at, rows, digest) = self.inventory.try_lock().ok()?.take()?;
+        (at == now && rows == count && rows > 0).then_some(digest)
     }
 }
 
@@ -145,7 +162,15 @@ impl Sensor for ListenerSensor {
     /// scheitern.
     fn poll(&self, now: Timestamp) -> Result<SensorReading, SensorError> {
         let scope = self.handle.scope();
-        let listeners = procnet::collect_listeners(scope, &self.root)?;
+        let mut inventory = self.inventory.try_lock().ok();
+        if let Some(slot) = inventory.as_deref_mut() {
+            *slot = None;
+        }
+        let (listeners, digest) = procnet::collect_inventory(scope, &self.root)?;
+        if let Some(slot) = inventory.as_deref_mut() {
+            *slot = digest.map(|digest| (now, listeners.len(), digest));
+        }
+        drop(inventory);
 
         let inodes: HashSet<u64> = listeners.iter().map(|record| record.inode).collect();
         let owners = owner::resolve_owners(scope, &self.root, &inodes);
