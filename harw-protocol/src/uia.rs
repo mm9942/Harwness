@@ -217,7 +217,8 @@ pub use devices::{
 mod history2;
 pub use history2::{
     AssistantHistoryAttachment, AssistantHistoryV2Message, AssistantHistoryV2Page,
-    AssistantHistoryV2Request, MAX_ASSISTANT_HISTORY_MESSAGE_ATTACHMENTS,
+    AssistantHistoryV2Request, AssistantUsedTool, AssistantUsedToolKind, AssistantUsedToolOutcome,
+    MAX_ASSISTANT_HISTORY_MESSAGE_ATTACHMENTS, MAX_ASSISTANT_HISTORY_MESSAGE_TOOLS,
 };
 mod intents;
 pub use intents::{

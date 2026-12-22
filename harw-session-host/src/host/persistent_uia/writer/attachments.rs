@@ -215,10 +215,10 @@ impl FileRow {
     }
 
     fn text_bytes(&self) -> u64 {
-        self.text.map_or(
-            self.file.bytes.min(MAX_DOCUMENT_TEXT_BYTES),
-            |text| text.bytes,
-        )
+        self.text
+            .map_or(self.file.bytes.min(MAX_DOCUMENT_TEXT_BYTES), |text| {
+                text.bytes
+            })
     }
 
     fn stored_bytes(&self) -> u64 {
@@ -514,7 +514,9 @@ impl AssistantAttachmentStore {
                 bytes,
                 digest,
             } => {
-                let expires_at = now.checked_add(lifetime()).map_err(|_| files_unavailable())?;
+                let expires_at = now
+                    .checked_add(lifetime())
+                    .map_err(|_| files_unavailable())?;
                 let upload = Upload {
                     device,
                     name,
@@ -657,7 +659,12 @@ impl AssistantAttachmentStore {
                 bytes: upload.bytes,
                 digest: upload.digest,
             };
-            (file, upload.digest, upload.expires_at, Arc::clone(&upload.data))
+            (
+                file,
+                upload.digest,
+                upload.expires_at,
+                Arc::clone(&upload.data),
+            )
         };
 
         let prepared = if ContentDigest::of(&data) == digest {
@@ -985,7 +992,10 @@ impl AssistantAttachmentStore {
             return Err(busy());
         }
         let index = self.index(&mut state)?;
-        if rows.iter().any(|row| !index.rows.contains_key(&row.file.id)) {
+        if rows
+            .iter()
+            .any(|row| !index.rows.contains_key(&row.file.id))
+        {
             return Err(busy());
         }
         let bound = match write(&folder, &name, &sealed) {
@@ -1098,8 +1108,8 @@ impl AssistantAttachmentStore {
             });
         Ok(match part {
             Ok(clear) => {
-                let start = usize::try_from(request.offset % SEGMENT)
-                    .map_err(|_| files_unavailable())?;
+                let start =
+                    usize::try_from(request.offset % SEGMENT).map_err(|_| files_unavailable())?;
                 AssistantAttachmentContent::Chunk {
                     attachment: row.file.clone(),
                     offset: request.offset,
@@ -1136,6 +1146,7 @@ impl AssistantAttachmentStore {
             .collect::<Result<_, HostError>>()?;
         Ok(AssistantHistoryV2Details {
             turn: None,
+            tools: None,
             attachment_count: u16::try_from(record.files.len()).map_err(|_| files_unavailable())?,
             attachments,
         })
@@ -1353,11 +1364,7 @@ impl AssistantAttachmentStore {
         }
     }
 
-    fn message_in(
-        &self,
-        folder: &File,
-        item: &ItemId,
-    ) -> Result<Option<MessageRecord>, HostError> {
+    fn message_in(&self, folder: &File, item: &ItemId) -> Result<Option<MessageRecord>, HostError> {
         match self.read_record::<MessageRecord>(folder, &message_name(item))? {
             Some(record) if !valid_message(&record) || record.item != *item => {
                 Err(files_unavailable())
@@ -1623,10 +1630,8 @@ impl AssistantTurnFiles {
             return Ok(());
         }
         let (turn, connection) = (Arc::clone(&self.turn), Arc::clone(&self.connection));
-        blocking(move || {
-            turn.bind(Timestamp::now(), &|| turn.store.user_messages(&connection))
-        })
-        .await
+        blocking(move || turn.bind(Timestamp::now(), &|| turn.store.user_messages(&connection)))
+            .await
     }
 
     /// Give the new files back. Only when certainly nothing was stored.
@@ -1782,13 +1787,7 @@ impl Turn {
         }
     }
 
-    fn add(
-        &self,
-        files: &mut AssistantStoredFiles,
-        number: usize,
-        row: &FileRow,
-        loaded: &Loaded,
-    ) {
+    fn add(&self, files: &mut AssistantStoredFiles, number: usize, row: &FileRow, loaded: &Loaded) {
         files.context.push_str(&header(number, row));
         match loaded {
             Loaded::Image { media, bytes } => {
@@ -2223,7 +2222,10 @@ mod tests {
             data: &[u8],
         ) -> TestResult<AssistantAttachmentPutState> {
             let upload = self.begin(media, data)?;
-            for (index, part) in data.chunks(MAX_ASSISTANT_ATTACHMENT_CHUNK_BYTES).enumerate() {
+            for (index, part) in data
+                .chunks(MAX_ASSISTANT_ATTACHMENT_CHUNK_BYTES)
+                .enumerate()
+            {
                 let offset = index as u64 * SEGMENT;
                 let next = self.step(chunk(upload, offset, part))?;
                 assert!(matches!(
@@ -2258,7 +2260,10 @@ mod tests {
             item: &ItemId,
             files: &[AssistantAttachmentInfo],
         ) -> TestResult<Result<Turn, AssistantAttachmentRefused>> {
-            let refs: Vec<_> = files.iter().map(AssistantAttachmentInfo::reference).collect();
+            let refs: Vec<_> = files
+                .iter()
+                .map(AssistantAttachmentInfo::reference)
+                .collect();
             Ok(self.store.open_files(
                 Some(ContentDigest::of(PHONE)),
                 item.clone(),
@@ -2414,7 +2419,10 @@ mod tests {
         let fixture = Fixture::new()?;
         let upload = fixture.begin(Media::Text, b"four")?;
         let step = |action| fixture.step(action).map(|state| refusal(&state));
-        assert_eq!(step(chunk(upload, 1, b"our"))?, Some(Refusal::OffsetMismatch));
+        assert_eq!(
+            step(chunk(upload, 1, b"our"))?,
+            Some(Refusal::OffsetMismatch)
+        );
         assert_eq!(step(chunk(upload, 0, b"fourth"))?, Some(Refusal::TooLarge));
         assert_eq!(step(chunk(upload, 0, b"fo"))?, None);
         let finish = || AssistantAttachmentPutAction::Finish { upload };
@@ -2432,8 +2440,16 @@ mod tests {
             (Media::Png, jpeg(), Refusal::ContentMismatch),
             (Media::Png, gif.to_vec(), Refusal::ContentMismatch),
             (Media::Webp, b"RIFF".to_vec(), Refusal::ContentMismatch),
-            (Media::Pdf, b"no document".to_vec(), Refusal::ContentMismatch),
-            (Media::Pdf, b"%PDF-1.7 scan".to_vec(), Refusal::UnsupportedMedia),
+            (
+                Media::Pdf,
+                b"no document".to_vec(),
+                Refusal::ContentMismatch,
+            ),
+            (
+                Media::Pdf,
+                b"%PDF-1.7 scan".to_vec(),
+                Refusal::UnsupportedMedia,
+            ),
             (Media::Text, b"a\0b".to_vec(), Refusal::ContentMismatch),
             (Media::Text, vec![0xFF, 0xFE], Refusal::ContentMismatch),
         ] {
@@ -2498,13 +2514,16 @@ mod tests {
         }
         // Another key cannot open the records of this folder.
         let copied = open(fixture.root.path(), "assistant-2")?;
-        assert!(copied.find(
-            &mut copied.lock(),
-            ContentDigest::of(PHONE),
-            &info.id,
-            fixture.now,
-        )
-        .is_err());
+        assert!(
+            copied
+                .find(
+                    &mut copied.lock(),
+                    ContentDigest::of(PHONE),
+                    &info.id,
+                    fixture.now,
+                )
+                .is_err()
+        );
         fixture.now = fixture.now.checked_add(lifetime())?;
         assert_eq!(
             refusal(&fixture.step(status())?),
@@ -2609,7 +2628,11 @@ mod tests {
             return Err("two entries".into());
         };
         let image = earlier.images.first().ok_or("image")?;
-        assert!(earlier.context.starts_with("File 1: \"holiday-plan.txt\" (image/png, "));
+        assert!(
+            earlier
+                .context
+                .starts_with("File 1: \"holiday-plan.txt\" (image/png, ")
+        );
         assert!(earlier.context.ends_with("sent as an image\n"));
         assert!(new.images.is_empty() && new.context.ends_with("second text\n"));
         assert_eq!(

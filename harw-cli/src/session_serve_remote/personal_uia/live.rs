@@ -24,16 +24,18 @@ use harw_protocol::{
         AssistantLiveRequest, AssistantLiveResult, AssistantLiveStreamId, AssistantProviderError,
         AssistantQueueChoice, AssistantQueuedMessage, AssistantStopOutcome, AssistantSubmitOutcome,
         AssistantSubmitV2Outcome, AssistantSubmitV2Request, AssistantTurnPurpose,
-        AssistantTurnRestriction, AssistantWithdrawOutcome, MAX_ASSISTANT_LIVE_BATCH_EVENTS,
+        AssistantTurnRestriction, AssistantUsedTool, AssistantUsedToolKind,
+        AssistantUsedToolOutcome, AssistantWithdrawOutcome, MAX_ASSISTANT_LIVE_BATCH_EVENTS,
         MAX_ASSISTANT_LIVE_BATCH_TEXT_BYTES, MAX_ASSISTANT_LIVE_BUFFER_BYTES,
         MAX_ASSISTANT_LIVE_DELTA_BYTES, MAX_ASSISTANT_LIVE_QUEUE,
     },
 };
 use harw_session_host::{
-    AssistantAdmission, AssistantConversationVisit, AssistantHistoryRequest,
-    AssistantHistoryV2Details, AssistantHistoryV2Provider, AssistantHistoryV2Query,
-    AssistantHistoryV2Read, AssistantSubmitHorizon, AssistantSubmitV2Provider,
-    AssistantTurnLiveProvider, HostConnection, HostError, canonical_persistent_uia_user_message_id,
+    AssistantAdmission, AssistantConversationVisit, AssistantHistoryPage, AssistantHistoryRequest,
+    AssistantHistoryRole, AssistantHistoryV2Details, AssistantHistoryV2Provider,
+    AssistantHistoryV2Query, AssistantHistoryV2Read, AssistantSubmitHorizon,
+    AssistantSubmitV2Provider, AssistantTurnLiveProvider, HostConnection, HostError,
+    canonical_persistent_uia_user_message_id,
 };
 use harw_types::{ContentDigest, ItemId, SessionId, ThreadId};
 use tokio::{sync::watch, time::Instant};
@@ -42,7 +44,9 @@ use super::{
     FleetSubmissions,
     submission::{Message, Submission},
 };
-use crate::{personal_uia_chat_settings::TurnDefaults, personal_uia_threads};
+use crate::{
+    personal_uia_chat_settings::TurnDefaults, personal_uia_chat_tools::used, personal_uia_threads,
+};
 
 /// Ended turns a reader can still catch up on.
 const MAX_ENDED: usize = 16;
@@ -1119,7 +1123,60 @@ async fn reserve(
     Err(HostError::Busy("personal UIA thread busy".into()))
 }
 
+fn wire_tool(used: used::Used) -> AssistantUsedTool {
+    AssistantUsedTool {
+        tool: match used.tool {
+            used::UsedTool::Peer => AssistantUsedToolKind::Peer,
+            used::UsedTool::Investigation => AssistantUsedToolKind::Investigation,
+            used::UsedTool::Status => AssistantUsedToolKind::Status,
+            used::UsedTool::Sessions => AssistantUsedToolKind::Sessions,
+            used::UsedTool::Web => AssistantUsedToolKind::Web,
+            used::UsedTool::Work => AssistantUsedToolKind::Work,
+            used::UsedTool::Proposals => AssistantUsedToolKind::Proposals,
+        },
+        outcome: match used.outcome {
+            used::UsedOutcome::Done => AssistantUsedToolOutcome::Done,
+            used::UsedOutcome::Refused => AssistantUsedToolOutcome::Refused,
+            used::UsedOutcome::Unknown => AssistantUsedToolOutcome::Unknown,
+        },
+    }
+}
+
 impl Provider {
+    /// Names the tools of each reply of this page. Without a readable row the
+    /// field stays absent: unknown, never "no tool".
+    async fn name_tools(
+        &self,
+        page: &AssistantHistoryPage,
+        details: &mut [AssistantHistoryV2Details],
+    ) {
+        let (Some(slot), Some(published)) = (
+            self.routes.slots.get(&page.instance),
+            self.routes.get(&page.instance),
+        ) else {
+            return;
+        };
+        let directory = Arc::clone(&slot.instance_state);
+        let record = published.record.clone();
+        let replies: Vec<ItemId> = page
+            .messages
+            .iter()
+            .map(|message| message.id.clone())
+            .collect();
+        let read =
+            tokio::task::spawn_blocking(move || used::recorded(&directory, &record, &replies))
+                .await;
+        let Ok(Ok(rows)) = read else {
+            tracing::warn!("personal_uia.used_tools_unreadable");
+            return;
+        };
+        for ((detail, message), row) in details.iter_mut().zip(&page.messages).zip(rows) {
+            if message.role == AssistantHistoryRole::Assistant {
+                detail.tools = row.map(|row| row.into_iter().map(wire_tool).collect());
+            }
+        }
+    }
+
     /// Whether the thread is archived. `None` is a thread that is not listed.
     async fn archived(
         &self,
@@ -1288,7 +1345,7 @@ impl AssistantHistoryV2Provider for Provider {
                 .routes
                 .files(&page.instance)
                 .filter(|_| request.thread_id.is_none());
-            let details = match files {
+            let mut details: Vec<AssistantHistoryV2Details> = match files {
                 Some(store) => {
                     store
                         .details(
@@ -1305,6 +1362,7 @@ impl AssistantHistoryV2Provider for Provider {
                     .map(|_| AssistantHistoryV2Details::default())
                     .collect(),
             };
+            self.name_tools(&page, &mut details).await;
             Ok(AssistantHistoryV2Read { page, details })
         })
     }
@@ -2031,6 +2089,29 @@ mod tests {
             ));
         }
         assert!(TurnEnd::RefreshRequired.first_version(true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_recorded_tool_keeps_its_source_and_outcome_on_the_wire() -> TestResult {
+        use super::used::{Used, UsedOutcome as Outcome, UsedTool as Tool};
+        for tool in [
+            Tool::Peer,
+            Tool::Investigation,
+            Tool::Status,
+            Tool::Sessions,
+            Tool::Web,
+            Tool::Work,
+            Tool::Proposals,
+        ] {
+            for outcome in [Outcome::Done, Outcome::Refused, Outcome::Unknown] {
+                let stored = Used { tool, outcome };
+                assert_eq!(
+                    serde_json::to_value(wire_tool(stored))?,
+                    serde_json::to_value(stored)?
+                );
+            }
+        }
         Ok(())
     }
 

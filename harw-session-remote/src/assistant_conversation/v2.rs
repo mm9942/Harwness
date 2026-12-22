@@ -281,17 +281,18 @@ impl AssistantConversationV2Connection {
                 "Assistant history cursor changed scope".into(),
             ));
         }
-        let query = AssistantHistoryV2Request {
+        let mut query = AssistantHistoryV2Request {
             instance_id: scope.instance.key.instance_id.clone(),
             config_revision: scope.config_revision,
             thread_id: scope.thread.clone(),
             before: before.map(|cursor| cursor.token),
             limit,
+            include_tools: true,
         };
         query
             .validate()
             .map_err(|_| PortError::Protocol("invalid Assistant history request".into()))?;
-        let page: WireHistoryPage = self
+        let answer: Result<WireHistoryPage, PortError> = self
             .channel
             .call_assistant(
                 &scope.instance,
@@ -299,7 +300,23 @@ impl AssistantConversationV2Connection {
                 &query,
                 cancellation,
             )
-            .await?;
+            .await;
+        let page = match answer {
+            // An older host refuses the opt-in. This read without it changes
+            // nothing there.
+            Err(PortError::Protocol(_)) => {
+                query.include_tools = false;
+                self.channel
+                    .call_assistant(
+                        &scope.instance,
+                        METHOD_ASSISTANT_HISTORY_V2,
+                        &query,
+                        cancellation,
+                    )
+                    .await?
+            }
+            answer => answer?,
+        };
         // `validate_for` also refuses a proof on an older page.
         if page.validate_for(&query).is_err()
             || page.instance != scope.instance
@@ -747,6 +764,7 @@ mod tests {
                 truncated,
                 recorded_at: None,
                 turn: None,
+                tools: None,
                 attachment_count: 0,
                 attachments: Vec::new(),
             }],

@@ -6,7 +6,8 @@
 //! selection and never a grant. Version 1 is unchanged and always reads the
 //! canonical conversation. Long texts are continued with the unchanged
 //! `assistant.history.part.v1`, which refers to the last page of this carrier
-//! whichever history version returned it.
+//! whichever history version returned it. The tools of a reply are sent only
+//! when the request asks for them.
 
 use std::{
     collections::HashSet,
@@ -45,6 +46,10 @@ pub struct AssistantHistoryV2Request {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before: Option<AssistantHistoryToken>,
     pub limit: NonZeroU16,
+    /// Opt in to the tools of each reply, because an older client refuses
+    /// unknown reply fields. An older host refuses this request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_tools: bool,
 }
 
 impl AssistantHistoryV2Request {
@@ -68,6 +73,39 @@ pub struct AssistantHistoryAttachment {
     pub missing: Option<AssistantAttachmentMissing>,
 }
 
+/// Most tools of one reply.
+pub const MAX_ASSISTANT_HISTORY_MESSAGE_TOOLS: usize = 2;
+
+/// The source of a tool. Several tools of one source look the same here.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantUsedToolKind {
+    Peer,
+    Investigation,
+    Status,
+    Sessions,
+    Web,
+    Work,
+    Proposals,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantUsedToolOutcome {
+    Done,
+    Refused,
+    /// Something may have happened.
+    Unknown,
+}
+
+/// The source of one tool and how its call ended. No argument or result.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantUsedTool {
+    pub tool: AssistantUsedToolKind,
+    pub outcome: AssistantUsedToolOutcome,
+}
+
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AssistantHistoryV2Message {
@@ -81,6 +119,14 @@ pub struct AssistantHistoryV2Message {
     /// Only on an assistant message. Absent when unknown, as for older turns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn: Option<AssistantEffectiveTurn>,
+    /// Only on an assistant message, and only if the request asked. Absent
+    /// when unknown, which does not mean that no tool was used.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_tools"
+    )]
+    pub tools: Option<Vec<AssistantUsedTool>>,
     /// All files of the message, including those not listed here.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub attachment_count: u16,
@@ -115,6 +161,11 @@ impl AssistantHistoryV2Message {
                 .turn
                 .as_ref()
                 .is_none_or(|turn| self.role == AssistantHistoryRole::Assistant && turn.valid())
+            // An empty list would claim that no tool was used.
+            && self.tools.as_ref().is_none_or(|tools| {
+                self.role == AssistantHistoryRole::Assistant
+                    && (1..=MAX_ASSISTANT_HISTORY_MESSAGE_TOOLS).contains(&tools.len())
+            })
     }
 }
 
@@ -166,6 +217,8 @@ impl AssistantHistoryV2Page {
             || self.messages.len() > limit
             || (self.next.is_some() && self.messages.len() != limit)
             || (self.submit_proof.is_some() && request.before.is_some())
+            || (!request.include_tools
+                && self.messages.iter().any(|message| message.tools.is_some()))
         {
             return Err(UiaProtocolError::Page);
         }
@@ -184,6 +237,13 @@ where
     D: Deserializer<'de>,
 {
     super::deserialize_rows::<_, _, MAX_ASSISTANT_HISTORY_MESSAGE_ATTACHMENTS>(deserializer)
+}
+
+fn deserialize_tools<'de, D>(deserializer: D) -> Result<Option<Vec<AssistantUsedTool>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    super::deserialize_rows::<_, _, MAX_ASSISTANT_HISTORY_MESSAGE_TOOLS>(deserializer).map(Some)
 }
 
 fn deserialize_messages<'de, D>(deserializer: D) -> Result<Vec<AssistantHistoryV2Message>, D::Error>
@@ -337,6 +397,35 @@ mod tests {
         let mut silent = page();
         silent["messages"][0]["text"] = json!("");
         assert!(!accepts(request(), silent)?);
+        Ok(())
+    }
+
+    #[test]
+    fn tools_come_only_on_request_and_never_as_an_empty_list() -> TestResult {
+        let web = json!({"tool": "web", "outcome": "done"});
+        let mut asked = request();
+        asked["include_tools"] = json!(true);
+        let decoded: AssistantHistoryV2Request =
+            serde_json::from_value(asked.clone()).map_err(ctx("request"))?;
+        assert_eq!(
+            serde_json::to_value(&decoded).map_err(ctx("encode request"))?,
+            asked
+        );
+        let mut used = page();
+        used["messages"][1]["tools"] = json!([web.clone()]);
+        assert!(!accepts(request(), used.clone())?);
+        assert!(accepts(asked.clone(), used)?);
+        // Unknown stays allowed for a client that asked.
+        assert!(accepts(asked.clone(), page())?);
+        let mut none = page();
+        none["messages"][1]["tools"] = json!([]);
+        assert!(!accepts(asked.clone(), none)?);
+        let mut user = page();
+        user["messages"][0]["tools"] = json!([web.clone()]);
+        assert!(!accepts(asked, user)?);
+        let mut many = page();
+        many["messages"][1]["tools"] = json!([web.clone(), web.clone(), web]);
+        assert!(serde_json::from_value::<AssistantHistoryV2Page>(many).is_err());
         Ok(())
     }
 

@@ -1005,6 +1005,7 @@ impl AssistantPresentationPort for Reader {
                 thread_id,
                 before,
                 limit,
+                include_tools,
             } = request;
             let newest = before.is_none();
             let before = before
@@ -1052,6 +1053,7 @@ impl AssistantPresentationPort for Reader {
                         truncated: message.truncated,
                         recorded_at: Some(recorded_at),
                         turn: details.turn,
+                        tools: details.tools.filter(|_| include_tools),
                         attachment_count: details.attachment_count,
                         attachments: details.attachments,
                     },

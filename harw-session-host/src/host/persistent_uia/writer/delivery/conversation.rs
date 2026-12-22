@@ -18,6 +18,7 @@ use harw_protocol::{
         AssistantAttachmentReadRequest, AssistantCapability as Cap, AssistantEffectiveTurn,
         AssistantHistoryAttachment, AssistantInstanceId, AssistantLiveAction, AssistantLiveReply,
         AssistantLiveRequest, AssistantSubmitV2Outcome, AssistantSubmitV2Request,
+        AssistantUsedTool,
     },
 };
 use harw_types::{ThreadId, cancel::CancelToken};
@@ -51,6 +52,8 @@ pub struct AssistantHistoryV2Query {
 pub struct AssistantHistoryV2Details {
     /// Absent when unknown, and always on a user message.
     pub turn: Option<AssistantEffectiveTurn>,
+    /// The tools a reply used. Absent when unknown, and always on a user message.
+    pub tools: Option<Vec<AssistantUsedTool>>,
     /// All files of the message, including those not listed here.
     pub attachment_count: u16,
     pub attachments: Vec<AssistantHistoryAttachment>,
