@@ -1,11 +1,16 @@
 //! Local draft construction only. No path, descriptor, stream or URI is
 //! passed to the SDK, the conversation client, the checkpoint or a model.
+//! [`attachment`] reads the one file whose content the owner sends.
 use super::Printer;
 use clap::ValueEnum;
 use harw_fsutil::{
     EntryType, OpenMode, entry_type_at, open_beneath, open_dir_anchor_nofollow, same_file_at,
 };
-use harw_tui::hosted::personal::DocumentKind;
+use harw_protocol::uia::MAX_ASSISTANT_ATTACHMENT_BYTES;
+use harw_tui::hosted::personal::{
+    DocumentKind,
+    slots::attachments::{LocalFile, LocalIssue, prepare as clean_file},
+};
 use harwness_sdk::{AssistantArtifactDraft, AssistantArtifactKind as Kind};
 use std::{
     fs::{File, Metadata},
@@ -14,7 +19,7 @@ use std::{
         fd::AsFd as _,
         unix::fs::{FileTypeExt as _, MetadataExt as _},
     },
-    path::Path,
+    path::{Path, PathBuf},
 };
 use zeroize::Zeroizing;
 
@@ -94,14 +99,9 @@ pub(super) fn local(input: Input, printer: &Printer) -> Result<(), String> {
         serde_json::json!({"draft":draft.as_str(),"sent":false}))
 }
 
-/// The path is entered only on the local, private full-screen surface.
-/// Pin the directory, reject special entries before open, recheck after read.
-pub(super) fn selected(path: &str, source: DocumentKind, draft: &str) -> Option<Zeroizing<String>> {
-    let kind = match source {
-        DocumentKind::Text => Kind::Text,
-        DocumentKind::Image => Kind::Image,
-        DocumentKind::File => Kind::File,
-    };
+/// Pins the directory and opens the selected name in it. Special entries and
+/// links in any part of the path are rejected before the open.
+fn open_selected(path: &str) -> Option<(File, PathBuf, File)> {
     if path.is_empty()
         || path.len() > 4096
         || path.ends_with('/')
@@ -123,15 +123,64 @@ pub(super) fn selected(path: &str, source: DocumentKind, draft: &str) -> Option<
     } else {
         open_beneath(root.as_fd(), parent, OpenMode::read_only()).ok()?
     };
-    let name = Path::new(relative.file_name()?);
-    if entry_type_at(directory.as_fd(), name).ok()?? != EntryType::File {
+    let name = PathBuf::from(relative.file_name()?);
+    if entry_type_at(directory.as_fd(), &name).ok()?? != EntryType::File {
         return None;
     }
-    let file = open_beneath(directory.as_fd(), name, OpenMode::read_only()).ok()?;
+    let file = open_beneath(directory.as_fd(), &name, OpenMode::read_only()).ok()?;
+    Some((directory, name, file))
+}
+
+/// The path is entered only on the local, private full-screen surface.
+/// Recheck the name after the read.
+pub(super) fn selected(path: &str, source: DocumentKind, draft: &str) -> Option<Zeroizing<String>> {
+    let kind = match source {
+        DocumentKind::Text => Kind::Text,
+        DocumentKind::Image => Kind::Image,
+        DocumentKind::File => Kind::File,
+    };
+    let (directory, name, file) = open_selected(path)?;
     let message = prepare(&file, kind, draft, false)?;
-    same_file_at(directory.as_fd(), name, &file)
+    same_file_at(directory.as_fd(), &name, &file)
         .ok()?
         .then_some(message)
+}
+
+/// The content of one regular file, or why it is not taken. A file that grows
+/// or changes during the read is not taken.
+fn read_attachment(file: &File) -> Result<Zeroizing<Vec<u8>>, LocalIssue> {
+    let before = file.metadata().map_err(|_| LocalIssue::Unavailable)?;
+    if !before.is_file() || before.nlink() != 1 {
+        return Err(LocalIssue::Unavailable);
+    }
+    if before.len() == 0 {
+        return Err(LocalIssue::Empty);
+    }
+    if before.len() > MAX_ASSISTANT_ATTACHMENT_BYTES {
+        return Err(LocalIssue::TooLarge);
+    }
+    // Reserved once, so that growing leaves no unwiped copy behind.
+    let size = usize::try_from(before.len()).map_err(|_| LocalIssue::TooLarge)?;
+    let mut buffer = Zeroizing::new(Vec::with_capacity(size + 1));
+    file.take(before.len() + 1)
+        .read_to_end(&mut buffer)
+        .map_err(|_| LocalIssue::Unavailable)?;
+    let after = file.metadata().map_err(|_| LocalIssue::Unavailable)?;
+    if buffer.len() != size || stamp(&before) != stamp(&after) {
+        return Err(LocalIssue::Unavailable);
+    }
+    Ok(buffer)
+}
+
+/// Reads one file whose content is sent. Only its cleaned base name leaves
+/// this function, and no error names the path.
+pub(super) fn attachment(path: &str) -> Result<LocalFile, LocalIssue> {
+    let (directory, name, file) = open_selected(path).ok_or(LocalIssue::Unavailable)?;
+    let bytes = read_attachment(&file)?;
+    if !same_file_at(directory.as_fd(), &name, &file).unwrap_or(false) {
+        return Err(LocalIssue::Unavailable);
+    }
+    clean_file(&name.to_string_lossy(), bytes)
 }
 
 #[cfg(test)]
@@ -189,6 +238,53 @@ mod tests {
         let file = File::create(&path)?;
         file.set_len(8 * 1024 * 1024 + 1)?;
         assert!(prepare(&File::open(&path)?, Kind::File, "", true).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn an_attachment_is_one_unlinked_regular_file_without_its_path() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("plan.txt");
+        fs::write(&path, "visible")?;
+        let refused = |path: &Path| path.to_str().and_then(|name| attachment(name).err());
+        let file = attachment(path.to_str().ok_or("utf8")?).map_err(|_| "attachment")?;
+        assert_eq!(file.name(), "plan.txt");
+        assert_eq!(file.bytes(), b"visible");
+
+        let link = dir.path().join("link");
+        symlink(&path, &link)?;
+        assert_eq!(refused(&link), Some(LocalIssue::Unavailable));
+        let folder = dir.path().join("folder");
+        symlink(dir.path(), &folder)?;
+        assert_eq!(
+            refused(&folder.join("plan.txt")),
+            Some(LocalIssue::Unavailable)
+        );
+        assert_eq!(refused(dir.path()), Some(LocalIssue::Unavailable));
+        assert_eq!(
+            refused(Path::new("/dev/zero")),
+            Some(LocalIssue::Unavailable)
+        );
+
+        let other = dir.path().join("other");
+        fs::hard_link(&path, &other)?;
+        assert_eq!(refused(&path), Some(LocalIssue::Unavailable));
+        fs::remove_file(&other)?;
+        assert_eq!(refused(&path), None);
+        Ok(())
+    }
+
+    #[test]
+    fn an_attachment_reports_empty_and_too_large_files() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("photo.jpg");
+        let name = path.to_str().ok_or("utf8")?;
+        let file = File::create(&path)?;
+        assert_eq!(attachment(name).err(), Some(LocalIssue::Empty));
+        file.set_len(MAX_ASSISTANT_ATTACHMENT_BYTES + 1)?;
+        assert_eq!(attachment(name).err(), Some(LocalIssue::TooLarge));
+        file.set_len(4)?;
+        assert_eq!(attachment(name).err(), Some(LocalIssue::Unsupported));
         Ok(())
     }
 }

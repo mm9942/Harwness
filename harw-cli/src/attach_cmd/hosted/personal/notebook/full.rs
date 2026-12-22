@@ -52,8 +52,8 @@ fn change_digest(change: &Change, approval: &str) -> Result<String, String> {
 fn confirmation(value: &str) -> Result<(Timestamp, String, String), String> {
     let mut fields = value.splitn(3, '.');
     let mut next = || fields.next().ok_or(CHANGED);
-    let until = Timestamp::from_nanosecond(next()?.parse().map_err(|_| CHANGED)?)
-        .map_err(|_| CHANGED)?;
+    let until =
+        Timestamp::from_nanosecond(next()?.parse().map_err(|_| CHANGED)?).map_err(|_| CHANGED)?;
     Ok((until, next()?.to_owned(), next()?.to_owned()))
 }
 
@@ -280,11 +280,7 @@ impl Chat {
         action: Action,
     ) -> Result<Option<Visit>, String> {
         let presentation = self.require(Capability::ReadConversation)?;
-        let grant = self
-            .permissions
-            .as_ref()
-            .ok_or(UNAVAILABLE)?
-            .grant_revision;
+        let grant = self.permissions.as_ref().ok_or(UNAVAILABLE)?.grant_revision;
         let request = AssistantNotebook2Request {
             instance: presentation.instance.clone(),
             definition: presentation.definition.clone(),
@@ -366,8 +362,8 @@ impl Chat {
             Outcome::Review { review_until, .. } => reply.expires_at.min(*review_until),
             _ => reply.expires_at,
         };
-        let review = Review::at(reply.sharing_revision, reply.checked_at, expires)
-            .map_err(|_| failure)?;
+        let review =
+            Review::at(reply.sharing_revision, reply.checked_at, expires).map_err(|_| failure)?;
         let expiry = review.deadline(start).map_err(|_| failure)?;
         self.valid_until = Some(self.valid_until.map_or(expiry, |other| other.min(expiry)));
         Ok(Some(Visit {
@@ -492,6 +488,7 @@ impl Chat {
             Kind::Briefing => self.label("personal.schedule_briefing", "Briefing"),
             Kind::Reflect => self.label("personal.schedule_reflect", "Reflection"),
             Kind::GoalRevisit => self.label("personal.schedule_revisit", "Goal review"),
+            Kind::Survey => self.label("personal.automation_survey", "Topic research"),
         };
         let state = match row.status {
             Status::Scheduled => self.label("personal.schedule_scheduled", "Scheduled"),

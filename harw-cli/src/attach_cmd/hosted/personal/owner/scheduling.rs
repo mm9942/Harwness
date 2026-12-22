@@ -417,6 +417,20 @@ enum AutomationCommand {
         #[command(flatten)]
         check: Check,
     },
+    /// Eine Website erlauben oder verweigern, auf die eine Themenrecherche wartet.
+    Website {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        revision: u64,
+        #[arg(long)]
+        host: String,
+        /// true erlaubt, false verweigert.
+        #[arg(long, action = clap::ArgAction::Set)]
+        allow: bool,
+        #[command(flatten)]
+        check: Check,
+    },
     /// Pausierten oder abgelaufenen Termin fortsetzen.
     Resume {
         #[arg(long)]
@@ -552,6 +566,22 @@ impl Automation {
                 };
                 (change, token, approval)
             }
+            A::Website {
+                id,
+                revision,
+                host,
+                allow,
+                check,
+            } => {
+                let (token, approval) = check.approved()?;
+                let change = AutomationChange::DecideDomain {
+                    id,
+                    expected: revision,
+                    host,
+                    allow,
+                };
+                (change, token, approval)
+            }
             A::Resume {
                 id,
                 revision,
@@ -588,7 +618,10 @@ fn automation_scope(action: &Automate) -> Result<Scope<'_>, String> {
                 Scope::ScheduleCreate
             }
             AutomationChange::Edit { id, expected, .. }
-            | AutomationChange::Resume { id, expected, .. } => Scope::ScheduleTarget(id, *expected),
+            | AutomationChange::Resume { id, expected, .. }
+            | AutomationChange::DecideDomain { id, expected, .. } => {
+                Scope::ScheduleTarget(id, *expected)
+            }
         },
         Automate::Apply { review, .. } => Scope::ScheduleApply(review),
         Automate::Runs { .. } | Automate::SaveResult { .. } => return Err(CHANGED.into()),
@@ -600,7 +633,7 @@ fn change_timing(change: &AutomationChange) -> Option<&Timing> {
         AutomationChange::CreateReminder { timing, .. }
         | AutomationChange::CreateResearch { timing, .. } => Some(timing),
         AutomationChange::Edit { edit, .. } => edit.timing.as_ref(),
-        AutomationChange::Resume { .. } => None,
+        AutomationChange::Resume { .. } | AutomationChange::DecideDomain { .. } => None,
     }
 }
 
@@ -784,6 +817,7 @@ impl Chat {
             K::Briefing => self.label("personal.automation_briefing", "Briefing"),
             K::Reflect => self.label("personal.automation_reflect", "Reflection"),
             K::GoalRevisit => self.label("personal.automation_goal", "Goal review"),
+            K::Survey => self.label("personal.automation_survey", "Topic research"),
         };
         let state = match row.status {
             S::Scheduled => self.label("personal.schedule_scheduled", "Scheduled"),
@@ -829,6 +863,14 @@ impl Chat {
                 "Ended. Continue only with a new end.",
             ));
         }
+        if !row.pending_domains.is_empty() {
+            text.push('\n');
+            text.push_str(&self.translated(
+                "personal.automation_domains_waiting",
+                "Waiting for your decision: {hosts}",
+                &[("hosts", &row.pending_domains.join(", "))],
+            ));
+        }
         if row.busy {
             text.push('\n');
             text.push_str(self.label(
@@ -872,6 +914,20 @@ impl Chat {
     }
 
     /// Every part that the change names, so that the confirmation shows it.
+    fn domain_label(&self, allow: bool) -> &'static str {
+        if allow {
+            self.label(
+                "personal.automation_domain_allow",
+                "Allow this website for this research",
+            )
+        } else {
+            self.label(
+                "personal.automation_domain_refuse",
+                "Refuse this website for this research",
+            )
+        }
+    }
+
     fn automation_change(&self, change: &AutomationChange) -> String {
         let notify = |on: bool| {
             format!(
@@ -946,6 +1002,12 @@ impl Chat {
                 }
                 text
             }
+            AutomationChange::DecideDomain {
+                id,
+                expected,
+                host,
+                allow,
+            } => format!("{} · {host}\n{id} · v{expected}", self.domain_label(*allow)),
         }
     }
 
@@ -1039,7 +1101,7 @@ impl Chat {
                             None,
                         );
                     }
-                    if !row.can_edit && !row.can_resume {
+                    if !row.can_edit && !row.can_resume && row.pending_domains.is_empty() {
                         continue;
                     }
                     let (id, expected) = (&row.id, row.revision);
@@ -1222,6 +1284,27 @@ impl Chat {
                 })),
                 None,
             );
+        }
+        for host in &row.pending_domains {
+            for allow in [true, false] {
+                offer(
+                    report,
+                    format!("{} · {host}", self.domain_label(allow)),
+                    Command::Automation {
+                        action: Automate::Preview {
+                            change: AutomationChange::DecideDomain {
+                                id: id.clone(),
+                                expected: row.revision,
+                                host: host.clone(),
+                                allow,
+                            },
+                        },
+                        review: Some(token.to_owned()),
+                        source: None,
+                    },
+                    None,
+                );
+            }
         }
     }
 }

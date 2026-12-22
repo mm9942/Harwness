@@ -6,10 +6,11 @@ use std::{
     num::NonZeroU16,
 };
 
+use harw_tui::hosted::personal::used_tools_text;
 use harwness_sdk::{
     AssistantHistoryMessage as Message, AssistantHistoryObservation,
     AssistantHistoryPageWithParts as Page, AssistantHistoryRole, AssistantHistoryVisit,
-    MAX_ASSISTANT_HISTORY_PAGE_MESSAGES,
+    AssistantUsedTool, MAX_ASSISTANT_HISTORY_PAGE_MESSAGES,
 };
 use serde_json::json;
 
@@ -31,6 +32,8 @@ pub(super) struct Visit {
     seen: HashSet<String>,
     parts: Vec<u16>,
     recorded: HashMap<String, String>,
+    /// Only for the newest page. A missing entry is unknown.
+    tools: HashMap<String, Vec<AssistantUsedTool>>,
 }
 
 // The visit may later select one item or display further parts. Key each
@@ -214,7 +217,13 @@ impl Chat {
             seen: HashSet::new(),
             parts: Vec::new(),
             recorded: HashMap::new(),
+            tools: if before.is_none() && item.is_none() {
+                self.used_tools().await
+            } else {
+                HashMap::new()
+            },
         };
+        self.verify().await?;
         visit.record(first)?;
         if let Some(id) = before.or(item) {
             visit.find(self, id, before.is_some()).await?;
@@ -265,6 +274,24 @@ impl Chat {
         let mut visit = self.history.take().ok_or(GAP)?;
         visit.continue_item(self, index).await?;
         self.display(visit, false, false, Some(index))
+    }
+
+    /// The first history version does not carry the tools. A server without
+    /// the second one leaves them unknown.
+    async fn used_tools(&self) -> HashMap<String, Vec<AssistantUsedTool>> {
+        let Ok(limit) = page_size() else {
+            return HashMap::new();
+        };
+        let Ok(mut second) = self.client.open_conversation_v2(&self.selection).await else {
+            return HashMap::new();
+        };
+        let Ok(page) = second.page(None, None, limit).await else {
+            return HashMap::new();
+        };
+        page.messages
+            .into_iter()
+            .filter_map(|row| Some((row.id.as_str().to_owned(), row.tools?)))
+            .collect()
     }
 
     fn display(
@@ -333,6 +360,11 @@ impl Chat {
             let recorded_at = visit.recorded.get(message.id.as_str());
             let name = match recorded_at {
                 Some(time) => format!("{name} · {time}"),
+                None => name,
+            };
+            let tools = visit.tools.get(message.id.as_str());
+            let name = match tools {
+                Some(used) => format!("{name} · {}", used_tools_text(self.language, used)),
                 None => name,
             };
             let part = visit.parts[index];
@@ -429,6 +461,7 @@ impl Chat {
                 "id": message.id.as_str(), "origin": role, "text": message.text, "part": part,
                 "note_review":note_review,
                 "truncated": message.truncated, "has_more": has_more, "recorded_at": recorded_at,
+                "tools": tools,
             }));
         }
         if view.submit_review.is_none() && view.status.is_empty() {
