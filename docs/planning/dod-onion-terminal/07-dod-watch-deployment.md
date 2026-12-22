@@ -126,20 +126,33 @@ HARW_DOD_MOBILE_WAKE_REVISION="<fresh 64 lowercase hex characters>"
 ```
 
 To disable, remove all three variables, restart the gateway and disable the
-relay. Rotate the revision every time you re-enable this path. A changed
-revision, gateway epoch, enrollment, membership or pin file requires fresh
-phone consent, even if the device name stays the same.
+relay. Rotate the revision every time you re-enable this path.
+
+- A permanent consent survives a gateway restart.
+- A changed revision, a lost Owner role, a revoked or reissued membership or a
+  changed device key ends it and requires fresh phone consent.
+- A 24-hour consent of an older app also ends with every gateway restart and
+  every foreign change of the registry, membership or pin file.
+- Removing the variables stops sending, but the encrypted registration stays in
+  its directory. Re-enabling with the same revision resumes it.
 
 ### On the phone
 
 Connect to the pinned node over managed Onion, allow Android notifications
 and open **DoD → Notifications for this node**. Switch on **Background
 reminders via Google (FCM)**, verify the node and tap **Enable for this
-phone**. Consent lasts at most 24 hours. Token rotation preserves the
-original expiry. Switch reminders off while connected to request withdrawal.
-Manual disconnect also turns them off. An offline withdrawal suppresses
-reminders locally. If withdrawal is unconfirmed, the gateway may still
-send until expiry or operator revocation.
+phone**. Consent stays until it is withdrawn on the phone or at the node.
+The phone and the gateway renew the registration without a question.
+
+- An older app or gateway keeps the 24-hour consent. It needs one new
+  confirmation after the update.
+- A manual disconnect only pauses the reminders on the phone.
+- An offline withdrawal silences the phone at once and is delivered at the next
+  connection. Until then the gateway may still send.
+- The phone holds one consent, for the selected node. Selecting another node
+  ends it. If the old node cannot be reached at that moment, its registration
+  stays until you select that node again and open its settings, Google rejects
+  the token or the operator changes the revision.
 
 The gateway polls every 30 seconds. Its first current snapshot establishes
 a silent baseline. Later [eligible changes](../../../harw-cli/src/session_serve_remote/dod_wake/signal.rs)

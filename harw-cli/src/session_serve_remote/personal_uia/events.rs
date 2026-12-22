@@ -221,7 +221,7 @@ impl EventMount {
     ) -> bool {
         match consumer {
             Consumer::Notebook => {
-                crate::personal_uia_workbench::tick(&self.home, &self.remote, &instances)
+                crate::personal_uia_workbench::tick(&self.home, &self.remote, host, &instances)
                     .await
                     .is_ok()
             }

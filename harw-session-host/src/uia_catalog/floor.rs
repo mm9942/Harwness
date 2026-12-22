@@ -503,22 +503,25 @@ impl PersonalUiaCatalog {
             Some(other) if other != id => return Err(unfinished()),
             Some(_) => {}
         }
-        if current != *next {
-            // An interrupted attempt already announced exactly this record.
-            if floor.record != record_digest(next)? {
-                restorable(&floor, Some(&current), next)?;
-            }
+        let written = current == *next;
+        if !written {
+            restorable(&floor, Some(&current), next)?;
             if !floor.admits(&current)? {
                 return Err(HostError::Revoked);
             }
-            floor.announce(Some(&current), next, None)?;
-            self.write_floor(&floor)?;
-            self.write_entry(&Self::record_name(&next.instance)?, &encoded(next)?)?;
-        } else if !floor.admits(next)? {
-            return Err(HostError::Revoked);
+        } else if floor.record != record_digest(next)? {
+            // An interrupted attempt wrote the record, but not its floor.
+            restorable(&floor, None, next)?;
         }
+        floor.announce(None, next, None)?;
         floor.settle();
         floor.restoring = None;
+        // The fence admits no reader, so the record needs no announcement. If
+        // this write fails, the floor still says only what was published here
+        // before, and a rollback leaves nothing behind.
+        if !written {
+            self.write_entry(&Self::record_name(&next.instance)?, &encoded(next)?)?;
+        }
         // Unlike an ordinary write this one must succeed. The fence would
         // otherwise hide the restored instance without a reason.
         self.write_floor(&floor)
@@ -896,6 +899,7 @@ mod tests {
         assert!(f.catalog.begin_restore(None, &next, id).is_err());
         // Even a higher revision cannot bring it back.
         fs::write(f.record_path()?, encoded(&next)?)?;
+        fs::set_permissions(f.record_path()?, Permissions::from_mode(0o600))?;
         assert!(f.visible()?.is_none());
         Ok(())
     }
@@ -941,29 +945,30 @@ mod tests {
     }
 
     #[test]
-    fn an_interrupted_completion_can_be_abandoned_and_a_later_restore_goes_higher() -> TestResult {
+    fn an_interrupted_completion_leaves_no_trace_or_goes_forward() -> TestResult {
         let f = Fixture::created()?;
         let next = restored(&f.record)?;
         let id = ContentDigest::of(b"restore");
+        let before = f.catalog.load_floor(&f.record.instance)?;
         f.catalog.begin_restore(Some(&f.record), &next, id)?;
-        let mut floor = f
-            .catalog
-            .load_floor(&f.record.instance)?
-            .ok_or("no floor")?;
-        floor.announce(Some(&f.record), &next, None)?;
-        f.store_floor(&floor)?;
+        // Until the record is written, the floor knows only the fence.
         f.catalog.abandon_restore(&f.record, id)?;
+        assert!(f.catalog.load_floor(&f.record.instance)? == before);
         assert!(f.visible()?.as_ref() == Some(&f.record));
+
+        // The same backup can be tried again. This time only the last write is
+        // missing, so the restore can no longer go back.
         let again = ContentDigest::of(b"again");
-        assert!(
-            f.catalog
-                .begin_restore(Some(&f.record), &next, again)
-                .is_err()
-        );
-        let higher = restored(&next)?;
-        f.catalog.begin_restore(Some(&f.record), &higher, again)?;
-        f.catalog.complete_restore(&higher, again)?;
-        assert!(f.visible()?.as_ref() == Some(&higher));
+        f.catalog.begin_restore(Some(&f.record), &next, again)?;
+        fs::write(f.record_path()?, encoded(&next)?)?;
+        assert!(f.visible()?.is_none());
+        assert!(f.catalog.abandon_restore(&f.record, again).is_err());
+        f.catalog.complete_restore(&next, again)?;
+        assert!(f.visible()?.as_ref() == Some(&next));
+        let floor = f.catalog.floor(&f.record.instance)?.ok_or("no floor")?;
+        assert_eq!(floor.config_revision, next.config_revision.get());
+        assert_eq!(floor.coordinator_epoch, 9);
+        assert!(!floor.restoring);
         Ok(())
     }
 

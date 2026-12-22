@@ -32,7 +32,10 @@ fn typed_personal_entry_rejects_text_secrets_and_implicit_changes() -> TestResul
                 .chain(args.iter().copied()),
         )
     };
-    assert!(parse(&[]).is_err());
+    // Without a host the local permission decides at run time.
+    assert!(parse(&[]).is_ok());
+    assert!(parse(&["--local"]).is_ok());
+    assert!(parse(&["--local", "--host", "studio"]).is_err());
     assert!(parse(&["--host", "studio", "send", "--message", "private"]).is_err());
     assert!(parse(&["--host", "studio", "send", "private"]).is_err());
     assert!(parse(&["--host", "studio", "send"]).is_err());

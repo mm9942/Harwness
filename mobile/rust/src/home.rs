@@ -34,6 +34,8 @@ pub(crate) const LOCAL_ROUTE_ID: &str = "local-gguf";
 const LOCAL_MODELS_DIR_FILE: &str = "local-gguf-dir";
 /// File in the state dir that holds the explicit device-tools switch ("on"/"off").
 const DEVICE_TOOLS_FILE: &str = "device-tools";
+/// File in the state dir that holds what the assistant may do on the owner's hosts.
+const HOST_TOOLS_FILE: &str = "host-tools";
 
 fn internal(detail: impl Into<String>) -> MobileError {
     MobileError::Internal {
@@ -324,6 +326,28 @@ impl AppHome {
                 Err(e) => Err(io_error(&path, &e)),
             },
         }
+    }
+
+    /// What the assistant may do on the owner's hosts. A missing, unreadable or unknown
+    /// value is off.
+    pub(crate) fn host_tools_mode(&self) -> MobileHostToolsMode {
+        match fs::read_to_string(self.state_dir().join(HOST_TOOLS_FILE)) {
+            Ok(text) => match text.trim() {
+                "read" => MobileHostToolsMode::Read,
+                "read-and-change" => MobileHostToolsMode::ReadAndChange,
+                _ => MobileHostToolsMode::Off,
+            },
+            Err(_) => MobileHostToolsMode::Off,
+        }
+    }
+
+    pub(crate) fn set_host_tools_mode(&self, mode: MobileHostToolsMode) -> Result<(), MobileError> {
+        let text: &[u8] = match mode {
+            MobileHostToolsMode::Off => b"off",
+            MobileHostToolsMode::Read => b"read",
+            MobileHostToolsMode::ReadAndChange => b"read-and-change",
+        };
+        write_private_atomic(&self.state_dir().join(HOST_TOOLS_FILE), text)
     }
 
     pub(crate) fn clear_active_route_if(&self, provider: &str) -> Result<(), MobileError> {

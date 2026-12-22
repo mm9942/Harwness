@@ -143,8 +143,10 @@ und nach dem Update.
    nur direkte Hinweise aktiv. Prüfe bei einer aktiven, verwalteten
    Onion-Verbindung den separaten Schalter unter **Benachrichtigungen
    für diesen Knoten**. Prüfe Abbruch, fehlende Play-Dienste, gesperrte
-   Benachrichtigungen, Netzwechsel, Tokenwechsel und Ablauf nach spätestens
-   24 Stunden. Simuliere doppelte, zu schnelle und fehlerhafte Hinweise
+   Benachrichtigungen, Netzwechsel, Tokenwechsel, einen Neustart des
+   Gateways ohne neue Frage, die stille Erneuerung nach mehr als 24 Stunden
+   und das Ende bei Entzug der Besitzerrolle. Eine 24-Stunden-Zustimmung aus
+   einer älteren Version braucht genau eine neue Bestätigung. Simuliere doppelte, zu schnelle und fehlerhafte Hinweise
    sowie Doze und erzwungenes Beenden. Auf dem Sperrbildschirm darf nur
    ein allgemeiner Hinweis stehen. Ein Tipp darf keine Verbindung starten.
    Erst nach Entsperren und erneuter Prüfung derselben Freigabe darf der

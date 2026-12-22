@@ -162,8 +162,8 @@ pub use assistant_live::{
 #[cfg(feature = "onion")]
 pub use assistant_presentation::{
     AssistantCooperationView, AssistantPresentationClient, ComparedEvent, Comparison, DodReader,
-    EndpointListing, EndpointVisit, Finding, ResultComparison, STILL_MS, SourceState, SourceView,
-    merge_sources,
+    EndpointListing, EndpointVisit, Finding, RECOVERY_STILL_MS, RecoveryAction, RecoveryApproval, RecoveryImpact, RecoveryProposal, RecoveryTarget, RecoveryVerification, ResultComparison, STILL_MS, SourceState, SourceView,
+    merge_sources, propose_recovery, verify_recovery,
 };
 #[cfg(feature = "onion")]
 pub use assistant_recall::{

@@ -8,8 +8,10 @@ pub use dod_reader::DodReader;
 mod endpoint;
 mod session_context;
 pub use endpoint::{
-    ComparedEvent, Comparison, EndpointListing, EndpointVisit, Finding, STILL_MS, SourceState,
-    SourceView, merge_sources,
+    ComparedEvent, Comparison, EndpointListing, EndpointVisit, Finding, RECOVERY_STILL_MS,
+    RecoveryAction, RecoveryApproval, RecoveryImpact, RecoveryProposal, RecoveryTarget,
+    RecoveryVerification, STILL_MS, SourceState, SourceView, merge_sources, propose_recovery,
+    verify_recovery,
 };
 mod inbox;
 mod learning;

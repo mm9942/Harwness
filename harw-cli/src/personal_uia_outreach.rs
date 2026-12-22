@@ -83,6 +83,9 @@ enum Command {
     /// Review or revoke remote contact controls, or the notice inbox with --notices,
     /// for this exact owner device. Neither includes the other.
     Share(remote::Args),
+    /// Show or change the daily look back. Turning it on needs a preview and its
+    /// confirmation. Turning it off applies at once.
+    Reflection(reflection::Args),
     /// Stop new openings and cancel queued or composing ones. A later approval turns on
     /// follow-ups only. Reminders are independent.
     Off,
@@ -385,6 +388,7 @@ pub(crate) fn controls_for(target: &Target) -> Result<bool, HostError> {
 fn run_json(home: &Path, target: &Target, command: &Command) -> Result<Value, HostError> {
     match command {
         Command::Share(args) => remote::manage(home, target, args),
+        Command::Reflection(args) => reflection::manage(home, target, args),
         Command::Enable(request) => target.with_current_work_directory_at_live_epoch(
             |dir, _, record, epoch| {
                 let mut timing = request.timing()?;

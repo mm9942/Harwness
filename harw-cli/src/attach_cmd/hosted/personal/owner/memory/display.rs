@@ -181,8 +181,8 @@ impl Chat {
                 .into(),
             ),
             Outcome::Profile { profile } => menu.profile(&mut report, profile, reply.partial)?,
-            // The shared view has its own report.
-            Outcome::Shared { .. } => return Err(CHANGED.into()),
+            // The shared view and the rights have their own reports.
+            Outcome::Shared { .. } | Outcome::Rights { .. } => return Err(CHANGED.into()),
         }
         report.json["data"]["targets"] = json!(menu.targets);
         if profile_change(action).is_some() {

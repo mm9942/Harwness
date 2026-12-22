@@ -80,6 +80,7 @@ const NEWER: &str = "Hier ist ein neuerer Stand der Instanz bekannt. Eine älter
 const ENDED: &str = "Die Instanz wurde hier stillgelegt oder übergeben. Das ist endgültig.";
 const PREVIOUS: &str = "Die Instanz fehlt hier. Stelle sicher, dass kein anderes Gateway sie noch ausführt, und wiederhole den Befehl mit --previous-coordinator-retired.";
 const OCCUPIED: &str = "Der Platz oder die Gesprächs-ID der Instanz ist hier bereits belegt.";
+const ROLLED_BACK: &str = "Die unterbrochene Wiederherstellung wurde zurückgenommen. Der vorherige Stand gilt wieder, bereits entzogene Rechte bleiben entzogen. Erstelle für einen neuen Versuch eine neue Vorschau.";
 const SHARED_WRITER: &str = "Eine Wiederherstellung benötigt ein eindeutig freigegebenes lokales Gateway-Zustandsverzeichnis.";
 const CHANGED: &str =
     "Der Zustand hat sich während der Wiederherstellung geändert. Erstelle eine neue Vorschau.";
@@ -102,6 +103,9 @@ enum Phase {
     Swapping,
     /// Nothing existed before. Goes forward only.
     Importing,
+    /// The new record is live and may already have changed. Only cleanup is
+    /// left.
+    Published,
 }
 
 /// The durable intent of one confirmed restore, without contents.
@@ -374,6 +378,86 @@ fn place_new(root: &File, work: &File, journal: &Journal) -> Result<(), HostErro
     Ok(())
 }
 
+/// Whether live data was moved away and has not come back.
+fn exchanged(root: &File, work: &File, journal: &Journal) -> Result<bool, HostError> {
+    if has(root, &journal.previous())? {
+        return Ok(true);
+    }
+    Ok(has(work, OLD)? && !names(&open_dir_at(work.as_fd(), Path::new(OLD))?)?.is_empty())
+}
+
+/// Decide an interrupted exchange: finish it if the new record is written,
+/// otherwise return the old state. The caller holds the guards. False means
+/// that nothing of the staging directory is live any more.
+fn settle(
+    catalog: &PersonalUiaCatalog,
+    root: &File,
+    work: &File,
+    journal: &Journal,
+) -> Result<bool, HostError> {
+    if journal.phase == Phase::Published {
+        return Ok(true);
+    }
+    let next = &journal.next;
+    let current = journal.current.as_ref().ok_or_else(storage)?;
+    let record = catalog.read(&next.instance)?.ok_or(HostError::Revoked)?;
+    if catalog.restore_pending(&next.instance)? {
+        if record == *next {
+            catalog.complete_restore(next, journal.id)?;
+            return Ok(true);
+        }
+        if record != *current {
+            return Err(HostError::Revoked);
+        }
+        unswap(root, work, journal)?;
+        catalog.abandon_restore(current, journal.id)?;
+    } else if exchanged(root, work, journal)? {
+        // The fence is lifted only after a publication or a rollback, and a
+        // rollback has returned everything. Since then the owner can have
+        // changed the restored assistant like any other.
+        return (record.config_revision >= next.config_revision)
+            .then_some(true)
+            .ok_or(HostError::Revoked);
+    }
+    // Without a fence and without an exchange the live names are untouched
+    // and may already have been in use again.
+    Journal {
+        phase: Phase::Staged,
+        ..journal.clone()
+    }
+    .save(work)?;
+    Ok(false)
+}
+
+/// Whether an import is complete. The fence stands from before the first
+/// record until then, and afterwards the owner can change the assistant.
+fn imported(catalog: &PersonalUiaCatalog, journal: &Journal) -> Result<bool, HostError> {
+    let next = &journal.next;
+    Ok(journal.phase == Phase::Published
+        || (!catalog.restore_pending(&next.instance)?
+            && catalog
+                .read(&next.instance)?
+                .is_some_and(|record| record.config_revision >= next.config_revision)))
+}
+
+/// The new record is published. What remains cannot fail the restore, and
+/// repeating it never moves live data.
+fn finish_replace(directory: &Path, mut journal: Journal) -> Value {
+    let cleaned = (|| {
+        let root = open_private(directory)?;
+        let work = open_private(&directory.join(STAGING))?;
+        journal.phase = Phase::Published;
+        journal.save(&work)?;
+        if has(&work, OLD)? {
+            shift(&work, OLD, &root, &journal.previous())?;
+            root.sync_all()?;
+            work.sync_all()?;
+        }
+        discard(directory)
+    })();
+    journal.report(cleaned.is_err())
+}
+
 /// Writes the entries of a checked backup into the staging directory.
 struct Stage<'a> {
     root: &'a File,
@@ -430,6 +514,11 @@ impl Stage<'_> {
     }
 }
 
+/// Zero for a record without a required epoch.
+fn minimum_epoch(record: &PersonalUiaRecord) -> u64 {
+    record.lifecycle.minimum_epoch.map_or(0, NonZeroU64::get)
+}
+
 /// Refuse everything that would bring back a past state. An assistant that
 /// was resumed or changed after the backup is newer, whatever it contains.
 fn acceptable(
@@ -450,9 +539,12 @@ fn acceptable(
         return Err(denied(ENDED));
     }
     let revision = manifest.record.config_revision;
+    // A restored record requires an epoch that only the next gateway start
+    // reaches. A backup from before that start knows it through its record.
+    let epoch = manifest.epoch.get().max(minimum_epoch(&manifest.record));
     // A gateway restart alone does not raise the epoch of the floor.
     let newer = floor.is_some_and(|floor| {
-        floor.config_revision > revision.get() || floor.coordinator_epoch > manifest.epoch.get()
+        floor.config_revision > revision.get() || floor.coordinator_epoch > epoch
     }) || current.is_some_and(|record| {
         record.config_revision > revision
             || (record.config_revision == revision && *record != manifest.record)
@@ -480,11 +572,6 @@ fn successor(
             .and_then(NonZeroU64::new)
             .ok_or(HostError::Revoked)
     };
-    let minimum = |record: Option<&PersonalUiaRecord>| {
-        record
-            .and_then(|record| record.lifecycle.minimum_epoch)
-            .map_or(0, NonZeroU64::get)
-    };
     Ok(PersonalUiaRecord {
         config_revision: above([
             manifest.record.config_revision.get(),
@@ -500,8 +587,8 @@ fn successor(
                 manifest.epoch.get(),
                 durable.get(),
                 floor.map_or(0, |floor| floor.coordinator_epoch),
-                minimum(current),
-                minimum(Some(&manifest.record)),
+                current.map_or(0, minimum_epoch),
+                minimum_epoch(&manifest.record),
             ])?),
         },
         ..manifest.record.clone()
@@ -674,7 +761,7 @@ impl Site {
         // Two restores never work on one instance at the same time, and no
         // new assistant takes the place meanwhile. A preview takes no lock.
         let _exclusive = confirm.map(|_| self.provision_lock()).transpose()?;
-        let (slot, _) = self.slot()?;
+        let (slot, indexed) = self.slot()?;
         let directory = self.instance_dir(slot)?;
         if let Some(journal) =
             Journal::load(&directory)?.filter(|journal| journal.phase != Phase::Staged)
@@ -685,9 +772,11 @@ impl Site {
             {
                 return Err(unfinished(journal.id));
             }
-            if let Some(report) = self.recover(slot, &directory, journal)? {
-                return Ok(report);
-            }
+            // The confirmation covers a state from before the interruption, so
+            // it never starts another attempt.
+            return self
+                .recover(slot, &directory, journal)?
+                .ok_or_else(|| denied(ROLLED_BACK));
         }
 
         let place = Place::new(&self.home, &args.file)?;
@@ -699,9 +788,6 @@ impl Site {
             key,
             verified,
         };
-        // After a rollback the place is read again.
-        let (slot, indexed) = self.slot()?;
-        let directory = self.instance_dir(slot)?;
         let (plan, value) = self.with_owner(|| {
             self.plan(
                 slot,
@@ -1078,7 +1164,7 @@ impl Site {
             })
         })();
         let Err(cause) = done else {
-            return self.finish_replace(directory, &journal);
+            return Ok(finish_replace(directory, journal));
         };
         // The stored journal decides, and so does the record, because the last
         // step can have succeeded without its answer.
@@ -1118,54 +1204,19 @@ impl Site {
                 .map(Some)
                 .map_err(|cause| pending(&cause));
         }
-        let current = journal.current.as_ref().ok_or_else(storage)?;
-        let published = self.with_owner(|| {
-            let catalog = self.catalog()?.ok_or(HostError::Revoked)?;
-            let record = catalog.read(&self.key)?.ok_or(HostError::Revoked)?;
-            if record == journal.next {
-                return Ok(true);
-            }
-            if record != *current {
-                return Err(HostError::Revoked);
-            }
-            let root = open_private(directory)?;
-            let work = open_private(&directory.join(STAGING))?;
-            unswap(&root, &work, &journal)?;
-            catalog.abandon_restore(current, journal.id)?;
-            // From here on the staging directory holds nothing that is live.
-            Journal {
-                phase: Phase::Staged,
-                ..journal.clone()
-            }
-            .save(&work)?;
-            Ok(false)
-        })?;
+        let published = self
+            .with_owner(|| {
+                let catalog = self.catalog()?.ok_or(HostError::Revoked)?;
+                let root = open_private(directory)?;
+                let work = open_private(&directory.join(STAGING))?;
+                settle(&catalog, &root, &work, &journal)
+            })
+            .map_err(|cause| pending(&cause))?;
         if published {
-            return self.finish_replace(directory, &journal).map(Some);
+            return Ok(Some(finish_replace(directory, journal)));
         }
         discard(directory)?;
         Ok(None)
-    }
-
-    /// The new record is published. What remains cannot fail the restore.
-    fn finish_replace(&self, directory: &Path, journal: &Journal) -> Result<Value, HostError> {
-        self.with_owner(|| {
-            self.catalog()?
-                .ok_or(HostError::Revoked)?
-                .complete_restore(&journal.next, journal.id)
-        })
-        .map_err(|cause| pending(&cause))?;
-        let cleaned = (|| {
-            let root = open_private(directory)?;
-            let work = open_private(&directory.join(STAGING))?;
-            if has(&work, OLD)? {
-                shift(&work, OLD, &root, &journal.previous())?;
-                root.sync_all()?;
-                work.sync_all()?;
-            }
-            discard(directory)
-        })();
-        Ok(journal.report(cleaned.is_err()))
     }
 
     fn provision_lock(&self) -> Result<File, HostError> {
@@ -1234,11 +1285,8 @@ impl Site {
         let root = open_private(directory)?;
         let work = open_private(&directory.join(STAGING))?;
         let next = journal.next.clone();
-        let settled = |catalog: &PersonalUiaCatalog| -> Result<bool, HostError> {
-            Ok(catalog.read(&self.key)?.as_ref() == Some(&next)
-                && !catalog.restore_pending(&self.key)?)
-        };
-        let done = self.with_owner(|| settled(&self.catalog()?.ok_or(HostError::Revoked)?))?;
+        let done =
+            self.with_owner(|| imported(&self.catalog()?.ok_or(HostError::Revoked)?, &journal))?;
         if !done {
             let sidecars = read_sidecars(&directory.join(STAGING).join(SIDE))?;
             let records = self.records();
@@ -1270,7 +1318,9 @@ impl Site {
                     .complete_restore(&next, journal.id)
             })?;
         }
-        Ok(journal.report(discard(directory).is_err()))
+        journal.phase = Phase::Published;
+        let cleaned = journal.save(&work).and_then(|()| discard(directory));
+        Ok(journal.report(cleaned.is_err()))
     }
 
     /// Add the instance to the profile index like a first publication.
@@ -1329,6 +1379,8 @@ fn read_sidecars(path: &Path) -> Result<Vec<(String, Vec<u8>)>, HostError> {
 #[cfg(test)]
 mod tests {
     use std::{fs, os::unix::fs::PermissionsExt as _};
+
+    use harw_session_host::uia_catalog::LifecycleChange;
 
     use super::super::{bundle::tests::Vault, retirement::tests::paused_record};
     use super::*;
@@ -1409,6 +1461,54 @@ mod tests {
         Ok(())
     }
 
+    /// A catalog of its own with one paused assistant, and its backup.
+    fn installed(vault: &Vault) -> TestResult<(PersonalUiaCatalog, Manifest)> {
+        let catalog = PersonalUiaCatalog::open(&vault.path("home"))?;
+        let mut active = paused_record("assistant")?;
+        active.lifecycle = PersonalUiaLifecycle::default();
+        catalog.compare_and_set(None, &active)?;
+        let epoch = number(7)?;
+        let paused = catalog.change_lifecycle(&active, LifecycleChange::Pause, epoch, None)?;
+        catalog.establish_floor(&paused, epoch)?;
+        let mut backup = manifest(2, 7)?;
+        backup.record = paused;
+        Ok((catalog, backup))
+    }
+
+    #[test]
+    fn a_backup_stays_acceptable_after_a_rollback() -> TestResult {
+        let vault = Vault::new()?;
+        let (catalog, backup) = installed(&vault)?;
+        let paused = &backup.record;
+        let before = catalog.floor(&paused.instance)?;
+        let host = ContentDigest::of(b"host");
+        let next = successor(&backup, Some(paused), before, number(9)?, host)?;
+        let id = ContentDigest::of(b"confirmation");
+        catalog.begin_restore(Some(paused), &next, id)?;
+        let fenced = catalog.floor(&paused.instance)?;
+        assert!(acceptable(&backup, Some(paused), fenced).is_err());
+        catalog.abandon_restore(paused, id)?;
+        assert_eq!(catalog.floor(&paused.instance)?, before);
+        acceptable(&backup, Some(paused), before)?;
+        catalog.begin_restore(Some(paused), &next, id)?;
+        catalog.complete_restore(&next, id)?;
+        let after = catalog.floor(&paused.instance)?;
+        assert!(acceptable(&backup, Some(&next), after).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_backup_from_before_the_next_gateway_start_can_replace_the_same_state() -> TestResult {
+        // The durable epoch is still one below the one the record requires.
+        let mut manifest = manifest(4, 7)?;
+        manifest.record.lifecycle.host = Some(ContentDigest::of(b"host"));
+        manifest.record.lifecycle.minimum_epoch = Some(number(8)?);
+        let same = manifest.record.clone();
+        acceptable(&manifest, Some(&same), Some(floor(4, 8)))?;
+        assert!(acceptable(&manifest, Some(&same), Some(floor(4, 9))).is_err());
+        Ok(())
+    }
+
     #[test]
     fn the_restored_record_is_paused_above_everything_known() -> TestResult {
         let manifest = manifest(4, 7)?;
@@ -1441,7 +1541,7 @@ mod tests {
         root: File,
         work: File,
         journal: Journal,
-        _vault: Vault,
+        vault: Vault,
     }
 
     impl Fixture {
@@ -1489,8 +1589,24 @@ mod tests {
                 root,
                 work,
                 journal,
-                _vault: vault,
+                vault,
             })
+        }
+
+        /// Let the journal speak about an installed assistant.
+        fn install(&mut self) -> TestResult<PersonalUiaCatalog> {
+            let (catalog, backup) = installed(&self.vault)?;
+            let paused = &backup.record;
+            let host = ContentDigest::of(b"host");
+            let known = catalog.floor(&paused.instance)?;
+            self.journal.next = successor(&backup, Some(paused), known, number(7)?, host)?;
+            self.journal.current = Some(paused.clone());
+            self.journal.save(&self.work)?;
+            Ok(catalog)
+        }
+
+        fn settle(&self, catalog: &PersonalUiaCatalog) -> Result<bool, HostError> {
+            settle(catalog, &self.root, &self.work, &self.journal)
         }
 
         fn read(&self, name: &str) -> Option<Vec<u8>> {
@@ -1565,6 +1681,116 @@ mod tests {
             discard(&fixture.path)?;
             fixture.assert_old();
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_published_restore_is_only_cleaned_up_even_after_a_change() -> TestResult {
+        for phase in [Phase::Swapping, Phase::Published] {
+            let mut fixture = Fixture::new()?;
+            let catalog = fixture.install()?;
+            let next = fixture.journal.next.clone();
+            let current = fixture.journal.current.clone().ok_or("no record")?;
+            catalog.begin_restore(Some(&current), &next, fixture.journal.id)?;
+            swap(&fixture.root, &fixture.work, &fixture.journal)?;
+            catalog.complete_restore(&next, fixture.journal.id)?;
+            // The command stopped here, and the owner went on.
+            let epoch = next.lifecycle.minimum_epoch.ok_or("no epoch")?;
+            let resumed = catalog.change_lifecycle(
+                &next,
+                LifecycleChange::Resume,
+                epoch,
+                next.lifecycle.host,
+            )?;
+            fs::write(fixture.path.join("appeared"), b"later")?;
+
+            fixture.journal.phase = phase;
+            assert!(fixture.settle(&catalog)?);
+            let report = finish_replace(&fixture.path, fixture.journal.clone());
+            assert_eq!(report["cleanup_pending"], json!(false));
+            assert!(catalog.read(&next.instance)?.as_ref() == Some(&resumed));
+            assert_eq!(fixture.read("transcripts/a").as_deref(), Some(&b"new"[..]));
+            assert_eq!(fixture.read("appeared").as_deref(), Some(&b"later"[..]));
+            assert!(!fixture.path.join(STAGING).exists());
+            let kept = fixture.path.join(fixture.journal.previous());
+            assert_eq!(fs::read(kept.join("transcripts/a"))?, b"old");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_cleanup_that_stopped_halfway_is_repeated() -> TestResult {
+        let mut fixture = Fixture::new()?;
+        let catalog = fixture.install()?;
+        let next = fixture.journal.next.clone();
+        let current = fixture.journal.current.clone().ok_or("no record")?;
+        catalog.begin_restore(Some(&current), &next, fixture.journal.id)?;
+        swap(&fixture.root, &fixture.work, &fixture.journal)?;
+        catalog.complete_restore(&next, fixture.journal.id)?;
+        shift(
+            &fixture.work,
+            OLD,
+            &fixture.root,
+            &fixture.journal.previous(),
+        )?;
+        // The old data has its final name, but the staging directory remains.
+        assert!(fixture.settle(&catalog)?);
+        let report = finish_replace(&fixture.path, fixture.journal.clone());
+        assert_eq!(report["cleanup_pending"], json!(false));
+        assert_eq!(fixture.read("transcripts/a").as_deref(), Some(&b"new"[..]));
+        Ok(())
+    }
+
+    #[test]
+    fn a_rollback_returns_the_record_the_floor_and_the_files() -> TestResult {
+        let mut fixture = Fixture::new()?;
+        let catalog = fixture.install()?;
+        let current = fixture.journal.current.clone().ok_or("no record")?;
+        let before = catalog.floor(&current.instance)?;
+        catalog.begin_restore(Some(&current), &fixture.journal.next, fixture.journal.id)?;
+        swap(&fixture.root, &fixture.work, &fixture.journal)?;
+        assert!(!fixture.settle(&catalog)?);
+        fixture.assert_old();
+        assert!(catalog.read(&current.instance)?.as_ref() == Some(&current));
+        assert_eq!(catalog.floor(&current.instance)?, before);
+        let stored = Journal::load(&fixture.path)?.ok_or("no journal")?;
+        assert_eq!(stored.phase, Phase::Staged);
+        Ok(())
+    }
+
+    #[test]
+    fn a_stop_before_the_fence_leaves_later_changes_alone() -> TestResult {
+        let mut fixture = Fixture::new()?;
+        let catalog = fixture.install()?;
+        let current = fixture.journal.current.clone().ok_or("no record")?;
+        // This reaches the revision that the restore would have published.
+        let resumed =
+            catalog.change_lifecycle(&current, LifecycleChange::Resume, number(7)?, None)?;
+        assert_eq!(resumed.config_revision, fixture.journal.next.config_revision);
+        fs::write(fixture.path.join("appeared"), b"later")?;
+        assert!(!fixture.settle(&catalog)?);
+        fixture.assert_old();
+        discard(&fixture.path)?;
+        assert_eq!(fixture.read("appeared").as_deref(), Some(&b"later"[..]));
+        assert!(catalog.read(&current.instance)?.as_ref() == Some(&resumed));
+        Ok(())
+    }
+
+    #[test]
+    fn a_complete_import_stays_complete_after_a_change() -> TestResult {
+        let mut fixture = Fixture::new()?;
+        let catalog = PersonalUiaCatalog::open(&fixture.vault.path("home"))?;
+        fixture.journal.mode = Mode::Import;
+        fixture.journal.phase = Phase::Importing;
+        let next = fixture.journal.next.clone();
+        assert!(!imported(&catalog, &fixture.journal)?);
+        catalog.begin_restore(None, &next, fixture.journal.id)?;
+        assert!(!imported(&catalog, &fixture.journal)?);
+        catalog.complete_restore(&next, fixture.journal.id)?;
+        assert!(imported(&catalog, &fixture.journal)?);
+        let epoch = next.lifecycle.minimum_epoch.ok_or("no epoch")?;
+        catalog.change_lifecycle(&next, LifecycleChange::Resume, epoch, next.lifecycle.host)?;
+        assert!(imported(&catalog, &fixture.journal)?);
         Ok(())
     }
 

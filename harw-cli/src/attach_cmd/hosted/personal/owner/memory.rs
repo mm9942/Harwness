@@ -2,6 +2,7 @@
 //! constrained by the exact read or change token and the current server ACL.
 
 mod display;
+mod grants;
 
 use super::*;
 use harw_protocol::uia::{
@@ -12,10 +13,11 @@ use harw_protocol::uia::{
 };
 use harw_tui::hosted::personal::{FactPick, TurnChoice, View, slots::memory_profile};
 use harwness_sdk::{
-    AssistantMemoryNarrowing as Narrowing, AssistantMemoryProfileAction as ProfileAction,
-    AssistantMemoryProfileView as ProfileView, AssistantMemoryReply as Reply,
-    AssistantMemoryRequest, AssistantMemoryResult as Outcome, AssistantMemoryRow,
-    AssistantRecallSelection, MAX_ASSISTANT_RECALL_FACTS,
+    AssistantMemoryGrantAction as Rights, AssistantMemoryGrantResult as RightsView,
+    AssistantMemoryGrantRight as GrantRight, AssistantMemoryNarrowing as Narrowing,
+    AssistantMemoryProfileAction as ProfileAction, AssistantMemoryProfileView as ProfileView,
+    AssistantMemoryReply as Reply, AssistantMemoryRequest, AssistantMemoryResult as Outcome,
+    AssistantMemoryRow, AssistantRecallSelection, MAX_ASSISTANT_RECALL_FACTS,
 };
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -31,11 +33,13 @@ const INSPECT: Fact = Fact::Profile {
 
 fn target_scope(action: &Fact) -> Scope<'_> {
     match action {
-        // Every change of these two also names an exact revision or preview
-        // proof.
-        Fact::Overview | Fact::Search { .. } | Fact::Shared { .. } | Fact::Profile { .. } => {
-            Scope::Memory
-        }
+        // Every change of the last three also names an exact revision or
+        // preview proof.
+        Fact::Overview
+        | Fact::Search { .. }
+        | Fact::Shared { .. }
+        | Fact::Profile { .. }
+        | Fact::Rights { .. } => Scope::Memory,
         Fact::Get { space, fact } => Scope::MemoryGet(space, fact),
         Fact::Save {
             space, expected: 0, ..
@@ -252,6 +256,9 @@ impl Chat {
                             report.json["data"]["until_revoked"] = json!(expires_at.is_none());
                         }
                     }
+                    if let Fact::Rights { action } = &request.action {
+                        report.view.rows.extend(self.rights_change(action));
+                    }
                     if let Some(narrowed) = profile_change(&request.action) {
                         let effect = memory_profile::effect(self.language, narrowed);
                         report.view.rows.extend(effect);
@@ -309,6 +316,11 @@ impl Chat {
         {
             return self.shared_report(&reply, &access.context, review);
         }
+        if matches!(&request.action, Fact::Rights { .. })
+            || matches!(&reply.result, Outcome::Rights { .. })
+        {
+            return self.rights_report(&reply, &access.context, review);
+        }
         if let Outcome::Profile { profile } = &reply.result {
             let text = memory_profile::header(self.language, profile, reply.partial);
             self.memory_profile.show(text, until);
@@ -337,10 +349,20 @@ impl Chat {
                 memory_profile::title(self.language),
                 Command::Memory {
                     action: INSPECT,
-                    review: Some(token),
+                    review: Some(token.clone()),
                 },
                 None,
             );
+            self.offer_rights(&mut report, self.rights_title(), &token);
+        }
+        // An edit ends every right on the earlier text.
+        if shared_spaces
+            && matches!(&request.action, Fact::Save { .. })
+            && matches!(&reply.result, Outcome::Changed { .. })
+        {
+            let token = review.token(&access.context, Scope::Memory)?;
+            let label = self.label("uia_memory_grants.check", "Check rights");
+            self.offer_rights(&mut report, label, &token);
         }
         Ok(report)
     }

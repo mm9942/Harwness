@@ -3554,6 +3554,7 @@ dependencies = [
  "harw-session-store",
  "harw-session-ws",
  "harw-tailscale",
+ "harw-tool-hosts",
  "harw-types",
  "harw-vpn",
  "harwness-sdk",
@@ -4347,6 +4348,23 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1 0.11.0",
+ "tokio",
+]
+
+[[package]]
+name = "harw-tool-hosts"
+version = "0.11.0"
+dependencies = [
+ "harw-extension-api",
+ "harw-home",
+ "harw-protocol",
+ "harw-sealed-files",
+ "harw-tool-fs",
+ "harw-tools",
+ "harw-types",
+ "harw-untrusted-text",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 

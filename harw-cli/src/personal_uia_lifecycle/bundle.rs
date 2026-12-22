@@ -185,6 +185,12 @@ pub(super) fn classify(name: &str, legacy: bool) -> Name {
         "assistant-policy-access-v1.sealed" => Name::LeftOut("policy_devices"),
         ".personal-persona-editors.json" => Name::LeftOut("persona_editors"),
         "diagnosis-requester.json" => Name::LeftOut("diagnosis_permission"),
+        // Records and segments use the keys of their own store, which cannot
+        // hand them over yet.
+        "chat-attachments-v1" => Name::LeftOut("chat_attachments"),
+        // The file also holds a standing approval, and an older copy could
+        // repeat a day and send the same sources again.
+        "personal-reflection-v1.sealed" => Name::LeftOut("look_back"),
         _ if name.starts_with(".uia-key-") => Name::LeftOut("local_keys"),
         _ => Name::Unknown,
     }
@@ -1062,6 +1068,8 @@ pub(super) mod tests {
             "memory-disclosures/x",
             "memory-spaces-1/state.v1",
             "assistant-policy-access-v1.sealed",
+            "personal-reflection-v1.sealed",
+            "chat-attachments-v1/x",
             "catalog/x",
             "outreach-v1.sealed/x",
             "new-store.v2",
@@ -1078,6 +1086,14 @@ pub(super) mod tests {
         assert_eq!(entry_kind("outreach-v1.sealed"), Some(EntryKind::Sealed));
         assert_eq!(classify("catalog", true), Name::Skipped);
         assert_eq!(classify("catalog", false), Name::Unknown);
+        assert_eq!(
+            classify("personal-reflection-v1.sealed", false),
+            Name::LeftOut("look_back")
+        );
+        assert_eq!(
+            classify("chat-attachments-v1", false),
+            Name::LeftOut("chat_attachments")
+        );
 
         let vault = Vault::new()?;
         let key = vault.key()?;

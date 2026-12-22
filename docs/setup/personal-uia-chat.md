@@ -11,6 +11,8 @@ harw --json uia chat --host ALIAS status
 
 `UIA` durch die exakte Instanz-ID aus der Übersicht ersetzen. Pro Profil stehen bis zu 64 Instanzen zur Auswahl. Mehrere Instanzen können denselben Namen haben. Ohne ID verwendet der Client die zuletzt auf diesem Gerät ausgewählte und aktuell bestätigte Instanz. Fehlt sie, zeigt die interaktive Ansicht die Auswahl. Mit `--json` führt der Aufruf ohne Unterbefehl eine Statusabfrage aus.
 
+Auf dem Server selbst öffnet `harw uia chat --local` dasselbe Gespräch, wenn es einmalig mit `harw uia local-access enable` erlaubt wurde. Einzelheiten stehen in der [Befehlsübersicht](../cli.md#open-the-conversation-directly-on-the-server).
+
 ## In der Vollbildansicht
 
 | Taste | Aktion |

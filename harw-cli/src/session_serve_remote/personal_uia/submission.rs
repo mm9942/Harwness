@@ -517,6 +517,17 @@ impl Submission {
                 return Ok(end);
             }
         };
+        // Noted before the send, so a stop before the receipt loses nothing.
+        if let Some(preference) = &preference {
+            preference
+                .announce(
+                    self.processor.spec().home.clone(),
+                    admission.clone(),
+                    config_revision,
+                    budget_id.clone(),
+                )
+                .await;
+        }
         let started = Instant::now();
         composer.stream_next_turn(Some(turn.opener()));
         // The user's message is durable before the model call. A stop keeps

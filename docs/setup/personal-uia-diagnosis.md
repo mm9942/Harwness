@@ -31,7 +31,7 @@ Eine nahe absolute Frist innerhalb der Restlaufzeit beider Freigaben wählen. De
 | `--retain` | Den minimierten Bericht befristet im verschlüsselten Diagnosefach dieser Gerätefreigabe ablegen |
 | `--allow-lessons` | Zusammen mit `--retain` eine spätere ausdrückliche Bewertung und die Berücksichtigung einer vergleichbaren Bewertung erlauben |
 
-`--session` und `--progress` schließen sich aus. `--on-alert` prüft einmalig das abgerufene Fenster. Es gibt keine Hintergrundüberwachung. Eine Wartezeit allein belegt keine Störung. Bei lückenhafter Abdeckung haben die fehlenden Beobachtungen Vorrang vor einer Ursachenvermutung. Der Client übernimmt keine Sitzungs-ID, Rohereignisse, Texte, Inhalte oder Zeitreihen in den Bericht. Er beginnt keine Erfassung, ruft kein Modell auf und kann weder eine Freigabe erteilen noch eine Sitzung ändern.
+`--session` und `--progress` schließen sich aus. `--on-alert` prüft einmalig das abgerufene Fenster. Diese Option überwacht nichts im Hintergrund. Dafür gibt es eine eigene Freigabe, siehe [unten](#bei-stillstand-bescheid-bekommen). Eine Wartezeit allein belegt keine Störung. Bei lückenhafter Abdeckung haben die fehlenden Beobachtungen Vorrang vor einer Ursachenvermutung. Der Client übernimmt keine Sitzungs-ID, Rohereignisse, Texte, Inhalte oder Zeitreihen in den Bericht. Er beginnt keine Erfassung, ruft kein Modell auf und kann weder eine Freigabe erteilen noch eine Sitzung ändern.
 
 ## Bericht prüfen, bewerten und entfernen
 
@@ -65,3 +65,20 @@ harw uia notebook --device DEVICE --instance UIA diagnose requester withdraw
 - Jede Aufzeichnung braucht eine eigene Freigabe mit `approve-capture`. Sie gilt einmal.
 - Nicht erreichbare und ablehnende Quellen erscheinen als Befund. Eine Ursache bleibt eine Vermutung.
 - Der Rechner der UIA muss selbst ein eingetragenes Owner-Gerät mit Onion-Alias sein. Am Server muss `harw diagnose allow` für die Sitzung laufen, und ein Handy braucht eine dauerhafte Diagnosefreigabe.
+
+## Bei Stillstand Bescheid bekommen
+
+Mit einer weiteren Freigabe achtet die UIA auf genau die eine Sitzung aus `requester allow --session`. Sie ist am Anfang aus und gilt, bis du sie entziehst.
+
+```sh
+harw uia notebook --device DEVICE --instance UIA diagnose requester alerts --after-minutes 10
+harw uia notebook --device DEVICE --instance UIA diagnose requester alerts-off
+```
+
+- Gemeldet werden ein Stillstand, eine fehlgeschlagene Runde und wiederholte Verbindungsabbrüche. Derselbe Stillstand ergibt eine Meldung.
+- Vor der Meldung sieht die UIA höchstens einmal nach. Das zählt zu den erlaubten Abfragen. Ein Modell wird dafür nicht aufgerufen.
+- Die Meldung nennt zuerst, was bekannt ist, und kennzeichnet Vermutungen.
+- Wartet hinter einer laufenden Runde schon eine weitere Eingabe, zeigt der gespeicherte Zustand nicht, ob die Runde auf deine Freigabe wartet. Bei einer Sitzung, die auf einem anderen Gerät gestartet wurde, kann deshalb auch dann eine Meldung über fehlenden Fortschritt kommen.
+- Ein Vorschlag wird nie von selbst ausgeführt. Aufträge beendest, pausierst oder setzt du nur in der Auftragssteuerung nach einer Vorschau fort.
+- Fehlgeschlagene Runden und Verbindungsabbrüche erkennt die UIA nur bei Sitzungen, die mit dem freigebenden Gerät gestartet wurden.
+- `requester show` zeigt die Meldungen und ob es danach weiterging.

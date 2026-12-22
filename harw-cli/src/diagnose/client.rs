@@ -1554,17 +1554,17 @@ fn recovery_text(language: UiLanguage, action: RecoveryAction) -> &'static str {
         RecoveryAction::ReconnectViewer => tr_for(
             language,
             "personal.recovery_reconnect",
-            "You can open the session once more. Nothing is ended.",
+            "Suggestion: open the session again. Nothing is stopped.",
         ),
         RecoveryAction::InterruptTurn => tr_for(
             language,
             "personal.recovery_interrupt",
-            "You can open the session and stop the running turn. The turn does not continue afterwards.",
+            "Suggestion: open the session and stop the current turn. The turn does not continue afterwards. You can go on writing in the session.",
         ),
         RecoveryAction::CancelJob => tr_for(
             language,
             "personal.recovery_cancel",
-            "You can end the job in the list of running and waiting jobs. You see a preview first.",
+            "Suggestion: stop the job in the list of jobs. You see a preview first. A stopped job cannot continue.",
         ),
     }
 }
@@ -1635,7 +1635,7 @@ pub(super) fn text(reply: &Reply, language: UiLanguage) -> String {
                     tr_for(
                         language,
                         "personal.recovery_confirm",
-                        "Nothing is done automatically. You decide and confirm it yourself.",
+                        "I do not do this myself. Only you decide.",
                     )
                     .into(),
                 );

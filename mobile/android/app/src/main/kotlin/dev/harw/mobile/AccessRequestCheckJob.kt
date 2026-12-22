@@ -159,6 +159,8 @@ private suspend fun checkAccessRequests(app: HarwApplication) {
             // An adopted connection is watched by the connection service.
             if (accessCheckLease.held && live.visit == visit && live.scope == scope) {
                 checkAccessPage(app, connection, manager, live, pages = 1)
+                // A due renewal of the security reminders uses this connection as well.
+                connection.dodWake.settle()
             }
         }
     } finally {
@@ -167,8 +169,8 @@ private suspend fun checkAccessRequests(app: HarwApplication) {
 }
 
 /**
- * Closes only what the check opened. HarwConnection.disconnect() is for the user: it also withdraws the
- * consent for security messages. The native close is enough, and the connection's own status reading then
+ * Closes only what the check opened. HarwConnection.disconnect() is for the user: it also ends an
+ * older 24 hour consent for security messages. The native close is enough, and the connection's own status reading then
  * reports it. It also runs after a failure, because a new network would otherwise restart the attempt.
  */
 private suspend fun closeAccessCheck(connection: HarwConnection, started: Boolean) {

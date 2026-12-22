@@ -15,16 +15,18 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::File,
     num::NonZeroU64,
+    os::fd::AsFd as _,
     path::{Path, PathBuf},
     sync::Arc,
     time::Instant,
 };
 
 use harw_config::UiLanguage;
+use harw_fsutil::entry_type_at;
 use harw_memory::{facts::redact, learning_gate::looks_like_instruction};
 use harw_protocol::uia::{
-    AssistantBackgroundMode, AssistantCapability, AssistantInstanceRef, AssistantNoticeKind,
-    AssistantOwnerWorkReference, AssistantWorkState,
+    AssistantBackgroundMode, AssistantCapability, AssistantInstanceKey, AssistantInstanceRef,
+    AssistantNoticeKind, AssistantOwnerWorkReference, AssistantWorkState,
 };
 use harw_runtime::PersonalUiaComposer;
 use harw_session_host::{
@@ -500,7 +502,8 @@ impl Ledger {
 
     /// Rows whose outcome nobody recorded, the longest untried ones first.
     fn unsettled(&self, now: Timestamp) -> Vec<ItemId> {
-        let passed = |at: Timestamp, wait: SignedDuration| at > now || now.duration_since(at) >= wait;
+        let passed =
+            |at: Timestamp, wait: SignedDuration| at > now || now.duration_since(at) >= wait;
         let mut rows: Vec<&Turn> = self
             .turns
             .iter()
@@ -852,11 +855,7 @@ impl Target {
 
 /// Only an approval makes a turn a source. An explicit preference is noted
 /// without one, and then only to consume it.
-fn note_turn(
-    dir: &File,
-    record: &PersonalUiaRecord,
-    mut turn: Turn,
-) -> Result<bool, HostError> {
+fn note_turn(dir: &File, record: &PersonalUiaRecord, mut turn: Turn) -> Result<bool, HostError> {
     let wanted = |ledger: &Ledger| ledger.approval.is_some() || turn.slot.is_some();
     if !wanted(&storage::read::<Ledger>(dir, &record.instance)?) {
         return Ok(false);
@@ -981,9 +980,7 @@ impl Footing {
                 .as_ref()
                 .is_some_and(|run| run.job == self.job && run.stage == Stage::Reserved);
             let grant = mounted.target.current_send_grant()?;
-            let route = mounted
-                .target
-                .look_back_route(&mounted.home, dir, record)?;
+            let route = mounted.target.look_back_route(&mounted.home, dir, record)?;
             if ledger.approval.as_ref() != Some(&self.approval)
                 || !reserved
                 || (grant.revision, grant.expires_at) != self.grant
@@ -1164,7 +1161,11 @@ impl Pass<'_> {
         }
         let _worker = storage::exclusive(&self.source.directory, WORKER_LOCK)?;
         let session = &self.record.canonical_session;
-        if preview.session.as_ref().is_some_and(|known| known != session) {
+        if preview
+            .session
+            .as_ref()
+            .is_some_and(|known| known != session)
+        {
             self.change(|ledger| {
                 ledger.align(session);
                 Ok(())
@@ -1246,10 +1247,7 @@ impl Pass<'_> {
                     Err(error) => return Err(error),
                 }
             }
-            let turn = found
-                .iter()
-                .flatten()
-                .find(|turn| turn.user == row.user);
+            let turn = found.iter().flatten().find(|turn| turn.user == row.user);
             let Some(turn) = turn else {
                 if old {
                     lose(&row.user)?;
@@ -1287,12 +1285,10 @@ impl Pass<'_> {
             }
             let closes = self.read()?.closes_gap(&row.user);
             let source = row.reference(&done);
-            match mounted.target.replay_directive(
-                &self.source.home,
-                &source,
-                &turn.asked,
-                closes,
-            ) {
+            match mounted
+                .target
+                .replay_directive(&self.source.home, &source, &turn.asked, closes)
+            {
                 Ok(true) => self.change(|ledger| {
                     ledger.settle(&row.user);
                     Ok(())
@@ -1306,12 +1302,7 @@ impl Pass<'_> {
         Ok(())
     }
 
-    fn verify(
-        &self,
-        mounted: &Mounted,
-        row: &Turn,
-        assistant: &ItemId,
-    ) -> Result<Done, HostError> {
+    fn verify(&self, mounted: &Mounted, row: &Turn, assistant: &ItemId) -> Result<Done, HostError> {
         mounted.enter(|_, catalog, record, _| {
             let receipt = read_persistent_uia_completed_receipt(
                 catalog,
@@ -1605,22 +1596,23 @@ impl Pass<'_> {
             .collect();
         // No lock is held from here until the answer.
         let started = Instant::now();
-        let model =
-            mounted
-                .target
-                .look_back_model(&mounted.home, approval.destination, Arc::clone(&current));
+        let model = mounted.target.look_back_model(
+            &mounted.home,
+            approval.destination,
+            Arc::clone(&current),
+        );
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build();
         let reply = match (model, runtime) {
-            (Ok(model), Ok(runtime)) => {
-                Some(runtime.block_on(PersonalUiaComposer::compose_personal_look_back(
+            (Ok(model), Ok(runtime)) => Some(runtime.block_on(
+                PersonalUiaComposer::compose_personal_look_back(
                     model,
                     &sources,
                     &fields,
                     Arc::clone(&current),
-                )))
-            }
+                ),
+            )),
             _ => None,
         };
         let sent = reply.as_ref().is_some_and(|reply| reply.sent);
@@ -1647,7 +1639,10 @@ impl Pass<'_> {
             }
         };
         let mut dropped = BTreeMap::new();
-        if let Some(count) = u32::try_from(answer.dropped).ok().filter(|count| *count > 0) {
+        if let Some(count) = u32::try_from(answer.dropped)
+            .ok()
+            .filter(|count| *count > 0)
+        {
             dropped.insert(Dropped::Invalid, count);
         }
         let named = |numbers: &[usize]| -> Vec<Ref> {
@@ -1969,9 +1964,7 @@ fn enter(writer: &Writer<'_>, id: &WorkId, text: &str) -> Result<(), HostError> 
         Some(shown_until),
     );
     match entered {
-        Err(HostError::Revoked)
-            if notices::reported(writer.dir, &writer.record.instance, id)? =>
-        {
+        Err(HostError::Revoked) if notices::reported(writer.dir, &writer.record.instance, id)? => {
             Ok(())
         }
         other => other,
@@ -1985,12 +1978,7 @@ fn complete_job(result: Result<(), HostError>) {
     }
 }
 
-fn close_budget(
-    budget: Option<Reservation>,
-    sent: bool,
-    started: Instant,
-    tokens: Option<u64>,
-) {
+fn close_budget(budget: Option<Reservation>, sent: bool, started: Instant, tokens: Option<u64>) {
     match budget {
         Some(budget) if sent => budget.settle(Usage {
             model_calls: Some(1),
@@ -2325,9 +2313,7 @@ fn render(
     }
     if !report.candidates.is_empty() {
         lines.push(String::new());
-        lines.push(
-            tr_for(language, "uia_notices.reflection_proposals", "Proposals").to_owned(),
-        );
+        lines.push(tr_for(language, "uia_notices.reflection_proposals", "Proposals").to_owned());
     }
     for (index, row) in report.candidates.iter().enumerate() {
         let kind = kind_name(language, &row.kind);
@@ -2459,18 +2445,34 @@ pub(super) struct Args {
     confirm: Option<String>,
 }
 
+/// Whether the owner turned the look back on. A missing ledger means off.
+pub(super) fn approved(instance: &File, key: &AssistantInstanceKey) -> Result<bool, HostError> {
+    Ok(
+        entry_type_at(instance.as_fd(), Path::new(Ledger::FILE))?.is_some()
+            && storage::read::<Ledger>(instance, key)?.approval.is_some(),
+    )
+}
+
+/// Withdraw the approval with the assistant itself. A missing ledger stays missing.
+pub(super) fn stop(instance: &File, key: &AssistantInstanceKey) -> Result<(), HostError> {
+    if !approved(instance, key)? {
+        return Ok(());
+    }
+    let mut store = Transaction::<Ledger>::begin(instance, key)?;
+    store.data.withdraw();
+    store.data.advance()?;
+    store.save()
+}
+
 pub(super) fn manage(home: &Path, target: &Target, args: &Args) -> Result<Value, HostError> {
     match args.state {
         None => target.with_current_work_directory_at_live_epoch(|dir, catalog, record, _| {
             authority::require_owner(target)?;
             let ledger = storage::read::<Ledger>(dir, &record.instance)?;
             let now = Timestamp::now();
-            let waiting = ledger
-                .approval
-                .as_ref()
-                .and_then(|approval| {
-                    waits_for(home, target, (dir, catalog, record), approval, &ledger, now)
-                });
+            let waiting = ledger.approval.as_ref().and_then(|approval| {
+                waits_for(home, target, (dir, catalog, record), approval, &ledger, now)
+            });
             Ok(status(&ledger, waiting, now))
         }),
         Some(Switch::On) => turn_on(home, target, args),
@@ -2820,8 +2822,12 @@ mod tests {
             let row = report.candidates[0].clone();
             report.candidates.resize(MAX_CANDIDATES + 1, row);
         })?);
-        assert!(bad(|report| report.summary = Some("x".repeat(MAX_SUMMARY_BYTES + 1)))?);
-        assert!(bad(|report| report.candidates[0].field = Some("strengths".into()))?);
+        assert!(bad(
+            |report| report.summary = Some("x".repeat(MAX_SUMMARY_BYTES + 1))
+        )?);
+        assert!(bad(
+            |report| report.candidates[0].field = Some("strengths".into())
+        )?);
         let works = (0..=MAX_WORKS).map(|index| ContentDigest::of(&index.to_le_bytes()));
         let ledger = Ledger {
             works: works.collect(),
@@ -2842,7 +2848,11 @@ mod tests {
         ledger.put(turn("last", Some(9999), None)?);
         assert_eq!((ledger.turns.len(), ledger.left_out), (MAX_TURNS, 1));
         assert!(ledger.position(&ItemId::try_from_str("turn-1")?).is_none());
-        assert!(ledger.position(&ItemId::try_from_str("preference")?).is_some());
+        assert!(
+            ledger
+                .position(&ItemId::try_from_str("preference")?)
+                .is_some()
+        );
         Ok(())
     }
 

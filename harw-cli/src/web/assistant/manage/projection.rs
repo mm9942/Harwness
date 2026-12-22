@@ -1,6 +1,7 @@
 //! Content and wire credentials never enter the same browser object.
 //! Revision counters are decimal strings, including values above 2^53.
 use super::*;
+use harw_protocol::uia::AssistantMemoryGrantState as RightState;
 
 pub(super) fn outcome(answer: Answer) -> Result<Value> {
     match answer {
@@ -99,6 +100,8 @@ impl Visit {
         self.automation = None;
         self.shared_at = None;
         self.offer = None;
+        self.rights_at = None;
+        self.right_offer = None;
         self.preview = None;
         self.next = None;
         match (read, answer) {
@@ -121,6 +124,9 @@ impl Visit {
                 let result = match reply.result {
                     Facts::Shared { result } => {
                         return self.shared_projection(read, result, reply.checked_at);
+                    }
+                    Facts::Rights { result } => {
+                        return self.rights_projection(read, *result, reply.checked_at);
                     }
                     result => result,
                 };
@@ -311,6 +317,143 @@ impl Visit {
             purpose,
             expires_at,
             proof,
+        });
+        Ok((effect, summary))
+    }
+
+    pub(super) fn rights_projection(
+        &mut self,
+        read: Read,
+        result: RightsView,
+        checked: Timestamp,
+    ) -> Result<Value> {
+        let (
+            Read::Rights(_),
+            RightsView::List {
+                can_grant,
+                rows,
+                next_offset,
+                devices,
+                proposals,
+            },
+        ) = (read, result)
+        else {
+            return Err(Failure::Changed);
+        };
+        self.rights_at = Some(checked);
+        let rows = rows
+            .into_iter()
+            .map(|mut row| {
+                let mut value = json!({"space":row.space,"fact":row.fact,
+                    "revision":row.revision.map(|revision| revision.to_string()),
+                    "selected":row.selected,"available":row.available,"renew":row.renew});
+                let held = row
+                    .held
+                    .iter()
+                    .map(|held| {
+                        let mut value = json!({"right":held.right,
+                            "revision":held.revision.to_string(),
+                            "expires_at":held.expires_at.map(|end| end.to_string()),
+                            "state":held.state,"provider":held.provider,"model":held.model});
+                        value["handle"] = json!(self.index(Target::Held {
+                            space: row.space.clone(),
+                            fact: row.fact.clone(),
+                            row: held.clone(),
+                        })?);
+                        Ok(value)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                value["held"] = json!(held);
+                row.held.retain(|held| held.state == RightState::Active);
+                value["handle"] = json!(self.index(Target::Right(row))?);
+                Ok(value)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let proposals: Vec<_> = proposals
+            .into_iter()
+            .map(|row| {
+                json!({"space":row.offer.space,"fact":row.offer.fact,"right":row.offer.right,
+                    "device":row.offer.device.as_ref().map(DeviceId::as_str),
+                    "expires_at":row.offer.expires_at.map(|end| end.to_string()),
+                    "valid_until":row.valid_until.to_string()})
+            })
+            .collect();
+        let devices = devices
+            .into_iter()
+            .map(|device| {
+                let mut value = json!({"device":device.as_str()});
+                value["handle"] = json!(self.index(Target::Device(device))?);
+                Ok(value)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let more = self.next_page(next_offset.map(Read::Rights))?;
+        Ok(
+            json!({"status":"rights","can_grant":can_grant,"rows":rows,"devices":devices,
+            "proposals":proposals,"more":more}),
+        )
+    }
+
+    /// Keeps the approval of the proposed right with its proof in this visit,
+    /// like `share_effect`.
+    pub(super) fn right_effect(&mut self, result: Facts) -> Result<(Value, String)> {
+        let Facts::Rights { result } = result else {
+            return Err(Failure::Review);
+        };
+        let RightsView::Proposal {
+            offer,
+            shared,
+            provider,
+            model,
+            expires_at,
+            replaces,
+            proof,
+            ..
+        } = *result
+        else {
+            return Err(Failure::Review);
+        };
+        let processor = match (offer.right.discloses(), &provider, &model) {
+            (true, Some(provider), Some(model)) => {
+                let mut line = format!(
+                    " · Text geht an {provider}/{model} und bleibt im Hauptgespräch lesbar"
+                );
+                if offer.right == DeviceRight::Outreach {
+                    line.push_str(" · auch im Hintergrund für Kontaktaufnahmen");
+                }
+                line
+            }
+            (false, None, None) => String::new(),
+            _ => return Err(Failure::Review),
+        };
+        let end = expires_at.map(|end| end.to_string());
+        let device = offer.device.as_ref().map(DeviceId::as_str);
+        let summary = format!(
+            "Gedächtnis {} · Recht {} für {}{processor} · {}{}",
+            changes::memory_name(&offer.space, offer.fact.as_deref()),
+            changes::device_right_name(offer.right),
+            device.map_or_else(
+                || "dieses Gerät".to_owned(),
+                |device| format!("Gerät {device}")
+            ),
+            end.as_ref().map_or_else(
+                || "bis du es entziehst".to_owned(),
+                |end| format!("gültig bis {end}")
+            ),
+            if device.is_some() {
+                " · nur Vorschlag, am Host bestätigen"
+            } else {
+                ""
+            }
+        );
+        let effect = json!({"space":offer.space,"fact":offer.fact,"right":offer.right,
+            "device":device,"expires_at":end,"provider":provider,"model":model,"shared":shared,
+            "replaces":replaces.map(|revision| revision.to_string())});
+        self.right_offer = Some(Memory::Rights {
+            action: Rights::Approve {
+                acknowledged: offer.right.discloses(),
+                offer,
+                proof,
+            },
         });
         Ok((effect, summary))
     }

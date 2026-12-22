@@ -15,7 +15,10 @@ use harw_protocol::uia::{
     AssistantAutomationAction as Automate, AssistantAutomationReply as Automations,
     AssistantAutomationRow, AssistantLearningAction as Learn, AssistantLearningReply as Learned,
     AssistantLearningResult as Decision, AssistantMemoryAccess as Access,
-    AssistantMemoryAction as Memory, AssistantMemoryReply as Remembered,
+    AssistantMemoryAction as Memory, AssistantMemoryGrantAction as Rights,
+    AssistantMemoryGrantOffer as RightOffer, AssistantMemoryGrantResult as RightsView,
+    AssistantMemoryGrantRight as DeviceRight, AssistantMemoryGrantRow as RightRow,
+    AssistantMemoryHeldRight as HeldRight, AssistantMemoryReply as Remembered,
     AssistantMemoryResult as Facts, AssistantMemoryRight as Right, AssistantMemoryRow as Fact,
     AssistantMemorySource as Source, AssistantOutreachAction as Reach,
     AssistantOutreachChange as Restrict, AssistantOutreachContact as Contact,
@@ -31,8 +34,10 @@ use harw_protocol::uia::{
     AssistantSharedMemoryRight as ShareRight,
 };
 use harw_tui::hosted::HostedConnector as _;
+use harw_types::DeviceId;
 use harw_web::assistant::{
-    ManagedChange as Change, ManagementCommand as Op, MemoryRight, SharedPurpose, SharedRight,
+    GrantRight, ManagedChange as Change, ManagementCommand as Op, MemoryRight, SharedPurpose,
+    SharedRight,
 };
 use harwness_sdk::{AssistantRecallSelection, MAX_ASSISTANT_RECALL_FACTS};
 use jiff::Timestamp;
@@ -66,6 +71,10 @@ struct Visit {
     shared_at: Option<Timestamp>,
     /// Exact grant and proof the host previewed. They never leave this visit.
     offer: Option<Shared>,
+    /// Host time of the rights while they are this page.
+    rights_at: Option<Timestamp>,
+    /// Approval of the exact right and proof the host proposed, kept alike.
+    right_offer: Option<Memory>,
     write_space: Option<String>,
     next: Option<(String, Read)>,
     preview: Option<Proposal>,
@@ -98,6 +107,15 @@ enum Target {
     Space(String),
     Recipient(Recipient),
     Share { space: String, row: Share },
+    /// One space or record of the rights page without its held rights.
+    Right(RightRow),
+    Held {
+        space: String,
+        fact: Option<String>,
+        row: HeldRight,
+    },
+    /// Another device of the owner.
+    Device(DeviceId),
 }
 
 struct EditTarget {
@@ -124,6 +142,7 @@ enum Read {
     Outreach,
     Shared,
     SharedSpace(String),
+    Rights(u16),
 }
 
 enum Call {
@@ -235,9 +254,13 @@ impl Session {
                         | Call::Schedule(Schedule::Preview { .. })
                         | Call::Automation(Automate::Preview { .. })
                         | Call::Reach(Reach::Preview { .. })
-                        | Call::Memory(Memory::Shared {
-                            action: Shared::Preview { .. }
-                        })
+                        | Call::Memory(
+                            Memory::Shared {
+                                action: Shared::Preview { .. }
+                            } | Memory::Rights {
+                                action: Rights::Propose { .. }
+                            }
+                        )
                 ) {
                     approve = Some((proposal, summary, change));
                     call
@@ -281,6 +304,7 @@ impl Session {
                         | Read::Automation(1..)
                         | Read::Shared
                         | Read::SharedSpace(_)
+                        | Read::Rights(_)
                 );
                 let call = match &selection {
                     Read::Learn => Call::Learn(Learn::List),
@@ -308,6 +332,9 @@ impl Session {
                         action: Shared::Space {
                             space: space.clone(),
                         },
+                    }),
+                    Read::Rights(offset) => Call::Memory(Memory::Rights {
+                        action: Rights::List { offset: *offset },
                     }),
                 };
                 requested = Some(selection);
@@ -465,7 +492,10 @@ impl Session {
         if let Some((mut proposal, summary, change)) = approve {
             let answer = match answer {
                 Answer::Memory(reply, _) => {
-                    let (effect, summary) = visit.share_effect(reply.result)?;
+                    let (effect, summary) = match reply.result {
+                        result @ Facts::Rights { .. } => visit.right_effect(result)?,
+                        result => visit.share_effect(result)?,
+                    };
                     // Fingerprint and device confirmation cover the exact
                     // effect and proof of the host.
                     proposal.digest = visit.proof(self, grant, &change)?;
@@ -741,7 +771,7 @@ impl Visit {
             self.share,
             note,
             change,
-            &self.offer,
+            (&self.offer, &self.right_offer),
         ))
     }
 
@@ -762,6 +792,8 @@ impl Visit {
             shared: false,
             shared_at: None,
             offer: None,
+            rights_at: None,
+            right_offer: None,
             write_space: None,
             next: None,
             preview: None,
@@ -783,13 +815,14 @@ impl Visit {
                 }
                 _ => Err(Failure::Page),
             },
-            // Both continue a visit whose connection knows shared memory.
+            // All three continue a visit whose connection knows them.
             Op::Shared {} if self.shared => Ok(Read::Shared),
+            Op::Rights {} if self.shared => Ok(Read::Rights(0)),
             Op::SharedSpace { handle } if self.shared => match self.target(&handle)? {
                 Target::Space(space) => Ok(Read::SharedSpace(space.clone())),
                 _ => Err(Failure::Page),
             },
-            Op::Shared {} | Op::SharedSpace { .. } => Err(Failure::Page),
+            Op::Shared {} | Op::SharedSpace { .. } | Op::Rights {} => Err(Failure::Page),
             Op::More { cursor } => self
                 .next
                 .take()

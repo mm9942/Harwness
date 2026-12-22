@@ -28,6 +28,8 @@ pub enum ManagementCommand {
     SharedSpace {
         handle: String,
     },
+    /// Rights on private memory. It continues a memory visit like `Shared`.
+    Rights {},
     More {
         cursor: String,
     },
@@ -53,6 +55,16 @@ pub enum MemoryRight {
 #[serde(rename_all = "snake_case")]
 pub enum SharedRight {
     Read,
+    Write,
+}
+
+/// Right of a device on private memory. Only writing covers a whole space.
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrantRight {
+    Read,
+    Inference,
+    Outreach,
     Write,
 }
 
@@ -173,11 +185,26 @@ pub enum ManagedChange {
     ShareWithdraw {
         handle: String,
     },
+    GrantRight {
+        /// Row of the rights page.
+        handle: String,
+        right: GrantRight,
+        /// Null is this device, which gets a right until it is withdrawn.
+        #[serde(deserialize_with = "Option::deserialize")]
+        device: Option<String>,
+        /// Null lasts until withdrawn. Only another device can have an end.
+        #[serde(deserialize_with = "Option::deserialize")]
+        days: Option<u16>,
+    },
+    WithdrawRight {
+        /// One held right of that page.
+        handle: String,
+    },
 }
 
 impl ManagedChange {
-    /// Source selection, changes to shared records and destructive actions
-    /// need a second, exact confirmation from the enrolled local operator.
+    /// Source selection, rights, changes to shared records and destructive
+    /// actions need a second, exact confirmation from the enrolled local operator.
     #[must_use]
     pub fn needs_device(&self) -> bool {
         !matches!(
@@ -316,5 +343,42 @@ mod tests {
                     .is_ok_and(|op| !op.needs_device())
             );
         }
+    }
+
+    #[test]
+    fn rights_need_the_device_and_name_every_choice() {
+        let parse = |change: serde_json::Value| {
+            serde_json::from_value::<ManagementCommand>(
+                json!({"op":"apply", "review":"once", "change":change}),
+            )
+        };
+        let own = json!({"kind":"grant_right","handle":"known","right":"inference",
+            "device":null,"days":null});
+        let mut other = own.clone();
+        other["device"] = json!("known");
+        other["days"] = json!(7);
+        for change in [
+            own.clone(),
+            other,
+            json!({"kind":"withdraw_right","handle":"known"}),
+        ] {
+            assert!(parse(change).is_ok_and(|op| op.needs_device()));
+        }
+        for missing in ["device", "days", "right"] {
+            let mut open = own.clone();
+            if let Some(fields) = open.as_object_mut() {
+                fields.remove(missing);
+            }
+            assert!(parse(open).is_err());
+        }
+        for extra in ["expires_at", "proof", "acknowledged", "space"] {
+            let mut change = own.clone();
+            change[extra] = json!("foreign");
+            assert!(parse(change).is_err());
+        }
+        assert!(
+            serde_json::from_value::<ManagementCommand>(json!({"op":"rights"}))
+                .is_ok_and(|op| !op.needs_device())
+        );
     }
 }

@@ -43,7 +43,7 @@ private fun updateDodWake(context: Context, operation: DeviceStore.(DodWakeConse
                     val store = DeviceStore(context)
                     val saved = store.readDodWake() ?: return@withLock false
                     val now = dodWakeNow()
-                    if (!saved.grant.current(now)) return@withLock false
+                    if (saved.withdrawn || !saved.grant.current(now)) return@withLock false
                     store.operation(saved, now)
                 }
             } == true
@@ -89,7 +89,7 @@ internal fun receiveDodWake(context: Context, hint: String) {
             .setCategory(NotificationCompat.CATEGORY_STATUS)
             .setOnlyAlertOnce(true)
             .setAutoCancel(true)
-            .setTimeoutAfter((next.grant.expires - now) * 1000L)
+            .setTimeoutAfter(next.grant.noticeMillis(now))
             .setContentIntent(pending)
             .build()
         writeDodWake(next)

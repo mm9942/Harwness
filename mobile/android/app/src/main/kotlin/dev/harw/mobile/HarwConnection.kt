@@ -1621,7 +1621,7 @@ internal class HarwConnection(private val context: Context, private val localBac
         // A network restart can still be in IO after FAILED. Cancel its publication
         // before the first suspension and drain it between the two native closes.
         networkJob?.cancel()
-        dodWake.retire()
+        dodWake.disconnected()
         change { it.copy(stopping = true) }
         setup(context.getString(R.string.harw_route_stop_failed)) {
             try {
@@ -1640,7 +1640,7 @@ internal class HarwConnection(private val context: Context, private val localBac
     }
 
     fun disconnect() {
-        val withdrawal = if (localBackend) null else dodWake.retire()
+        val withdrawal = if (localBackend) null else dodWake.disconnected()
         if (!state.value.hasConnection) return
         ++lifecycle
         closeGate()
@@ -2146,7 +2146,7 @@ internal class HarwConnection(private val context: Context, private val localBac
                 }
             }
         } catch (_: MobileException.Denied) {
-            if (current() && dodWake.status.value.grant != null) dodWake.retire()
+            if (current()) dodWake.refused()
             DodReadResult.Unsupported
         } catch (_: MobileException.Busy) {
             DodReadResult.Busy

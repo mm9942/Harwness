@@ -227,6 +227,7 @@ Client Onion alias from `harw attach --host`. Use the same alias store, Harw
 home and active profile as for attach. The profile needs its enrolled AuthHub
 device identity and the pinned gateway key. A managed alias also needs its
 existing rollover enrollment and checkpoint. There is no direct or local fallback.
+To open one assistant on the server itself, see [below](#open-the-conversation-directly-on-the-server).
 
 `harw --json uia discover --host ALIAS` returns `assistants` with `instance_id`,
 `display_name` and `availability` for each visible instance. Use the ID to
@@ -289,6 +290,30 @@ release.
    from `data.result.review` and `--until` from `data.result.review_until`. A
    calendar rule also needs `--starts-at` from `data.change`. The text output
    of the preview prints these arguments.
+
+### Open the conversation directly on the server
+
+On the machine that runs the gateway, the owner can open the same conversation as on the phone. This is off by default. Allow it once as the OS user who owns the Harw home:
+
+```sh
+harw uia local-access enable --device DEVICE --instance UIA
+harw uia local-access status
+harw uia local-access disable
+```
+
+`enable` first prints a preview and the exact command with `--confirm`. The permission has no end and holds until `disable`. It is bound to this OS user, the profile, the assistant, the gateway key and the Owner device. If one of them changes, access is refused with a reason. `status` shows `on`, `off`, `invalid` or `unreadable`. `disable` also works when the device or the assistant is gone. Root gets no exception.
+
+```sh
+harw uia chat --local
+harw uia chat --local history
+printf '%s' 'What is planned for today?' | harw uia chat --local send --review TOKEN
+harw uia chat --local receipt
+harw uia chat --local acknowledge --review TOKEN
+```
+
+Without `--host` and `--local`, the command uses the conversation on this server only while it is allowed. `send` takes `TOKEN` from `data.review` of `history`, `acknowledge` takes it from `receipt`. Local access can read, send, check a receipt and show the status. Use `--host` for everything else. Messages written here carry `"origin": "local_device"`. A missing origin means that it is unknown.
+
+Only one process writes. A running gateway serves the conversation over a private socket. Restart a gateway of an earlier version first. Without a gateway, the command hosts the conversation itself and ends as soon as a gateway starts. An unconfirmed message is never sent again by itself and blocks further messages until `receipt` confirms it or you run `acknowledge`.
 
 ### List installed definitions on the gateway
 

@@ -470,7 +470,10 @@ impl Track {
                 since: reading.updated_at,
             });
         }
-        // Waiting for the owner or for other work has a known reason.
+        // Waiting for the owner or for other work has a known reason. A queued
+        // input hides that reason in the stored state. Without a live view the
+        // standstill still counts. The notice then only names what the
+        // investigation found and else calls the cause unknown.
         if reading.works() && !reading.live.is_some_and(|live| live.asks) {
             let last = [reading.written.map(|(at, _)| at), self.moved_at]
                 .into_iter()
@@ -564,17 +567,17 @@ fn recovery_text(language: UiLanguage, action: RecoveryAction) -> &'static str {
         RecoveryAction::ReconnectViewer => tr_for(
             language,
             "personal.recovery_reconnect",
-            "You can open the session once more. Nothing is ended.",
+            "Suggestion: open the session again. Nothing is stopped.",
         ),
         RecoveryAction::InterruptTurn => tr_for(
             language,
             "personal.recovery_interrupt",
-            "You can open the session and stop the running turn. The turn does not continue afterwards.",
+            "Suggestion: open the session and stop the current turn. The turn does not continue afterwards. You can go on writing in the session.",
         ),
         RecoveryAction::CancelJob => tr_for(
             language,
             "personal.recovery_cancel",
-            "You can end the job in the list of running and waiting jobs. You see a preview first.",
+            "Suggestion: stop the job in the list of jobs. You see a preview first. A stopped job cannot continue.",
         ),
     }
 }
@@ -584,12 +587,12 @@ fn cause_text(language: UiLanguage, cause: AlertCause) -> &'static str {
         AlertCause::Approval => tr_for(
             language,
             "personal.alert_cause_approval",
-            "The session waits for your approval.",
+            "The session is waiting for your approval.",
         ),
         AlertCause::Work => tr_for(
             language,
             "personal.alert_cause_work",
-            "The session waits for other work.",
+            "The session is waiting for other work.",
         ),
         AlertCause::Connection => tr_for(
             language,
@@ -599,12 +602,12 @@ fn cause_text(language: UiLanguage, cause: AlertCause) -> &'static str {
         AlertCause::Display => tr_for(
             language,
             "personal.alert_cause_display",
-            "The display on the phone is stuck.",
+            "The phone does not show new data.",
         ),
         AlertCause::Unreachable => tr_for(
             language,
             "personal.alert_cause_unreachable",
-            "A device or the server is not reachable.",
+            "A device cannot be reached.",
         ),
     }
 }
@@ -622,19 +625,19 @@ fn message(
         Kind::NoProgress => tr_args_for(
             language,
             "personal.alert_no_progress",
-            "The session you asked me to watch has shown no progress for {minutes} minutes.",
+            "The session I may watch has shown no new step for {minutes} minutes. A single long step can look the same.",
             &[("minutes", &minutes.to_string())],
         ),
         Kind::TurnFailed => tr_for(
             language,
             "personal.alert_turn_failed",
-            "The last turn of the session you asked me to watch has failed.",
+            "The last turn of the session I may watch has failed.",
         )
         .into(),
         Kind::Reconnects => tr_args_for(
             language,
             "personal.alert_reconnects",
-            "The session you asked me to watch was reconnected at least {count} times within 10 minutes.",
+            "The connection to the session I may watch was lost and restored at least {count} times within 10 minutes.",
             &[("count", &RECONNECTS.to_string())],
         ),
     }];
@@ -644,18 +647,25 @@ fn message(
             tr_for(
                 language,
                 "personal.alert_unchecked",
-                "I could not check the cause.",
+                "I could not check it further, so the cause is not known.",
             )
             .into(),
         ),
         Some([]) => {
-            lines.push(tr_for(language, "personal.alert_unknown", "The cause is not known.").into());
+            lines.push(
+                tr_for(
+                    language,
+                    "personal.alert_unknown",
+                    "The cause is not known.",
+                )
+                .into(),
+            );
         }
         Some(causes) => lines.extend(causes.iter().map(|(cause, confirmed)| {
             let (key, english) = if *confirmed {
-                ("personal.alert_confirmed", "Confirmed: {cause}")
+                ("personal.alert_confirmed", "The check confirmed: {cause}")
             } else {
-                ("personal.alert_guess", "Only a guess: {cause}")
+                ("personal.alert_guess", "This is only a guess: {cause}")
             };
             let cause = cause_text(language, *cause);
             tr_args_for(language, key, english, &[("cause", cause)])
@@ -667,7 +677,7 @@ fn message(
             tr_for(
                 language,
                 "personal.recovery_confirm",
-                "Nothing is done automatically. You decide and confirm it yourself.",
+                "I do not do this myself. Only you decide.",
             )
             .into(),
         );
@@ -690,6 +700,23 @@ impl Look {
     /// Whether the owner has changed neither the alerts nor the permission.
     fn stands(&self, state: &State, now: Timestamp) -> bool {
         state.alerts == Some(self.alerts) && state.allows(&self.grant, now)
+    }
+
+    /// Mark an incident that was only reserved when the permission ended. A
+    /// pause ends nothing. The flag states whether there is something to save.
+    fn lapse(&self, state: &mut State, key: ContentDigest, now: Timestamp) -> bool {
+        if self.stands(state, now) {
+            return false;
+        }
+        let row = state
+            .incidents
+            .iter_mut()
+            .find(|row| row.key == key && row.state == IncidentState::Reserved);
+        let Some(row) = row else {
+            return false;
+        };
+        row.state = IncidentState::Withdrawn;
+        true
     }
 }
 
@@ -714,11 +741,7 @@ async fn patiently<R>(mut step: impl FnMut() -> Result<R>) -> Result<R> {
 }
 
 /// Change one stored incident and nothing else. The caller holds the owner.
-fn revise(
-    owner: &Owner<'_>,
-    key: ContentDigest,
-    change: impl FnOnce(&mut Incident),
-) -> Result<()> {
+fn revise(owner: &Owner<'_>, key: ContentDigest, change: impl FnOnce(&mut Incident)) -> Result<()> {
     let held = Held::open_soon(owner.dir)?;
     let mut state = read(owner.dir, owner.scope)?;
     let Some(incident) = state.incidents.iter_mut().find(|row| row.key == key) else {
@@ -803,42 +826,47 @@ impl Pass<'_> {
         if !admits(&look.incidents, look.alerts, key, look.now) {
             return Ok(None);
         }
-        with_owner(self.home, self.target, Some(self.mount), |owner, session| {
-            if owner.enrollment(session)? != look.grant.binding {
-                return Err(HostError::Revoked);
-            }
-            if !may_watch(owner)? {
-                return Ok(None);
-            }
-            let held = Held::open_soon(owner.dir)?;
-            let mut state = read(owner.dir, owner.scope)?;
-            let now = Timestamp::now();
-            if !look.stands(&state, now) {
-                return Err(HostError::Revoked);
-            }
-            if !admits(&state.incidents, look.alerts, key, now) {
-                return Ok(None);
-            }
-            let incident = Incident {
-                key,
-                revision: look.alerts.revision,
-                kind: stall.kind,
-                at: now,
-                since: stall.since,
-                marker: reading.marker,
-                state: IncidentState::Reserved,
-                recovery: None,
-            };
-            if state.incidents.len() >= MAX_INCIDENTS {
-                state.incidents.remove(0);
-            }
-            state.incidents.push(incident);
-            held.save(&state, &|| {
-                look.grant.current(Timestamp::now())
-                    && owner.require_live(owner.grant.expires_at).is_ok()
-            })?;
-            Ok(Some((incident, state.affords(&look.grant, now))))
-        })
+        with_owner(
+            self.home,
+            self.target,
+            Some(self.mount),
+            |owner, session| {
+                if owner.enrollment(session)? != look.grant.binding {
+                    return Err(HostError::Revoked);
+                }
+                if !may_watch(owner)? {
+                    return Ok(None);
+                }
+                let held = Held::open_soon(owner.dir)?;
+                let mut state = read(owner.dir, owner.scope)?;
+                let now = Timestamp::now();
+                if !look.stands(&state, now) {
+                    return Err(HostError::Revoked);
+                }
+                if !admits(&state.incidents, look.alerts, key, now) {
+                    return Ok(None);
+                }
+                let incident = Incident {
+                    key,
+                    revision: look.alerts.revision,
+                    kind: stall.kind,
+                    at: now,
+                    since: stall.since,
+                    marker: reading.marker,
+                    state: IncidentState::Reserved,
+                    recovery: None,
+                };
+                if state.incidents.len() >= MAX_INCIDENTS {
+                    state.incidents.remove(0);
+                }
+                state.incidents.push(incident);
+                held.save(&state, &|| {
+                    look.grant.current(Timestamp::now())
+                        && owner.require_live(owner.grant.expires_at).is_ok()
+                })?;
+                Ok(Some((incident, state.affords(&look.grant, now))))
+            },
+        )
     }
 
     async fn settle(&self, key: ContentDigest, state: IncidentState) -> Result<()> {
@@ -848,6 +876,36 @@ impl Pass<'_> {
             })
         })
         .await
+    }
+
+    /// Close a reserved incident whose permission ended meanwhile. During a
+    /// pause it stays reserved for a later pass.
+    async fn lapse(&self, look: &Look, key: ContentDigest) -> Result<()> {
+        patiently(|| {
+            authorized_owner(self.home, self.target, Some(self.mount), |owner| {
+                let held = Held::open_soon(owner.dir)?;
+                let mut state = read(owner.dir, owner.scope)?;
+                if look.lapse(&mut state, key, Timestamp::now()) {
+                    held.save(&state, &|| true)?;
+                }
+                Ok(())
+            })
+        })
+        .await
+    }
+
+    /// As [`Self::publish`], also when the permission ends right before it.
+    async fn enter(
+        &self,
+        look: &Look,
+        incident: &Incident,
+        text: &str,
+        proposal: Option<RecoveryProposal>,
+    ) -> Result<()> {
+        match patiently(|| self.publish(look, incident, text, proposal)).await {
+            Err(HostError::Revoked) => self.lapse(look, incident.key).await,
+            result => result,
+        }
     }
 
     /// Enter the one notice of a reserved incident. The inbox refuses the same
@@ -861,56 +919,61 @@ impl Pass<'_> {
         proposal: Option<RecoveryProposal>,
     ) -> Result<()> {
         let id = incident.id()?;
-        with_owner(self.home, self.target, Some(self.mount), |owner, session| {
-            if owner.enrollment(session)? != look.grant.binding {
-                return Err(HostError::Revoked);
-            }
-            if !may_watch(owner)? {
-                return Ok(());
-            }
-            let held = Held::open_soon(owner.dir)?;
-            let mut state = read(owner.dir, owner.scope)?;
-            if !look.stands(&state, Timestamp::now()) {
-                return Err(HostError::Revoked);
-            }
-            let Some(row) = state
-                .incidents
-                .iter_mut()
-                .find(|row| row.key == incident.key && row.state == IncidentState::Reserved)
-            else {
-                return Ok(());
-            };
-            if !notices::reported(owner.dir, &owner.record.instance, &id)? {
-                let retry_until = incident
-                    .at
-                    .checked_add(NOTICE_RETRY)
-                    .map_err(|_| unavailable())?;
-                notices::enqueue(
-                    &Writer {
-                        dir: owner.dir,
-                        record: owner.record,
-                        member: owner.target.member(),
-                        grant_revision: owner.grant.revision,
-                        due: None,
-                        created_at: incident.at,
-                        retry_until,
-                    },
-                    AssistantNoticeKind::Watch,
-                    &id,
-                    // The source of a watch would open one that does not exist.
-                    None,
-                    text,
-                    None,
-                )?;
-            }
-            row.state = IncidentState::Reported;
-            row.recovery = proposal.map(|proposal| RecoveryReceipt {
-                proposal,
-                verification: RecoveryVerification::Unverified,
-                checked_at: Timestamp::now(),
-            });
-            held.save(&state, &|| true)
-        })
+        with_owner(
+            self.home,
+            self.target,
+            Some(self.mount),
+            |owner, session| {
+                if owner.enrollment(session)? != look.grant.binding {
+                    return Err(HostError::Revoked);
+                }
+                if !may_watch(owner)? {
+                    return Ok(());
+                }
+                let held = Held::open_soon(owner.dir)?;
+                let mut state = read(owner.dir, owner.scope)?;
+                if !look.stands(&state, Timestamp::now()) {
+                    return Err(HostError::Revoked);
+                }
+                let Some(row) = state
+                    .incidents
+                    .iter_mut()
+                    .find(|row| row.key == incident.key && row.state == IncidentState::Reserved)
+                else {
+                    return Ok(());
+                };
+                if !notices::reported(owner.dir, &owner.record.instance, &id)? {
+                    let retry_until = incident
+                        .at
+                        .checked_add(NOTICE_RETRY)
+                        .map_err(|_| unavailable())?;
+                    notices::enqueue(
+                        &Writer {
+                            dir: owner.dir,
+                            record: owner.record,
+                            member: owner.target.member(),
+                            grant_revision: owner.grant.revision,
+                            due: None,
+                            created_at: incident.at,
+                            retry_until,
+                        },
+                        AssistantNoticeKind::Watch,
+                        &id,
+                        // The source of a watch would open one that does not exist.
+                        None,
+                        text,
+                        None,
+                    )?;
+                }
+                row.state = IncidentState::Reported;
+                row.recovery = proposal.map(|proposal| RecoveryReceipt {
+                    proposal,
+                    verification: RecoveryVerification::Unverified,
+                    checked_at: Timestamp::now(),
+                });
+                held.save(&state, &|| true)
+            },
+        )
     }
 
     /// Finish what the newest incident still needs, without a second
@@ -930,11 +993,9 @@ impl Pass<'_> {
         };
         match (incident.state, incident.recovery) {
             // The process ended in between, or the notice could not be entered.
-            (IncidentState::Reserved, _)
-                if look.now.duration_since(incident.at) < NOTICE_RETRY =>
-            {
+            (IncidentState::Reserved, _) if look.now.duration_since(incident.at) < NOTICE_RETRY => {
                 let text = message(language, incident.kind, incident.minutes(), None, None);
-                patiently(|| self.publish(look, incident, &text, None)).await
+                self.enter(look, incident, &text, None).await
             }
             (IncidentState::Reported, Some(receipt))
                 if receipt.verification != RecoveryVerification::Recovered =>
@@ -987,9 +1048,13 @@ impl Pass<'_> {
                 Err(_) => {}
             }
         }
-        // None means that the owner has paused or ended it meanwhile.
-        let Some(later) = patiently(|| self.look()).await? else {
-            return Ok(());
+        // The owner can have paused, replaced or ended it meanwhile. A new
+        // permission can mean another session, so its reading says nothing.
+        let later = patiently(|| self.look()).await?;
+        let Some(later) =
+            later.filter(|later| later.alerts == look.alerts && later.grant == look.grant)
+        else {
+            return self.lapse(look, incident.key).await;
         };
         let current = later.reading.as_ref();
         if stall.kind == Kind::NoProgress
@@ -1002,7 +1067,7 @@ impl Pass<'_> {
         let state = current.map_or(&reading.state, |current| &current.state);
         let proposal = proposal(stall.kind, state, finding);
         let text = message(language, stall.kind, incident.minutes(), finding, proposal);
-        patiently(|| self.publish(look, &incident, &text, proposal)).await
+        self.enter(look, &incident, &text, proposal).await
     }
 }
 
@@ -1172,6 +1237,48 @@ mod tests {
     }
 
     #[test]
+    fn an_incident_left_reserved_ends_with_the_permission_and_not_with_a_pause() -> TestResult {
+        let mut state = armed_state()?;
+        state.incidents[0].state = IncidentState::Reserved;
+        let key = state.incidents[0].key;
+        let now = at(START)?;
+        let look = Look {
+            scope: scope(),
+            alerts: alerts(),
+            grant: UiaDiagnosticGrant {
+                capture: None,
+                ..grant()?
+            },
+            incidents: state.incidents.clone(),
+            reading: None,
+            now,
+        };
+        // Nothing of the permission changed, as during a pause.
+        let before = state.clone();
+        assert!(!look.lapse(&mut state, key, now));
+        assert_eq!(state, before);
+
+        let mut off = state.clone();
+        off.alerts = None;
+        assert!(!look.lapse(&mut off, ContentDigest::of(b"other"), now));
+        assert!(look.lapse(&mut off, key, now));
+        assert_eq!(off.incidents[0].state, IncidentState::Withdrawn);
+        assert!(!look.lapse(&mut off, key, now));
+
+        let next = state.next()?;
+        state.set_grant(next, None);
+        assert!(look.lapse(&mut state, key, now));
+        assert_eq!(state.incidents[0].state, IncidentState::Withdrawn);
+
+        // What was already reported stays reported.
+        let mut reported = armed_state()?;
+        reported.alerts = None;
+        assert!(!look.lapse(&mut reported, key, now));
+        assert_eq!(reported.incidents[0].state, IncidentState::Reported);
+        Ok(())
+    }
+
+    #[test]
     fn alerts_need_one_session_of_the_same_permission() -> TestResult {
         assert!(armed_state()?.valid());
         let mut general = armed_state()?;
@@ -1310,7 +1417,10 @@ mod tests {
             assert_eq!(found.is_some(), step >= 6, "{step}");
         }
         let stall = found.ok_or("reconnections")?;
-        assert_eq!((stall.kind, stall.since), (Kind::Reconnects, at(START + 20)?));
+        assert_eq!(
+            (stall.kind, stall.since),
+            (Kind::Reconnects, at(START + 20)?)
+        );
         Ok(())
     }
 
@@ -1320,12 +1430,14 @@ mod tests {
         let before = reading(HostedState::Running, Some(START), live(1, false))?;
         let mut incident = incident(b"one", START + 10 * MINUTE)?;
         incident.marker = before.marker;
-        let stop = |reading, moved| {
-            verified(RecoveryAction::InterruptTurn, &incident, reading, moved)
-        };
+        let stop =
+            |reading, moved| verified(RecoveryAction::InterruptTurn, &incident, reading, moved);
         assert_eq!(stop(Some(&before), None), NotRecovered);
         assert_eq!(stop(Some(&before), Some(at(START)?)), NotRecovered);
-        assert_eq!(stop(Some(&before), Some(at(START + 11 * MINUTE)?)), Recovered);
+        assert_eq!(
+            stop(Some(&before), Some(at(START + 11 * MINUTE)?)),
+            Recovered
+        );
         assert_eq!(stop(None, None), Unverified);
         let unread = reading(HostedState::Running, None, None)?;
         assert_eq!(stop(Some(&unread), None), Unverified);
@@ -1337,7 +1449,12 @@ mod tests {
         assert_eq!(stop(Some(&idle), None), Recovered);
 
         let open = |reading| {
-            verified(RecoveryAction::ReconnectViewer, &incident, Some(reading), None)
+            verified(
+                RecoveryAction::ReconnectViewer,
+                &incident,
+                Some(reading),
+                None,
+            )
         };
         assert_eq!(open(&before), NotRecovered);
         assert_eq!(open(&unread), Unverified);
@@ -1364,14 +1481,20 @@ mod tests {
         let lines: Vec<_> = text.lines().collect();
         assert_eq!(lines.len(), 4, "{text}");
         assert!(lines[0].contains("12 minutes"));
-        assert!(lines[1].starts_with("Only a guess: "));
-        assert!(lines[2].contains("stop the running turn"));
+        assert!(lines[1].starts_with("This is only a guess: "));
+        assert!(lines[2].contains("stop the current turn"));
         assert!(!text.contains("private") && !text.contains('{'));
 
         let unknown = Investigation::new(Symptom::Other, Vec::new(), Vec::new(), Vec::new());
         let failed = proposal(Kind::TurnFailed, &HostedState::Idle, Some(&unknown));
         assert_eq!(failed, None);
-        let known = message(UiLanguage::English, Kind::TurnFailed, 0, Some(&unknown), None);
+        let known = message(
+            UiLanguage::English,
+            Kind::TurnFailed,
+            0,
+            Some(&unknown),
+            None,
+        );
         let unchecked = message(UiLanguage::English, Kind::TurnFailed, 0, None, None);
         assert_eq!(known.lines().count(), 2);
         assert_ne!(known, unchecked);

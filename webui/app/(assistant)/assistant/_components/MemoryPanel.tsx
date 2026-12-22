@@ -1,8 +1,9 @@
 import { createContext, useContext, useState } from "react";
 
 import {
-  maxRecallFacts, memoryKey, rights, safeText, sameRecallFact,
-  type Change, type Fact, type Facts, type ManagementCommand, type Memory, type OpenFact, type RecallFact, type Right, type SharedDetail,
+  deviceRights, discloses, grantableRights, maxRecallFacts, memoryKey, rights, safeText, sameRecallFact,
+  type Change, type DeviceRight, type Fact, type Facts, type HeldRight, type ManagementCommand, type Memory, type MemoryRights,
+  type OpenFact, type RecallFact, type Right, type RightRow, type SharedDetail,
   type SharedGrant, type SharedMemory, type SharedPurpose, type SharedRecord, type SharedRight, type SharedState, type Source,
 } from "@/lib/assistantManagement";
 
@@ -286,7 +287,7 @@ export function SharedSummary({ view, change }: { view: SharedMemory | SharedDet
     </> : null;
   }
   const effect = change.kind === "share_grant" && view.review?.effect;
-  if (!effect) return <p role="alert">Die Vorschau ist unvollständig. Bestätige sie nicht.</p>;
+  if (!effect || !("records" in effect)) return <p role="alert">Die Vorschau ist unvollständig. Bestätige sie nicht.</p>;
   return <>
     <h3>Zugriff auf <bdi>{effect.space}</bdi> geben</h3>
     <SharedTerms row={effect} />
@@ -298,8 +299,119 @@ export function SharedSummary({ view, change }: { view: SharedMemory | SharedDet
   </>;
 }
 
+const rightStates: Record<HeldRight["state"], string> = {
+  active: "Aktiv", expired: "Abgelaufen", ended: "Beendet, weil sich der Eintrag oder ein Recht darunter geändert hat",
+  model_changed: "Modell geändert. Gib das Recht bei Bedarf erneut.",
+};
+const readEnds = "Damit enden auch Modellnutzung, Kontaktaufnahme und abgeleitete Einträge dieses Eintrags.";
+
+function rightName(row: { space: string; fact: string | null }) {
+  return row.fact === null ? row.space : row.space + " / " + row.fact;
+}
+
+function RightEnd({ end }: { end: string | null }) {
+  return end ? <>Gültig bis {sharedTime(end)}</> : <>Gültig, bis du es entziehst</>;
+}
+
+function GrantDevice({ row, view, busy, invoke }: Controls & { row: RightRow; view: MemoryRights }) {
+  const [device, setDevice] = useState("");
+  const [right, setRight] = useState<DeviceRight | "">("");
+  const [term, setTerm] = useState("");
+  return <details>
+    <summary>Recht für ein anderes Gerät vorschlagen</summary>
+    <fieldset className="assistant-sources" disabled={busy}>
+      <legend>Vorschlag für <bdi>{rightName(row)}</bdi></legend>
+      <label>Gerät
+        <select value={device} onChange={event => setDevice(event.currentTarget.value)}>
+          <option value="">Bitte wählen</option>
+          {view.devices.map(item => <option key={item.handle} value={item.handle}>{item.device}</option>)}
+        </select>
+      </label>
+      <label>Recht
+        <select value={right} onChange={event => setRight(event.currentTarget.value as DeviceRight | "")}>
+          <option value="">Bitte wählen</option>
+          {grantableRights(row).map(item => <option key={item} value={item}>{deviceRights[item]}</option>)}
+        </select>
+      </label>
+      <label>Dauer
+        <select value={term} onChange={event => setTerm(event.currentTarget.value)}>
+          <option value="">Bitte wählen</option>
+          {sharedDays.map(days => <option key={days} value={days}>{days === 1 ? "1 Tag" : days + " Tage"}</option>)}
+          <option value="open">Bis ich es entziehe</option>
+        </select>
+      </label>
+      <button disabled={busy || !device || !right || !term} onClick={() => {
+        if (right) invoke({ op: "preview", change: {
+          kind: "grant_right", handle: row.handle, right, device, days: term === "open" ? null : Number(term),
+        } });
+      }}>Vorschau anfordern</button>
+    </fieldset>
+  </details>;
+}
+
+// Like shared memory, rights do not depend on `writable`.
+function RightsView({ view, busy, invoke }: Controls & { view: MemoryRights }) {
+  return <>
+    <h3>Rechte auf deine Gedächtnisse</h3>
+    <p>Rechte für dieses Gerät gelten, bis du sie entziehst. Dein Assistent kann sich selbst keine Rechte geben.</p>
+    {!view.can_grant && <p>Dieses Gerät kann Rechte nur ansehen und entziehen. Neue Rechte gibst du am Host.</p>}
+    {view.proposals.map(row => <p key={[row.space, row.fact, row.right, row.device].join("/")}>
+      <bdi>{rightName(row)}</bdi> · {deviceRights[row.right]} für Gerät <bdi>{row.device}</bdi> ·
+      Wartet bis {sharedTime(row.valid_until)} auf die Bestätigung am Host
+    </p>)}
+    {!view.rows.length && <p>Keine Einträge.</p>}
+    {view.rows.map(row => <article key={row.handle}>
+      <h3><bdi>{rightName(row)}</bdi></h3>
+      {!row.held.length && <p>Noch keine Rechte.</p>}
+      {row.held.map(held => <div key={held.handle}>
+        <p>{deviceRights[held.right]} · {rightStates[held.state]} · <RightEnd end={held.expires_at} /> · Revision {held.revision}
+          {held.provider && <> · <bdi>{held.provider}</bdi> / <bdi>{held.model}</bdi></>}</p>
+        <button disabled={busy} onClick={() => invoke({
+          op: "preview", change: { kind: "withdraw_right", handle: held.handle },
+        })}>{deviceRights[held.right]} entziehen…</button>
+      </div>)}
+      {!row.selected && row.held.some(held => held.state === "active")
+        && <p>Dieses Gedächtnis ist auf diesem Gerät nicht ausgewählt. Das Recht wirkt erst danach.</p>}
+      {!!row.available.length && <div className="assistant-bar">
+        {row.available.map(right => <button key={right} disabled={busy} onClick={() => invoke({
+          op: "preview", change: { kind: "grant_right", handle: row.handle, right, device: null, days: null },
+        })}>{deviceRights[right]} {row.renew.includes(right) ? "erneut freigeben…" : "freigeben…"}</button>)}
+      </div>}
+      {!!view.devices.length && !!grantableRights(row).length
+        && <GrantDevice row={row} view={view} busy={busy} invoke={invoke} />}
+    </article>)}
+    {view.more && <button disabled={busy} onClick={() => invoke({ op: "more", cursor: view.more! })}>Weitere Einträge</button>}
+  </>;
+}
+
+/** Confirmation of one right. A new one shows only what the host returned. */
+export function RightsSummary({ view, change }: { view: MemoryRights; change: Change }) {
+  if (change.kind === "withdraw_right") {
+    const row = view.rows.find(item => item.held.some(held => held.handle === change.handle));
+    const held = row?.held.find(item => item.handle === change.handle);
+    return row && held ? <>
+      <h3>{deviceRights[held.right]} für <bdi>{rightName(row)}</bdi> entziehen</h3>
+      <p>{rightStates[held.state]} · Revision {held.revision}</p>
+      {held.right === "read" && <p>{readEnds}</p>}
+    </> : null;
+  }
+  const effect = change.kind === "grant_right" && view.review?.effect;
+  if (!effect || "records" in effect) return <p role="alert">Die Vorschau ist unvollständig. Bestätige sie nicht.</p>;
+  return <>
+    <h3>{deviceRights[effect.right]} für <bdi>{rightName(effect)}</bdi> freigeben</h3>
+    <p>{effect.device === null ? "Für dieses Gerät" : <>Für Gerät <bdi>{effect.device}</bdi></>} · <RightEnd end={effect.expires_at} /></p>
+    {effect.shared && <p>Diese Quelle ist geteilt.</p>}
+    {discloses(effect.right) && <p>Der Text geht an <bdi>{effect.provider}</bdi> / <bdi>{effect.model}</bdi> und
+      bleibt im Hauptgespräch lesbar.</p>}
+    {effect.right === "outreach" && <p>Er wird auch im Hintergrund genutzt, um dich zu kontaktieren.</p>}
+    {effect.device !== null && <p>Das ist nur ein Vorschlag. Er gilt erst, wenn du ihn innerhalb von 7 Tagen am Host bestätigst.</p>}
+    {effect.replaces && <p>Ersetzt das bisherige Recht, Revision {effect.replaces}.
+      {effect.right === "read" && effect.device === null && " " + readEnds}</p>}
+  </>;
+}
+
 export function MemoryPanel({ view, busy, invoke }: Controls & {
-  view: Memory | Facts | OpenFact | SharedMemory | SharedDetail;
+  view: Memory | Facts | OpenFact | SharedMemory | SharedDetail | MemoryRights;
 }) {
   const [query, setQuery] = useState("");
   const writer = view.status === "memory" && view.sources.find(item => !item.project && item.write && item.online && item.writable);
@@ -309,6 +421,7 @@ export function MemoryPanel({ view, busy, invoke }: Controls & {
     {view.status === "shared" ? <SharedSpaces key={view.spaces[0]?.handle ?? view.revision} view={view} busy={busy} invoke={invoke} />
       : <SharedSpaceView view={view} busy={busy} invoke={invoke} />}
   </>;
+  if (view.status === "rights") return <RightsView view={view} busy={busy} invoke={invoke} />;
   return <>
     <h3>Gedächtnis</h3>
     {view.status !== "fact" && view.partial && <p role="status">
@@ -327,6 +440,8 @@ export function MemoryPanel({ view, busy, invoke }: Controls & {
     </form>
     {view.status === "memory" && view.access.share === true
       && <button disabled={busy} onClick={() => invoke({ op: "shared" })}>Geteiltes Gedächtnis verwalten</button>}
+    {view.status === "memory" && view.access.share === true
+      && <button disabled={busy} onClick={() => invoke({ op: "rights" })}>Rechte verwalten</button>}
     {view.status === "memory" && <Profile key={view.sources[0]?.handle} view={view} busy={busy} invoke={invoke} />}
     {view.status === "memory" && view.writable && view.access.save && writer
       && <WriteFact key={writer.handle} source={writer} busy={busy} invoke={invoke} />}

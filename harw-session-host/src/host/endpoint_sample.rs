@@ -99,6 +99,15 @@ impl super::SlotState {
         })
     }
 
+    /// The last turn failed and no other one has begun. Its frames are gone by then.
+    fn failed_turn(&self) -> Option<DiagnosticStage> {
+        let failed = self.last_terminal.as_ref().is_some_and(|last| {
+            matches!(last.frame, SessionFrame::Turn(TurnEvent::TurnFailed { .. }))
+        });
+        (failed && self.record.state == HostedState::Idle && self.ring.active_turn().is_none())
+            .then_some(DiagnosticStage::TurnFailed)
+    }
+
     fn endpoint_approval(&self) -> Observed<Option<PendingApproval>> {
         match &self.driver_approval {
             Some(request) if self.parked => known(Some(PendingApproval {
@@ -165,7 +174,10 @@ impl SessionHost {
                 attached,
                 live_position: if trace { state.ring.next_index() } else { 0 },
                 progress: if trace {
-                    state.ring.diagnostic_progress()
+                    state
+                        .ring
+                        .diagnostic_progress()
+                        .or_else(|| state.failed_turn())
                 } else {
                     None
                 },

@@ -30,6 +30,9 @@ pub struct MobileDodWakeState {
     pub authority: String,
     pub revision: u64,
     pub expires_unix: Option<i64>,
+    /// The node knows consents without an end.
+    #[uniffi(default = false)]
+    pub standing: bool,
 }
 
 impl From<WakeReply> for MobileDodWakeState {
@@ -38,6 +41,7 @@ impl From<WakeReply> for MobileDodWakeState {
             authority: reply.authority,
             revision: reply.revision,
             expires_unix: reply.expires_unix,
+            standing: false,
         }
     }
 }
@@ -46,7 +50,7 @@ impl From<WakeReply> for MobileDodWakeState {
 impl MobileCore {
     /// Read the current grant and registration without registering a device.
     pub fn dod_wake_inspect(&self, expected_link: u64) -> Result<MobileDodWakeState, MobileError> {
-        self.dod_wake(expected_link, WakeRequest::Inspect)
+        self.dod_wake(expected_link, WakeRequest::InspectStanding)
     }
 
     /// Register or rotate once, after explicit consent for the inspected grant.
@@ -60,6 +64,25 @@ impl MobileCore {
         self.dod_wake(
             expected_link,
             WakeRequest::Register {
+                expected_authority,
+                expected_revision,
+                token,
+            },
+        )
+    }
+
+    /// Register or rotate a consent without an end, after explicit consent for
+    /// the inspected grant.
+    pub fn dod_wake_register_standing(
+        &self,
+        expected_link: u64,
+        expected_revision: u64,
+        expected_authority: String,
+        token: String,
+    ) -> Result<MobileDodWakeState, MobileError> {
+        self.dod_wake(
+            expected_link,
+            WakeRequest::RegisterStanding {
                 expected_authority,
                 expected_revision,
                 token,
@@ -173,13 +196,19 @@ impl MobileCore {
                     }
                     Ok(())
                 };
-                exchange(guarded, current, |query| port.dod_wake(query)).await
+                if matches!(guarded.query(), WakeRequest::InspectStanding) {
+                    inspect(current, |query| port.dod_wake(query)).await
+                } else {
+                    exchange(guarded, current, |query| port.dod_wake(query))
+                        .await
+                        .map(Into::into)
+                }
             };
             tokio::select! {
                 biased;
                 () = link.stop.cancelled() => Err(MobileError::Disconnected),
                 () = route.retired() => Err(MobileError::Disconnected),
-                result = visit => result.map(Into::into),
+                result = visit => result,
             }
         })
     }
@@ -197,6 +226,39 @@ fn admitted(ack: &HelloAck, active_epoch: u64) -> bool {
         && ClientChannel::Dod.negotiated_domain_method(METHOD_DOD_WAKE, ack)
 }
 
+/// Ask as a client that knows standing consents. An older host refuses the
+/// unknown kind before any effect, so the plain inspection follows on the same
+/// visit.
+async fn inspect<F>(
+    current: impl Fn() -> Result<(), MobileError>,
+    mut call: impl FnMut(WakeRequest) -> F,
+) -> Result<MobileDodWakeState, MobileError>
+where
+    F: Future<Output = Result<WakeReply, PortError>>,
+{
+    current()?;
+    let read = tokio::time::timeout(REQUEST_DEADLINE, call(WakeRequest::InspectStanding)).await;
+    current()?;
+    match read {
+        Ok(Ok(reply)) => {
+            reply
+                .validate_for(&WakeRequest::InspectStanding)
+                .map_err(|_| unavailable())?;
+            Ok(MobileDodWakeState {
+                standing: true,
+                ..reply.into()
+            })
+        }
+        Ok(Err(PortError::Protocol(_))) => {
+            let request = GuardedWakeRequest::new(WakeRequest::Inspect);
+            exchange(request, current, call).await.map(Into::into)
+        }
+        Ok(Err(PortError::Denied(_) | PortError::Revoked)) => Err(denied()),
+        Ok(Err(PortError::Busy(_))) => Err(busy()),
+        _ => Err(unavailable()),
+    }
+}
+
 /// Inspect again on the very socket that will carry the bearer. Never
 /// substitute the newest revision for the one approved by the caller.
 async fn exchange<F>(
@@ -208,7 +270,12 @@ where
     F: Future<Output = Result<WakeReply, PortError>>,
 {
     current()?;
-    let read = tokio::time::timeout(REQUEST_DEADLINE, call(WakeRequest::Inspect)).await;
+    let probe = if matches!(request.query(), WakeRequest::RegisterStanding { .. }) {
+        WakeRequest::InspectStanding
+    } else {
+        WakeRequest::Inspect
+    };
+    let read = tokio::time::timeout(REQUEST_DEADLINE, call(probe)).await;
     current()?;
     let inspected = read
         .map_err(|_| unavailable())?
@@ -220,7 +287,7 @@ where
     inspected
         .validate_for(&WakeRequest::Inspect)
         .map_err(|_| unavailable())?;
-    if matches!(request.query(), WakeRequest::Inspect) {
+    if request.query().is_inspection() {
         return Ok(inspected);
     }
     if !request.query().matches_inspection(&inspected) {
@@ -228,7 +295,7 @@ where
     }
     // RemotePort validates the response against the original guarded request
     // before erasing it. Do not retain a second token copy across the RPC.
-    let registering = matches!(request.query(), WakeRequest::Register { .. });
+    let registering = request.query().registers();
     current()?;
     let reply = tokio::time::timeout(REQUEST_DEADLINE, call(request.into_inner())).await;
     current()?;

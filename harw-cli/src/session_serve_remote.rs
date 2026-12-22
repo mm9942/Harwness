@@ -2002,6 +2002,14 @@ async fn start_remote_composed(
             tracing::warn!("profile index: interrupted project changes were not resumed");
         }
     }
+    // Before the host is opened, which ends every earlier one. Without the
+    // lease only the conversation on this server itself stays closed.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    let local_lease = if config.private_remote_writer {
+        None
+    } else {
+        crate::personal_uia_local_access::claim_gateway(&remote_dir).await
+    };
     let host = SessionHost::open_with_journals(
         HostConfig::new(host_dir),
         driver,
@@ -2148,6 +2156,8 @@ async fn start_remote_composed(
     #[cfg(all(target_os = "linux", feature = "onion"))]
     let mut personal_uia_events = None;
     #[cfg(all(target_os = "linux", feature = "onion"))]
+    let mut personal_uia_local = None;
+    #[cfg(all(target_os = "linux", feature = "onion"))]
     let mut assigned = None;
     #[cfg(all(target_os = "linux", feature = "onion"))]
     let mut device_requests = None;
@@ -2195,6 +2205,7 @@ async fn start_remote_composed(
                     personal_uia_submit = mount.submit;
                     personal_uia_follow = mount.follow;
                     personal_uia_events = mount.events;
+                    personal_uia_local = mount.local;
                     assigned = mount.assigned;
                 }
                 Ok(None) => {}
@@ -2402,6 +2413,23 @@ async fn start_remote_composed(
     });
     let mut guards: Vec<Box<dyn std::any::Any + Send + Sync>> = Vec::new();
     #[cfg(all(target_os = "linux", feature = "onion"))]
+    {
+        if let Some(service) = personal_uia_local.and_then(|mount| {
+            mount.start(
+                Arc::clone(&host),
+                shutdown.subscribe(),
+                task.abort_handle(),
+                &local_lease,
+            )
+        }) {
+            guards.push(Box::new(service));
+        }
+        // After the service, so the lease outlives its socket.
+        if let Some(lease) = local_lease {
+            guards.push(Box::new(lease));
+        }
+    }
+    #[cfg(all(target_os = "linux", feature = "onion"))]
     let profile_watch = personal_uia_follow
         .map(|follow| follow.start(Arc::clone(&host), shutdown.subscribe(), task.abort_handle()));
     #[cfg(all(target_os = "linux", feature = "onion"))]
@@ -2516,6 +2544,16 @@ fn invalidated_devices(
         let Some(device) = &identity.device else {
             continue;
         };
+        // The local origin is never enrolled. Its own permission is checked at
+        // every read, send and reply.
+        if identity.zone == harw_types::TrustZone::Local
+            && identity.strength == harw_types::AuthStrength::PeerCredential
+            && device
+                .as_str()
+                .starts_with(harw_session_host::LOCAL_OWNER_DEVICE_PREFIX)
+        {
+            continue;
+        }
         let mut matching = records.iter().filter(|record| &record.device == device);
         let valid = matching.next().is_some_and(|record| {
             record.authorizes_identity(identity)
@@ -2682,6 +2720,39 @@ mod tests {
         assert!(!hidden("/home/user/.harw/profiles/p/other"));
         assert!(!hidden("/home/user/.harw/profiles/session-host"));
         assert!(!hidden("/home/user/elsewhere/profiles/p/session-host"));
+    }
+
+    #[test]
+    fn only_the_local_origin_is_exempt_from_the_enrollment_check() -> TestResult {
+        let name = format!("{}1000", harw_session_host::LOCAL_OWNER_DEVICE_PREFIX);
+        let device = DeviceId::try_from_str(name)?;
+        let mut identity = harw_session_host::ClientIdentity {
+            principal: harw_types::Principal::trusted_ingress(
+                harw_types::PrincipalKind::Human,
+                "uid:1000".to_owned(),
+                harw_types::IngressSurface::Tui,
+                harw_types::PermissionTier::Operator,
+            ),
+            tenant: None,
+            caps: harw_protocol::ClientCaps::OBSERVE,
+            device: Some(device.clone()),
+            authenticated_node: None,
+            authenticated_key_fingerprint: None,
+            actor: harw_types::ApprovalActor::Operator {
+                id: "uid:1000".into(),
+            },
+            label: "local-1000".into(),
+            zone: harw_types::TrustZone::Local,
+            strength: harw_types::AuthStrength::PeerCredential,
+            connection: harw_session_host::ConnectionId::next(),
+            agent: None,
+        };
+        assert!(invalidated_devices(&[], std::slice::from_ref(&identity)).is_empty());
+        // The same name from a remote client is an unknown device.
+        identity.zone = harw_types::TrustZone::Remote;
+        identity.strength = harw_types::AuthStrength::MutualTls;
+        assert!(invalidated_devices(&[], &[identity]).contains(&device));
+        Ok(())
     }
 
     pub(super) struct SeedSigner(pub(super) PqdsaKeyPair);

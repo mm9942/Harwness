@@ -223,3 +223,41 @@ async fn inspection_and_withdrawal_project_only_opaque_state() -> Result<(), Mob
     assert_eq!(projection.expires_unix, None);
     Ok(())
 }
+
+#[tokio::test]
+async fn an_older_node_is_asked_once_more_without_standing_consents() -> Result<(), MobileError> {
+    let mut kinds = Vec::new();
+    let state = inspect(
+        || Ok(()),
+        |request| {
+            let known = matches!(request, WakeRequest::Inspect);
+            kinds.push(known);
+            ready(if known {
+                Ok(slot(3))
+            } else {
+                Err(PortError::Protocol("unknown kind".into()))
+            })
+        },
+    )
+    .await?;
+    assert_eq!(kinds, [false, true]);
+    assert!(!state.standing);
+    let state = inspect(|| Ok(()), |_| ready(Ok(slot(3)))).await?;
+    assert!(state.standing);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refusal_is_never_repeated_as_a_plain_inspection() {
+    let calls = Cell::new(0);
+    let result = inspect(
+        || Ok(()),
+        |_| {
+            calls.set(calls.get() + 1);
+            ready(Err(PortError::Denied("fixture".into())))
+        },
+    )
+    .await;
+    assert_eq!(calls.get(), 1);
+    assert!(matches!(result, Err(MobileError::Denied { .. })));
+}

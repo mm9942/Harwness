@@ -9,6 +9,9 @@ import {
 
 export const rights = { read: "Lesen", inference: "Modellnutzung", outreach: "Kontaktaufnahme" };
 export type Right = keyof typeof rights;
+/** Rights of a device. Only writing covers a whole space. */
+export const deviceRights = { ...rights, write: "Schreiben" };
+export type DeviceRight = keyof typeof deviceRights;
 export type Change =
   | Control
   | { kind: "learn"; proposal: string; accept: boolean }
@@ -20,10 +23,12 @@ export type Change =
   | { kind: "revoke"; handle: string; right: Right }
   | { kind: "share_create"; space: string }
   | { kind: "share_grant"; space: string; recipient: string; right: SharedRight; purpose: SharedPurpose; days: number | null }
-  | { kind: "share_withdraw"; handle: string };
+  | { kind: "share_withdraw"; handle: string }
+  | { kind: "grant_right"; handle: string; right: DeviceRight; device: string | null; days: number | null }
+  | { kind: "withdraw_right"; handle: string };
 
 export type ManagementCommand =
-  | { op: "learning" | "memory" | "planning" | "outreach" | "shared" | "automation" }
+  | { op: "learning" | "memory" | "planning" | "outreach" | "shared" | "rights" | "automation" }
   | { op: "scheduling"; note: string | null }
   | { op: "search"; query: string }
   | { op: "fact"; handle: string }
@@ -51,7 +56,7 @@ export const taskStates = {
 };
 
 type Review = { handle: string; change: Change; device: boolean; fingerprint: string; message?: string;
-  details?: AutomationDetails; effect?: SharedEffect };
+  details?: AutomationDetails; effect?: SharedEffect | RightEffect };
 type Lease = { valid_ms: number; writable: boolean; review?: Review };
 type Access = { view: boolean; save: boolean; forget: boolean; select: boolean; revoke: boolean; share?: boolean };
 export type SharedRight = "read" | "write";
@@ -66,6 +71,15 @@ export type SharedRecord = { fact: string; revision: string; updated: string; au
 export type SharedEffect = Omit<SharedGrant, "handle" | "revision" | "state"> & {
   space: string; replaces: string | null; records: SharedRecord[];
 };
+type RightTarget = { space: string; fact: string | null };
+type RightTerms = { right: DeviceRight; expires_at: string | null; provider: string | null; model: string | null };
+export type HeldRight = RightTerms & { handle: string; revision: string; state: "active" | "expired" | "ended" | "model_changed" };
+export type RightRow = RightTarget & {
+  handle: string; revision: string | null; selected: boolean; held: HeldRight[]; available: DeviceRight[]; renew: DeviceRight[];
+};
+/** Exact right as the host proposed it. A device other than this one gets
+ * nothing before the confirmation on the host. */
+export type RightEffect = RightTarget & RightTerms & { device: string | null; shared: boolean; replaces: string | null };
 type SharedCounts = { space: string; records: number; readers: number; writers: number };
 export type Proposal = {
   handle: string; field: keyof typeof fields; scope: keyof typeof scopes; value: keyof typeof values;
@@ -97,7 +111,11 @@ export type SharedMemory = Lease & {
   assistants: { handle: string; instance: string; active: boolean; provider: string | null; model: string | null }[];
 };
 export type SharedDetail = Lease & { status: "shared_space"; space: SharedCounts; grants: SharedGrant[]; records: SharedRecord[] };
-export type Current = Memory | Facts | OpenFact | SharedMemory | SharedDetail | Planning | Learning | (Lease & (Scheduling | Outreach | Automation));
+export type MemoryRights = Lease & {
+  status: "rights"; can_grant: boolean; rows: RightRow[]; devices: { handle: string; device: string }[];
+  proposals: (RightTarget & { right: DeviceRight; device: string; expires_at: string | null; valid_until: string })[]; more: string | null;
+};
+export type Current = Memory | Facts | OpenFact | SharedMemory | SharedDetail | MemoryRights | Planning | Learning | (Lease & (Scheduling | Outreach | Automation));
 export type Management = Current | {
   status: "applied" | "unchanged" | "rejected" | "protected" | "conflict" | "expired" | "unavailable" | "uncertain";
   revision?: string | null; replay?: boolean; scheduled?: Schedule; automation?: AutomationEntry;
@@ -227,19 +245,45 @@ function sharedRecords(rows: SharedRecord[]) {
     && rows.every(row => memoryKey(row.fact) && revision(row.revision) && date(row.updated) && identity(row.author)
       && sharedPurpose(row.purpose) && !("text" in row));
 }
+/** Whether text goes to a model, which the confirmation has to state. */
+export function discloses(right: DeviceRight) {
+  return right === "inference" || right === "outreach";
+}
+function rightTarget(row: RightTarget, right: DeviceRight) {
+  return memoryKey(row.space) && label(deviceRights, right)
+    && (right === "write" ? row.fact === null : memoryKey(row.fact));
+}
+function processor(row: RightTerms, named: boolean) {
+  return named ? safeText(row.provider, 128) && safeText(row.model, 128) : row.provider === null && row.model === null;
+}
+function rightRow(row: RightRow, grants: boolean) {
+  const lists = [row.available, row.renew];
+  return memoryKey(row.space) && (row.fact === null ? row.revision === null : memoryKey(row.fact) && revision(row.revision))
+    && flags(row.selected) && bounded(row.held, 4) && new Set(row.held.map(held => held.right)).size === row.held.length
+    && row.held.every(held => rightTarget(row, held.right) && revision(held.revision)
+      && ["active", "expired", "ended", "model_changed"].includes(held.state)
+      && (held.expires_at === null ? held.state !== "expired" : date(held.expires_at))
+      && processor(held, held.state === "active" && discloses(held.right)))
+    && lists.every(list => Array.isArray(list) && list.length <= 4 && new Set(list).size === list.length
+      && list.every(right => rightTarget(row, right)
+        && !row.held.some(held => held.right === right && held.state === "active")))
+    && (grants || lists.every(list => !list.length));
+}
 // Only a page whose connection acknowledged shared memory leads to it.
 function sharing(page?: Management) {
   if (!page || !("valid_ms" in page) || page.review) return false;
-  return page.status === "shared" || page.status === "shared_space" || "access" in page && page.access.share === true;
+  return page.status === "shared" || page.status === "shared_space" || page.status === "rights" || "access" in page && page.access.share === true;
 }
 function sharedChange(change: Change) {
-  return change.kind === "share_create" || change.kind === "share_grant" || change.kind === "share_withdraw";
+  return change.kind === "share_create" || change.kind === "share_grant" || change.kind === "share_withdraw"
+    || change.kind === "grant_right" || change.kind === "withdraw_right";
 }
 // The confirmation shows what the host returned. It must be complete and
 // must name the chosen rows. No other change carries an effect.
-function matchesEffect(effect: SharedEffect | undefined, page: Current, change: Change) {
+function matchesEffect(effect: SharedEffect | RightEffect | undefined, page: Current, change: Change) {
+  if (change.kind === "grant_right") return matchesRight(effect, page, change);
   if (change.kind !== "share_grant") return effect === undefined;
-  return !!effect && page.status === "shared" && memoryKey(effect.space)
+  return !!effect && "records" in effect && page.status === "shared" && memoryKey(effect.space)
     && page.spaces.find(row => row.handle === change.space)?.space === effect.space
     && page.assistants.find(row => row.handle === change.recipient)?.instance === effect.instance
     && effect.right === change.right && effect.purpose === change.purpose
@@ -247,9 +291,27 @@ function matchesEffect(effect: SharedEffect | undefined, page: Current, change: 
     && (effect.replaces === null || revision(effect.replaces)) && sharedRecords(effect.records);
 }
 
+function matchesRight(
+  effect: SharedEffect | RightEffect | undefined, page: Current, change: Extract<Change, { kind: "grant_right" }>,
+) {
+  if (!effect || "records" in effect || page.status !== "rights") return false;
+  const row = page.rows.find(item => item.handle === change.handle);
+  const device = change.device === null ? null : page.devices.find(item => item.handle === change.device)?.device;
+  return !!row && row.space === effect.space && row.fact === effect.fact && effect.right === change.right
+    && effect.device === device && flags(effect.shared) && processor(effect, discloses(effect.right))
+    && (effect.expires_at === null ? change.days === null : date(effect.expires_at))
+    && (effect.replaces === null || revision(effect.replaces));
+}
+
 export function deviceRequired(action: Change) {
   if (action.kind === "watch_inbox") return action.enabled;
   return !["learn", "edit_goal", "edit_task", "snooze", "quiet_hours", "pause_outreach"].includes(action.kind);
+}
+
+/** Another device can also get a right that this one already has. */
+export function grantableRights(row: RightRow) {
+  const active = row.held.filter(held => held.state === "active").map(held => held.right);
+  return [...new Set([...row.available, ...active])];
 }
 
 function allowed(page: Current, change: Change) {
@@ -299,13 +361,23 @@ function allowed(page: Current, change: Change) {
     }
     case "share_withdraw":
       return page.status === "shared_space" && page.grants.some(row => row.handle === change.handle);
+    case "grant_right": {
+      if (page.status !== "rights" || !page.can_grant) return false;
+      const row = page.rows.find(item => item.handle === change.handle);
+      if (!row) return false;
+      if (change.device === null) return row.available.includes(change.right) && change.days === null;
+      return grantableRights(row).includes(change.right) && page.devices.some(item => item.handle === change.device)
+        && (change.days === null || Number.isInteger(change.days) && change.days >= 1 && change.days <= 90);
+    }
+    case "withdraw_right":
+      return page.status === "rights" && page.rows.some(row => row.held.some(held => held.handle === change.handle));
     default: return false;
   }
 }
 
 export function readManagement(data: unknown, command: ManagementCommand, previous?: Management, note?: ReminderSource): Management {
   const view = data as Management | { status: "review"; valid_ms: number; review: string; device: boolean; fingerprint: string; message?: string;
-    details?: AutomationDetails; effect?: SharedEffect };
+    details?: AutomationDetails; effect?: SharedEffect | RightEffect };
   if (command.op === "apply" && (!previous || !("valid_ms" in previous)
     || !previous.review || previous.review.handle !== command.review
     || JSON.stringify(previous.review.change) !== JSON.stringify(command.change))) throw Error();
@@ -351,7 +423,7 @@ export function readManagement(data: unknown, command: ManagementCommand, previo
   }
   if (command.op === "more" && (!previous || !("more" in previous)
       || previous.review || previous.more !== command.cursor || previous.status !== view.status || previous.writable !== view.writable)) throw Error();
-  if ((view.status === "facts" || view.status === "planning") && view.more !== null && !isToken(view.more)) throw Error();
+  if ((view.status === "facts" || view.status === "planning" || view.status === "rights") && view.more !== null && !isToken(view.more)) throw Error();
   switch (view.status) {
     case "outreach":
       if (!revision(view.revision)) throw Error();
@@ -415,6 +487,18 @@ export function readManagement(data: unknown, command: ManagementCommand, previo
         || !sharedRecords(records) || records.length !== space.records) throw Error();
       break;
     }
+    case "rights":
+      if (!(command.op === "rights" && sharing(previous) || command.op === "more") || !flags(view.can_grant)
+        || !bounded(view.rows, 16) || !bounded(view.rows.flatMap(row => row.held), 64) || !bounded(view.devices, 32)
+        || view.rows.some(row => !rightRow(row, view.can_grant)) || view.more && view.rows.length !== 16
+        || new Set(view.rows.map(row => row.space + "/" + (row.fact ?? ""))).size !== view.rows.length
+        || view.devices.some(row => !safeText(row.device, 256))
+        || new Set(view.devices.map(row => row.device)).size !== view.devices.length
+        || !Array.isArray(view.proposals) || view.proposals.length > 8
+        || view.proposals.some(row => !rightTarget(row, row.right) || !safeText(row.device, 256) || !date(row.valid_until)
+          || row.expires_at !== null && !date(row.expires_at))
+        || !view.can_grant && (view.devices.length > 0 || view.proposals.length > 0)) throw Error();
+      break;
     case "planning": {
       const { goal, plan, tasks, offset } = view;
       if (command.op === "more" && (previous?.status !== "planning" || !plan || previous.plan?.id !== plan.id

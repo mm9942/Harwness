@@ -292,6 +292,9 @@ fn holdings(instance: &File, key: &AssistantInstanceKey) -> Result<Vec<Holding>,
             ..Holding::ends("notice_sharing", index.to_string())
         });
     }
+    if super::reflection::approved(instance, key)? {
+        rows.push(Holding::ends("look_back", "look_back"));
+    }
     Ok(rows)
 }
 
@@ -299,7 +302,8 @@ fn holdings(instance: &File, key: &AssistantInstanceKey) -> Result<Vec<Holding>,
 fn stop(instance: &File, key: &AssistantInstanceKey) -> Result<(), HostError> {
     let outreach = stop_outbox(instance, key);
     let notices = withdraw_notices(instance, key);
-    outreach.and(notices)
+    let look_back = super::reflection::stop(instance, key);
+    outreach.and(notices).and(look_back)
 }
 
 fn withdraw_notices(instance: &File, key: &AssistantInstanceKey) -> Result<(), HostError> {

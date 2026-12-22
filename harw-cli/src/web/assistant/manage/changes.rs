@@ -19,6 +19,32 @@ pub(super) fn purpose_name(purpose: Use) -> &'static str {
     }
 }
 
+pub(super) fn device_right_name(right: DeviceRight) -> &'static str {
+    match right {
+        DeviceRight::Read => "Lesen",
+        DeviceRight::Inference => "Modellnutzung",
+        DeviceRight::Outreach => "Kontaktaufnahme",
+        DeviceRight::Write => "Schreiben",
+    }
+}
+
+pub(super) fn memory_name(space: &str, fact: Option<&str>) -> String {
+    fact.map_or_else(|| space.to_owned(), |fact| format!("{space}/{fact}"))
+}
+
+/// End in host time. No days last until the owner withdraws.
+fn end_after(checked: Timestamp, days: Option<u16>) -> Result<Option<Timestamp>> {
+    days.map(|days| {
+        if !(1..=MAX_SHARE_DAYS).contains(&days) {
+            return Err(Failure::Review);
+        }
+        checked
+            .checked_add(jiff::SignedDuration::from_hours(24 * i64::from(days)))
+            .map_err(|_| Failure::Review)
+    })
+    .transpose()
+}
+
 impl Visit {
     pub(super) fn change(
         &self,
@@ -27,12 +53,20 @@ impl Visit {
         approval: Option<(String, Timestamp)>,
     ) -> Result<(Call, Option<String>)> {
         // `writable` covers only the private facts of this device. The host
-        // decides about shared memory from its own enrollment.
+        // decides about shared memory and rights from its own enrollment.
         let sharing = matches!(
             change,
             Change::ShareCreate { .. } | Change::ShareGrant { .. } | Change::ShareWithdraw { .. }
         );
-        let permitted = if sharing { self.shared } else { self.writable };
+        let rights = matches!(
+            change,
+            Change::GrantRight { .. } | Change::WithdrawRight { .. }
+        );
+        let permitted = if sharing || rights {
+            self.shared
+        } else {
+            self.writable
+        };
         if !permitted || self.until <= Instant::now() || self.grant != grant.grant_revision {
             return Err(Failure::Review);
         }
@@ -59,9 +93,13 @@ impl Visit {
             | Change::Revoke { .. }
             | Change::ShareCreate { .. }
             | Change::ShareGrant { .. }
-            | Change::ShareWithdraw { .. } => {
+            | Change::ShareWithdraw { .. }
+            | Change::GrantRight { .. }
+            | Change::WithdrawRight { .. } => {
                 let (action, summary) = if sharing {
                     self.share_change(change)?
+                } else if rights {
+                    self.right_change(change)?
                 } else {
                     self.memory_change(change)?
                 };
@@ -308,16 +346,7 @@ impl Visit {
                 {
                     return Err(Failure::Review);
                 }
-                let expires_at = days
-                    .map(|days| {
-                        if !(1..=MAX_SHARE_DAYS).contains(&days) {
-                            return Err(Failure::Review);
-                        }
-                        checked
-                            .checked_add(jiff::SignedDuration::from_hours(24 * i64::from(days)))
-                            .map_err(|_| Failure::Review)
-                    })
-                    .transpose()?;
+                let expires_at = end_after(checked, *days)?;
                 (
                     Shared::Preview {
                         space: space.clone(),
@@ -354,6 +383,94 @@ impl Visit {
             _ => return Err(Failure::Review),
         };
         Ok((Memory::Shared { action }, summary))
+    }
+
+    /// A right is a host proposal first. Only its saved approval is applied.
+    pub(super) fn right_change(&self, change: &Change) -> Result<(Memory, String)> {
+        let target = |handle: &str| self.target(handle).map_err(|_| Failure::Review);
+        match change {
+            Change::GrantRight {
+                handle,
+                right,
+                device,
+                days,
+            } => {
+                let right = match right {
+                    GrantRight::Read => DeviceRight::Read,
+                    GrantRight::Inference => DeviceRight::Inference,
+                    GrantRight::Outreach => DeviceRight::Outreach,
+                    GrantRight::Write => DeviceRight::Write,
+                };
+                let Target::Right(row) = target(handle)? else {
+                    return Err(Failure::Review);
+                };
+                // The review shows the summary of the host's proposal instead.
+                let summary = format!(
+                    "Gedächtnis {} · Recht {} freigeben",
+                    memory_name(&row.space, row.fact.as_deref()),
+                    device_right_name(right)
+                );
+                if let Some(offer) = &self.right_offer {
+                    return Ok((offer.clone(), summary));
+                }
+                let checked = self.rights_at.ok_or(Failure::Review)?;
+                let device = match device.as_deref().map(target).transpose()? {
+                    Some(Target::Device(device)) => Some(device.clone()),
+                    Some(_) => return Err(Failure::Review),
+                    None => None,
+                };
+                // Another device can also get a right that this one has. The
+                // page keeps only the active ones.
+                let held = row.held.iter().any(|held| held.right == right);
+                if !row.available.contains(&right) && !(device.is_some() && held)
+                    || device.is_none() && days.is_some()
+                {
+                    return Err(Failure::Review);
+                }
+                let offer = RightOffer {
+                    space: row.space.clone(),
+                    fact: row.fact.clone(),
+                    right,
+                    device,
+                    expires_at: end_after(checked, *days)?,
+                };
+                Ok((
+                    Memory::Rights {
+                        action: Rights::Propose { offer },
+                    },
+                    summary,
+                ))
+            }
+            Change::WithdrawRight { handle } => {
+                // Also for an expired or ended right.
+                let Target::Held { space, fact, row } = target(handle)? else {
+                    return Err(Failure::Review);
+                };
+                let summary = format!(
+                    "Gedächtnis {} · Recht {} Revision {} entziehen{}",
+                    memory_name(space, fact.as_deref()),
+                    device_right_name(row.right),
+                    row.revision,
+                    if row.right == DeviceRight::Read {
+                        " · beendet auch davon abhängige Rechte und abgeleitete Einträge"
+                    } else {
+                        ""
+                    }
+                );
+                Ok((
+                    Memory::Rights {
+                        action: Rights::Withdraw {
+                            space: space.clone(),
+                            fact: fact.clone(),
+                            right: row.right,
+                            expected: row.revision,
+                        },
+                    },
+                    summary,
+                ))
+            }
+            _ => Err(Failure::Review),
+        }
     }
 
     pub(super) fn plan_change(&self, change: &Change) -> Result<(Edit, Option<String>)> {
@@ -404,7 +521,8 @@ impl Visit {
 mod tests {
     use super::*;
     use harw_protocol::uia::{
-        AssistantInstanceId, AssistantSharedMemorySpace, AssistantSharedMemoryState as State,
+        AssistantInstanceId, AssistantMemoryGrantState as RightState, AssistantSharedMemorySpace,
+        AssistantSharedMemoryState as State,
     };
     use harw_types::ContentDigest;
 
@@ -650,6 +768,165 @@ mod tests {
         assert!(visit.share_change(&create("garden")).is_err());
         visit.shared = false;
         assert!(visit.read(Op::Shared {}).is_err());
+        Ok(())
+    }
+
+    /// A record with an active read right, a dated write right and a device.
+    fn rights(checked: Timestamp) -> Result<(Visit, Value)> {
+        let held = |right, state, expires_at| HeldRight {
+            right,
+            revision: 6,
+            expires_at,
+            state,
+            provider: None,
+            model: None,
+        };
+        let mut visit = Visit::new(NonZeroU64::MIN, Instant::now() + BUDGET);
+        visit.shared = true;
+        let page = visit.rights_projection(
+            Read::Rights(0),
+            RightsView::List {
+                can_grant: true,
+                rows: vec![
+                    RightRow {
+                        space: "house".into(),
+                        fact: None,
+                        revision: None,
+                        selected: true,
+                        held: vec![held(DeviceRight::Write, RightState::Expired, Some(at(90)?))],
+                        available: vec![DeviceRight::Write],
+                        renew: vec![],
+                    },
+                    RightRow {
+                        space: "house".into(),
+                        fact: Some("heating".into()),
+                        revision: Some(2),
+                        selected: true,
+                        held: vec![held(DeviceRight::Read, RightState::Active, None)],
+                        available: vec![DeviceRight::Inference],
+                        renew: vec![DeviceRight::Inference],
+                    },
+                ],
+                next_offset: None,
+                devices: vec![DeviceId::try_from_str("phone").map_err(|_| Failure::Invalid)?],
+                proposals: vec![],
+            },
+            checked,
+        )?;
+        Ok((visit, page))
+    }
+
+    #[test]
+    fn a_right_needs_an_offered_row_and_an_end_only_for_another_device() -> Result<()> {
+        let (visit, page) = rights(at(100)?)?;
+        assert_eq!(page["rows"][0]["held"][0]["state"], "expired");
+        assert_eq!(page["rows"][1]["renew"][0], "inference");
+        let phone = handle(&page["devices"][0])?;
+        let grant = |row: usize, right, device: Option<&String>, days| -> Result<Change> {
+            Ok(Change::GrantRight {
+                handle: handle(&page["rows"][row])?,
+                right,
+                device: device.cloned(),
+                days,
+            })
+        };
+        assert!(matches!(
+            visit.right_change(&grant(1, GrantRight::Inference, None, None)?),
+            Ok((Memory::Rights { action: Rights::Propose { offer } }, _))
+                if offer.device.is_none() && offer.expires_at.is_none()
+        ));
+        let end = at(100 + 7 * 24 * 3600)?;
+        assert!(matches!(
+            visit.right_change(&grant(1, GrantRight::Read, Some(&phone), Some(7))?),
+            Ok((Memory::Rights { action: Rights::Propose { offer } }, _))
+                if offer.expires_at == Some(end)
+                    && offer.device.as_ref().is_some_and(|device| device.as_str() == "phone")
+        ));
+        let foreign = handle(&page["rows"][0])?;
+        for refused in [
+            grant(1, GrantRight::Inference, None, Some(7))?,
+            grant(1, GrantRight::Read, None, None)?,
+            grant(1, GrantRight::Outreach, Some(&phone), None)?,
+            grant(1, GrantRight::Read, Some(&foreign), None)?,
+            grant(1, GrantRight::Read, Some(&phone), Some(0))?,
+            grant(1, GrantRight::Read, Some(&phone), Some(MAX_SHARE_DAYS + 1))?,
+        ] {
+            assert!(visit.right_change(&refused).is_err());
+        }
+        assert!(matches!(
+            visit.right_change(&Change::WithdrawRight {
+                handle: handle(&page["rows"][0]["held"][0])?,
+            }),
+            Ok((
+                Memory::Rights {
+                    action: Rights::Withdraw { fact: None, right: DeviceRight::Write, expected: 6, .. }
+                },
+                _
+            ))
+        ));
+        // No shared space can be made from the page of the rights.
+        let create = Change::ShareCreate {
+            space: "garden".into(),
+        };
+        assert!(visit.share_change(&create).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_proposed_right_is_approved_and_its_proof_stays_here() -> Result<()> {
+        let (mut visit, page) = rights(at(100)?)?;
+        let change = Change::GrantRight {
+            handle: handle(&page["rows"][1])?,
+            right: GrantRight::Inference,
+            device: None,
+            days: None,
+        };
+        let offer = RightOffer {
+            space: "house".into(),
+            fact: Some("heating".into()),
+            right: DeviceRight::Inference,
+            device: None,
+            expires_at: None,
+        };
+        let proof = ContentDigest::of(b"proof");
+        let proposal = |provider: Option<&str>| Facts::Rights {
+            result: Box::new(RightsView::Proposal {
+                offer: offer.clone(),
+                record_revision: Some(2),
+                shared: false,
+                provider: provider.map(str::to_owned),
+                model: provider.map(|_| "small".to_owned()),
+                expires_at: None,
+                replaces: Some(5),
+                proof,
+            }),
+        };
+        // Without its processor the owner could not decide.
+        assert!(visit.right_effect(proposal(None)).is_err());
+        assert!(visit.right_offer.is_none());
+        let (effect, summary) = visit.right_effect(proposal(Some("local")))?;
+        assert!(!effect.to_string().contains(&proof.to_string()));
+        assert_eq!(effect["replaces"], "5");
+        for part in ["house/heating", "local/small", "Hauptgespräch", "bis du es entziehst"] {
+            assert!(summary.contains(part));
+        }
+        let expected = Memory::Rights {
+            action: Rights::Approve {
+                offer,
+                acknowledged: true,
+                proof,
+            },
+        };
+        assert!(matches!(visit.right_change(&change), Ok((action, _)) if action == expected));
+        Ok(())
+    }
+
+    #[test]
+    fn rights_continue_only_a_visit_that_knows_them() -> Result<()> {
+        let (mut visit, _) = rights(at(100)?)?;
+        assert!(matches!(visit.read(Op::Rights {}), Ok(Read::Rights(0))));
+        visit.shared = false;
+        assert!(visit.read(Op::Rights {}).is_err());
         Ok(())
     }
 }
