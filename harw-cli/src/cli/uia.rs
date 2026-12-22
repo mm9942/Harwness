@@ -174,7 +174,14 @@ pub enum UiaAction {
             long = "for",
             value_name = "DAUER",
             value_parser = parse_grant_duration,
-            conflicts_with_all = ["expires_at", "until_revoked", "allow_manage_devices"]
+            conflicts_with_all = [
+                "expires_at",
+                "until_revoked",
+                "allow_manage_devices",
+                "allow_cancel_tasks",
+                "allow_steer_tasks",
+                "allow_start_tasks"
+            ]
         )]
         duration: Option<u32>,
         /// Erteilt alle gewählten Rechte bis zum Widerruf. Für ein Owner-Gerät ist das
@@ -214,6 +221,32 @@ pub enum UiaAction {
             conflicts_with = "expires_at"
         )]
         allow_manage_devices: bool,
+        /// Erlaubt einem Owner-Gerät mit approve, laufende Aufträge dieser UIA zu stoppen.
+        /// Gilt bis zum Widerruf.
+        #[arg(
+            long,
+            requires_all = ["instance", "read_conversation", "send_messages", "observe_activity"],
+            conflicts_with = "expires_at"
+        )]
+        allow_cancel_tasks: bool,
+        /// Erlaubt einem Owner-Gerät mit approve, laufende Aufträge dieser UIA zu pausieren,
+        /// fortzusetzen und anzuweisen. Gilt bis zum Widerruf.
+        #[arg(
+            long,
+            requires_all = ["instance", "read_conversation", "send_messages", "observe_activity"],
+            conflicts_with = "expires_at"
+        )]
+        allow_steer_tasks: bool,
+        /// Erlaubt einem Owner-Gerät mit approve, aus einer eigenen Nachricht einen Auftrag
+        /// in genau diesem Projektverzeichnis zu starten. Für bis zu vier Verzeichnisse
+        /// wiederholbar. Das Gerät sieht nur den Verzeichnisnamen. Gilt bis zum Widerruf.
+        #[arg(
+            long,
+            value_name = "VERZEICHNIS",
+            requires_all = ["instance", "read_conversation", "send_messages", "observe_activity"],
+            conflicts_with = "expires_at"
+        )]
+        allow_start_tasks: Vec<std::path::PathBuf>,
         #[arg(long)]
         confirm: Option<String>,
     },
@@ -590,6 +623,51 @@ mod tests {
                 .filter(|(index, _)| *index != missing)
                 .flat_map(|(_, flag)| flag.iter().copied());
             assert!(Cli::try_parse_from(base.into_iter().chain(args)).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rights_over_work_need_the_sight_of_it_and_have_no_expiry() -> TestResult {
+        let base = ["harw", "uia", "grant-personal", "--device", "phone"];
+        let required = [
+            "--instance=studio",
+            "--read-conversation",
+            "--send-messages",
+            "--observe-activity",
+        ];
+        let rights = [
+            "--allow-cancel-tasks",
+            "--allow-steer-tasks",
+            "--allow-start-tasks=/srv/notes",
+            "--allow-start-tasks=/srv/offers",
+        ];
+        let complete = base.into_iter().chain(required).chain(rights);
+        let cli = Cli::try_parse_from(complete.clone()).map_err(ctx("rights over work"))?;
+        assert!(matches!(
+            cli.command,
+            Some(crate::cli::Command::Uia {
+                action: super::UiaAction::GrantPersonal {
+                    delegate_tasks: false,
+                    allow_cancel_tasks: true,
+                    allow_steer_tasks: true,
+                    allow_start_tasks,
+                    ..
+                }
+            }) if allow_start_tasks.len() == 2
+        ));
+        for right in rights {
+            for end in ["--for=7d", "--expires-at=2027-01-01T10:00:00Z"] {
+                let args = base.into_iter().chain(required).chain([right, end]);
+                assert!(Cli::try_parse_from(args).is_err(), "{right} {end}");
+            }
+            for missing in required {
+                let args = base
+                    .into_iter()
+                    .chain(required.into_iter().filter(|flag| *flag != missing))
+                    .chain([right, "--until-revoked"]);
+                assert!(Cli::try_parse_from(args).is_err(), "{right} {missing}");
+            }
         }
         Ok(())
     }

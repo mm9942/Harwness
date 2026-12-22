@@ -127,8 +127,8 @@ where
     })
 }
 
-/// Accepts only a fresh connection to the same node that offers the same
-/// profile and account and sees the running terminal in its current generation.
+/// Accepts only a fresh connection to the same node that speaks the same or a
+/// newer version, offers the same profile and account and sees the running terminal in its current generation.
 async fn preflight<S>(
     mut next: TerminalConnection<S>,
     writer: &Writer,
@@ -140,7 +140,7 @@ where
         && next.attached.is_none()
         && next.pending.is_empty()
         && next.authenticated_node == writer.node
-        && next.version == writer.version
+        && next.version.at_least(writer.version)
         && next.limits.max_block_bytes >= writer.max_block_bytes
         && next.profiles.contains(&writer.profile);
     if !fits {

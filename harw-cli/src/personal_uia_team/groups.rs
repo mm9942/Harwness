@@ -3518,7 +3518,9 @@ pub(super) mod tests {
             review: "ab".repeat(32),
             review_until: at(150)?,
         })?;
-        let grants = || -> TestResult<_> { Ok(vec![grant_row(two.clone())?, grant_row(three.clone())?]) };
+        let grants = || -> TestResult<Vec<TeamGrantRow>> {
+            Ok(vec![grant_row(two.clone())?, grant_row(three.clone())?])
+        };
         for rows in [
             vec![row.clone()],
             vec![row.clone(), used],
@@ -3536,14 +3538,9 @@ pub(super) mod tests {
             };
             let found: Vec<_> = parts
                 .iter()
-                .map(|part| {
-                    (
-                        part.recipient.as_str().to_owned(),
-                        part.contribution.is_some(),
-                    )
-                })
+                .map(|part| (part.recipient.as_str(), part.contribution.is_some()))
                 .collect();
-            assert_eq!(found, [("two".into(), true), ("three".into(), false)]);
+            assert_eq!(found, [("two", true), ("three", false)]);
             Reply {
                 instance: request.instance.clone(),
                 definition: request.definition.clone(),

@@ -1600,6 +1600,9 @@ fn dispatch(cli: Cli) -> Result<(), String> {
                 configure,
                 manage_lifecycle,
                 allow_manage_devices,
+                allow_cancel_tasks,
+                allow_steer_tasks,
+                allow_start_tasks,
                 confirm,
             } => personal_uia_grant::grant(
                 &global,
@@ -1619,7 +1622,10 @@ fn dispatch(cli: Cli) -> Result<(), String> {
                     configure,
                     manage_lifecycle,
                     manage_devices: allow_manage_devices,
+                    cancel_tasks: allow_cancel_tasks,
+                    steer_tasks: allow_steer_tasks,
                 },
+                &allow_start_tasks,
                 confirm.as_deref(),
             ),
             #[cfg(all(target_os = "linux", feature = "onion"))]

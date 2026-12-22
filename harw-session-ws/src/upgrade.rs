@@ -427,14 +427,18 @@ mod tests {
     }
 
     #[test]
-    fn terminal_offer_works_in_one_upgrade_with_either_version() -> TestResult {
+    fn terminal_offer_works_in_one_upgrade_with_any_version() -> TestResult {
         use harw_protocol::terminal::{TERMINAL_WS_OFFER, TERMINAL_WS_PATH, TerminalVersion};
 
         let (offered, key) = ctx(
             client_request_for("localhost", TERMINAL_WS_PATH, TERMINAL_WS_OFFER),
-            "dual offer",
+            "full offer",
         )?;
-        for version in [TerminalVersion::V1, TerminalVersion::V2] {
+        for version in [
+            TerminalVersion::V1,
+            TerminalVersion::V2,
+            TerminalVersion::V3,
+        ] {
             let token = version.subprotocol();
             let response = ctx(
                 accept_response_for(&offered, TERMINAL_WS_PATH, token),
@@ -455,6 +459,26 @@ mod tests {
             validate_upgrade_for(&legacy, TERMINAL_WS_PATH, v2)
                 == Err(UpgradeRejection::MissingSubprotocol),
             "legacy client never offers v2",
+        )?;
+        let (previous, _) = ctx(
+            client_request_for(
+                "localhost",
+                TERMINAL_WS_PATH,
+                "harw.terminal.v2, harw.terminal.v1",
+            ),
+            "previous offer",
+        )?;
+        ensure(
+            validate_upgrade_for(
+                &previous,
+                TERMINAL_WS_PATH,
+                TerminalVersion::V3.subprotocol(),
+            ) == Err(UpgradeRejection::MissingSubprotocol),
+            "previous client never offers v3",
+        )?;
+        ctx(
+            validate_upgrade_for(&previous, TERMINAL_WS_PATH, v2),
+            "previous client still selects v2",
         )
     }
 

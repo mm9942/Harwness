@@ -344,6 +344,23 @@ pub struct TerminalOpenIntent {
 }
 
 impl TerminalOpenIntent {
+    /// Starts the terminal in this absolute folder on the host. On a host
+    /// without [`TerminalConnection::supports_directory`], `begin_open` returns
+    /// `Refused(UpdateRequired)` locally and sends nothing.
+    ///
+    /// # Errors
+    /// The folder is not a valid absolute path, or the intent was attempted.
+    pub fn with_directory(self, directory: &str) -> Result<Self, TerminalError> {
+        let intent = self
+            .intent
+            .with_directory(directory)
+            .map_err(TerminalError::from_remote)?;
+        Ok(Self {
+            intent,
+            scope: self.scope,
+        })
+    }
+
     /// The receipt ID to look for in a List reply after an ambiguous attempt.
     #[must_use]
     pub fn request_id(&self) -> &str {
@@ -626,6 +643,12 @@ impl TerminalConnection {
         }
     }
 
+    /// Whether this host can start a terminal in a chosen folder.
+    #[must_use]
+    pub fn supports_directory(&self) -> bool {
+        self.connection.supports_directory()
+    }
+
     /// Lists bounded receipts visible to the enrolled identity.
     pub async fn begin_list(&mut self) -> Result<(), TerminalError> {
         Ok(self
@@ -672,13 +695,13 @@ impl TerminalConnection {
             .map_err(TerminalError::from_remote)?)
     }
 
-    /// Whether this v2 terminal can resize before pending short input is acknowledged.
+    /// Whether this terminal can resize before pending short input is acknowledged. Needs v2 or later.
     #[must_use]
     pub fn can_send_immediate_resize(&self) -> bool {
         self.connection.can_send_immediate_resize()
     }
 
-    /// Queues a v2 resize in order behind the outstanding short input.
+    /// Queues a resize in order behind the outstanding short input.
     pub async fn send_immediate_resize(&mut self, size: TerminalSize) -> Result<(), TerminalError> {
         self.connection
             .send_immediate_resize(size.to_remote())
@@ -1012,6 +1035,47 @@ mod tests {
         assert_eq!(reference(&client), reference(&client.clone()));
         assert_ne!(reference(&client), reference(&new_client));
         Ok(())
+    }
+
+    #[test]
+    fn a_start_folder_keeps_the_request_id_and_must_be_absolute()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pinned = profile("11", Some(ONION))?;
+        let context = NodeContext::new(
+            NodeCredentials::new("device", vec![3; 1952], OfflineSigner)?,
+            std::slice::from_ref(&pinned),
+        )?;
+        let client = context.terminal(&pinned)?;
+        let size = TerminalSize { rows: 24, cols: 80 };
+        let intent = client.prepare_open("ops", size)?;
+        let request_id = intent.request_id().to_owned();
+        let intent = intent.with_directory("/srv/project")?;
+        assert_eq!(intent.request_id(), request_id);
+        assert!(Arc::ptr_eq(&intent.scope, &client.scope));
+        assert!(matches!(
+            intent.with_directory("srv/project"),
+            Err(TerminalError::Invalid)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn start_folder_refusals_keep_their_own_reason() {
+        for (code, expected) in [
+            (
+                remote::Refusal::DirectoryUnavailable,
+                TerminalRefusal::DirectoryUnavailable,
+            ),
+            (
+                remote::Refusal::UpdateRequired,
+                TerminalRefusal::UpdateRequired,
+            ),
+        ] {
+            assert_eq!(
+                TerminalError::from_remote(remote::TerminalError::Refused(code)),
+                TerminalError::Refused(expected)
+            );
+        }
     }
 
     #[test]

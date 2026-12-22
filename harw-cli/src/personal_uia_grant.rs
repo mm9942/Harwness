@@ -26,8 +26,8 @@ use harw_session_host::membership::{UserMembershipResolver as _, VerifiedUserMem
 use harw_session_host::uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord};
 pub(crate) use harw_session_host::uia_grants::permits_personal_cycle as exact_delegate_capabilities;
 use harw_session_host::uia_grants::{
-    AssistantMembershipGate, MAX_TIMED_GRANT, PersonalUiaGrantState, PersonalUiaGrantStore,
-    UNTIL_REVOKED, review_scopes,
+    AssistantMembershipGate, MAX_TIMED_GRANT, MAX_WORK_STARTS, PersonalUiaGrantState,
+    PersonalUiaGrantStore, UNTIL_REVOKED, WorkStart, review_scopes, valid_start_name, valid_starts,
 };
 use harw_session_host::{AssistantGrantAuthority as _, HostError};
 use harw_types::{ContentDigest, DeviceId, NodeId, PermissionTier};
@@ -73,6 +73,7 @@ const DELEGATE_TASKS: &[AssistantCapability] = &[
 const CONFIRM_ABSOLUTE: &str = "Ohne Ablaufzeitpunkt lässt sich diese Freigabe nicht bestätigen. Erstelle die Vorschau erneut ohne --confirm und verwende den dort genannten vollständigen Befehl.";
 const DELEGATION_SCOPE: &str =
     "Start vorab freigegebener, rein lesender Intent Cycles (nur für Owner-Geräte mit approve)";
+const WORK_RIGHTS_PERMANENT: &str = "Aufträge stoppen, steuern und starten gilt nur bis zum Widerruf und nur für Owner-Geräte mit approve.";
 
 #[derive(Clone, Copy)]
 enum Action<'a> {
@@ -82,6 +83,8 @@ enum Action<'a> {
     },
     OwnerUntilRevoked {
         capabilities: &'a [AssistantCapability],
+        /// Directories for new work. Empty without the right to start any.
+        start: &'a [WorkStart],
     },
     /// An explicit choice for a device that is not an Owner device. It holds
     /// only together with the stored permanent approval for exactly this role.
@@ -115,10 +118,28 @@ impl<'a> Action<'a> {
     fn capabilities(self) -> &'a [AssistantCapability] {
         match self {
             Self::Grant { capabilities, .. }
-            | Self::OwnerUntilRevoked { capabilities }
+            | Self::OwnerUntilRevoked { capabilities, .. }
             | Self::DeviceUntilRevoked { capabilities, .. } => capabilities,
             Self::Revoke => &[],
         }
+    }
+
+    fn start(self) -> &'a [WorkStart] {
+        match self {
+            Self::OwnerUntilRevoked { start, .. } => start,
+            Self::Grant { .. } | Self::DeviceUntilRevoked { .. } | Self::Revoke => &[],
+        }
+    }
+
+    /// Whether this grants a right to stop, to steer or to start work.
+    fn controls_work(self) -> bool {
+        !self.start().is_empty()
+            || [
+                AssistantCapability::CancelTasks,
+                AssistantCapability::SteerTasks,
+            ]
+            .iter()
+            .any(|capability| self.capabilities().contains(capability))
     }
 
     fn delegation_scope(self) -> Option<&'static str> {
@@ -128,7 +149,8 @@ impl<'a> Action<'a> {
     }
 
     fn requires_catalog_review(self) -> bool {
-        !matches!(self, Self::Revoke) && self.capabilities() != DISCOVER
+        !matches!(self, Self::Revoke)
+            && (self.capabilities() != DISCOVER || self.controls_work())
     }
 
     fn check_lifetime(self, now: Timestamp) -> Result<(), HostError> {
@@ -194,6 +216,7 @@ enum Request<'a> {
     Grant {
         capabilities: &'a [AssistantCapability],
         permissions: GrantPermissions,
+        start: &'a [WorkStart],
         term: ChosenTerm,
     },
     Revoke,
@@ -209,6 +232,9 @@ pub(crate) struct GrantPermissions {
     pub(crate) configure: bool,
     pub(crate) manage_lifecycle: bool,
     pub(crate) manage_devices: bool,
+    pub(crate) cancel_tasks: bool,
+    /// Also permits to pause and resume.
+    pub(crate) steer_tasks: bool,
 }
 
 impl GrantPermissions {
@@ -223,6 +249,8 @@ impl GrantPermissions {
             (self.configure, "--configure"),
             (self.manage_lifecycle, "--manage-lifecycle"),
             (self.manage_devices, "--allow-manage-devices"),
+            (self.cancel_tasks, "--allow-cancel-tasks"),
+            (self.steer_tasks, "--allow-steer-tasks"),
         ]
         .into_iter()
         .filter_map(|(chosen, flag)| chosen.then_some(flag))
@@ -256,7 +284,34 @@ impl GrantPermissions {
             }
             capabilities.push(AssistantCapability::ManageDevices);
         }
+        for (chosen, flag, capability) in [
+            (
+                self.cancel_tasks,
+                "--allow-cancel-tasks",
+                AssistantCapability::CancelTasks,
+            ),
+            (
+                self.steer_tasks,
+                "--allow-steer-tasks",
+                AssistantCapability::SteerTasks,
+            ),
+        ] {
+            if chosen {
+                self.require_observation(flag)?;
+                capabilities.push(capability);
+            }
+        }
         Ok(capabilities)
+    }
+
+    /// A right over work needs the rights to see it.
+    fn require_observation(self, flag: &str) -> Result<(), String> {
+        if self.read_conversation && self.send_messages && self.observe_activity {
+            return Ok(());
+        }
+        Err(format!(
+            "{flag} erfordert --read-conversation, --send-messages und --observe-activity."
+        ))
     }
 
     fn base_capabilities(self) -> Result<&'static [AssistantCapability], String> {
@@ -293,6 +348,37 @@ impl GrantPermissions {
     }
 }
 
+/// The directories named by the operator, as the grant stores them. Trust and
+/// the project root are checked again when a device starts work.
+fn work_starts(directories: &[PathBuf]) -> Result<Vec<WorkStart>, String> {
+    if directories.len() > MAX_WORK_STARTS {
+        return Err(format!(
+            "--allow-start-tasks nimmt höchstens {MAX_WORK_STARTS} Verzeichnisse an."
+        ));
+    }
+    let mut starts = Vec::with_capacity(directories.len());
+    for directory in directories {
+        let path = std::fs::canonicalize(directory)
+            .ok()
+            .filter(|path| path.is_dir())
+            .ok_or("Ein Verzeichnis für --allow-start-tasks fehlt oder ist nicht lesbar.")?;
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| valid_start_name(name))
+            .ok_or("Der Name eines Verzeichnisses für --allow-start-tasks darf nur aus Buchstaben ohne Umlaute, Ziffern, Bindestrich und Unterstrich bestehen. Er beginnt mit einem Buchstaben oder einer Ziffer und hat höchstens 80 Zeichen.")?
+            .to_owned();
+        starts.push(WorkStart { name, path });
+    }
+    if !starts.is_empty() && !valid_starts(&starts) {
+        return Err(
+            "Die Verzeichnisse für --allow-start-tasks brauchen verschiedene Namen, weil Geräte nur den Namen sehen."
+                .into(),
+        );
+    }
+    Ok(starts)
+}
+
 /// Preview or confirm a grant. An Owner device keeps it until revoked. Any
 /// other device gets the chosen end or the default duration of its role. A
 /// grant without an absolute end or duration needs the exact instance.
@@ -302,9 +388,14 @@ pub(crate) fn grant(
     instance: Option<&str>,
     term: RequestedTerm<'_>,
     permissions: GrantPermissions,
+    start_directories: &[PathBuf],
     confirm: Option<&str>,
 ) -> Result<(), String> {
     let capabilities = permissions.capabilities()?;
+    if !start_directories.is_empty() {
+        permissions.require_observation("--allow-start-tasks")?;
+    }
+    let start = work_starts(start_directories)?;
     let term = term.choose()?;
     if matches!(term, ChosenTerm::UntilRevoked | ChosenTerm::RoleDefault) && instance.is_none() {
         return Err(
@@ -317,6 +408,7 @@ pub(crate) fn grant(
     let request = Request::Grant {
         capabilities: &capabilities,
         permissions,
+        start: &start,
         term,
     };
     run(global, device, instance, request, confirm)
@@ -478,6 +570,7 @@ fn run(
         grant_revision: applied,
         term: GrantTerm::new(action.expiry()),
         capabilities: action.capabilities(),
+        work_start: action.start(),
         delegation_scope: action.delegation_scope(),
         confirmation: confirm.is_none().then_some(token.as_str()),
         role: action.bound_role(),
@@ -534,6 +627,12 @@ fn confirm_command(
         words.extend(["--instance".to_owned(), shell_word(instance)]);
     }
     words.extend(permissions.flags().into_iter().map(str::to_owned));
+    for entry in action.start() {
+        words.extend([
+            "--allow-start-tasks".to_owned(),
+            shell_quoted(entry.path.to_str()?),
+        ]);
+    }
     match action {
         Action::Grant { expires_at, .. } => {
             words.extend(["--expires-at".to_owned(), expires_at.to_string()]);
@@ -637,7 +736,10 @@ pub(crate) async fn apply_reviewed(
         (PermissionTier::Owner, End::At(_)) => {
             return Err(HostError::Denied(OWNER_WITHOUT_END.into()));
         }
-        (PermissionTier::Owner, End::UntilRevoked) => Action::OwnerUntilRevoked { capabilities },
+        (PermissionTier::Owner, End::UntilRevoked) => Action::OwnerUntilRevoked {
+            capabilities,
+            start: &[],
+        },
         (_, End::At(unix)) => Action::Grant {
             expires_at: Timestamp::from_second(unix)
                 .map_err(|_| HostError::Denied("Der Ablaufzeitpunkt ist ungültig.".into()))?,
@@ -649,8 +751,8 @@ pub(crate) async fn apply_reviewed(
 }
 
 /// The rights in the order the grant store keeps them. Refuses a combination
-/// the local command cannot express, and the management of devices, which is
-/// granted only on the gateway's own machine.
+/// the local command cannot express, and the management of devices and the
+/// rights over work, which are granted only on the gateway's own machine.
 pub(crate) fn normalized_permissions(
     permissions: &[AssistantCapability],
 ) -> Result<Vec<AssistantCapability>, HostError> {
@@ -664,6 +766,8 @@ pub(crate) fn normalized_permissions(
         configure: has(AssistantCapability::Configure),
         manage_lifecycle: has(AssistantCapability::ManageLifecycle),
         manage_devices: false,
+        cancel_tasks: false,
+        steer_tasks: false,
     }
     .capabilities()
     .map_err(HostError::Denied)?;
@@ -1213,7 +1317,10 @@ impl Target {
         confirmed: bool,
     ) -> Result<Action<'a>, String> {
         let Request::Grant {
-            capabilities, term, ..
+            capabilities,
+            start,
+            term,
+            ..
         } = request
         else {
             return Ok(Action::Revoke);
@@ -1230,6 +1337,7 @@ impl Target {
         chosen_action(
             Timestamp::now(),
             capabilities,
+            start,
             term,
             tier,
             default,
@@ -1369,6 +1477,15 @@ impl Target {
             }
             require_delegate_owner(&self.remote_dir, &self.member)?;
         }
+        if action.controls_work() {
+            if !self.explicit_instance || !self.record.is_active() {
+                return Err(HostError::Revoked);
+            }
+            if !matches!(action, Action::OwnerUntilRevoked { .. }) {
+                return Err(HostError::Denied(WORK_RIGHTS_PERMANENT.into()));
+            }
+            require_delegate_owner(&self.remote_dir, &self.member)?;
+        }
         Ok(())
     }
 
@@ -1402,6 +1519,7 @@ impl Target {
             current,
         ))
         .map_err(|_| "Personal-UIA-Bestätigung konnte nicht erzeugt werden.")?;
+        let exact = bind_start(exact, action.start())?;
         review_token(&exact, action, &self.record).map(|token| token.to_string())
     }
 
@@ -1519,6 +1637,17 @@ impl Target {
                 records
                     .with_stable_epoch(epoch.get(), || {
                         catalog.with_exact_records(&[&self.record], || {
+                            // First, because it also binds every other scope.
+                            if action.controls_work() {
+                                return store.try_publish_control_grant(
+                                    &self.member,
+                                    expected,
+                                    expires_at,
+                                    capabilities,
+                                    action.start(),
+                                    &self.record,
+                                );
+                            }
                             if capabilities.contains(&AssistantCapability::ManageDevices) {
                                 return store.try_publish_devices_grant(
                                     &self.member,
@@ -1628,6 +1757,7 @@ pub(crate) fn require_delegate_owner(
 fn chosen_action<'a>(
     now: Timestamp,
     capabilities: &'a [AssistantCapability],
+    start: &'a [WorkStart],
     term: ChosenTerm,
     tier: PermissionTier,
     default: Option<Term>,
@@ -1637,9 +1767,15 @@ fn chosen_action<'a>(
         return match term {
             ChosenTerm::At(_) | ChosenTerm::For(_) => Err(OWNER_WITHOUT_END.into()),
             ChosenTerm::UntilRevoked | ChosenTerm::RoleDefault => {
-                Ok(Action::OwnerUntilRevoked { capabilities })
+                Ok(Action::OwnerUntilRevoked {
+                    capabilities,
+                    start,
+                })
             }
         };
+    }
+    if !start.is_empty() {
+        return Err(WORK_RIGHTS_PERMANENT.into());
     }
     let permanent = Action::DeviceUntilRevoked {
         capabilities,
@@ -1673,6 +1809,19 @@ fn chosen_action<'a>(
         expires_at,
         capabilities,
     })
+}
+
+/// Grants without a start list keep their earlier confirmation.
+fn bind_start(exact: Vec<u8>, start: &[WorkStart]) -> Result<Vec<u8>, String> {
+    if start.is_empty() {
+        return Ok(exact);
+    }
+    serde_json::to_vec(&(
+        "harw.personal-uia.work-start-grant/v1",
+        ContentDigest::of(&exact),
+        start,
+    ))
+    .map_err(|_| "Personal-UIA-Bestätigung konnte nicht erzeugt werden.".into())
 }
 
 fn review_token(
@@ -1894,6 +2043,8 @@ struct Report<'a> {
     #[serde(flatten)]
     term: GrantTerm,
     capabilities: &'a [AssistantCapability],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    work_start: &'a [WorkStart],
     #[serde(skip_serializing_if = "Option::is_none")]
     delegation_scope: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1934,6 +2085,14 @@ pub(crate) fn capability_labels(capabilities: &[AssistantCapability]) -> String 
         (
             AssistantCapability::ManageDevices,
             "Geräte mit Zugriff auf diese Instanz auflisten und ihnen den Zugriff entziehen",
+        ),
+        (
+            AssistantCapability::CancelTasks,
+            "Laufende Aufträge dieser Instanz stoppen",
+        ),
+        (
+            AssistantCapability::SteerTasks,
+            "Laufende Aufträge dieser Instanz pausieren, fortsetzen und anweisen",
         ),
     ]
     .into_iter()
@@ -2009,6 +2168,25 @@ impl Report<'_> {
                 record.config_revision,
             )
         });
+        let start = if self.work_start.is_empty() {
+            String::new()
+        } else {
+            let directories: Vec<_> = self
+                .work_start
+                .iter()
+                .map(|entry| {
+                    format!(
+                        "{} ({})",
+                        entry.name.escape_default(),
+                        entry.path.display().to_string().escape_debug()
+                    )
+                })
+                .collect();
+            format!(
+                "\nNeue Aufträge aus dem Gespräch starten in: {}",
+                directories.join(", ")
+            )
+        };
         let expiry = self
             .term
             .label()
@@ -2047,7 +2225,7 @@ impl Report<'_> {
             .or(self.expected_grant_revision)
             .map_or_else(|| "keine".to_owned(), |revision| revision.to_string());
         format!(
-            "Personal UIA · {action}\nProfil: {}\nCoordinator: {}\nInstanz: {}\nGerät: {} (Mitgliedschaftsrevision {})\nFreigaberevision: {revision}{expiry}{permanent}{previous}{catalog}\n{confirm}",
+            "Personal UIA · {action}\nProfil: {}\nCoordinator: {}\nInstanz: {}\nGerät: {} (Mitgliedschaftsrevision {})\nFreigaberevision: {revision}{start}{expiry}{permanent}{previous}{catalog}\n{confirm}",
             self.profile.escape_default(),
             self.node.escape_default(),
             self.instance_id.escape_default(),
@@ -2083,6 +2261,7 @@ mod tests {
                 grant_revision: None,
                 term: GrantTerm::new(None),
                 capabilities,
+                work_start: &[],
                 delegation_scope: capabilities
                     .contains(&AssistantCapability::DelegateTasks)
                     .then_some(DELEGATION_SCOPE),
@@ -2353,7 +2532,7 @@ mod tests {
             );
             assert!(exact_delegate_capabilities(&granted));
             let mut extra = granted;
-            extra.push(AssistantCapability::SteerTasks);
+            extra.push(AssistantCapability::ManageMemory);
             assert!(!exact_delegate_capabilities(&extra));
         }
         Ok(())
@@ -2418,7 +2597,7 @@ mod tests {
     fn owner_grant_until_revoked_keeps_every_right_and_its_review() -> TestResult {
         let expires_at = Timestamp::UNIX_EPOCH;
         let mut valid = 0;
-        for bits in 0..=u8::MAX {
+        for bits in 0..1_u16 << 10 {
             let permissions = GrantPermissions {
                 read_conversation: bits & 1 != 0,
                 send_messages: bits & 2 != 0,
@@ -2428,6 +2607,8 @@ mod tests {
                 configure: bits & 32 != 0,
                 manage_lifecycle: bits & 64 != 0,
                 manage_devices: bits & 128 != 0,
+                cancel_tasks: bits & 256 != 0,
+                steer_tasks: bits & 512 != 0,
             };
             let Ok(capabilities) = permissions.capabilities() else {
                 continue;
@@ -2439,6 +2620,7 @@ mod tests {
             };
             let permanent = Action::OwnerUntilRevoked {
                 capabilities: &capabilities,
+                start: &[],
             };
             assert_eq!(permanent.label(), timed.label());
             assert_eq!(permanent.capabilities(), timed.capabilities());
@@ -2455,8 +2637,96 @@ mod tests {
         }
         // 6 read, send and observe sets, 2 of them with Configure, plus
         // delegation with and without it. The 6 sets with chat rights can also
-        // manage devices. Each has two independent rights.
-        assert_eq!(valid, (6 + 2 + 2 + 6) * 4);
+        // manage devices. Each has two independent rights. To stop, to steer
+        // or both needs read, send and observe, with 5 free rights left.
+        assert_eq!(valid, (6 + 2 + 2 + 6) * 4 + 3 * 32);
+        Ok(())
+    }
+
+    #[test]
+    fn rights_over_work_are_the_last_ones_and_need_the_sight_of_it() -> TestResult {
+        let all = GrantPermissions {
+            read_conversation: true,
+            send_messages: true,
+            observe_activity: true,
+            delegate_tasks: true,
+            manage_devices: true,
+            cancel_tasks: true,
+            steer_tasks: true,
+            ..GrantPermissions::default()
+        };
+        let capabilities = all.capabilities().map_err(ctx("every right"))?;
+        let before = GrantPermissions {
+            cancel_tasks: false,
+            steer_tasks: false,
+            ..all
+        }
+        .capabilities()
+        .map_err(ctx("previous rights"))?;
+        let (kept, added) = capabilities.split_at(before.len());
+        assert_eq!(kept, before);
+        assert_eq!(
+            added,
+            [
+                AssistantCapability::CancelTasks,
+                AssistantCapability::SteerTasks
+            ]
+        );
+        assert!(exact_delegate_capabilities(&capabilities));
+        assert!(capability_labels(added).contains("stoppen"));
+        for (cancel_tasks, flag) in [(true, "--allow-cancel-tasks"), (false, "--allow-steer-tasks")]
+        {
+            let incomplete = GrantPermissions {
+                read_conversation: true,
+                send_messages: true,
+                cancel_tasks,
+                steer_tasks: !cancel_tasks,
+                ..GrantPermissions::default()
+            };
+            assert!(
+                incomplete
+                    .capabilities()
+                    .is_err_and(|error| error.contains(flag)
+                        && error.contains("--observe-activity"))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn start_directories_have_distinct_plain_names_and_their_own_confirmation() -> TestResult {
+        let root = tempfile::tempdir().map_err(ctx("directories"))?;
+        let make = |path: &str| -> TestResult<PathBuf> {
+            let path = root.path().join(path);
+            std::fs::create_dir_all(&path).map_err(ctx("directory"))?;
+            Ok(path)
+        };
+        let (notes, again, spaced) = (make("notes")?, make("other/notes")?, make("a b")?);
+        let start = work_starts(std::slice::from_ref(&notes)).map_err(ctx("one directory"))?;
+        assert_eq!(start[0].name, "notes");
+        assert!(work_starts(&[notes.clone(), again]).is_err());
+        assert!(work_starts(&[spaced]).is_err());
+        assert!(work_starts(&[root.path().join("absent")]).is_err());
+        assert!(work_starts(&vec![notes; MAX_WORK_STARTS + 1]).is_err());
+
+        // Without a list every earlier confirmation stays the same.
+        let bind = |start: &[WorkStart]| {
+            bind_start(b"exact".to_vec(), start).map_err(ctx("confirmation"))
+        };
+        assert_eq!(bind(&[])?, b"exact");
+        assert_ne!(bind(&start)?, b"exact");
+
+        // Only an Owner device can get the right, and only without an end.
+        let now = Timestamp::now();
+        let choose = |term, tier| {
+            chosen_action(now, SEND_MESSAGES, &start, term, tier, None, false)
+        };
+        assert!(
+            choose(ChosenTerm::UntilRevoked, PermissionTier::Owner)
+                .is_ok_and(|action| action.controls_work() && action.start().len() == 1)
+        );
+        assert!(choose(ChosenTerm::UntilRevoked, PermissionTier::Operator).is_err());
+        assert!(choose(ChosenTerm::At(now), PermissionTier::Operator).is_err());
         Ok(())
     }
 
@@ -2562,7 +2832,7 @@ mod tests {
             .and_then(|now| now.checked_add(SignedDuration::from_millis(750)))
             .map_err(ctx("fixture time"))?;
         let choose = |term, tier, default, confirmed| {
-            chosen_action(now, SEND_MESSAGES, term, tier, default, confirmed)
+            chosen_action(now, SEND_MESSAGES, &[], term, tier, default, confirmed)
         };
         let (owner, device) = (PermissionTier::Owner, PermissionTier::Operator);
 
@@ -2631,6 +2901,7 @@ mod tests {
         let payload = b"exact device-grant preview";
         let owner = Action::OwnerUntilRevoked {
             capabilities: SEND_MESSAGES,
+            start: &[],
         };
         let role = |role| Action::DeviceUntilRevoked {
             capabilities: SEND_MESSAGES,
@@ -2724,9 +2995,24 @@ mod tests {
             configure: true,
             manage_lifecycle: true,
             manage_devices: true,
+            cancel_tasks: true,
+            steer_tasks: true,
         };
-        assert_eq!(all.flags().len(), 8);
+        assert_eq!(all.flags().len(), 10);
         assert!(GrantPermissions::default().flags().is_empty());
+
+        let start = [WorkStart {
+            name: "notes".into(),
+            path: "/srv/it's/notes".into(),
+        }];
+        let shown = command(
+            &GlobalArgs::default(),
+            Action::OwnerUntilRevoked {
+                capabilities: &capabilities,
+                start: &start,
+            },
+        )?;
+        assert!(shown.contains(" --allow-start-tasks '/srv/it'\\''s/notes' --until-revoked "));
         Ok(())
     }
 
@@ -2774,6 +3060,14 @@ mod tests {
             &[Discover, ObserveActivity, DelegateTasks],
             &[Discover, ManageMemory],
             &[Discover, ReadConversation, SendMessage, ManageDevices],
+            // The simple mode never grants a right over work.
+            &[
+                Discover,
+                ReadConversation,
+                SendMessage,
+                ObserveActivity,
+                AssistantCapability::CancelTasks,
+            ],
         ] {
             assert!(normalized_permissions(refused).is_err());
         }
@@ -2826,6 +3120,7 @@ mod tests {
                 grant_revision: None,
                 term: GrantTerm::new(expiry),
                 capabilities,
+                work_start: &[],
                 delegation_scope: None,
                 confirmation: Some("review-token"),
                 previous_capabilities: None,
@@ -2959,6 +3254,7 @@ mod tests {
             grant_revision: None,
             term: GrantTerm::new(None),
             capabilities: &[Discover, ObserveActivity],
+            work_start: &[],
             delegation_scope: None,
             confirmation: Some("review-token"),
             previous_capabilities: Some(SEND_MESSAGES),

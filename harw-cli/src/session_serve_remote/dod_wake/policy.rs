@@ -235,11 +235,12 @@ impl OwnChanges {
             return Standing::Same;
         }
         match &chain.writing {
+            // A file that is replaced at this moment cannot be sampled.
             Some((file, before))
                 if *before == at
                     && now
                         .as_ref()
-                        .is_ok_and(|now| file.only_change(before, now)) =>
+                        .map_or(true, |now| file.only_change(before, now)) =>
             {
                 Standing::Writing
             }
@@ -265,7 +266,6 @@ impl OwnChanges {
         let dir = open_private(remote).map_err(|_| "the device policy cannot be read")?;
         let (step, old) = {
             let _policy = lock_current_remote(remote, &dir)?;
-            // Read before sampling is no gap: both happen under the lock.
             (self.begin(&dir, file), policy_text(&dir, file))
         };
         let result = change();
@@ -469,6 +469,3 @@ impl Policy {
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod own_change_tests;

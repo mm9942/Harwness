@@ -45,6 +45,7 @@ const WORK_PAUSED: &str = "New work is paused for one of the selected assistants
 /// Pause between attempts while another process holds the owner's locks.
 const RETRY_PAUSE: Duration = Duration::from_millis(250);
 
+mod compare;
 pub(crate) mod contribution;
 pub(crate) mod groups;
 #[cfg(feature = "onion-internal-probe")]
@@ -71,6 +72,8 @@ enum TeamCommand {
     Share(groups::ShareArgs),
     /// Suggest, approve and prove the steps of a team's shared plan.
     Plan(planning::PlanArgs),
+    /// Give one task to several assistants and compare their answers.
+    Compare(compare::CompareArgs),
     /// Authorize, revise or revoke one exact read-only contribution.
     ///
     /// With `work` terms the recipient's own model may analyse or review the
@@ -202,7 +205,10 @@ impl TeamOperation {
             TeamCommand::Receipt { spec } => Self::Receipt(read_spec(&spec)?),
             #[cfg(feature = "onion-internal-probe")]
             TeamCommand::Peer(_) => return Err("Peer work requires its own admission.".into()),
-            TeamCommand::Group(_) | TeamCommand::Share(_) | TeamCommand::Plan(_) => {
+            TeamCommand::Group(_)
+            | TeamCommand::Share(_)
+            | TeamCommand::Plan(_)
+            | TeamCommand::Compare(_) => {
                 return Err("Team management is not a contribution.".into());
             }
             TeamCommand::Work { .. } => {
@@ -244,7 +250,7 @@ pub(crate) fn execute(global: &GlobalArgs, args: UiaTeamArgs) -> Result<(), Stri
     }
     let device =
         DeviceId::try_from_str(&args.device).map_err(|_| "Invalid enrolled owner device.")?;
-    let (mut operation, worker_spec) = match args.command {
+    let (operation, worker_spec) = match args.command {
         #[cfg(feature = "onion-internal-probe")]
         TeamCommand::Peer(command) => {
             return peer::execute(global, &home, &profile, &device, command);
@@ -261,6 +267,9 @@ pub(crate) fn execute(global: &GlobalArgs, args: UiaTeamArgs) -> Result<(), Stri
                 Some(request) => (TeamOperation::Contribute(request, None), None),
                 None => return Ok(()),
             }
+        }
+        TeamCommand::Compare(command) => {
+            return compare::execute(global, &home, &profile, &device, command);
         }
         TeamCommand::Work {
             instance,
@@ -284,8 +293,22 @@ pub(crate) fn execute(global: &GlobalArgs, args: UiaTeamArgs) -> Result<(), Stri
             (TeamOperation::from_args(command)?, worker_spec)
         }
     };
+    let output = perform(&home, &profile, &device, operation, worker_spec.as_deref())?;
+    let text = serde_json::to_string_pretty(&output).map_err(|error| error.to_string())?;
+    Printer::new(global.output()).value(&text, output)
+}
+
+/// Perform one operation of the selected pair in the current project and
+/// return what the owner is shown. Admitted work gets its worker here.
+fn perform(
+    home: &Path,
+    profile: &str,
+    device: &DeviceId,
+    mut operation: TeamOperation,
+    worker_spec: Option<&Path>,
+) -> Result<Value, String> {
     let selection = operation.selection();
-    let plans = open_team_plan(&home, &profile, &selection.project)?;
+    let plans = open_team_plan(home, profile, &selection.project)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -293,13 +316,13 @@ pub(crate) fn execute(global: &GlobalArgs, args: UiaTeamArgs) -> Result<(), Stri
     let (issuer, recipient) = runtime.block_on(async {
         tokio::try_join!(
             Target::open(
-                &home,
-                &device,
+                home,
+                device,
                 Some(selection.issuer.instance.key.instance_id.as_str())
             ),
             Target::open(
-                &home,
-                &device,
+                home,
+                device,
                 Some(selection.recipient.instance.key.instance_id.as_str())
             ),
         )
@@ -339,7 +362,7 @@ pub(crate) fn execute(global: &GlobalArgs, args: UiaTeamArgs) -> Result<(), Stri
         let storage = authority.with_epoch(false, earlier_epoch, || {
             team_storage(&issuer, creates_ledger)
         })?;
-        run(&operation, &storage, &authority, &device, &open)
+        run(&operation, &storage, &authority, device, &open)
     })
     .map_err(|error| error.to_string())?
     .ok_or(WORK_PAUSED)?;
@@ -353,10 +376,10 @@ pub(crate) fn execute(global: &GlobalArgs, args: UiaTeamArgs) -> Result<(), Stri
             let storage = team_storage(&issuer, false).map_err(|error| error.to_string())?;
             let project_root = std::env::current_dir().map_err(|error| error.to_string())?;
             let place = contribution::Launch {
-                home: &home,
+                home,
                 remote_dir: issuer.remote_dir(),
-                profile: &profile,
-                device: &device,
+                profile,
+                device,
                 project_root: &project_root,
             };
             output["worker"] = json!(contribution::launch(&place, &storage.store, request));
@@ -364,7 +387,7 @@ pub(crate) fn execute(global: &GlobalArgs, args: UiaTeamArgs) -> Result<(), Stri
     } else if let Some(spec) = worker_spec
         && admitted
     {
-        let started = worker_command(&home, &profile, &device, &spec)
+        let started = worker_command(home, profile, device, spec)
             .and_then(|mut command| command.spawn())
             .is_ok();
         output["worker"] = json!(if started { "started" } else { "not_started" });
@@ -375,8 +398,7 @@ pub(crate) fn execute(global: &GlobalArgs, args: UiaTeamArgs) -> Result<(), Stri
     {
         output["recipient_model"] = json!(recipient.record().model_route);
     }
-    let text = serde_json::to_string_pretty(&output).map_err(|error| error.to_string())?;
-    Printer::new(global.output()).value(&text, output)
+    Ok(output)
 }
 
 fn with_retry<T>(attempts: u32, mut operation: impl FnMut() -> TeamResult<T>) -> TeamResult<T> {

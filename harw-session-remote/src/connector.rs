@@ -1406,12 +1406,9 @@ async fn finish_terminal(
             .get(http::header::SEC_WEBSOCKET_PROTOCOL)
             .and_then(|value| value.to_str().ok())
             .map(str::trim);
-        let version = [TerminalVersion::V2, TerminalVersion::V1]
-            .into_iter()
-            .find(|version| selected == Some(version.subprotocol()))
-            .ok_or_else(|| {
-                ConnectFailure::new(ConnectStage::Upgrade, ConnectFailureKind::Protocol)
-            })?;
+        let version = selected_terminal_version(selected).ok_or_else(|| {
+            ConnectFailure::new(ConnectStage::Upgrade, ConnectFailureKind::Protocol)
+        })?;
         upgrade::verify_client_response_for(&upgraded.response, &key, version.subprotocol())
             .map_err(|_| {
                 ConnectFailure::new(ConnectStage::Upgrade, ConnectFailureKind::Protocol)
@@ -1447,6 +1444,18 @@ async fn finish_terminal(
     )
     .await?
     .map_err(terminal_hello_failure)
+}
+
+/// The host must select exactly one of the offered versions.
+#[cfg(feature = "terminal")]
+fn selected_terminal_version(selected: Option<&str>) -> Option<TerminalVersion> {
+    [
+        TerminalVersion::V3,
+        TerminalVersion::V2,
+        TerminalVersion::V1,
+    ]
+    .into_iter()
+    .find(|version| selected == Some(version.subprotocol()))
 }
 
 #[cfg(feature = "terminal")]
@@ -2850,6 +2859,29 @@ mod tests {
         assert_eq!(error.stage(), ConnectStage::NodeHandshake);
         assert_eq!(error.kind(), ConnectFailureKind::InsufficientTransport);
         assert!(!error.is_retryable());
+    }
+
+    #[cfg(feature = "terminal")]
+    #[test]
+    fn the_host_selects_exactly_one_offered_terminal_version() {
+        for version in [
+            TerminalVersion::V1,
+            TerminalVersion::V2,
+            TerminalVersion::V3,
+        ] {
+            assert_eq!(
+                selected_terminal_version(Some(version.subprotocol())),
+                Some(version)
+            );
+        }
+        for other in [
+            None,
+            Some(""),
+            Some("harw.terminal.v4"),
+            Some(TERMINAL_WS_OFFER),
+        ] {
+            assert_eq!(selected_terminal_version(other), None);
+        }
     }
 
     #[cfg(feature = "onion")]

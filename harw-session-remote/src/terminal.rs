@@ -27,7 +27,7 @@ use harw_node_transport::UpgradedIo;
 use harw_protocol::terminal::{
     MAX_TERMINAL_BLOCK_BYTES, MAX_TERMINAL_CONTROL_BYTES, TerminalBlock,
     TerminalClientControl as Client, TerminalServerControl as Server, TerminalVersion,
-    next_block_offset,
+    next_block_offset, validate_directory,
 };
 use harw_session_ws::limits::{RenewalLimits, application_bytes};
 use harw_session_ws::{Message, WebSocketStream};
@@ -97,6 +97,7 @@ pub struct OpenIntent {
     request_id: String,
     profile: String,
     size: TerminalSize,
+    directory: Option<String>,
     attempted: bool,
 }
 
@@ -112,8 +113,19 @@ impl OpenIntent {
             request_id: hex::encode(random),
             profile: profile.to_owned(),
             size,
+            directory: None,
             attempted: false,
         })
+    }
+
+    /// Starts in this absolute folder on the host. Needs a v3 connection.
+    /// The request ID stays the same.
+    pub fn with_directory(mut self, directory: &str) -> Result<Self, TerminalError> {
+        if self.attempted || validate_directory(directory).is_err() {
+            return Err(TerminalError::Invalid);
+        }
+        self.directory = Some(directory.to_owned());
+        Ok(self)
     }
 
     #[must_use]
@@ -360,6 +372,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TerminalConnection<S> {
         self.limits
     }
 
+    /// Whether this host can start a terminal in a chosen folder.
+    #[must_use]
+    pub fn supports_directory(&self) -> bool {
+        self.version.at_least(TerminalVersion::V3)
+    }
+
     /// The next received output offset. Resume only from what you rendered.
     #[must_use]
     pub fn output_offset(&self) -> Option<u64> {
@@ -402,6 +420,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TerminalConnection<S> {
         }
     }
 
+    /// Sends the single Open attempt. An older host cannot start in a chosen
+    /// folder. That is refused here, and the intent stays unattempted.
     pub async fn begin_open(&mut self, intent: &mut OpenIntent) -> Result<(), TerminalError> {
         self.require_idle()?;
         self.require_unattached()?;
@@ -415,13 +435,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TerminalConnection<S> {
         {
             return Err(TerminalError::Refused(Refusal::Denied));
         }
+        if intent.directory.is_some() && !self.supports_directory() {
+            return Err(TerminalError::Refused(Refusal::UpdateRequired));
+        }
         let request_id = intent.request_id.clone();
         let profile = intent.profile.clone();
         let size = intent.size;
-        let control = Client::Open {
-            request_id: request_id.clone(),
-            profile: profile.clone(),
-            size,
+        let control = match &intent.directory {
+            Some(directory) => Client::OpenIn {
+                request_id: request_id.clone(),
+                profile: profile.clone(),
+                size,
+                directory: directory.clone(),
+            },
+            None => Client::Open {
+                request_id: request_id.clone(),
+                profile: profile.clone(),
+                size,
+            },
         };
         let message = encode(&control)?;
         intent.attempted = true;
@@ -465,11 +496,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TerminalConnection<S> {
             .await
     }
 
-    /// A v2 resize can sit behind input already sent on this writer. Leave
+    /// Since v2 a resize can sit behind input already sent on this writer. Leave
     /// room for a following keystroke and allow at most one pending resize.
     #[must_use]
     pub fn can_send_immediate_resize(&self) -> bool {
-        self.version == TerminalVersion::V2
+        self.version.at_least(TerminalVersion::V2)
             && self.socket.is_some()
             && self.attached.is_some()
             && !self.pending.is_empty()
@@ -481,7 +512,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TerminalConnection<S> {
             })
     }
 
-    /// Sends one v2 resize behind outstanding short input on the same socket.
+    /// Sends one resize behind outstanding short input on the same socket, since v2.
     pub async fn send_immediate_resize(&mut self, size: TerminalSize) -> Result<(), TerminalError> {
         if !self.can_send_immediate_resize() {
             return Err(TerminalError::Pending);
@@ -534,8 +565,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TerminalConnection<S> {
         self.send_input_at(start, bytes).await
     }
 
-    /// Whether short keystrokes can follow earlier input or a v2 resize
-    /// without waiting for its reply.
+    /// Whether short keystrokes can follow earlier input or, since v2,
+    /// a resize without waiting for its reply.
     #[must_use]
     pub fn can_send_immediate_input(&self, len: usize) -> bool {
         len > 0
@@ -547,12 +578,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TerminalConnection<S> {
             && match self.pending.back() {
                 None => true,
                 Some((Pending::Input { start, end }, _)) => {
-                    self.version == TerminalVersion::V2
+                    self.version.at_least(TerminalVersion::V2)
                         && end - start <= IMMEDIATE_INPUT_BYTES as u64
                 }
-                // v2 has an exact resize result. A resize cannot change the
+                // Since v2 the resize result is exact. A resize cannot change the
                 // consumed input offset, and the listener replies in order.
-                Some((Pending::Resize(_), _)) => self.version == TerminalVersion::V2,
+                Some((Pending::Resize(_), _)) => self.version.at_least(TerminalVersion::V2),
                 _ => false,
             }
     }
@@ -845,7 +876,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TerminalConnection<S> {
                     requested,
                     unchanged,
                 },
-            ) if self.version == TerminalVersion::V2
+            ) if self.version.at_least(TerminalVersion::V2)
                 && *expected == requested
                 && self
                     .attached
@@ -1043,6 +1074,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> TerminalConnection<S> {
                 next.held = std::mem::take(&mut self.held);
                 renewal.budget = Arc::clone(&next.budget);
                 renewal.writer.handle = snapshot.handle.clone();
+                renewal.writer.version = next.version;
                 // Only now the old socket is dropped.
                 *self = next;
                 return Ok(Some(snapshot));

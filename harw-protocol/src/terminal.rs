@@ -10,7 +10,7 @@ pub const TERMINAL_WS_PATH: &str = "/v1/terminal-ws";
 /// Dedicated RFC 6455 subprotocol.
 pub const TERMINAL_WS_SUBPROTOCOL: &str = "harw.terminal.v1";
 /// Single upgrade offer, ordered by the client's supported versions.
-pub const TERMINAL_WS_OFFER: &str = "harw.terminal.v2, harw.terminal.v1";
+pub const TERMINAL_WS_OFFER: &str = "harw.terminal.v3, harw.terminal.v2, harw.terminal.v1";
 
 /// The variant order is the contract behind [`TerminalVersion::at_least`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -485,7 +485,7 @@ mod terminal_contract_tests {
     }
 
     #[test]
-    fn versions_are_ordered_and_the_client_offer_stays_unchanged() {
+    fn versions_are_ordered_and_the_client_offers_the_newest_first() {
         use TerminalVersion::{V1, V2, V3};
 
         assert_eq!(V3.subprotocol(), "harw.terminal.v3");
@@ -502,7 +502,12 @@ mod terminal_contract_tests {
         }
         assert_eq!(
             TERMINAL_WS_OFFER,
-            format!("{}, {}", V2.subprotocol(), V1.subprotocol())
+            format!(
+                "{}, {}, {}",
+                V3.subprotocol(),
+                V2.subprotocol(),
+                V1.subprotocol()
+            )
         );
     }
 

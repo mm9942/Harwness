@@ -1534,7 +1534,10 @@ mod tests {
             capabilities.extend_from_slice(extra);
             capabilities
         };
-        let issue = |expected, expires_at, capabilities: &[AssistantCapability], start: &[WorkStart]| {
+        let issue = |expected,
+                     expires_at,
+                     capabilities: &[AssistantCapability],
+                     start: &[WorkStart]| {
             store.try_publish_control_grant(
                 &member,
                 expected,
