@@ -57,7 +57,7 @@ impl AssistantSubmitHorizon {
         if binding.as_ref() != Some(&self.binding) {
             return Err(HostError::Revoked);
         }
-        let session = &self.binding.canonical_session;
+        let session = &self.session();
         let snapshot = match mount
             .transcripts
             .snapshot_reader(session, MAX_TRANSCRIPT_BYTES)

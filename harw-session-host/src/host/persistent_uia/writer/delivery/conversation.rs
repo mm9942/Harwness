@@ -105,7 +105,7 @@ impl AssistantConversationVisit {
 ///
 /// All outcomes except `RefreshRequired` must be certain. A requested `cancel`
 /// ends the turn as `Stopped` or `Withdrawn` only if no reply was committed.
-/// Without a thread store, a `thread_id` must be answered with `NotFound` and
+/// An unknown `thread_id` must be answered with `NotFound` and
 /// never served from the canonical conversation.
 pub trait AssistantSubmitV2Provider: Send + Sync {
     fn submit(
@@ -118,7 +118,7 @@ pub trait AssistantSubmitV2Provider: Send + Sync {
 }
 
 /// Reads one page through `HostConnection::read_persistent_uia_history` and
-/// adds the details per message. Without a thread store, a `thread_id` must be
+/// adds the details per message. An unknown `thread_id` must be
 /// answered with `NotFound` and never served from the canonical conversation.
 pub trait AssistantHistoryV2Provider: Send + Sync {
     fn read(
@@ -130,7 +130,7 @@ pub trait AssistantHistoryV2Provider: Send + Sync {
 
 /// Serves the live view. `Next` may wait as long as the request allows, so no
 /// lock may span that wait. Stop and withdraw act only on a request of this
-/// same device and commit inside `while_current`. Without a thread store, a
+/// same device and commit inside `while_current`. An unknown
 /// `thread_id` must be answered with `NotFound` and never served from the
 /// canonical conversation.
 pub trait AssistantTurnLiveProvider: Send + Sync {

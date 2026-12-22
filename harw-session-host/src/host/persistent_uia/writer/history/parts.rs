@@ -93,7 +93,7 @@ impl AssistantHistoryPartCursor {
         if mount.catalog.read_for_coordinator(instance)?.as_ref() != Some(binding) {
             return Err(HostError::Revoked);
         }
-        let session = &binding.canonical_session;
+        let session = &self.proof.session();
         let snapshot = mount
             .transcripts
             .snapshot_reader(session, MAX_TRANSCRIPT_BYTES)

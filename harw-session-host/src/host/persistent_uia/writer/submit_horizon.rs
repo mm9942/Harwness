@@ -62,7 +62,7 @@ impl AssistantSubmitHorizon {
             && self.admission.grant_revision == admission.grant_revision
             && self.admission.expires_at == admission.expires_at
             && self.admission.instance == target.instance
-            && self.binding.canonical_session == target.canonical_session
+            && self.session() == target.canonical_session
             && self.binding.config_revision == target.config_revision
             && self.binding.definition == target.definition
             && self.binding.model_route.as_ref() == Some(&target.model_route)
@@ -80,7 +80,7 @@ impl AssistantSubmitHorizon {
         if current.as_ref() != Some(&self.binding) {
             return Err(HostError::Revoked);
         }
-        let session = &self.binding.canonical_session;
+        let session = &self.session();
         let mut snapshot = mount.horizon(session, self.horizon.head, MAX_TRANSCRIPT_BYTES)?;
         verify_horizon(session, &mut snapshot, self.horizon)?;
         Ok(snapshot)
