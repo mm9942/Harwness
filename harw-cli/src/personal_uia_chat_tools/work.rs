@@ -52,21 +52,6 @@ impl Work {
         }
     }
 
-    /// The projects where this device may start work now.
-    fn projects(&self) -> Result<Vec<WorkStart>, HostError> {
-        let context = &self.context;
-        context.owner()?;
-        let control = settled(|| {
-            context.grants.work_control(
-                &context.member,
-                context.revision,
-                context.expires_at,
-                &context.record,
-            )
-        })?;
-        Ok(control.start)
-    }
-
     /// Looks up the public key of the host, so it runs outside every lock.
     fn target(&self) -> Option<Target> {
         let context = &self.context;
@@ -100,7 +85,7 @@ impl Work {
         if !context.allows(AssistantChatToolClass::Work) {
             return Reply::refused(NOT_NOW);
         }
-        let Ok(projects) = self.projects() else {
+        let Ok(projects) = projects(context) else {
             return Reply::refused(NOT_NOW);
         };
         let Some(workspace) = place(projects, &project) else {
@@ -190,7 +175,7 @@ impl Adapter for Work {
     }
 
     fn offered(&self) -> Vec<ToolSpec> {
-        self.projects()
+        projects(&self.context)
             .ok()
             .and_then(|projects| spec(&projects))
             .into_iter()
@@ -200,6 +185,20 @@ impl Adapter for Work {
     fn call(&self, call: &ToolCall) -> Reply {
         parsed(call, |order| self.start(order))
     }
+}
+
+/// The projects where this device may start work now.
+pub(super) fn projects(context: &Context) -> Result<Vec<WorkStart>, HostError> {
+    context.owner()?;
+    let control = settled(|| {
+        context.grants.work_control(
+            &context.member,
+            context.revision,
+            context.expires_at,
+            &context.record,
+        )
+    })?;
+    Ok(control.start)
 }
 
 /// The path behind a project name, only from the current grant.

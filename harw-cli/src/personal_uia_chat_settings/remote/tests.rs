@@ -331,7 +331,7 @@ fn a_tool_class_is_off_until_the_owner_enables_it() -> TestResult {
         }
     };
     let all = |on: &[T]| -> Vec<(T, bool)> {
-        [T::Status, T::Sessions, T::Web, T::Work]
+        [T::Status, T::Sessions, T::Web, T::Work, T::Proposals]
             .map(|class| (class, on.contains(&class)))
             .to_vec()
     };
@@ -355,11 +355,13 @@ fn a_tool_class_is_off_until_the_owner_enables_it() -> TestResult {
             Outcome::Unchanged {}
         ));
     }
-    for enabled in [true, false] {
-        let outcome = fixture.validated(&preview(2, switch(T::Proposals, enabled)), true)?;
-        assert_eq!(reason(&outcome), Some(Refusal::NotSupported));
-    }
     let (apply, _) = fixture.reviewed(2, &switch(T::Sessions, false), "three")?;
+    fixture.validated(&apply, true)?;
+    assert_eq!(shown()?, all(&[T::Work]));
+    let (apply, _) = fixture.reviewed(3, &switch(T::Proposals, true), "four")?;
+    fixture.validated(&apply, true)?;
+    assert_eq!(shown()?, all(&[T::Work, T::Proposals]));
+    let (apply, _) = fixture.reviewed(4, &switch(T::Proposals, false), "five")?;
     fixture.validated(&apply, true)?;
     assert_eq!(shown()?, all(&[T::Work]));
     Ok(())

@@ -420,7 +420,41 @@ review_path!(
     AssistantSessionReply
 );
 
+/// The installed features that a confirmed proposal may use. It keeps no host
+/// alive and looks a feature up at the moment of its use. It admits nobody:
+/// every feature checks its own right again.
+pub struct PersistentUiaReviewTargets(std::sync::Weak<crate::host::HostInner>);
+
+macro_rules! review_target {
+    ($field:ident, $provider:ident) => {
+        #[must_use]
+        pub fn $field(&self) -> Option<Arc<dyn $provider>> {
+            let host = self.0.upgrade()?;
+            let provider = host.persistent_uia.get()?.$field.get().cloned();
+            provider
+        }
+    };
+}
+
+impl PersistentUiaReviewTargets {
+    review_target!(persona_editor, AssistantPersonaEditorProvider);
+    review_target!(learning_control, AssistantLearningControlProvider);
+    review_target!(memory, AssistantMemoryProvider);
+    review_target!(notebook2, AssistantNotebook2Provider);
+    review_target!(automation, AssistantAutomationProvider);
+    review_target!(scheduling, AssistantSchedulingProvider);
+    review_target!(work_control, AssistantWorkControlProvider);
+    review_target!(watches, AssistantWatchesProvider);
+}
+
 impl SessionHost {
+    /// Only for the provider of the proposals, which runs under the guards of
+    /// its own request.
+    #[must_use]
+    pub fn persistent_uia_review_targets(&self) -> PersistentUiaReviewTargets {
+        PersistentUiaReviewTargets(Arc::downgrade(&self.inner))
+    }
+
     /// Whether any scoped review kind can be negotiated. The listener sizes
     /// its Assistant carrier from this. It admits nobody to a review.
     #[must_use]

@@ -156,10 +156,6 @@ pub(crate) fn record(
 
 /// The tools of these replies, in the same order. None means not recorded,
 /// which is not the same as no tool.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "for the history of the conversation")
-)]
 pub(crate) fn recorded(
     dir: &File,
     record: &PersonalUiaRecord,

@@ -172,9 +172,14 @@ fn tools_stay_enabled_until_withdrawn() -> TestResult {
     let settings = current(&fixture.directory, &fixture.record)?;
     assert!(settings.allows_tool(T::Status) && !settings.allows_tool(T::Web));
 
-    for wrong in [vec![T::Proposals], vec![T::Web, T::Web]] {
-        assert!(fixture.store(|next| next.tools = wrong).is_err());
-    }
+    assert!(
+        fixture
+            .store(|next| next.tools = vec![T::Web, T::Web])
+            .is_err()
+    );
+    fixture.store(|next| next.tools = vec![T::Proposals])?;
+    let settings = current(&fixture.directory, &fixture.record)?;
+    assert!(settings.allows_tool(T::Proposals) && !settings.allows_tool(T::Status));
     Ok(())
 }
 

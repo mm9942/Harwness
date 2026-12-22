@@ -16,7 +16,7 @@ pub use writer::{
     AssistantPersonaEditorProvider, AssistantPolicyProvider, AssistantProvisioningProvider,
     AssistantResultDecisionProvider, AssistantSessionControlProvider, AssistantThreadsProvider,
     AssistantTopicsProvider, AssistantWatchesProvider, AssistantWorkControlProvider,
-    AssistantWorkListProvider,
+    AssistantWorkListProvider, PersistentUiaReviewTargets,
 };
 pub use writer::{
     AssistantAttachmentCapabilityProvider, AssistantAttachmentPutProvider,

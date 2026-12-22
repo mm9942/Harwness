@@ -20,6 +20,7 @@
 //! `personal_uia_chat_settings::storage::TOOL_CLASSES`.
 
 mod context;
+mod proposals;
 mod sessions;
 mod status;
 pub(crate) mod used;
@@ -50,6 +51,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
+pub(crate) use self::proposals::{noted, running_schedule, zoned};
 use self::{
     context::Context,
     used::{Used, UsedOutcome, UsedTool},
@@ -194,6 +196,8 @@ fn adapters(
         all.push(Arc::new(sessions::SessionTools::new(context)));
         all.push(Arc::new(web::Web::new(context, message)));
         all.push(Arc::new(work::Work::new(context, message)));
+        all.push(Arc::new(proposals::Proposals::new(context, message)));
+        all.push(Arc::new(proposals::Persona::new(context)));
     }
     all
 }

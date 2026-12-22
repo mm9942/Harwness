@@ -28,7 +28,9 @@ const MAX_CANDIDATES: usize = 8;
 const MAX_LABEL_CHARS: usize = 96;
 const MAX_LINE_CHARS: usize = 256;
 const MAX_URL_BYTES: usize = 2048;
-const MAX_LIFETIME_HOURS: i64 = 24;
+/// An open proposal stays until it is confirmed, dismissed or retracted, but
+/// for at most 30 days.
+const MAX_LIFETIME_HOURS: i64 = 30 * 24;
 
 fn text(value: &str) -> bool {
     !value.trim().is_empty() && text_valid(value, ASSISTANT_INTENT_TEXT_BYTES, true)
@@ -54,6 +56,11 @@ pub enum AssistantIntentTargetKind {
     Goal,
     Project,
     Memory,
+    Note,
+    /// The persona of the assistant, named by its new revision.
+    Persona,
+    /// The switch that keeps a conversation out of learning and memory.
+    Conversation,
 }
 
 /// A selection resolved by the host. The ID grants no access to the target.
@@ -69,7 +76,9 @@ pub struct AssistantIntentTarget {
 }
 
 impl AssistantIntentTarget {
-    fn valid(&self) -> bool {
+    /// Whether the selection fits the wire. A host checks it before storing.
+    #[must_use]
+    pub fn valid(&self) -> bool {
         activity_work_id(&self.id) && safe_text(&self.label, MAX_LABEL_CHARS)
     }
 }
@@ -164,7 +173,9 @@ pub enum AssistantIntentBody {
     },
     Remind {
         text: String,
-        due_at: Timestamp,
+        /// None means that the message named no time that can be used.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        due_at: Option<Timestamp>,
         time_zone: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         repeat: Option<AssistantIntentRepeat>,
@@ -181,15 +192,22 @@ pub enum AssistantIntentBody {
         repeat: Option<AssistantIntentRepeat>,
     },
     Watch {
-        target: AssistantIntentTarget,
+        /// None means that the message named no single target.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<AssistantIntentTarget>,
         condition: AssistantIntentCondition,
-        expires_at: Timestamp,
+        /// None lasts until the watch is removed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at: Option<Timestamp>,
     },
     Plan {
         objective: String,
     },
     Execute {
         objective: String,
+        /// A name issued by the host, never a path.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<String>,
     },
     /// Corrects one memory item.
     Correct {
@@ -197,7 +215,9 @@ pub enum AssistantIntentBody {
         text: String,
     },
     Cancel {
-        target: AssistantIntentTarget,
+        /// None means that the message named no single target.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<AssistantIntentTarget>,
     },
     PersonaPatch {
         fields: Vec<AssistantPersonaFieldEdit>,
@@ -208,7 +228,19 @@ pub enum AssistantIntentBody {
 }
 
 impl AssistantIntentBody {
-    fn valid(&self) -> bool {
+    /// Whether nothing that a confirmation needs is missing.
+    #[must_use]
+    pub fn complete(&self) -> bool {
+        match self {
+            Self::Remind { due_at, .. } => due_at.is_some(),
+            Self::Watch { target, .. } | Self::Cancel { target } => target.is_some(),
+            _ => true,
+        }
+    }
+
+    /// Whether the body fits the wire. A host checks it before storing.
+    #[must_use]
+    pub fn valid(&self) -> bool {
         let line = |value: &String| safe_text(value, MAX_LINE_CHARS);
         let repeats = |repeat: &Option<AssistantIntentRepeat>| {
             repeat.as_ref().is_none_or(AssistantIntentRepeat::valid)
@@ -238,8 +270,19 @@ impl AssistantIntentBody {
                     && zone(time_zone)
                     && repeats(repeat)
             }
-            Self::Watch { target, .. } | Self::Cancel { target } => target.valid(),
-            Self::Plan { objective } | Self::Execute { objective } => text(objective),
+            Self::Watch { target, .. } | Self::Cancel { target } => {
+                target.as_ref().is_none_or(AssistantIntentTarget::valid)
+            }
+            Self::Plan { objective } => text(objective),
+            Self::Execute {
+                objective,
+                workspace,
+            } => {
+                text(objective)
+                    && workspace
+                        .as_deref()
+                        .is_none_or(|name| safe_text(name, MAX_LABEL_CHARS))
+            }
             Self::Correct {
                 target,
                 text: correction,
@@ -357,10 +400,17 @@ pub struct AssistantIntentRow {
 
 impl AssistantIntentRow {
     fn valid(&self, checked_at: Timestamp) -> bool {
+        use AssistantIntentState as S;
         token(&self.id)
             && self.revision >= 1
             && valid_item(&self.source.message)
             && self.body.valid()
+            // Only a question or an end without an effect can miss a part.
+            && (self.body.complete()
+                || matches!(
+                    self.state,
+                    S::NeedsAnswer | S::Dismissed | S::Retracted | S::Expired
+                ))
             && self.question.is_some() == (self.state == AssistantIntentState::NeedsAnswer)
             && (self.candidates.is_empty() || self.question.is_some())
             && self.candidates.len() <= MAX_CANDIDATES
@@ -710,6 +760,15 @@ mod tests {
         json!({"kind":kind,"id":"target-1","label":"Garden"})
     }
 
+    /// Bodies whose last part only the owner can name.
+    fn incomplete() -> [Value; 3] {
+        [
+            json!({"kind":"remind","text":"x","time_zone":"UTC"}),
+            json!({"kind":"watch","condition":"failed"}),
+            json!({"kind":"cancel"}),
+        ]
+    }
+
     fn completed(revision: u64) -> Value {
         let mut row = row("a1", revision, "applied");
         row["receipt"] = json!({"target":target("schedule"),"receipt":"ef".repeat(32),
@@ -758,8 +817,10 @@ mod tests {
                    "time_zone":"UTC","repeat":{"rule":{"kind":"daily"}}}),
             json!({"kind":"watch","target":target("work"),"condition":"needs_input",
                    "expires_at":"2026-02-01T00:00:00Z"}),
+            json!({"kind":"watch","target":target("work"),"condition":"changed"}),
             json!({"kind":"plan","objective":"x"}),
             json!({"kind":"execute","objective":"x"}),
+            json!({"kind":"execute","objective":"x","workspace":"site"}),
             json!({"kind":"correct","target":target("memory"),"text":"x"}),
             json!({"kind":"cancel","target":target("schedule")}),
             json!({"kind":"persona_patch","fields":[
@@ -778,8 +839,18 @@ mod tests {
         question["question"] = json!("target");
         question["candidates"] = json!([target("schedule"), target("work")]);
         rows.push(question);
+        for (i, body) in incomplete().into_iter().enumerate() {
+            let mut open = row(&format!("e{i}"), 1, "needs_answer");
+            open["body"] = body;
+            open["question"] = json!("time");
+            rows.push(open);
+        }
+        // One page holds 16 rows.
+        assert!(rows.len() > ASSISTANT_INTENTS_PAGE);
+        let later = rows.split_off(ASSISTANT_INTENTS_PAGE);
         for (sent, answer) in [
             (list(0, None), proposals(rows, None)),
+            (list(16, Some(9)), proposals(later, None)),
             (
                 request(json!({"kind":"status","request_id":"request-1"})),
                 reply(json!({"kind":"outcome","row":completed(2)})),
@@ -964,7 +1035,9 @@ mod tests {
         receipt["state"] = json!("started");
         assert!(!shown(receipt)?);
         let mut late = row("a1", 1, "pending");
-        late["expires_at"] = json!("2026-01-03T09:00:01Z");
+        late["expires_at"] = json!("2026-02-01T09:00:00Z");
+        assert!(shown(late.clone())?);
+        late["expires_at"] = json!("2026-02-01T09:00:01Z");
         assert!(!shown(late)?);
         let mut never = row("a1", 1, "pending");
         never["expires_at"] = never["created_at"].clone();
@@ -972,6 +1045,29 @@ mod tests {
         let mut future = row("a1", 1, "pending");
         future["created_at"] = json!("2026-01-02T10:00:01Z");
         assert!(!shown(future)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_proposal_without_its_last_part_can_only_wait_or_end() -> TestResult {
+        for body in incomplete() {
+            let shown = |state: &str| -> TestResult<bool> {
+                let mut row = row("a1", 1, state);
+                row["body"] = body.clone();
+                if state == "needs_answer" {
+                    row["question"] = json!("target");
+                }
+                let mut all = list(0, None);
+                all["action"]["include_closed"] = json!(true);
+                accepts(all, proposals(vec![row], None))
+            };
+            for state in ["needs_answer", "dismissed", "retracted", "expired"] {
+                assert!(shown(state)?, "{state}");
+            }
+            for state in ["pending", "confirmed", "started", "failed", "uncertain"] {
+                assert!(!shown(state)?, "{state}");
+            }
+        }
         Ok(())
     }
 
@@ -995,6 +1091,7 @@ mod tests {
             json!({"kind":"correct","target":target("work"),"text":"x"}),
             json!({"kind":"cancel","target":{"kind":"work","id":"a/b","label":"x"}}),
             json!({"kind":"persona_patch","fields":[]}),
+            json!({"kind":"execute","objective":"x","workspace":"a\nb"}),
         ] {
             let body: AssistantIntentBody = serde_json::from_value(body).map_err(ctx("body"))?;
             assert!(!body.valid());

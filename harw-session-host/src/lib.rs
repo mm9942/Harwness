@@ -105,7 +105,7 @@ pub use host::{
     AssistantPersonaEditorProvider, AssistantPolicyProvider, AssistantProvisioningProvider,
     AssistantResultDecisionProvider, AssistantSessionControlProvider, AssistantThreadsProvider,
     AssistantTopicsProvider, AssistantWatchesProvider, AssistantWorkControlProvider,
-    AssistantWorkListProvider,
+    AssistantWorkListProvider, PersistentUiaReviewTargets,
 };
 pub use host::{
     AssistantAttachmentCapabilityProvider, AssistantAttachmentPutProvider,

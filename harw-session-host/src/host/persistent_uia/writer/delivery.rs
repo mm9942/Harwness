@@ -23,6 +23,7 @@ pub use review::{
     AssistantProvisioningProvider, AssistantResultDecisionProvider, AssistantSchedulingProvider,
     AssistantSessionControlProvider, AssistantThreadsProvider, AssistantTopicsProvider,
     AssistantWatchesProvider, AssistantWorkControlProvider, AssistantWorkListProvider,
+    PersistentUiaReviewTargets,
 };
 pub use setup::{
     AssistantNotebookDeliveryGuard, AssistantNotebookWitness, AssistantSetupProjection,

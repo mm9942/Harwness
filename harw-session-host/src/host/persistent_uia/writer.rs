@@ -31,6 +31,7 @@ pub use delivery::{
     AssistantResultDecisionProvider, AssistantSessionControlProvider, AssistantSubmitV2Provider,
     AssistantThreadsProvider, AssistantTopicsProvider, AssistantTurnLiveProvider,
     AssistantWatchesProvider, AssistantWorkControlProvider, AssistantWorkListProvider,
+    PersistentUiaReviewTargets,
 };
 pub use delivery::{
     AssistantLearningProvider, AssistantMemoryProvider, AssistantOutreachProvider,

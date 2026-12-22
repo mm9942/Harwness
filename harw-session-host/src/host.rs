@@ -8634,7 +8634,7 @@ pub use persistent_uia::{
     AssistantSessionControlProvider, AssistantStoredFiles, AssistantSubmitV2Provider,
     AssistantThreadsProvider, AssistantTopicsProvider, AssistantTurnFiles,
     AssistantTurnLiveProvider, AssistantWatchesProvider, AssistantWorkControlProvider,
-    AssistantWorkListProvider,
+    AssistantWorkListProvider, PersistentUiaReviewTargets,
 };
 mod archived_import;
 mod auto_title;

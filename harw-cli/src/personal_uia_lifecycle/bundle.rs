@@ -203,6 +203,8 @@ pub(super) fn classify(name: &str, legacy: bool) -> Name {
         "personal-reflection-v1.sealed" => Name::LeftOut("look_back"),
         "chat-tools-used-v1.sealed" => Name::LeftOut("chat_tools_used"),
         "turn-metrics-v1.sealed" => Name::LeftOut("turn_metrics"),
+        // An older copy could offer a change again that was already made.
+        "intents-v1.sealed" => Name::LeftOut("intent_proposals"),
         _ if name.starts_with(".uia-key-") => Name::LeftOut("local_keys"),
         _ => Name::Unknown,
     }
