@@ -29,7 +29,7 @@ two domains:
 Until PL-60 `dod/` was a separate, nested workspace with its own lockfile; see
 [`docs/architecture/dod-workspace-merge-plan.md`](docs/architecture/dod-workspace-merge-plan.md).
 Workspace membership is build governance, not dependency permission: the
-Warden/Sentinel/probe dependency and privilege budgets are enforced by
+Warden, Escalator, Sentinel and probe dependency and privilege budgets are enforced by
 `cargo run -p xtask -- gates`, not by a workspace boundary.
 
 ### Architecture layers (`xtask gates arch`)
@@ -91,9 +91,12 @@ A missing CI run is not a passing check.
 - `cargo test --workspace --doc` — doc tests, which `nextest` does not run.
 - `cargo run -q -p xtask -- gates` — dependency-edge, privilege and Warden
   budget gates, plus the `arch` layer gate (see below).
-- DoD, package-scoped: the four DoD binaries built and the DoD crates tested
-  with `-p` selections only (`cargo test --locked -p harw-dod-… -p …`), so
-  the result is not masked by feature unification with product crates.
+- The package-scoped DoD job builds the six packages selected by
+  [`harw-dod/Makefile`](harw-dod/Makefile) and checks all seven installed
+  executables. The `harw-escalator` package also builds `harw-dod-approve`.
+  The maintenance tool `harw-escalator-audit` builds separately without the
+  Escalator's operator feature. Tests select all DoD crates with `-p` to
+  isolate them from feature unification with the product workspace.
 - `cargo deny check` (`EmbarkStudios/cargo-deny-action`) — license and
   advisory checks against [`deny.toml`](deny.toml).
 - `actionlint` — lints on the GitHub Actions workflows themselves.
@@ -110,6 +113,12 @@ cargo clippy --workspace --tests -- -D warnings
 cargo nextest run --workspace   # or: cargo test --workspace
 cargo test --workspace --doc
 cargo run -q -p xtask -- gates
+make -C harw-dod/bpf check-manifest-writer check-btf-stamp
+cargo build --locked -p harw-sentinel -p harw-probe-bpf -p harw-probe-fs \
+  -p harw-probe-netlink -p harw-warden -p harw-escalator
+harw-dod/scripts/verify-package.sh "${CARGO_TARGET_DIR:-target}/debug"
+cargo build --locked -p harw-escalator-audit --bin harw-escalator-audit
+cargo tree --locked -p harw-warden -e normal
 make -C harw-dod test   # DoD crates only, -p selection against the root workspace
 cargo deny check
 # Linux-arm64 cross-check (rustup target add aarch64-unknown-linux-gnu,

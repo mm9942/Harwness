@@ -750,6 +750,16 @@ impl ManifestEdges {
     /// Die Kanten je Paketname.
     #[must_use]
     pub fn from_manifests(root: &toml::Table, packages: &[(String, toml::Table)]) -> Self {
+        Self::from_tables(root, packages, &SHIPPED_DEPENDENCY_TABLES)
+    }
+
+    /// Für die Privilegien der laufenden Binaries zählen nur normale Kanten.
+    /// Beide Gates lösen Zielplattformen und Paket-Aliase identisch auf.
+    pub(super) fn runtime(root: &toml::Table, packages: &[(String, toml::Table)]) -> Self {
+        Self::from_tables(root, packages, &["dependencies"])
+    }
+
+    fn from_tables(root: &toml::Table, packages: &[(String, toml::Table)], kinds: &[&str]) -> Self {
         let workspace = root
             .get("workspace")
             .and_then(toml::Value::as_table)
@@ -769,7 +779,7 @@ impl ManifestEdges {
             .chain(root_package)
         {
             let entry = deps.entry(name.to_owned()).or_default();
-            for table in shipped_dependency_tables(manifest) {
+            for table in dependency_tables(manifest, kinds) {
                 for (key, value) in table {
                     entry.extend(resolved_packages(key, value, workspace));
                 }
@@ -798,9 +808,8 @@ impl ManifestEdges {
     }
 }
 
-/// Die Tabellen aus [`SHIPPED_DEPENDENCY_TABLES`] eines Manifests, auf
-/// oberster Ebene und unter jedem `[target.'…']`.
-fn shipped_dependency_tables(manifest: &toml::Table) -> Vec<&toml::Table> {
+/// Die ausgewählten Tabellen auf oberster Ebene und unter jedem `[target.'…']`.
+fn dependency_tables<'a>(manifest: &'a toml::Table, kinds: &[&str]) -> Vec<&'a toml::Table> {
     let targets = manifest
         .get("target")
         .and_then(toml::Value::as_table)
@@ -810,7 +819,7 @@ fn shipped_dependency_tables(manifest: &toml::Table) -> Vec<&toml::Table> {
     std::iter::once(manifest)
         .chain(targets)
         .flat_map(|section| {
-            SHIPPED_DEPENDENCY_TABLES
+            kinds
                 .iter()
                 .filter_map(move |kind| section.get(*kind).and_then(toml::Value::as_table))
         })
@@ -1004,7 +1013,6 @@ fn check_internal_edges(
                     node.name, from_class.layer, to_class.layer, from_class.layer
                 ));
             }
-
         }
 
         if from_class.is_some_and(|class| class.tcb) {
@@ -1226,7 +1234,14 @@ fn sys_hull_impl(
     blocked: Option<&str>,
     manifests: Option<&ManifestEdges>,
 ) -> SysHull {
-    hull_matching(root, by_name, lock, blocked, manifests, &is_native_build_crate)
+    hull_matching(
+        root,
+        by_name,
+        lock,
+        blocked,
+        manifests,
+        &is_native_build_crate,
+    )
 }
 
 /// Breitensuche wie [`sys_hull_impl`]; gemeldet wird jeder erreichte Name, für den

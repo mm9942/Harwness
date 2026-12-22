@@ -8,11 +8,10 @@
 //!
 //! Die DoD-Binaries: `harw-sentinel` (unprivilegiert), `harw-probe-fs`
 //! (unverfügbar, ohne Capabilities), `harw-probe-bpf` (`CAP_BPF`), seit PL-100 WP1.8
-//! `harw-probe-netlink` (`CAP_AUDIT_READ`) und `harw-warden`
-//! (systemd-Socket, kein Netz). Dazu seit R10 Wave 4 ein
-//! Produkt-Workspace-Binary außerhalb der DoD-Capability-Domäne:
-//! `harw-agent-runner` — siehe Abschnitt „`harw-agent-runner`: unprivilegiert,
-//! aber außerhalb der DoD-Tabelle" weiter unten.
+//! `harw-probe-netlink` (`CAP_AUDIT_READ`), `harw-warden`, `harw-escalator`
+//! (einschließlich `harw-dod-approve`) und das Wartungsprogramm
+//! `harw-escalator-audit`. Außerhalb der DoD-Domäne gehören die beiden
+//! Produkt-Helfer `harw-agent-runner` und `harw-job-exec` dazu.
 //!
 //! # Warum die *Hülle* und nicht die direkten Abhängigkeiten
 //! Eine Fähigkeit wandert über transitive Kanten. Ein Sensor, der nur
@@ -69,8 +68,10 @@
 //! nicht **schweigend** unvollständig sein.
 //!
 //! # Geltungsbereich der Hülle: nur interne, produktive Kanten
-//! Die Hülle folgt ausschließlich `CrateNode::deps` — den normalen,
-//! workspace-internen `[dependencies]`. Drei bewusste Ausschlüsse:
+//! Die Hülle folgt normalen, internen `[dependencies]`. [`run`] ergänzt
+//! `CrateNode::deps` um aufgelöste Paketnamen und alle Zielplattformen,
+//! da der Escalator seine Abhängigkeiten nur für Linux deklariert.
+//! Drei bewusste Ausschlüsse:
 //!
 //! - **`dev_deps` zählt nicht.** `harw-macros` hängt in `[dev-dependencies]`
 //!   von `harw-tools`, `harw-observe`, `harw-dod-cap` (und weiteren) ab —
@@ -129,7 +130,7 @@
 //! - [`UnlistedCratePolicy::Violation`] (unverändertes Verhalten, für die
 //!   DoD-Binaries): eine nicht eingetragene Crate ist ein Verstoß —
 //!   siehe Abschnitt „Warum eine unbekannte Crate ein Verstoß ist".
-//! - [`UnlistedCratePolicy::DefaultUnprivileged`] (nur `harw-agent-runner`):
+//! - [`UnlistedCratePolicy::DefaultUnprivileged`] (beide Produkt-Helfer):
 //!   eine nicht eingetragene Crate zählt als [`RequiredPrivilege::Unprivileged`]
 //!   statt als Verstoß.
 //!
@@ -169,7 +170,8 @@
 //! Datei fügt **keine neue Abhängigkeit** zu `xtask/Cargo.toml` hinzu.
 //!
 //! # Zählen
-//! `checked` ist die Zahl der tatsächlich gefundenen und geprüften Binaries.
+//! `checked` zählt geprüfte Binärpakete. `harw-escalator` und das zweite
+//! Programm `harw-dod-approve` haben dieselbe Cargo-Hülle und zählen einmal.
 //! Ein Gate, das schweigend nichts tut, ist von einem grünen nicht zu
 //! unterscheiden.
 //!
@@ -183,7 +185,7 @@ use std::path::Path;
 
 use harw_code_graph::{CrateNode, WorkspaceGraph};
 
-use super::GateReport;
+use super::{GateReport, arch::ManifestEdges};
 
 /// Lokaler Spiegel von `harw_dod_cap::CapabilityClass` — siehe Moduldoku,
 /// Abschnitt „Warum keine neue Abhängigkeit auf `harw-dod-cap`".
@@ -251,7 +253,7 @@ impl RequiredPrivilege {
 /// einer einzelnen Fähigkeit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinaryBudget {
-    /// `harw-sentinel`: keine einzige erhöhte Fähigkeit.
+    /// Keine erhöhte Sensor-Fähigkeit, auch für die Freigabe und Audit-Helfer.
     Unprivileged,
     /// `harw-probe-bpf`: `CAP_BPF` allein.
     CapBpf,
@@ -409,6 +411,20 @@ pub const MONITORED_BINARIES: &[MonitoredBinary] = &[
         budget: BinaryBudget::SystemdSocketNoNet,
         unlisted_policy: UnlistedCratePolicy::Violation,
     },
+    // Die Unit beschränkt den Escalator auf AF_UNIX und leere Capability-Sets.
+    // Das zweite Programm harw-dod-approve teilt die Pakethülle. Die
+    // Signierberechtigung bleibt beim Dienst, die Ausführung beim Warden.
+    MonitoredBinary {
+        name: "harw-escalator",
+        budget: BinaryBudget::Unprivileged,
+        unlisted_policy: UnlistedCratePolicy::Violation,
+    },
+    // Eigenständiger Journalabgleich ohne Sensorrechte oder Operator-Entscheid.
+    MonitoredBinary {
+        name: "harw-escalator-audit",
+        budget: BinaryBudget::Unprivileged,
+        unlisted_policy: UnlistedCratePolicy::Violation,
+    },
     // R10 Wave 4 (docs/adr/0001-agent-compiler.md): Produkt-Workspace-
     // Binary außerhalb der DoD-Capability-Domäne — siehe Moduldoku.
     MonitoredBinary {
@@ -431,7 +447,8 @@ pub const MONITORED_BINARIES: &[MonitoredBinary] = &[
 
 /// Die handgepflegte Crate-→-Fähigkeit-Zuordnung — siehe Moduldoku,
 /// Abschnitt „Woher die Fähigkeitszuordnung kommt". Jede hier fehlende
-/// interne Crate ist in [`evaluate`] ein Verstoß, keine stille Freigabe.
+/// interne DoD-Crate braucht in [`evaluate`] ein exklusives Binärpaket
+/// als Eigentümer, sonst ist sie ein Verstoß.
 ///
 /// Gruppiert nach Fähigkeit, nicht alphabetisch, damit ein neuer Eintrag an
 /// der richtigen Stelle landet statt irgendwo im Alphabet.
@@ -470,8 +487,6 @@ pub const CRATE_PRIVILEGE: &[(&str, RequiredPrivilege)] = &[
     // `harw-container-model`.
     ("harw-container-model", RequiredPrivilege::Unprivileged),
     ("harw-dod-netpolicy", RequiredPrivilege::Unprivileged),
-    // Syscalls are confined to the Warden's existing CAP_NET_ADMIN policy.
-    ("harw-dod-nft", RequiredPrivilege::Unprivileged),
     ("harw-dod-warden", RequiredPrivilege::Unprivileged),
     ("harw-dod-warden-proto", RequiredPrivilege::Unprivileged),
     // PL-100 WP 3.0 (Leitprinzip I8): das signierfreie Warden-Vokabular
@@ -576,7 +591,7 @@ pub const CRATE_PRIVILEGE: &[(&str, RequiredPrivilege)] = &[
 ///
 /// # Returns
 /// `Some(RequiredPrivilege)`, wenn `name` eingetragen ist, sonst `None` —
-/// `None` ist in [`evaluate`] immer ein Verstoß, nie eine stille Freigabe.
+/// [`evaluate`] prüft exklusiv gebundene Hilfsbibliotheken vor dem Aufruf.
 ///
 /// # Errors
 /// Keine — totale, panikfreie Funktion.
@@ -713,8 +728,25 @@ fn reachable_with_chain(
 /// println!("{}", report.summary());
 /// ```
 pub fn run() -> Result<GateReport, String> {
-    let graph = super::load_all_workspaces(Path::new("."))?;
+    let repo = Path::new(".");
+    let mut graph = super::load_all_workspaces(repo)?;
+    let (root, packages) = super::operator_decision::load_manifests(repo)?;
+    include_runtime_edges(&mut graph, &ManifestEdges::runtime(&root, &packages));
     Ok(evaluate(&graph))
+}
+
+/// Ergänzt normale Pfad- und Zielkanten unter ihrer Cargo-Paketidentität.
+/// Die ursprünglichen Graphkanten bleiben auch bei abweichenden Aliasen erhalten.
+fn include_runtime_edges(graph: &mut WorkspaceGraph, manifests: &ManifestEdges) {
+    for node in &mut graph.crates {
+        if let Some(deps) = manifests.deps_of(&node.name) {
+            for dep in deps {
+                if manifests.deps_of(dep).is_some() && !node.deps.contains(dep) {
+                    node.deps.push(dep.clone());
+                }
+            }
+        }
+    }
 }
 
 /// Prüft einen bereits geladenen Graphen.
@@ -724,8 +756,8 @@ pub fn run() -> Result<GateReport, String> {
 /// Graphen möglich ist — wie in `gate_edges.rs`. Für jedes in
 /// [`MONITORED_BINARIES`] gelistete, im Graphen vorhandene Binary wird die
 /// vollständige Hülle
-/// ([`reachable_with_chain`]) gebildet; jede erreichte Crate wird gegen
-/// [`CRATE_PRIVILEGE`] geprüft: fehlt der Eintrag, ist das ein Verstoß
+/// ([`reachable_with_chain`]) gebildet. Für jede erreichte Crate gilt die
+/// exklusive Zuordnung oder [`CRATE_PRIVILEGE`]. Fehlt beides, ist das ein Verstoß
 /// (Moduldoku, „Warum eine unbekannte Crate ein Verstoß ist"); ist die
 /// Fähigkeit außerhalb des Budgets ([`BinaryBudget::allows`]), ebenfalls.
 /// Ein im Graphen fehlendes Binary ist ein eigener Verstoß und erhöht
@@ -772,6 +804,24 @@ pub fn evaluate(graph: &WorkspaceGraph) -> GateReport {
 
         for (crate_name, chain) in reachable_with_chain(spec.name, &by_name) {
             let chain_str = chain.join(" → ");
+            // Keine globale Freigabe für diese internen Hilfsbibliotheken.
+            // Die Leiter wertet Befunde aus, der Audit-Teil gleicht das
+            // geschützte Journal mit Warden-Belegen ab. Beide binden keine
+            // Sensor-Fähigkeit. Netfilter bleibt ausschließlich beim Warden.
+            let owner = match crate_name.as_str() {
+                "harw-dod-ladder" | "harw-escalator-audit" => Some("harw-escalator"),
+                "harw-dod-nft" => Some("harw-warden"),
+                _ => None,
+            };
+            if let Some(owner) = owner {
+                if spec.name != owner {
+                    violations.push(format!(
+                        "{} erreicht {crate_name} über {chain_str} — nur {owner} zugelassen",
+                        spec.name
+                    ));
+                }
+                continue;
+            }
             match lookup_privilege(&crate_name) {
                 None if spec.unlisted_policy == UnlistedCratePolicy::DefaultUnprivileged => {
                     // Siehe Moduldoku, „harw-agent-runner …": nur für
@@ -910,6 +960,65 @@ mod tests {
     }
 
     #[test]
+    fn test_escalator_audit_and_warden_helpers_are_exclusive() {
+        let allowed = graph(vec![
+            node("harw-escalator", &["harw-dod-ladder", "harw-escalator-audit"]),
+            node("harw-warden", &["harw-dod-nft"]),
+        ]);
+        assert!(evaluate(&allowed).is_green());
+
+        let denied = graph(vec![
+            node("harw-escalator", &["harw-dod-nft", "unknown-sensor"]),
+            node("harw-escalator-audit", &["harw-dod-netlink"]),
+            node("harw-sentinel", &["harw-escalator-audit", "harw-dod-ladder"]),
+        ]);
+        let report = evaluate(&denied);
+        for chain in [
+            "harw-escalator → harw-dod-nft",
+            "harw-escalator → unknown-sensor",
+            "harw-escalator-audit → harw-dod-netlink",
+            "harw-sentinel → harw-escalator-audit",
+            "harw-sentinel → harw-dod-ladder",
+        ] {
+            assert!(report.violations.iter().any(|v| v.contains(chain)), "{chain}");
+        }
+    }
+
+    #[test]
+    fn test_target_runtime_edges_resolve_inherited_aliases() -> Result<(), toml::de::Error> {
+        let root = toml::from_str(
+            "[workspace.dependencies]\nbpf = { package = 'harw-dod-bpf', path = 'b' }",
+        )?;
+        let packages = vec![
+            (
+                "harw-escalator".to_owned(),
+                toml::from_str(
+                    "[target.'cfg(unix)'.dependencies]\naudit = { package = 'harw-escalator-audit' }",
+                )?,
+            ),
+            (
+                "harw-escalator-audit".to_owned(),
+                toml::from_str(
+                    "[target.'cfg(unix)'.dependencies]\nbpf.workspace = true\n\
+                     [target.'cfg(unix)'.build-dependencies]\nharw-dod-netlink = '1'\n\
+                     [dev-dependencies]\nharw-dod-fsmon = '1'",
+                )?,
+            ),
+            ("harw-dod-bpf".to_owned(), toml::Table::new()),
+            ("harw-dod-netlink".to_owned(), toml::Table::new()),
+            ("harw-dod-fsmon".to_owned(), toml::Table::new()),
+        ];
+        let mut g = graph(Vec::new());
+        include_runtime_edges(&mut g, &ManifestEdges::runtime(&root, &packages));
+        let report = evaluate(&g);
+        assert_eq!(report.violations.len(), 2, "{report:?}");
+        assert!(report.violations.iter().any(|v| {
+            v.contains("harw-escalator → harw-escalator-audit → harw-dod-bpf")
+        }));
+        Ok(())
+    }
+
+    #[test]
     fn test_evaluate_missing_binary_is_a_violation_and_not_counted() {
         // Nur harw-sentinel ist im Graphen; alle anderen Binaries fehlen
         // vollständig — genau der Zustand, als die Gates nur `.` luden.
@@ -935,11 +1044,13 @@ mod tests {
                 "harw-probe-bpf",
                 "harw-probe-netlink",
                 "harw-warden",
+                "harw-escalator",
+                "harw-escalator-audit",
                 "harw-agent-runner",
                 "harw-job-exec"
             ]
         );
-        assert_eq!(report.violations.len(), 6, "{:?}", report.violations);
+        assert_eq!(report.violations.len(), 8, "{:?}", report.violations);
         assert!(
             report
                 .violations
